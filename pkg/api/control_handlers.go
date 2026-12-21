@@ -655,7 +655,7 @@ func controlInternalFailureMessage(opName string, apply *storage.Apply) string {
 		effect = "No rollback was started."
 	}
 	return subject + ": SchemaBot hit an internal error. " + effect +
-		" Whoever runs SchemaBot can find the cause in the server log."
+		" The cause is in the SchemaBot server log."
 }
 
 // controlNotAttemptedMessage is what a control request answers when SchemaBot
@@ -664,7 +664,7 @@ func controlInternalFailureMessage(opName string, apply *storage.Apply) string {
 // the request again.
 func controlNotAttemptedMessage(operation, applyIdentifier string) string {
 	return fmt.Sprintf("The %s was not attempted for apply %q because of an internal SchemaBot error, so nothing was changed. "+
-		"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.",
+		"Retry in a moment. If it keeps failing, the cause is in the SchemaBot server log.",
 		strings.ReplaceAll(operation, "_", "-"), applyIdentifier)
 }
 
@@ -673,7 +673,7 @@ func controlNotAttemptedMessage(operation, applyIdentifier string) string {
 // sending it again meets the same record, so it does not suggest a retry.
 func controlMissingDeploymentMessage(operation, applyIdentifier string) string {
 	return fmt.Sprintf("The %s was not attempted for apply %q because SchemaBot has no deployment recorded for it, so nothing was changed. "+
-		"Sending it again will fail the same way. Whoever runs SchemaBot can find the apply in the server log.",
+		"Sending it again will fail the same way. The apply is in the SchemaBot server log.",
 		strings.ReplaceAll(operation, "_", "-"), applyIdentifier)
 }
 
@@ -746,7 +746,7 @@ func (s *Service) rejectControlIfStopPending(ctx context.Context, opName string,
 		}
 		s.logControlOperationForApply(ctx, apply, controlReq.RequestedBy, logEvent,
 			fmt.Sprintf("Pending %s request blocked %s", controlOp, opName))
-		return controlConflictf("schema change has a pending %s request; %s is blocked until %s is processed", controlOp, opName, controlOp)
+		return controlConflictf("schema change has a pending %s request, so %s is blocked until %s is processed", controlOp, opName, controlOp)
 	}
 	return nil
 }
@@ -941,7 +941,7 @@ func (s *Service) controlTarget(ctx context.Context, operation, applyIdentifier,
 // requester. It is used only for a failure that a later attempt can clear,
 // such as a secrets backend call that failed.
 const controlEngineUnavailableMessage = "SchemaBot could not connect to the schema change engine for this deployment. " +
-	"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log."
+	"Retry in a moment. If it keeps failing, the cause is in the SchemaBot server log."
 
 // controlTernClientFailure maps a failure to obtain the Tern client for an
 // apply's deployment to the error a control request answers with.
@@ -970,7 +970,7 @@ func controlTernClientFailure(apply *storage.Apply, deployment string, err error
 	}
 	if errors.Is(err, errTernClientConfig) {
 		return terminalControlf("the server configuration for database %q (deployment=%q, environment=%q) cannot produce a client for the schema change engine, so retrying will not help. "+
-			"Whoever runs SchemaBot can find the cause in the server log and fix the configuration",
+			"The cause is in the SchemaBot server log. Fix it in the server config",
 			apply.Database, deployment, apply.Environment)
 	}
 	return controlHTTPCodeErrorf(http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable,
@@ -1815,7 +1815,7 @@ func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, a
 		s.logger.Warn("operator: refused a stop sent under the caller SchemaBot reserves for its own stop",
 			append(apply.LogAttrs(), "caller", caller)...)
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for SchemaBot's own stop; send the stop under your own name", caller)
+		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for SchemaBot's own stop. Send the stop under your own name", caller)
 	}
 	// Status reads a stop sent under a freeze's caller as that freeze's stop,
 	// so only the freeze may send one.
@@ -1823,7 +1823,7 @@ func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, a
 		s.logger.Warn("refused a stop sent under the caller SchemaBot reserves for a freeze's stop",
 			append(apply.LogAttrs(), "caller", caller)...)
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for the stop a freeze issues; send the stop under your own name", caller)
+		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for the stop a freeze issues. Send the stop under your own name", caller)
 	}
 	return s.stopApply(ctx, client, apply, ternApplyID, caller, sentAt)
 }
@@ -2966,6 +2966,12 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 		var foundPendingStart bool
 		resp, responseStatus, foundPendingStart, err = s.pendingStartResponseIfPresent(ctx, apply, commandID)
 		queuedForOperator = err == nil && foundPendingStart && resp.Accepted
+		// An expired checkpoint is refused before the change gates: the
+		// start cannot resume the change, so there is nothing for a gate to
+		// admit.
+		if err == nil && !foundPendingStart {
+			err = s.refuseStartAfterCheckpointExpired(ctx, apply, caller)
+		}
 		if err == nil && !foundPendingStart {
 			err = resumeGate()
 		}

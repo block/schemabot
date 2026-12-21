@@ -77,13 +77,13 @@ func (e *DeferredCutoverCapacityError) Error() string {
 	}
 	switch {
 	case e.ExceedsPerApplyCap():
-		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover, and one apply can use at most %d (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to %d; otherwise apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover, and one apply can use at most %d (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to %d. Otherwise apply without --defer-cutover",
 			e.Database, e.Environment, e.Operations, e.PerApplyCap, e.Operations)
 	case e.NoLiveServers():
 		return fmt.Sprintf("%s/%s can't defer its cutover because no SchemaBot server running drivers has checked in during the last %s. Apply again once SchemaBot's drivers are running, or apply without --defer-cutover",
 			e.Database, e.Environment, LiveWindowText())
 	default:
-		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover, and SchemaBot's servers have %d drivers that can wait. To defer it, give the servers %d more by raising drivers or running more servers; otherwise apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover, and SchemaBot's servers have %d drivers that can wait. To defer it, give the servers %d more by raising drivers or running more servers. Otherwise apply without --defer-cutover",
 			e.Database, e.Environment, e.Operations, e.Drivers, e.Operations-e.Drivers)
 	}
 }
@@ -91,16 +91,16 @@ func (e *DeferredCutoverCapacityError) Error() string {
 func (e *DeferredCutoverCapacityError) deploymentError() string {
 	switch {
 	case e.Unreported:
-		return fmt.Sprintf("%s/%s can't defer its cutover because the %s deployment doesn't report its drivers. To defer it, upgrade SchemaBot there; otherwise apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because the %s deployment doesn't report its drivers. To defer it, upgrade SchemaBot there. Otherwise apply without --defer-cutover",
 			e.Database, e.Environment, e.Deployment)
 	case e.ExceedsPerApplyCap():
-		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover on the %s deployment, and one apply can use at most %d there (max_drivers_per_apply). To defer it, raise max_drivers_per_apply on that deployment to %d; otherwise apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover on the %s deployment, and one apply can use at most %d there (max_drivers_per_apply). To defer it, raise max_drivers_per_apply on that deployment to %d. Otherwise apply without --defer-cutover",
 			e.Database, e.Environment, e.Operations, e.Deployment, e.PerApplyCap, e.Operations)
 	case e.NoLiveServers():
 		return fmt.Sprintf("%s/%s can't defer its cutover because no SchemaBot server running drivers on the %s deployment has checked in during the last %s. Apply again once its drivers are running, or apply without --defer-cutover",
 			e.Database, e.Environment, e.Deployment, LiveWindowText())
 	default:
-		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover on the %s deployment, and its servers have %d drivers that can wait. To defer it, give that deployment's servers %d more by raising drivers or running more servers; otherwise apply without --defer-cutover",
+		return fmt.Sprintf("%s/%s can't defer its cutover because it would keep %d drivers waiting for the cutover on the %s deployment, and its servers have %d drivers that can wait. To defer it, give that deployment's servers %d more by raising drivers or running more servers. Otherwise apply without --defer-cutover",
 			e.Database, e.Environment, e.Operations, e.Deployment, e.Drivers, e.Operations-e.Drivers)
 	}
 }
@@ -329,23 +329,67 @@ func (s *Service) heartbeatDriverPool(ctx context.Context, server *storage.Drive
 	}
 }
 
-// operatorHeartbeatLoop heartbeats server every interval until the claim gate
-// closes or ctx ends.
+// operatorHeartbeatLoop heartbeats server every interval until ctx ends. Once
+// the claim gate closes the server takes no new work, so from then on it
+// heartbeats the row with no drivers: its drivers stop counting at once, while
+// the row stays live through the drain to say the draining drives honor the
+// pending drops fence. A loop whose context ends before it sees the gate close
+// still records the server with no drivers once before it returns, since
+// StopOperator removes the row only after the drain.
 func (s *Service) operatorHeartbeatLoop(ctx context.Context, stop <-chan struct{}, interval time.Duration, server *storage.DriverPool) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	counting := true
 	for {
 		select {
 		case <-stop:
-			s.logger.Debug("operator: heartbeat stopping", "server_id", server.ServerID)
-			return
+			server = s.stopCountingDrivers(ctx, server)
+			counting = false
+			// A nil channel never fires, so the loop keeps heartbeating the
+			// row with no drivers until ctx ends.
+			stop = nil
 		case <-ctx.Done():
 			s.logger.Debug("operator: heartbeat stopping", "server_id", server.ServerID, "error", ctx.Err())
+			if counting {
+				s.stopCountingDrivers(ctx, server)
+			}
 			return
 		case <-ticker.C:
 			s.heartbeatDriverPool(ctx, server)
 		}
 	}
+}
+
+// stopCountingDrivers records server with no drivers and returns that row for
+// the heartbeat to keep writing. A server that stops claiming takes no new
+// work, so its drivers stop counting at once, while its replacement's already
+// count during a rollout. The row itself stays: its drives still hold their
+// leases, and a live row is what says this process honors the pending drops
+// fence. The heartbeat loop is the only writer of the row until StopOperator,
+// so no heartbeat lands after this write and restores the count.
+func (s *Service) stopCountingDrivers(ctx context.Context, server *storage.DriverPool) *storage.DriverPool {
+	draining := *server
+	draining.Drivers = 0
+	timeout := s.operatorHeartbeatDeadline
+	if timeout <= 0 {
+		timeout = operatorHeartbeatTimeout
+	}
+	// StopOperator removes the row once the maintenance loops return or their
+	// drain bound passes, so this write ends well inside that bound and cannot
+	// land after the removal and bring the row back.
+	timeout = min(timeout, monitorDrainTimeout/2)
+	// The loop also ends when the drives' context is cancelled, so the write
+	// must not end with it.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	if err := s.storage.DriverPools().Heartbeat(ctx, &draining); err != nil {
+		s.logger.Warn("operator stopped claiming but could not stop counting its drivers; they keep counting toward deferred cutover admission until a later heartbeat records the server with no drivers or the operator stops",
+			"server_id", server.ServerID, "drivers", server.Drivers, "timeout", timeout, "error", err)
+		return &draining
+	}
+	s.logger.Info("operator stopped claiming, so its drivers no longer count toward deferred cutover admission",
+		"server_id", server.ServerID, "drivers", server.Drivers)
+	return &draining
 }
 
 // deregisterDriverPool removes this server's driver pool row at shutdown, so

@@ -112,8 +112,10 @@ formatted for a terminal.
 | `databases`, `status`, `progress`, `list-plans`, `logs`, `locks`, `plan`, `pull`, `init`, `settings`, `freeze list`, `freeze show`, `freeze override`, `checks show` | `--json` |
 | `cutover`, `start`, `stop`, `cancel`, `release`, `revert`, `skip-revert`, `unlock` | `--json`, one acknowledgement of the request |
 
-`apply -o json` and `rollback -o json` stream progress as the change runs
-rather than returning a single JSON document. `progress --json` prints one
+`apply -o json` and `rollback -o json` stream progress as the change runs,
+one JSON object per line, and write the plan and other notes to stderr, so
+stdout holds only JSON. A refusal ends stdout with one JSON error. A freeze
+refusal lists the freezes in its `blockers`. `progress --json` prints one
 snapshot and never opens the interactive watcher. A control command with
 `--json` prints one acknowledgement of the request and never watches; follow
 the apply to see the effect.

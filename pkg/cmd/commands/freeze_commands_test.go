@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 var (
@@ -117,7 +118,7 @@ func TestFreezeCreateCmdReportsTheStopSweep(t *testing.T) {
 	}{
 		{
 			name: "NothingInScope", inEffect: true, sweep: &apitypes.FreezeStopSweep{Stopped: []string{}},
-			want: []string{"Running applies: stop\n", "Stop requested:  none; no schema change in scope was pending or running\n"},
+			want: []string{"Running applies: stop\n", "Stop requested:  none. No schema change in scope was pending or running.\n"},
 		},
 		{
 			name: "ListFailed", inEffect: true,
@@ -126,7 +127,7 @@ func TestFreezeCreateCmdReportsTheStopSweep(t *testing.T) {
 		},
 		{
 			name: "StartsLater",
-			want: []string{"Running applies: stop (applies running when it starts are not stopped; use 'schemabot stop')\n"},
+			want: []string{"Running applies: stop. Once it starts, an apply already running stops only at its next checkpoint. Run 'schemabot stop' to stop one now.\n"},
 		},
 	}
 	for _, tc := range tests {
@@ -182,15 +183,33 @@ func TestFreezeCreateCmdPlannedWindow(t *testing.T) {
 	assert.Equal(t, "2026-11-21T10:00:00Z", api.body["starts_at"])
 }
 
-// A time the CLI cannot read never reaches the server.
+// A time the CLI cannot read never reaches the server, and the error says
+// what to write, with an example, rather than Go's layout error.
 func TestFreezeCreateCmdRejectsABadTime(t *testing.T) {
-	api := &freezeAPI{status: http.StatusCreated, reply: freezeFixture()}
-	endpoint := api.start(t)
+	tests := map[string]struct {
+		cmd  FreezeCreateCmd
+		want string
+	}{
+		"a word": {FreezeCreateCmd{Start: "tomorrow"},
+			`--start "tomorrow" is not a date and time SchemaBot can read. Write it as RFC3339 with a time zone, such as 2026-12-25T09:00:00Z`},
+		"a date with no time": {FreezeCreateCmd{Start: "2026-12-25"},
+			`--start "2026-12-25" is not a date and time SchemaBot can read. Write it as RFC3339 with a time zone, such as 2026-12-25T09:00:00Z`},
+		"an end with no time zone": {FreezeCreateCmd{End: "2026-12-25T09:00:00"},
+			`--end "2026-12-25T09:00:00" is not a date and time SchemaBot can read. Write it as RFC3339 with a time zone, such as 2026-12-25T09:00:00Z`},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			api := &freezeAPI{status: http.StatusCreated, reply: freezeFixture()}
+			endpoint := api.start(t)
+			cmd := tt.cmd
+			cmd.Environment, cmd.Reason = "production", "x"
 
-	_, err := runFreezeCmd(endpoint, (&FreezeCreateCmd{Environment: "production", Reason: "x", End: "tomorrow"}).Run)
+			_, err := runFreezeCmd(endpoint, cmd.Run)
 
-	require.ErrorContains(t, err, "--end must be an RFC3339 time")
-	assert.Empty(t, api.method)
+			require.EqualError(t, err, tt.want)
+			assert.Empty(t, api.method)
+		})
+	}
 }
 
 // The server's validation message is what the operator sees, not a wrapped
@@ -286,6 +305,22 @@ func TestFreezeShowCmdPrintsDetail(t *testing.T) {
 	assert.Contains(t, out, "Running:   continue (applies already running in scope)\n")
 	assert.Contains(t, out, "Source:    manual\n")
 	assert.Contains(t, out, "External:  INC-42\n")
+}
+
+// A freeze's own record prints its reason on one line, cut at the length
+// storage accepts, so a reason stored before that limit cannot flood the
+// terminal.
+func TestFreezeShowCmdCutsAReasonOverTheStorageLimit(t *testing.T) {
+	f := freezeFixture()
+	f.Reason = strings.Repeat("x", 5400)
+	api := &freezeAPI{status: http.StatusOK, reply: f}
+	endpoint := api.start(t)
+
+	out, err := runFreezeCmd(endpoint, (&FreezeShowCmd{ID: "freeze-abc"}).Run)
+
+	require.NoError(t, err)
+	assert.Contains(t, out, "Reason:    "+strings.Repeat("x", storage.FreezeReasonMax-1)+"…\n")
+	assert.NotContains(t, out, strings.Repeat("x", storage.FreezeReasonMax))
 }
 
 // An on-call engineer checks whether a planned freeze is over before applying

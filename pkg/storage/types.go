@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
@@ -402,6 +403,10 @@ func MergeGateBlockingReasons() []string {
 // so an apply finishing after stale cleanup recorded it cannot write it away.
 const SchemaRemovedAfterApplyStartedBlockingReason = "schema_removed_after_apply_started"
 
+// PlanPendingSummary is the Check.ChangeSummary MarkPlanPending stores on a
+// row that waits for a fresh plan, when the caller names no summary of its own.
+const PlanPendingSummary = "Waiting for a fresh plan"
+
 type Check struct {
 	// ID is the unique identifier (BIGINT AUTO_INCREMENT).
 	ID int64
@@ -675,6 +680,11 @@ func (f *EnvironmentFreeze) Validate() error {
 		return errors.New("freeze databases must not contain an empty name")
 	case strings.TrimSpace(f.Reason) == "":
 		return errors.New("freeze reason is required")
+	case utf8.RuneCountInString(f.Reason) > FreezeReasonMax:
+		// The reason is counted as stored, so padding cannot carry one
+		// past the cap.
+		return fmt.Errorf("freeze reason is %d characters. The limit is %d",
+			utf8.RuneCountInString(f.Reason), FreezeReasonMax)
 	case strings.TrimSpace(f.CreatedBy) == "":
 		return errors.New("freeze creator is required")
 	case strings.TrimSpace(f.Source) == "":
@@ -701,6 +711,20 @@ const (
 // FreezeOverrideReasonMax caps an override reason so it fits on a pull
 // request.
 const FreezeOverrideReasonMax = 500
+
+// FreezeReasonMax caps a freeze reason and a lift reason. Every refusal under
+// the freeze quotes its reason, so it stays short enough to read there, like
+// an override reason, and a lift reason sits beside it on the freeze's record.
+const FreezeReasonMax = FreezeOverrideReasonMax
+
+// ValidateFreezeLiftReason refuses a lift reason longer than FreezeReasonMax,
+// counted as stored.
+func ValidateFreezeLiftReason(reason string) error {
+	if n := utf8.RuneCountInString(reason); n > FreezeReasonMax {
+		return fmt.Errorf("lift reason is %d characters. The limit is %d", n, FreezeReasonMax)
+	}
+	return nil
+}
 
 // FreezeOverrideMaxLifetime caps how long after its creation, by the
 // database clock, an override request may expire. The request is the only

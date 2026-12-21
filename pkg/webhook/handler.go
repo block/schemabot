@@ -31,6 +31,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -616,9 +617,9 @@ var errTerminalCheckRefreshTimedOut = errors.New("terminal check refresh reached
 // What a terminal check refresh that reached its deadline leaves on the PR,
 // by how far it got.
 const (
-	terminalCheckRefreshCutBeforeStoredCheck = "terminal check refresh reached its deadline before the stored check write was confirmed; stored check state still in progress blocks merge and is retried by terminal check reconciliation"
-	terminalCheckRefreshCutAfterStoredCheck  = "terminal check refresh reached its deadline after stored check state was completed; a Check Run still showing the apply as running blocks merge until terminal check reconciliation publishes the stored outcome or the aggregate is folded again"
-	terminalCheckRefreshCutOnStoppedApply    = "terminal check refresh reached its deadline while republishing a stopped apply's Check Run; the stored check stays in progress and blocks merge, and a Check Run still showing the apply as running is corrected when the aggregate is folded again"
+	terminalCheckRefreshCutBeforeStoredCheck = "terminal check refresh reached its deadline before the stored check write was confirmed. Stored check state still in progress blocks merge and is retried by terminal check reconciliation"
+	terminalCheckRefreshCutAfterStoredCheck  = "terminal check refresh reached its deadline after stored check state was completed. A Check Run still showing the apply as running blocks merge until terminal check reconciliation publishes the stored outcome or the aggregate is folded again"
+	terminalCheckRefreshCutOnStoppedApply    = "terminal check refresh reached its deadline while republishing a stopped apply's Check Run. The stored check stays in progress and blocks merge, and a Check Run still showing the apply as running is corrected when the aggregate is folded again"
 )
 
 func (h *Handler) terminalCheckRefreshDeadline() time.Duration {
@@ -916,6 +917,14 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 			logFields...)
 		return
 	}
+	if !autoPlanAuthorTrusted(prInfo) {
+		// The new head is a commit no one the repository trusts has asked to
+		// plan. The row recorded for the apply's commit keeps the aggregate
+		// blocking until a maintainer comments `schemabot plan` (AZ-16).
+		h.logger.Warn("no re-plan after terminal apply: the PR comes from a fork whose author is not an owner, member, or collaborator of the repository",
+			append(logFields, "author", prInfo.User, "author_association", prInfo.AuthorAssociation, "head_repo", prInfo.HeadRepo)...)
+		return
+	}
 	release, claimed := h.claimTerminalReplan(terminalReplanKey{
 		repo: a.Repository, pr: a.PullRequest, database: a.Database, headSHA: prInfo.HeadSHA,
 	})
@@ -957,7 +966,7 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 		// push changed what the PR plans. It re-plans the one database the
 		// settled apply held the check for.
 		postPlanComment := h.replanPostsPlanComment(context.Background(), a, prInfo.HeadSHA)
-		h.handleMultiEnvPlan(a.Repository, a.PullRequest, a.Database, tenant, a.InstallationID, "", true, 1, postPlanComment, 0, nil, admission)
+		h.handleMultiEnvPlan(a.Repository, a.PullRequest, a.Database, tenant, a.InstallationID, "", "", true, 1, postPlanComment, 0, nil, admission)
 	})
 }
 
@@ -1166,6 +1175,7 @@ func (h *Handler) commentObserverConfig(factory github.GitHubClientFactory, repo
 		Tenant:           h.deploymentTenant(),
 		EngineLogs:       h.engineLogReader(),
 		OperationsAtOnce: h.operationsAtOnceForApply,
+		CutoverFreeze:    h.cutoverFreezeForApply,
 		shardedPlans:     h.shardedPlans,
 		Logger:           h.logger,
 
@@ -1520,6 +1530,21 @@ func (h *Handler) releaseSummaryClaim(ctx context.Context, apply *storage.Apply)
 	}
 }
 
+// maxUnverifiedHeaderLogRunes is how much of a header value is logged. GitHub
+// signs only the body, so a header is unverified even on a delivery whose
+// signature verified. GitHub's event names and
+// delivery IDs are far shorter, so the cut only trims values GitHub did not
+// send.
+const maxUnverifiedHeaderLogRunes = 64
+
+// unverifiedHeaderForLog cuts a header value to maxUnverifiedHeaderLogRunes,
+// so no request, rejected or accepted, can make one log line as large as its
+// headers. The cut falls between runes and drops
+// control characters, so the logged value stays valid UTF-8 on one line.
+func unverifiedHeaderForLog(value string) string {
+	return ui.ClampLine(value, maxUnverifiedHeaderLogRunes)
+}
+
 // ServeHTTP handles incoming webhook requests.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Read body for signature validation
@@ -1529,15 +1554,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			h.logger.Warn("webhook rejected: request body too large",
-				"delivery_id", r.Header.Get(headerDeliveryID),
-				"event", r.Header.Get("X-GitHub-Event"),
+				"delivery_id", unverifiedHeaderForLog(r.Header.Get(headerDeliveryID)),
+				"event", unverifiedHeaderForLog(r.Header.Get("X-GitHub-Event")),
 				"limit_bytes", maxBytesErr.Limit)
 			h.writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return
 		}
 		h.logger.Warn("webhook rejected: failed to read request body",
-			"delivery_id", r.Header.Get(headerDeliveryID),
-			"event", r.Header.Get("X-GitHub-Event"),
+			"delivery_id", unverifiedHeaderForLog(r.Header.Get(headerDeliveryID)),
+			"event", unverifiedHeaderForLog(r.Header.Get("X-GitHub-Event")),
 			"error", err)
 		h.writeError(w, http.StatusBadRequest, "failed to read request body")
 		return
@@ -1545,17 +1570,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Resolve the signing App and verify HMAC. Failures here are recorded
 	// against an unattributed event so the rejection still shows up in the
-	// metrics counter with a clear status.
-	eventType := r.Header.Get("X-GitHub-Event")
+	// metrics counter with a clear status. Nothing proves where a rejected
+	// request came from, so its event header is folded to a known event type
+	// before it reaches the metrics and cut short before it reaches the log.
 	appName, appID, authStatus, ok := h.authenticateWebhook(r, body)
 	if !ok {
+		eventType := r.Header.Get("X-GitHub-Event")
 		h.logger.Warn("webhook rejected",
 			"auth_status", authStatus,
 			"app_name", appName,
 			"app_id", appID,
-			"delivery_id", r.Header.Get(headerDeliveryID),
-			"event", eventType)
-		metrics.RecordWebhookEvent(r.Context(), metricAppName(appName), eventType, "", "", authStatus)
+			"delivery_id", unverifiedHeaderForLog(r.Header.Get(headerDeliveryID)),
+			"event", unverifiedHeaderForLog(eventType))
+		metrics.RecordUnverifiedWebhookEvent(r.Context(), metricAppName(appName), eventType, authStatus)
 		h.writeError(w, http.StatusUnauthorized, "invalid webhook dispatch")
 		return
 	}
@@ -1568,6 +1595,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, body []byte, appName string, appID int64) {
 	eventType := r.Header.Get("X-GitHub-Event")
 	action, repo := webhookMetadata(body)
+	// The signature covers the body, not the headers, so a replayed body can
+	// arrive with any event or delivery header. Logs, traces, and the reply
+	// keep only the start of each.
+	logEvent := unverifiedHeaderForLog(eventType)
+	logDeliveryID := unverifiedHeaderForLog(r.Header.Get(headerDeliveryID))
 
 	// Cross-check that the App that signed the webhook is the App that
 	// owns this repository in config. A signed delivery for a repo owned
@@ -1599,8 +1631,8 @@ func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, bod
 			rejectionLog("webhook rejected: signing App does not own repo",
 				"app_name", appName,
 				"app_id", appID,
-				"delivery_id", r.Header.Get(headerDeliveryID),
-				"event", eventType,
+				"delivery_id", logDeliveryID,
+				"event", logEvent,
 				"action", action,
 				"repo", repo,
 				"error", err)
@@ -1613,7 +1645,7 @@ func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, bod
 	ctx, span := otel.Tracer("schemabot").Start(r.Context(), "webhook",
 		trace.WithAttributes(
 			attribute.String("app_name", appName),
-			attribute.String("event_type", eventType),
+			attribute.String("event_type", logEvent),
 			attribute.String("action", action),
 			attribute.String("repository", repo),
 		),
@@ -1622,8 +1654,8 @@ func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, bod
 
 	h.logger.Debug("webhook received",
 		"app_name", appName,
-		"delivery_id", r.Header.Get(headerDeliveryID),
-		"event", eventType,
+		"delivery_id", logDeliveryID,
+		"event", logEvent,
 		"action", action,
 		"repo", repo)
 
@@ -1642,8 +1674,8 @@ func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, bod
 		installationID, err := h.resolveRepoWebhookInstallation(ctx, repo)
 		if err != nil {
 			h.logger.Error("failed to resolve installation for repo-level webhook",
-				"repo", repo, "event", eventType, "action", action,
-				"delivery_id", r.Header.Get(headerDeliveryID), "error", err)
+				"repo", repo, "event", logEvent, "action", action,
+				"delivery_id", logDeliveryID, "error", err)
 			metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, repo, "installation_resolution_failed")
 			h.writeError(w, http.StatusInternalServerError, "failed to resolve installation for repository webhook")
 			return
@@ -1685,12 +1717,12 @@ func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, bod
 		h.logger.Info("webhook ignored",
 			"reason", "unsupported_event_type",
 			"app_name", appName,
-			"delivery_id", r.Header.Get(headerDeliveryID),
-			"event", eventType,
+			"delivery_id", logDeliveryID,
+			"event", logEvent,
 			"action", action,
 			"repo", repo)
 		h.writeJSON(w, http.StatusOK, map[string]string{
-			"message": fmt.Sprintf("event type '%s' ignored", eventType),
+			"message": fmt.Sprintf("event type '%s' ignored", logEvent),
 		})
 		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, metricRepo, "ignored")
 	}

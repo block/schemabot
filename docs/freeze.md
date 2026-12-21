@@ -26,6 +26,9 @@ requester overrides the freeze with a reason, which SchemaBot records. A
 server can require a second person to approve each override instead; see
 [choose the override policy](#choose-the-override-policy).
 
+A freeze never holds `pending-drops restore`, which only puts back a table a
+drop set aside. A CLI or API `rollback` is still held.
+
 ![Freeze production, an apply the freeze refuses with nothing started, then lift the freeze](../assets/cli-freeze.gif)
 
 This guide is for the people who set freezes, the people whose changes a
@@ -75,10 +78,16 @@ Each one repeats:
 $ schemabot freeze -e production --database shop --database billing --reason "Checkout launch"
 ```
 
+Every deployment and database you name has to hold something. SchemaBot
+refuses a deployment the environment does not have. It also refuses a
+deployment and a database that never meet, such as `--deployment eu` with a
+database that does not run there, and names what does run there.
+
 ## Schedule a freeze
 
 A planned freeze starts and ends on its own. Set it ahead of time so everyone
-can see it coming. It needs `--end`; times are RFC3339:
+can see it coming. It needs `--end`. Times are RFC3339 with a time zone, such
+as `2027-02-01T17:00:00Z`, and `--start` cannot be in the past:
 
 ```console
 $ schemabot freeze -e production --planned --reason "Launch week code freeze" \
@@ -151,6 +160,10 @@ $ schemabot apply -s schema -e production
 If this change can't wait, run the same command with --override "<reason>".
 ```
 
+A freeze of some databases or deployments names them instead of the whole
+environment, as in `Database shop in production is frozen`, and each freeze's
+row says what it covers.
+
 On a pull request, SchemaBot posts the refusal as a comment, and the plan
 comment says the change was not applied. The comment lists up to ten freezes
 and counts the rest. The API answers `409`; see
@@ -205,12 +218,16 @@ its output names the override that let it through:
 $ schemabot apply -s schema -e production --override "Hotfix: checkout needs the gift_note column"
 ...
 Apply started: apply-2f6b0c91d4e8a357
-❄️ production is frozen; override ovr-5a9e17c3b2d04f68 let this change through. See it with 'schemabot freeze override ovr-5a9e17c3b2d04f68'.
+❄️ production is frozen, but override ovr-5a9e17c3b2d04f68 let this change through. See it with 'schemabot freeze override ovr-5a9e17c3b2d04f68'.
 ```
 
 With `--output json --no-watch` the output carries the request ID in
-`freeze_override`. Under `approval`, SchemaBot still refuses the change and
-records the request. The approver reads the reason:
+`freeze_override`. A refusal under `--output json` is one JSON error on stdout
+with the code `change_gate_refused`, carrying `blockers` and `override_request`
+as the [API's refusal](#read-a-refusal) does.
+
+Under `approval`, SchemaBot still refuses the change and records the request.
+The approver reads the reason:
 
 ```console
 $ schemabot apply -s schema -e production --override "Hotfix: checkout needs the gift_note column"
@@ -336,10 +353,10 @@ curl -sS -X POST "$SCHEMABOT_URL/api/freezes" \
 | Field | Required | Meaning |
 |---|---|---|
 | `environment` | Yes | The environment to freeze. |
-| `reason` | Yes | Why. Shown wherever the freeze holds a change. |
-| `databases`, `deployments` | No | Narrow the freeze. Empty covers the whole environment. |
+| `reason` | Yes | Why. Shown wherever the freeze holds a change. At most 500 characters. |
+| `databases`, `deployments` | No | Narrow the freeze. Empty covers the whole environment. Each entry must hold something in the environment. |
 | `kind` | No | `on_demand` (default) or `planned`. A planned freeze needs `ends_at`. |
-| `starts_at`, `ends_at` | No | RFC3339. `starts_at` defaults to now. With no `ends_at`, an on-demand freeze holds until lifted. |
+| `starts_at`, `ends_at` | No | RFC3339. `starts_at` defaults to now and cannot be in the past. A start up to 10 seconds behind the server's clock counts as now. With no `ends_at`, an on-demand freeze holds until lifted. |
 | `running` | No | `continue` (default) or `stop`. See [stop work that is already running](#stop-work-that-is-already-running). |
 
 The request body is strict: an unknown field is a `400`, so a typo never
@@ -373,7 +390,7 @@ $ curl -sS "$SCHEMABOT_URL/api/freezes?environment=production" \
 {"id":"freeze-3f9a1c2e7b4d8a06","reason":"Holiday code freeze","ends_at":null}
 ```
 
-Lift a freeze with an optional reason:
+Lift a freeze with an optional reason of at most 500 characters:
 
 ```bash
 curl -sS -X POST "$SCHEMABOT_URL/api/freezes/freeze-3f9a1c2e7b4d8a06/lift" \
@@ -420,6 +437,10 @@ each freeze in the way. `ends_at` is missing when a freeze holds until lifted:
   ]
 }
 ```
+
+A blocker for a freeze of some databases or deployments lists them in
+`databases` and `deployments`. A blocker with neither covers the whole
+environment.
 
 Branch on `error_code` and read `blockers`. The `error` text is for people
 and may change.
@@ -524,7 +545,7 @@ Every error has the standard body, `{"error": "...", "error_code": "..."}`.
 | Scope | An environment, such as `production`. Databases and deployments narrow it. Without them it covers the whole environment. |
 | Kind | `on_demand` starts now, or at `--start`, and holds until someone lifts it, or until `--end` if you give one. `planned` starts at `--start` and needs `--end`. |
 | Held | A new `apply`, a `start` of a stopped or waiting apply, a `cutover`, and a CLI or API `rollback`. A CLI or API rollback has no override: lift the freeze, or roll back from the pull request instead. |
-| Not held | `stop`, `cancel`, `revert`, and a pull request rollback. Those make a change smaller or safer, so a freeze never blocks them. |
+| Not held | `stop`, `cancel`, `revert`, a pull request rollback, and `pending-drops restore`. Those make a change smaller or safer, so a freeze never blocks them. |
 | Running work | Applies that started before the freeze keep running, unless the freeze [stops them](#stop-work-that-is-already-running). |
 | Several freezes | A change is held while any freeze covers it. Each freeze holds until it ends or is lifted. |
 | Clock | Whether a freeze is in effect is decided by the database clock, so every SchemaBot server agrees at its edges. Times are RFC3339 and print in UTC. |
@@ -623,8 +644,10 @@ freeze:
 `freeze.github_teams` names the GitHub teams, as `org/team-slug`, whose
 members approve overrides asked for on a pull request. SchemaBot reads team
 membership through the repository's installation, which needs the GitHub
-App's **Members: Read** permission. With no team listed, nobody can approve
-from a pull request, and the refusal says so.
+App's **Members: Read** permission. Only the teams of the pull request's own
+organization can approve on it, and only they are named in its comments. With
+no team of that organization listed, nobody can approve from that pull
+request, and the refusal says so.
 
 See [freeze groups](configuration.md#freeze-groups-forward-auth) for every
 rule, and [GitHub App setup](github-app-setup.md) for the permission.

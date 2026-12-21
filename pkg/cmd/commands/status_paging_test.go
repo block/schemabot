@@ -175,7 +175,7 @@ func TestStatusCmdAllRefusesAServerThatIgnoresPaging(t *testing.T) {
 	cmd := &StatusCmd{All: true, JSON: true}
 	var runErr error
 	captureOutput(t, func() { runErr = cmd.Run(&Globals{Endpoint: server.URL}) })
-	require.EqualError(t, runErr, "the server did not continue after apply apply-2; it predates paging, so --all cannot list every apply")
+	require.EqualError(t, runErr, "the server did not continue after apply apply-2. It predates paging, so --all cannot list every apply")
 }
 
 // historyPage is a database history response listing the given completed
@@ -231,7 +231,7 @@ func TestStatusCmdDatabaseHistoryRefusesAServerThatIgnoresPaging(t *testing.T) {
 
 	var runErr error
 	captureOutput(t, func() { runErr = (&StatusCmd{Database: "orders", JSON: true}).Run(&Globals{Endpoint: server.URL}) })
-	require.EqualError(t, runErr, "the server did not continue after apply apply-1; it predates paging, so -d cannot list every apply")
+	require.EqualError(t, runErr, "the server did not continue after apply apply-1. It predates paging, so -d cannot list every apply")
 }
 
 // A server that predates paging ignores starting_after and serves its first
@@ -244,7 +244,7 @@ func TestStatusCmdAfterRefusesAServerThatIgnoresPaging(t *testing.T) {
 
 	var runErr error
 	captureOutput(t, func() { runErr = (&StatusCmd{After: "apply-3"}).Run(&Globals{Endpoint: server.URL}) })
-	require.EqualError(t, runErr, "the server did not continue after apply apply-3; it predates paging, so it cannot show the next page")
+	require.EqualError(t, runErr, "the server did not continue after apply apply-3. It predates paging, so it cannot show the next page")
 }
 
 // A truncated page below the server's cap points at --limit, as a larger page
@@ -280,10 +280,10 @@ func TestStatusCmdTruncatedFooter(t *testing.T) {
 
 func TestStatusCmdPagingFlagsOnlyApplyToTheList(t *testing.T) {
 	err := (&StatusCmd{ApplyIDArg: "apply-1", All: true}).Run(&Globals{Endpoint: "http://localhost:1"})
-	require.EqualError(t, err, "--after and --all page the recent applies list; drop them to show one apply")
+	require.EqualError(t, err, "--after and --all page the recent applies list. Drop them to show one apply")
 
 	err = (&StatusCmd{Database: "orders", After: "apply-1"}).Run(&Globals{Endpoint: "http://localhost:1"})
-	require.EqualError(t, err, "--after and --all page the recent applies list; -d already shows every apply for the database")
+	require.EqualError(t, err, "--after and --all page the recent applies list, and -d already shows every apply for the database")
 }
 
 // The default view lists every active apply above the finished ones, from two
@@ -476,11 +476,11 @@ func TestPlansCmdRefusesAServerThatIgnoresPaging(t *testing.T) {
 
 	var runErr error
 	captureOutput(t, func() { runErr = (&PlansCmd{After: "plan-3"}).Run(&Globals{Endpoint: server.URL}) })
-	require.EqualError(t, runErr, "the server did not continue after plan plan-3; it predates paging, so it cannot show the next page")
+	require.EqualError(t, runErr, "the server did not continue after plan plan-3. It predates paging, so it cannot show the next page")
 
 	captureOutput(t, func() { runErr = (&PlansCmd{All: true, JSON: true}).Run(&Globals{Endpoint: server.URL}) })
-	require.EqualError(t, runErr, "the server did not continue after plan plan-4; it predates paging, so --all cannot list every plan")
+	require.EqualError(t, runErr, "the server did not continue after plan plan-4. It predates paging, so --all cannot list every plan")
 
 	require.EqualError(t, (&PlansCmd{PlanIDArg: "plan-1", After: "plan-2"}).Run(&Globals{Endpoint: server.URL}),
-		"--after and --all page the plan list; drop them to show one plan")
+		"--after and --all page the plan list. Drop them to show one plan")
 }

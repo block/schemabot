@@ -91,6 +91,10 @@ type ActorAuthorizationCommentData struct {
 	// OtherPrincipals are the broader principals also allowed to run mutating
 	// commands: deployment-wide admins and the repository's admins.
 	OtherPrincipals []string
+	// RepoOrgWithoutTeams is the PR repository's organization when every team
+	// configured for the command belongs to another organization, so the
+	// comment names that cause instead of saying nobody is configured.
+	RepoOrgWithoutTeams string
 }
 
 // RenderPRCommandNotAuthorized renders a comment when a GitHub PR command
@@ -126,6 +130,8 @@ func RenderPRCommandNotAuthorized(data ActorAuthorizationCommentData) string {
 		sb.WriteString("**Who can run this command** — members of these teams, or these users:\n")
 		writeMentionList(&sb, data.OtherPrincipals)
 		writeAskPrincipalsGuidance(&sb, data.OtherPrincipals)
+	case data.RepoOrgWithoutTeams != "":
+		fmt.Fprintf(&sb, "Every team allowed to run this command belongs to another GitHub organization, and only teams of `%s` can act on this repository's PRs. Add a team of `%s` to the database's `operator_teams` or the repository's `admin_teams`.\n", data.RepoOrgWithoutTeams, data.RepoOrgWithoutTeams)
 	default:
 		sb.WriteString("A configured SchemaBot admin/database operator must run this command.\n")
 	}
@@ -297,7 +303,7 @@ func writeUnsafeChangesRejection(sb *strings.Builder, data PlanCommentData, reje
 // apply whose plan contains statements that the schema change engine refuses.
 // Unlike unsafe changes there is no opt-in flag that lets a refused statement
 // through, so the comment carries no retry instructions — the guidance is to
-// rewrite the change or contact the operators.
+// rewrite the change.
 func RenderBlockedChangesApplyRejected(data PlanCommentData) string {
 	return renderBlockedChangesRejected(data, blockedApplyRejection)
 }
@@ -332,7 +338,7 @@ var (
 	blockedRollbackRejection = blockedRejection{
 		title:    "Schema Rollback Plan",
 		heading:  "Rollback rejected",
-		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.",
+		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made.",
 		rollback: true,
 	}
 )
@@ -709,6 +715,20 @@ func RenderApplyBlockedClosedPR(environment, requestedBy string, merged bool) st
 	return offerSupportChannel(sb.String())
 }
 
+// RenderApplyBlockedDraftPR renders a rejection when an apply command targets
+// a draft PR. The author marks the PR ready for review to say its change is
+// ready, and only then does SchemaBot run it against a database.
+func RenderApplyBlockedDraftPR(environment, requestedBy string) string {
+	var sb strings.Builder
+
+	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked: PR Is a Draft", environment)
+	writeRequesterOrTimestamp(&sb, requestedBy)
+	sb.WriteString("\nThis PR is a draft. SchemaBot applies schema changes only from PRs that are ready for review.\n\n")
+	sb.WriteString("Mark this PR ready for review, then run the command again.\n")
+
+	return sb.String()
+}
+
 // RenderNoLocksFound renders a comment when unlock finds no locks for this PR.
 func RenderNoLocksFound() string {
 	var sb strings.Builder
@@ -773,13 +793,20 @@ func RenderCannotUnlock(database, environment, applyID, applyState string) strin
 	return sb.String()
 }
 
-// RenderApplyConfirmNoChanges renders a comment when apply-confirm finds no changes.
-func RenderApplyConfirmNoChanges(database, environment string) string {
+// RenderApplyConfirmNoChanges renders a comment when an apply finds no
+// changes. lockReleased says whether the PR's lock was released; a PR that
+// held the lock before the command keeps it, and the comment says nothing
+// about it.
+func RenderApplyConfirmNoChanges(database, environment string, lockReleased bool) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, "No Changes Detected", environment)
 	writeDBLine(&sb, database)
-	sb.WriteString("\nThe database is already up to date — no schema changes needed. Lock released.\n")
+	sb.WriteString("\nThe database is already up to date — no schema changes needed.")
+	if lockReleased {
+		sb.WriteString(" Lock released.")
+	}
+	sb.WriteString("\n")
 
 	return sb.String()
 }
@@ -881,7 +908,7 @@ func RenderBaseSchemaFreshnessRejection(data BaseSchemaFreshnessRejectionData) s
 	switch {
 	case data.VerificationError:
 		sb.WriteString("SchemaBot could not verify whether this PR includes the current base branch's schema changes. The apply was rejected to avoid reverting a change that may already be on the base branch.\n\n")
-		sb.WriteString("Retry the command. If verification continues to fail, contact whoever runs SchemaBot.\n")
+		sb.WriteString("Retry the command. If verification keeps failing, the cause is in the SchemaBot server log.\n")
 	case data.SharedSchemaPeer != "" && data.LinkTarget != "":
 		fmt.Fprintf(&sb, "The base branch contains newer changes to %s, which %s, the schema of %s, reads through a symlink. That database shares a schema with this one, and this PR was compared with the older version of it.\n\n", ui.CodeSpan(data.LinkTarget), ui.CodeSpan(data.SchemaPath), ui.CodeSpan(data.SharedSchemaPeer))
 		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")

@@ -104,7 +104,7 @@ when they differ and says how to move to the new build:
 
 ```console
 $ schemabot locks
-Warning: local runtime local is running SchemaBot v0.1.88, and this is v0.1.90. Once no apply is running on it, run `schemabot local stop local`; the next command starts this build
+Warning: local runtime local is running SchemaBot v0.1.88, and this is v0.1.90. Once no apply is running on it, run `schemabot local stop local`. The next command starts this build
 No active locks.
 ```
 
@@ -697,7 +697,7 @@ the change on those shards first, then apply again without it to finish:
 ```console
 $ schemabot apply -s ./schema -e production --shard=-80
 ...
-Shards: -80 (an apply of this plan runs on these shards alone; apply again without --shard to finish)
+Shards: -80. An apply of this plan runs on these shards alone. Apply again without --shard to finish.
 
 Do you want to apply these changes? Only 'yes' will be accepted: yes
 ```
@@ -985,7 +985,7 @@ When the cutover opens a revert window, the command prints the `revert` and
 `skip-revert` commands once and keeps watching until the window closes. When a
 deployment fails under `on_failure: pause`, the command prints the `release`
 command and exits with an error. If the apply refused the cutover, the command
-fails, says why the cutover did not run, and names the command to try again.
+fails, says why the cutover request failed, and names the command to try again.
 
 When a [freeze](#freeze-an-environment) covers the change, **Enter** in the watch is
 refused like the command, and the change does not start. The watch's keys
@@ -1171,7 +1171,7 @@ The following changes will be applied to rollback:
     ALTER TABLE `orders`
         DROP INDEX `idx_status`;
 ⛔ Apply blocked: 1 unsafe change(s) detected
-  1. orders: Index "idx_status" should be made invisible before dropping to ensure it's not needed
+  1. orders: Index "idx_status" on columns ("status") should be made invisible before dropping to ensure it's not needed
 
 🚨 To proceed with these destructive changes, re-run with --allow-unsafe:
 
@@ -1199,7 +1199,7 @@ The following changes will be applied to rollback:
 🚨 Unsafe Changes (--allow-unsafe enabled)
 
 The following unsafe changes will be applied:
-  1. orders: Index "idx_status" should be made invisible before dropping to ensure it's not needed
+  1. orders: Index "idx_status" on columns ("status") should be made invisible before dropping to ensure it's not needed
 
 Do you want to apply this rollback? Only 'yes' will be accepted: no
 Rollback cancelled.
@@ -1326,14 +1326,15 @@ shard, so read them with `--target` alone or with no scope.
 
 ### Explain a blocked check
 
-A SchemaBot check that will not clear has two records behind it: the Check Run
-GitHub shows, and the stored check state SchemaBot decides it from. When those
-disagree, the Check Run alone cannot say why. `checks show` prints both, and
-what each stored row is waiting on.
+`schemabot checks show` explains why a pull request's SchemaBot check will
+not clear. It prints the Check Run GitHub shows, then one row per database
+from SchemaBot's own record of the check, and says what each blocking row is
+waiting on. The command only reads, so any token that can see the pull
+request's status can run it.
 
-Name the pull request however you already have it. A URL pasted from the
-browser works, with whatever trailing path, query, or fragment the page added,
-and so do `acme/store#412` and a repository with the number beside it:
+Name the pull request however you have it. A URL pasted from the browser
+works, with any trailing path, query or fragment, and so do `acme/store#412`
+and the repository with the number beside it:
 
 ```bash
 schemabot checks show https://github.com/acme/store/pull/412
@@ -1364,72 +1365,73 @@ Waiting on an operator:
   staging/inventory: A terminal outcome left this check blocking, and the target may not match the pull request.
     apply: apply-example-68 (rolled_back)
     blocking reason: rollback_completed
-    do: Once the apply has settled, change the pull request to match the target. Then comment `schemabot plan -e staging` on the pull request. The plan clears this block once the two match, and otherwise lists what still differs. With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again; an empty plan means the two match.
+    do: Once the apply has settled, change the pull request to match the target. Then comment `schemabot plan -e staging` on the pull request. The plan clears this block once the two match, and otherwise lists what still differs. With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again. An empty plan means the two match.
   staging/shipments: The apply holding this check is stopped, so the gate stays closed.
     apply: apply-example-81 (stopped)
-    do: Start the apply or cancel it. It does not settle on its own, and no plan replaces a stopped apply's result.
+    do: Run one of these. To resume the stopped apply, run `schemabot start apply-example-81 -e staging`. To end it, run `schemabot cancel apply-example-81 -e staging`. To apply the pull request's current schema instead, comment `schemabot apply -e staging` on the pull request. If the pull request changes more than one database, add `-d shipments` to apply only this one. The new apply takes over the stopped copy, and asks before it throws one away. The apply does not settle on its own, and a plan does not clear this row.
 ```
 
-Every Check Run name the deployment publishes is reported, present or
-missing. Branch protection requires each name on its own, so a present
-staging run never stands in for an absent production one. A name GitHub could
-not be read for is reported as neither, since absence has to be observed
-before a backfill is the answer, and an unanswered read never renders as a
-clear gate.
+#### Read the output
 
-The backfill is only recommended where it will act. It holds a pull request
-whose head still carries an uncompleted Check Run, so while one is in
-progress the line says so rather than naming a command that recreates
-nothing. On a repository the deployment publishes no Check Runs for, nothing
-is reported as missing at all: there the absence is the configuration, and a
-run another app has under an expected name is simply that app's, with no
-SchemaBot run for it to contest.
+- **The two headings decide what to do.** Rows under "Waiting on SchemaBot"
+  clear on their own, or with a `schemabot plan` comment on the pull request.
+  Rows under "Waiting on an operator" need a person: no plan and no new
+  commit clears them. Each row ends with a `do:` line that says what to do.
+- **An `_aggregate` row marked `aggregate_rollup` needs nothing of its
+  own.** It rolls up the other rows of its environment and blocks for as long
+  as any of them does, so read those. An `_aggregate` row with any other
+  disposition, such as `guard_blocked`, is a failure of the whole pull
+  request: act on it like any other row.
+- **`(older)` marks a row recorded for an earlier commit.** The gate treats
+  such a row as blocking whatever it concluded, which is why a successful
+  apply can leave the gate shut until a plan records a result for the current
+  commit.
+- **"Missing on" lines name Check Runs GitHub does not have.** Branch
+  protection requires each name on its own, so a staging run never stands in
+  for a missing production one. The line says whether
+  [`checks backfill`](#recover-missing-github-checks) will recreate it. While
+  another SchemaBot run on the same commit has not concluded, the backfill
+  skips the pull request, and the line says so instead of naming the command.
+- **A name another GitHub App also reports under gets its own line.** Branch
+  protection reads whichever run it picked, and the backfill never touches the
+  other app's run. Fix it on GitHub: remove or rename the other run, or add its
+  app to the trusted apps.
+- **When the answer is unclear, the row blocks.** A row whose apply cannot be
+  read, or whose blocking reason this version does not recognize, is reported
+  as blocking and waiting on an operator, so the command never tells you to
+  wait out something that may not resolve.
+- **"Nothing is holding the merge gate open"** means SchemaBot is not what
+  blocks the pull request. With `-e`, the message covers only that
+  environment, and says the others were not read.
 
-A name another app is also answering under is reported on its own line,
-whether or not SchemaBot's own run is there. Branch protection reads whichever
-run it picked and no backfill touches the other app's, so that conflict is
-resolved on GitHub — remove or rename the other run, or add its app to the
-trusted apps — and until it is, nothing here claims the gate is clear. Which
-of the two the line names decides what the backfill is worth: where SchemaBot's
-own run is absent it recreates that run and the conflict outlives it, and where
-the run is already there the backfill finds nothing missing and does nothing,
-so the line says so rather than sending an operator to it.
+`-e` narrows the output to one environment. A deployment that publishes one
+check for every environment refuses it, since there is nothing to narrow.
+`--json` gives each row a stable `reason` code for a script or an agent to
+branch on. The codes are the dispositions below. Each caller has a
+[request budget](configuration.md#check-inspection) for these reads, and a
+loop that exceeds it is refused with a retry delay, so it cannot spend the
+GitHub quota the merge gate needs.
 
-These states coexist, and the closing summary names all of them rather than
-stopping at the first. One expected name can be absent while a second sits on
-the head unconcluded or failed: the backfill recreates the first and will not
-touch the second, so a summary that named only the absence would send an
-operator to a remedy and leave the reason the gate stays shut unaccounted for.
+#### Dispositions
 
-A row marked `(older)` was recorded for a commit the pull request has moved
-past. The aggregate holds those as blocking whatever they concluded, which is
-why a successful apply can leave the gate open.
+The `DISPOSITION` column, and the `reason` field in `--json`, is one of these
+codes. "Waits on" is the heading the row appears under.
 
-The two headings are the distinction that decides what to do. Rows under
-"Waiting on SchemaBot" clear on their own, or with a `schemabot plan` comment
-on the pull request. Rows under "Waiting on an operator" do not: no plan and
-no new commit clears them. A stopped apply is in that second group even though
-its check reads in progress, because it settles only when someone starts or
-cancels it.
-
-The reading is deliberately pessimistic. A row whose apply cannot be read from
-storage, and a durable blocking reason this version does not recognize, both
-come back as blocking and waiting on a person: reporting either as
-self-converging would tell an operator to wait out something that may never
-resolve.
-
-`-e` narrows the output to one environment, and is refused on a deployment
-that publishes a single check for every environment, since there is nothing
-to narrow to there. A narrowed run that finds nothing blocking says so in
-those terms ("Nothing in production is holding the merge gate open. Other
-environments were not read."), because a clean answer for one environment is
-not a clean answer for the pull request. `--json` gives each row a stable
-`reason` code to branch on. The inspection only reads, so any token that can
-already see a pull request's status can run it; recreating a Check Run with
-`checks backfill` is the admin operation. Every inspection reads GitHub
-through the App installation, so each caller has a
-[request budget](configuration.md#check-inspection); a loop that exceeds it is
-refused with a retry delay rather than spending the quota the merge gate needs.
+| Disposition | Waits on | What it means | What to do |
+|---|---|---|---|
+| `resolved` | Nothing | The plan for this commit passed. | Nothing. |
+| `blocked` | An operator | The plan for this commit concluded blocking. | Read the Check Run's summary, which says what blocks the merge. |
+| `guard_blocked` | An operator | A guard failed the check closed and recorded why. A plan that does not re-run the guard cannot clear it. | Fix what the Check Run's summary names. Then push a commit, or comment `schemabot plan -e <environment>`, to run the guard again. On the `_aggregate` row, re-run the check or push a commit. |
+| `apply_running` | SchemaBot | An apply is running on the commit the pull request is gated on. | Follow it with `schemabot status`. If it completes, the check clears. If it fails or stops, run `checks show` again: the row moves to `reconciliation_owed` or `apply_stopped`. |
+| `apply_running_on_older_commit` | SchemaBot | An apply started on an earlier commit is still running, and it owns the check. | Wait for it to end. A plan cannot replace a running apply's result. If the apply completes, the check clears once a plan for the current commit lands. If it fails or stops, run `checks show` again for the new disposition. |
+| `apply_stopped` | An operator | The apply that owns the check is stopped. It does not settle on its own, and a plan does not clear the row. | Pick one, and use the exact commands the row prints. To resume the apply, run `schemabot start <apply-id> -e <environment>`. To end it, run `schemabot cancel <apply-id> -e <environment>`. To apply the pull request's current schema instead, comment `schemabot apply -e <environment>` on the pull request, adding `-d <database>` only if the pull request changes more than one database. The new apply takes over the stopped copy, and asks before it throws one away. If a start or cancel is already pending on the stopped apply, a new apply is refused until that request takes effect. |
+| `apply_owner_unknown` | An operator | An apply owns the check, but it could not be read from storage. | Find the apply for this database and environment with `schemabot status`. Treat the row as blocking until you know its state. |
+| `awaiting_plan` | SchemaBot | No plan result covers the current commit yet. | Wait for the plan. If none arrives, comment `schemabot plan -e <environment>` on the pull request. |
+| `awaiting_replan_after_apply` | SchemaBot | An apply succeeded, but its result is recorded for an earlier commit. | SchemaBot plans the database again once the apply settles. If it has not, comment `schemabot plan -e <environment>`. |
+| `awaiting_participant_result` | SchemaBot | The check is built from another deployment's result, which has not arrived. | Follow the deployment that owes the result. The block lifts when it reports. |
+| `environment_not_configured` | An operator | The row is for an environment this database is no longer configured for, so no plan of that environment can replace it. | Push a commit, or comment `schemabot plan -e <environment>` for an environment the database is configured for. The next plan of the database removes the row. |
+| `reconciliation_owed` | An operator | An apply ended in a way that may leave the target different from the pull request: for example, it failed or was rolled back, or it started before the pull request stopped changing the database. | Once the apply has settled, make the two agree: apply the change again, or change the pull request to match the target. Then comment the `schemabot plan` command the row names. After a rollback, or once the pull request no longer changes the database, change the pull request. The row says which. |
+| `aggregate_rollup` | Its rows | The `_aggregate` row, which rolls up the environment's per-database rows. | Read the other rows. The rollup clears when they all do. An `_aggregate` row with a different disposition has a problem of its own. |
 
 ### Recover missing GitHub checks
 
@@ -1473,8 +1475,8 @@ $ schemabot checks backfill acme/store -e production
 Scanned 3 open PRs in acme/store for SchemaBot (production).
 PR                                      MISSING CHECKS          OUTCOME
 https://github.com/acme/store/pull/412  SchemaBot (production)  no schema files in PR
-https://github.com/acme/store/pull/418  SchemaBot (production)  deferred: changes schema in 1 database (orders); 2 changed files
-https://github.com/acme/store/pull/431  SchemaBot (production)  deferred: changes schema in 4 databases (billing, catalog, orders and 1 more); 409 changed files
+https://github.com/acme/store/pull/418  SchemaBot (production)  deferred: changes schema in 1 database (orders) across 2 changed files
+https://github.com/acme/store/pull/431  SchemaBot (production)  deferred: changes schema in 4 databases (billing, catalog, orders and 1 more) across 409 changed files
 
 2 PRs change managed schema and were not planned, so their Check Runs are still missing and the merge stays blocked. Each plan reads every changed database's schema once per environment. To plan them:
   schemabot checks backfill acme/store -e production --plan --pr 418,431
@@ -1573,7 +1575,7 @@ $ schemabot checks backfill acme/store -e production
 ^C
 checks backfill canceled
 Scanned 12 open PRs in acme/store for SchemaBot (production).
-Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish; it recreates only the Check Runs still missing.
+Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish. It recreates only the Check Runs still missing.
 PR                                     MISSING CHECKS          OUTCOME
 https://github.com/acme/store/pull/1   SchemaBot (production)  created 1 Check Run
 ...
@@ -1630,7 +1632,7 @@ the report can be triaged without opening every pull request in it:
 $ schemabot checks backfill --all-repos --dry-run
 Scanned 148 open PRs in acme/ledger, acme/store for SchemaBot (staging), SchemaBot (production).
 
-Stuck Check Runs — uncompleted for over 1h (backfill does not act on existing Check Runs; investigate the apply or plan that owns each):
+Stuck Check Runs — uncompleted for over 1h (backfill does not act on existing Check Runs, so investigate the apply or plan that owns each):
 PR                                      CHECK                   STATUS       AGE      WAITING ON  REASON
 https://github.com/acme/ledger/pull/88  SchemaBot (production)  in_progress  31h0m0s  operator    reconciliation_owed
 https://github.com/acme/ledger/pull/91  SchemaBot (production)  queued       unknown  -           -
@@ -1873,19 +1875,44 @@ $ schemabot status apply-0000000000000000 --json
 {
   "error": {
     "code": "not_found",
-    "message": "no schema change found for apply \"apply-0000000000000000\" on this server; check the ID against the applies schemabot status lists"
+    "message": "no schema change found for apply \"apply-0000000000000000\" on this server. Check the ID against the applies schemabot status lists"
   }
 }
 $ echo $?
 1
 ```
 
-`apply -o json` and `rollback -o json` control their progress stream; it is not
-a single JSON response for the entire command, which also prints the plan and
-other messages. A refusal or failure ends the stream with the JSON error above,
+`apply -o json` and `rollback -o json` write only JSON on stdout. The plan,
+the lock lines, the confirmation prompt and the progress notes go to stderr,
+for the person at the terminal. With `--no-watch`, stdout is one object naming
+the new apply. A watch writes one object per poll, one per line. A plan with
+nothing to change writes `{"database": "…", "environment": "…", "outcome":
+"no_change"}`. A rollback with nothing to run because it keeps some of the
+apply's changes or leaves tables as they are also lists them, in
+`rollback_keeps`, `rollback_keeps_plan_id` and `rollback_leaves_alone`, as the
+rollback plan does. A refusal or failure ends stdout with the JSON error above,
 written on one line like the stream's other objects. An unsafe
 change without `--allow-unsafe` is refused with the code
-`unsafe_opt_in_required`, the same code the API gives it.
+`unsafe_opt_in_required`, the same code the API gives it. A change a freeze
+refuses carries the code `change_gate_refused`, and the error also carries
+`blockers` and, when SchemaBot recorded one, `override_request`, as the API's
+own refusal does (see [Freezes](freeze.md#read-a-refusal)):
+
+```console
+$ schemabot apply -s schema -e production -y -o json 2>/dev/null
+{"error":{"code":"change_gate_refused","message":"❄️ production is frozen. This change did not start. freeze-3f9a1c2e7b4d8a06  Holiday code freeze  (until lifted) If this change can't wait, run the same command with --override \"<reason>\".","blockers":[{"gate":"freeze","id":"freeze-3f9a1c2e7b4d8a06","reason":"Holiday code freeze"}]}}
+```
+
+An apply or rollback refused because another owner holds the database lock
+carries the code `database_locked`, the same code the API's lock acquire gives
+it. The error also carries `current_lock`, the lock that refused it, with its
+owner and, for a pull request, its repository and number:
+
+```console
+$ schemabot apply -s schema -e production -y -o json 2>/dev/null
+{"error":{"code":"database_locked","message":"shop is locked by another owner. Wait for their schema change to finish, or ask them to release the lock with `schemabot unlock -d shop`.","current_lock":{"id":7,"database":"shop","database_type":"mysql","owner":"github:octo/shop#42","repository":"octo/shop","pull_request":42,"created_at":"2026-12-20T09:14:02Z"}}}
+```
+
 `progress --json` prints one snapshot of the change and never opens the
 interactive watcher.
 

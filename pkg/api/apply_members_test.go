@@ -207,7 +207,7 @@ func TestResolveApplyMembers_CLIPlanWithoutMemberPlansFailsClosed(t *testing.T) 
 	_, err := svc.resolveApplyMembers(t.Context(), plan, "production", targetsFor(t, svc))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no stored plan for rollout member eu/testapp-002")
-	assert.Contains(t, err.Error(), "plan the environment again")
+	assert.Contains(t, err.Error(), "Plan the environment again")
 }
 
 // An environment respelled as mirrored after its review still applies what was
@@ -1056,7 +1056,7 @@ func TestCreateStoredApply_UnconfirmedMemberDirectChangeIsRefused(t *testing.T) 
 			assert.Contains(t, err.Error(), "rollout member eu/testapp-002")
 			assert.Contains(t, err.Error(), "runs table \"orders\" as direct-execution DDL")
 			assert.Contains(t, err.Error(), "an apply of the whole rollout from plan plan-primary runs another target's direct-execution DDL only from a pull request apply-confirm")
-			assert.Contains(t, err.Error(), "plan and apply the member with its target to run its own plan")
+			assert.Contains(t, err.Error(), "Plan and apply the member with its target to run its own plan")
 			applies, ok := svc.storage.Applies().(*capturingApplyStore)
 			require.True(t, ok)
 			assert.Nil(t, applies.apply, "nothing is stored for a refused apply")

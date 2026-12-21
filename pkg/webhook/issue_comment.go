@@ -31,7 +31,10 @@ type webhookPayload struct {
 		ID        int64     `json:"id"`
 		Body      string    `json:"body"`
 		CreatedAt time.Time `json:"created_at"`
-		User      *struct {
+		// AuthorAssociation is how GitHub relates the commenter to the
+		// repository, such as OWNER, MEMBER, COLLABORATOR, or NONE.
+		AuthorAssociation string `json:"author_association"`
+		User              *struct {
 			Login string `json:"login"`
 			Type  string `json:"type"`
 		} `json:"user"`
@@ -334,7 +337,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 				h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
 			}
 			h.goSafe(repo, pr, installationID, deliveryID, func() {
-				h.handleMultiEnvPlan(repo, pr, result.Database, result.Tenant, installationID, requestedBy, false, 0, true, result.CommentID, nil, admission)
+				h.handleMultiEnvPlan(repo, pr, result.Database, result.Tenant, installationID, requestedBy, payload.Comment.AuthorAssociation, false, 0, true, result.CommentID, nil, admission)
 			})
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "multi-env plan started"})
 			return
@@ -528,7 +531,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			h.postComment(repo, pr, installationID, templates.RenderUnsupportedOverrideFlag(result.Action))
 		} else {
 			_, err := api.ValidateOverrideReason(result.Override)
-			h.postComment(repo, pr, installationID, templates.RenderInvalidOverrideReason(result.Action, err.Error()))
+			h.postComment(repo, pr, installationID, templates.RenderInvalidOverrideReason(invalidOverrideReasonData(result.Action, err)))
 		}
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unsupported flag"})
 		return
@@ -579,7 +582,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 
 	switch result.Action {
 	case action.Plan:
-		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Shards, result.Tenant, installationID, deliveryID, requestedBy, result.CommentID)
+		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Shards, result.Tenant, installationID, deliveryID, requestedBy, payload.Comment.AuthorAssociation, result.CommentID)
 	case action.Help:
 		h.postComment(repo, pr, installationID, templates.RenderHelpComment())
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "help posted"})
@@ -1398,7 +1401,7 @@ var durableIssueCommentCores = map[string]issueCommentCommandCore{
 // release has no core for. The driver reschedules such a delivery without
 // spending an attempt while it is within unchargedRefusalWindow of receipt, so a
 // pod on a newer release can claim it (AV-6).
-var errDurableCommandNotDriven = errors.New("this release does not drive the comment's command; leaving it for a release that does")
+var errDurableCommandNotDriven = errors.New("this release does not drive the comment's command, so it is left for a release that does")
 
 // gateBlocksAFlagThisReleaseDoesNotSupport reports whether the gate refused a
 // flag that this release's parser reads but does not support on the command.
@@ -1457,4 +1460,19 @@ func (h *Handler) settledSummaryAlreadyPosted(ctx context.Context, repo string, 
 	h.logger.Info("apply settled and its summary is on the PR before its initial progress comment; skipping the progress comment so the summary stays the last word",
 		append(current.LogAttrs(), "repo", repo, "pr", pr, "summary_comment_id", summary.GitHubCommentID)...)
 	return true
+}
+
+// invalidOverrideReasonData is what the comment refusing an --override reason
+// says, from the validator's refusal. A refusal it does not know reads as a
+// missing reason, whose fix, a reason in quotes, also fixes the others.
+func invalidOverrideReasonData(command string, err error) templates.InvalidOverrideReasonData {
+	data := templates.InvalidOverrideReasonData{Action: command, Problem: templates.OverrideReasonMissing}
+	var tooLong *api.OverrideReasonTooLongError
+	switch {
+	case errors.As(err, &tooLong):
+		data.Problem, data.Length, data.Limit = templates.OverrideReasonTooLong, tooLong.Length, tooLong.Limit
+	case errors.Is(err, api.ErrOverrideReasonPlaceholder):
+		data.Problem = templates.OverrideReasonPlaceholder
+	}
+	return data
 }

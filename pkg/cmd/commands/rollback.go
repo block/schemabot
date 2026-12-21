@@ -15,7 +15,7 @@ import (
 // RollbackCmd rollbacks a database to its schema state before a specific apply.
 type RollbackCmd struct {
 	ApplyID      string        `arg:"" required:"" help:"Apply ID to rollback"`
-	Environment  string        `short:"e" help:"Environment the apply ran in (required; the refusal names it)"`
+	Environment  string        `short:"e" help:"Environment the apply ran in (required). If it is wrong, the refusal names the right one"`
 	AutoApprove  bool          `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
 	Watch        bool          `short:"w" help:"Watch progress until completion" default:"true" negatable:""`
 	DeferCutover bool          `help:"Defer cutover until manual trigger" name:"defer-cutover"`
@@ -24,8 +24,13 @@ type RollbackCmd struct {
 	LogHeartbeat time.Duration `help:"Interval between progress heartbeats in log mode" default:"10s" name:"log-heartbeat"`
 }
 
-// Run executes the rollback command.
+// Run executes the rollback command. Under -o json, stdout carries only the
+// JSON answer, as for apply.
 func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
+	return writeToTerminal(cmd.Output == OutputFormatJSON, func() error { return cmd.run(ctx, g) })
+}
+
+func (cmd *RollbackCmd) run(ctx context.Context, g *Globals) error {
 	// Read from the format the operator chose, before the watch resolves it
 	// for the terminal, so redirecting output never changes the deploy.
 	deferDeploy := reviewsDeploy(false, cmd.Watch, cmd.Output)
@@ -67,11 +72,20 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	if !planResult.HasChanges() {
 		if len(planResult.RollbackKeeps) == 0 && len(planResult.RollbackLeavesAlone) == 0 {
 			fmt.Println("No changes. Schema is already at the original state.")
-			return nil
+		} else {
+			templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
+			templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
+			fmt.Printf("\n%s\n", presentation.RollbackNothingElse)
 		}
-		templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
-		templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
-		fmt.Printf("\n%s\n", presentation.RollbackNothingElse)
+		if cmd.Output == OutputFormatJSON {
+			return writeNoChangeJSON(noChangeAnswer{
+				Database:            database,
+				Environment:         environment,
+				RollbackKeeps:       planResult.RollbackKeeps,
+				RollbackKeepsPlanID: planResult.RollbackKeepsPlanID,
+				RollbackLeavesAlone: planResult.RollbackLeavesAlone,
+			})
+		}
 		return nil
 	}
 	// JSON output refuses a blocked or unsafe rollback before printing the
@@ -155,26 +169,23 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 		return fmt.Errorf("check lock: %w", err)
 	}
 	if existingLock != nil && existingLock.Owner != owner {
-		templates.WriteLockConflict(templates.LockConflictData{
-			Database:     database,
-			DatabaseType: dbType,
-			Owner:        existingLock.Owner,
-			Repository:   existingLock.Repository,
-			PullRequest:  existingLock.PullRequest,
-			CreatedAt:    existingLock.CreatedAt,
-		})
-		return fmt.Errorf("database is locked")
+		return refuseHeldLock(database, dbType, existingLock)
 	}
 
 	var lockCreated bool
 	var lockID int64
+	// answered is the lock the server answered with: the lock taken, or, when
+	// another owner holds the database, that owner's lock.
+	var answered *client.LockInfo
 	err = withLoading("Acquiring database lock...", cmd.Output != OutputFormatJSON, func() error {
-		acquired, created, lockErr := client.AcquireLock(ep, database, dbType, owner, "", 0)
-		lockCreated, lockID = created, acquiredLockID(acquired)
+		var created bool
+		var lockErr error
+		answered, created, lockErr = client.AcquireLock(ep, database, dbType, owner, "", 0)
+		lockCreated, lockID = created, acquiredLockID(answered)
 		return lockErr
 	})
 	if errors.Is(err, client.ErrLockHeld) {
-		return fmt.Errorf("database is locked by another user")
+		return refuseHeldLock(database, dbType, answered)
 	}
 	if client.ServerMayHaveActed(err) {
 		return reportUnansweredLockAcquire(ep, database, dbType, owner, existingLock, cmd.Output != OutputFormatJSON, err)

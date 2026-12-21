@@ -42,7 +42,7 @@ func main() {
 		for _, p := range problems {
 			fmt.Println(p)
 		}
-		fmt.Fprintln(os.Stderr, "error: a doc cites a path or Go name that does not exist; fix the doc, or add an allowlist entry with a reason")
+		fmt.Fprintln(os.Stderr, "error: a doc cites a path or Go name that does not exist. Fix the doc, or add an allowlist entry with a reason")
 		os.Exit(1)
 	}
 }

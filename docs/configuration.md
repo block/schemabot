@@ -677,6 +677,59 @@ An apply request carries the schema files of every namespace the plan covers and
 
 The example above is a single SchemaBot deployment that owns both environments. In environment-isolated deployments, each SchemaBot config should contain only the targets for the environments that instance owns. Use `allowed_environments` to scope each instance.
 
+### Connecting through a service mesh or gateway
+
+SchemaBot dials each address under `tern_deployments` itself and has no setting for how it connects. If a service mesh or gateway sits between the control plane and a data plane, configure the mesh to match what the client sends. The code is in `NewGRPCClient` (`pkg/tern/grpc_client.go`).
+
+```
++-------------------+            +-------------------+            +-------------------+
+| Control plane     |   HTTP/2   | Mesh or gateway   |   HTTP/2   | Data plane        |
+|                   |  no TLS    |                   |            |                   |
+| dials host:port   | ---------> | listens on port   | ---------> | serves Tern on    |
+| :authority = host |            | routes on host    |            | GRPC_PORT         |
++-------------------+            +-------------------+            +-------------------+
+```
+
+| Setting | What the control plane does |
+|---|---|
+| Address | The value must be `host:port`, because the client splits it with `net.SplitHostPort`. A value with no port, or with a scheme such as `dns:///host:9090` or `http://host:9090`, is refused as a configuration error. An IPv6 address needs brackets: `[::1]:9090`. |
+| Encryption | None. The client always uses plain-text HTTP/2. It has no TLS, mTLS, or token setting, and the Tern gRPC server that `GRPC_PORT` starts accepts plain-text connections only. To encrypt the connection, terminate TLS or mTLS in the mesh: the sidecar or gateway on the control plane side originates it, and the one on the data plane side ends it. |
+| Authority | The `:authority` header is the hostname from the address without the port. `tern.example.com:9090` sends `tern.example.com`. Match routes on the bare hostname, not on `host:port`. The port picks where the connection goes, and the host picks the route. |
+| Protocol | gRPC over HTTP/2. Every call is a unary RPC, so the mesh does not need to carry streams. Configure the listener and the upstream both for HTTP/2. |
+| Connections | The client dials on first use, one client per deployment and environment. Each client holds two connections to the address: one for most calls, and a second one, with no retries, for plans that a pull request must authorize. Expect two connections from each server for each deployment and environment you list. |
+| Load balancing | The client sets no balancing policy, so grpc-go's default applies, which uses one resolved address at a time. Point the address at one stable name, such as a mesh virtual host or a gateway, and let the mesh spread the calls. |
+| Message size | The client accepts responses up to 16 MiB (`DefaultMaxRecvMsgBytes` in `pkg/tern/grpc_client.go`), and the Tern gRPC server accepts requests up to the same 16 MiB. Raise any request or response size limit in the mesh to at least that. Neither limit is configurable (see [gRPC Mode](#grpc-mode)). |
+| Keepalive | The client sets no keepalive pings, and nothing guarantees traffic on a connection at a fixed rate. The control plane runs a `Health` sweep every 30 seconds (`RemoteDeploymentHealthCheckInterval` in `pkg/api/remote_deployment_health.go`), but it probes deployments one after another, so a sweep can take longer, and `Health` uses only the main connection: the connection for authorized plans can sit idle between plans. A mesh may close an idle connection; the client reconnects on the next call. Allow that reconnect rather than relying on the health check to keep a connection open. |
+
+Set per-call timeouts in the mesh above the deadlines the client applies when the caller sets none. The constants are in `pkg/tern/grpc_client.go`.
+
+| Calls | Default deadline |
+|---|---|
+| Progress polls, control requests (stop, start, cutover, cancel), `Health`, and every call not in the next two rows | 60 seconds (`grpcControlRPCDeadline`) |
+| `Plan`, `PlanDiff`, `PullSchema`, `Apply`, `Revert`, `SkipRevert`, `CompareSchemaFileChange`, `StorageSchemaPlan` | 5 minutes (`grpcHeavyRPCDeadline`) |
+| `StorageSchemaApply` | 61 minutes (`grpcStorageSchemaApplyDeadline`): the maximum storage apply budget (one hour, `MaxStorageApplyTimeout` in `pkg/apitypes`) plus 60 seconds, whatever budget the request names |
+
+A mesh that enforces a shorter route timeout ends those calls early. A caller that sets its own deadline keeps it.
+
+The client retries a call that fails with `UNAVAILABLE`, which is how a refused connection, a reset, or a mesh drain shows up. How many attempts a call gets depends on the call (`maxAttempts` in `retryServiceConfig`, `pkg/tern/grpc_client.go`):
+
+| Calls | Attempts |
+|---|---|
+| Reads that a person or review waits on: `PullSchema`, `Plan`, `PlanDiff`, `CompareSchemaFileChange`, `ResolveNamespaces`, `ListPendingDrops` | up to 5 attempts, with at most 15 seconds of waits between them |
+| Polls: `Progress`, `BatchProgress`, `Health`, `DriverCapacity` | up to 3 attempts, with at most 1 second of waits between them |
+| State-changing calls: `Apply`, `Cutover`, `Stop`, `Cancel`, `Start`, `Revert`, `SkipRevert`, `StorageSchemaApply`, `RestorePendingDrop`, `DropPendingDrop`, `SettlePendingDrop`, `PrunePendingDropRecords` | never retried by the client, because a repeated call could act twice |
+| Other reads: `Logs`, `StorageSchemaPlan` | never retried by the client |
+
+The exception is a `Plan` or `PlanDiff` that a pull request must authorize: it goes over the second connection, which has retries turned off, so SchemaBot can check the authorization again before each attempt it makes itself. Do not add mesh-level retries for state-changing calls, or for `Plan` and `PlanDiff`: a retry in the mesh skips the authorization check, and could resend a plan after its authorization was revoked. The retries the client already does cover a pod restart or a mesh drain that ends within the budget.
+
+On the mesh side, match three things for each environment:
+
+1. **Port.** The listener must accept the port in the address. It forwards to the port the data plane serves the Tern service on, which is the `GRPC_PORT` the data plane server starts with. That is a separate listener from its HTTP `PORT`, which does not serve the Tern service.
+2. **Host.** Route on the hostname in the address, as the `:authority` value the client sends.
+3. **Protocol.** HTTP/2 on both sides, with no TLS from the client.
+
+To check the path, call `GET /tern-health/{deployment}/{environment}` on the control plane. It sends a `Health` RPC through the same client and the same route as the rest of the traffic. The control plane also records the result of its own 30-second check as the `schemabot.remote_deployment.health` gauge. For who may reach the data plane port, see [Protect the other server connections](auth.md#protect-the-other-server-connections).
+
 ## Multi-Deployment Environments
 
 A single environment can fan out to multiple Tern deployments by replacing the scalar `target` / `deployment` pair with a `deployments` map. Each entry's key is a Tern deployment name (which MUST also exist as a key in `tern_deployments`), and each value carries the per-deployment `target`.
@@ -1035,7 +1088,7 @@ An apply started with `--defer-cutover` copies each table and then waits for som
 
 If there aren't enough drivers, some operations wait and the rest never start, so the apply can never reach its cutover. It would hold its drivers until the waiting-for-cutover timeout ended it. SchemaBot refuses such an apply when it starts instead.
 
-**How SchemaBot counts drivers.** Each server that runs drivers writes how many it has to the `driver_pools` table when it starts, updates the row every 15 seconds, and deletes the row when it stops. A server that hasn't updated its row in the last minute isn't counted. That is the same amount of time after which other servers take over its work. Each server keeps one driver free for other work, so a server with `drivers: 4` adds three, and four such servers give twelve. Adding or removing servers changes the total, with no setting to update.
+**How SchemaBot counts drivers.** Each server that runs drivers writes how many it has to the `driver_pools` table when it starts, updates the row every 15 seconds, and deletes the row when it stops. A server that is shutting down stops counting its drivers as soon as it stops taking new work, so during a rollout the old servers and their replacements are not counted twice. A server that hasn't updated its row in the last minute isn't counted. That is the same amount of time after which other servers take over its work. Each server keeps one driver free for other work, so a server with `drivers: 4` adds three, and four such servers give twelve. Adding or removing servers changes the total, with no setting to update.
 
 **When SchemaBot refuses.** A deferred apply of two or more operations is refused when either of these is true:
 
@@ -1065,6 +1118,8 @@ max_drivers_per_apply: 2
 `max_drivers_per_apply` caps how many operations one apply may have in flight at once, across every replica. Size it against `drivers × replicas`: set too high it bounds nothing, set too low a sharded fan-out drives only a few operations at a time. For a [multi-target environment](#multi-target-environment), each target's copy of a table is one operation, so the cap is how many targets copy at once; the animation there shows four targets copying together under a cap of at least four.
 
 The cap applies only to *starting* new operations — a first start, a resume after a stop, and a deferred deploy are all capped. Recovering an operation whose driver crashed, and consuming a stop or cancel request, are never capped: an apply already at its cap must still be able to recover and to be controlled, or the cap becomes the thing that wedges the apply it is bounding.
+
+**Applies that run at once share the drivers.** A driver that frees up starts an operation for the apply that holds the fewest drivers, and applies that hold the same number go oldest first. So an apply of many shards that started first does not keep every driver it is allowed while a later apply waits for all of its shards: each new apply gets a driver as soon as one frees up, and the drivers even out across the applies from there. A driver already working is never taken away, so an apply that is ahead keeps the drivers it holds until each of its operations finishes. Each data plane orders its own drivers this way. Recovering an operation whose driver crashed, consuming a stop or cancel request, and running a deploy an operator started are never held back by what the apply holds, and an apply started with `--defer-cutover` takes drivers [in turn](#deferred-cutover-capacity) instead.
 
 **A deployment on a remote data plane is also held to its own cap.** That data plane runs at most its own `max_drivers_per_apply` operations of one apply at once, so an operation sent past that number only waits there while it holds a driver here. SchemaBot reads each remote deployment's `max_drivers_per_apply` when the operator starts and every minute after, and starts at most the lower of the two caps' worth of one apply's operations on that deployment, for its copies and its cutovers alike. The server's own cap still bounds the whole apply across every deployment. A deployment that can't be read keeps the cap it last reported, and one that has never reported, such as a deployment on an older SchemaBot, is bounded by the server's cap alone. To run more of one apply at once on a deployment, raise `max_drivers_per_apply` on both planes. The plan and progress comments and the CLI's progress state the lower cap, so "16 at a time" names the limit the queued operations actually wait behind.
 
@@ -2346,7 +2401,7 @@ value in both places. Each hint is also scoped to its environment, so a
 wrapper that routes by environment reaches the server that wrote it:
 
 ```text
-_DDL truncated to fit GitHub's comment size limit; the full plan is available from the CLI with `acme schemabot list-plans -e staging plan_abc`._
+_DDL truncated to fit GitHub's comment size limit. The full plan is available from the CLI with `acme schemabot list-plans -e staging plan_abc`._
 ```
 
 Only terminal commands take the name. Commands a PR author comments on the
@@ -2606,6 +2661,8 @@ When enabled, SchemaBot checks PR approval before proceeding. A satisfying revie
 2. The PR repository's `admin_teams` or `admin_users` (under `repos:`), which apply to every database managed through that repository.
 3. The target database's `operator_teams` or `operator_users` when `include_database_operators` is true.
 4. Matching CODEOWNERS when `include_codeowners` is true.
+
+Teams count only on PRs of repositories in their own organization, so one server can list teams from several organizations. Each PR's comments list only its own organization's teams. When no reviewer team of the PR's organization is configured, the check fails and says so. A repository's `admin_teams` must belong to that repository's organization, or startup fails. See [Example: repositories in two GitHub organizations](auth.md#example-repositories-in-two-github-organizations).
 
 Repo admins sit between the global admin policy and per-database operators: they hold authority over every database whose schema changes flow through their repository — useful for monorepo maintainers — without gaining authority over databases managed through other repositories. The same principals may also run mutating PR comment commands when `pr_command_authorization` is enabled.
 
@@ -3054,7 +3111,7 @@ freeze:
   github_teams: [acme/incident-commanders]
 ```
 
-Members of these teams approve as `github:<login>`; apps never do. The list governs only this approval, so unlike `freeze.groups` it needs no `forward_auth`, and its entries must be well formed and unique or startup fails. With no team listed nobody can approve from a pull request, and the reply says so. SchemaBot reads membership through the repository's installation, which needs the GitHub App's **Members: Read** permission (see [GitHub App setup](github-app-setup.md)) and must be able to see each listed team; check that before listing a team. A team it cannot read refuses the approval, never allows it. The comment must be on the pull request the request names: a request from another pull request, or from the API or CLI, is refused with a reply that says where to approve it. Storage refuses the requester and the pull request's author, a request already approved, and one that expired, each with its own reply. The reply names the approver and the change, and says the requester can run the command again. On a repository several deployments serve, a deployment that does not store the request stays silent, so an approval with a wrong or unscoped ID can get no reply; run `schemabot freeze approve <ovr-id> -t <tenant>` for the deployment that recorded the request, which always answers. The refusal that names the request already includes the `--tenant`.
+Members of these teams approve as `github:<login>`; apps never do. The list governs only this approval, so unlike `freeze.groups` it needs no `forward_auth`, and its entries must be well formed and unique or startup fails. Only the teams of the pull request's own organization can approve on it, and only they are named in its comments. With no team of that organization listed nobody can approve from that pull request, and the reply says so. SchemaBot reads membership through the repository's installation, which needs the GitHub App's **Members: Read** permission (see [GitHub App setup](github-app-setup.md)) and must be able to see each listed team; check that before listing a team. A team it cannot read refuses the approval, never allows it. The comment must be on the pull request the request names: a request from another pull request, or from the API or CLI, is refused with a reply that says where to approve it. Storage refuses the requester and the pull request's author, a request already approved, and one that expired, each with its own reply. The reply names the approver and the change, and says the requester can run the command again. On a repository several deployments serve, a deployment that does not store the request stays silent, so an approval with a wrong or unscoped ID can get no reply; run `schemabot freeze approve <ovr-id> -t <tenant>` for the deployment that recorded the request, which always answers. The refusal that names the request already includes the `--tenant`.
 
 ### Tenant-scoped command routing
 

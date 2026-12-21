@@ -18,6 +18,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/engine"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
@@ -618,7 +619,7 @@ func TestRollbackPlanCommentData_DisclosesDirectExecution(t *testing.T) {
 	assert.Equal(t, "the table has ~1,240 rows", data.DirectChanges[0].Reason)
 
 	body := templates.RenderRollbackPlanComment(data)
-	assert.Contains(t, body, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit")
+	assert.Contains(t, body, "⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit")
 	assert.Contains(t, body, "- `users`: the table has \\~1,240 rows")
 }
 
@@ -666,18 +667,21 @@ func TestPlanDirectChangesListsEveryNamespaceOfAMixedPlan(t *testing.T) {
 
 	direct := planDirectChanges(planResp)
 	require.Len(t, direct, 2)
-	assert.Equal(t, "commerce.events", direct[0].Table, "a plan with direct changes in two namespaces names each one's")
+	assert.Equal(t, "events", direct[0].Table)
+	assert.Equal(t, []string{"commerce"}, direct[0].Namespaces, "a plan with direct changes in two namespaces names each one's")
 	assert.Equal(t, []string{"-80"}, direct[0].Shards)
 	assert.Equal(t, 2, direct[0].TotalShards)
-	assert.Equal(t, "lookup.codes", direct[1].Table)
+	assert.Equal(t, "codes", direct[1].Table)
+	assert.Equal(t, []string{"lookup"}, direct[1].Namespaces)
 	assert.Equal(t, "the table has ~300 rows", direct[1].Reason)
 	assert.Empty(t, direct[1].Shards)
 }
 
 // Two keyspaces each run `users` directly: commerce on one of its two shards,
-// customer on all four of its own. Each keyspace's change is listed apart,
-// named with its keyspace, and counted against that keyspace's shards, so
-// customer's reads as every shard rather than four of six.
+// customer on all four of its own. The two reach different shares of their
+// shards, so each keyspace's change is listed apart, named with its keyspace,
+// and counted against that keyspace's shards, so customer's reads as every
+// shard rather than four of six.
 func TestPlanDirectChangesCountEachKeyspacesOwnShards(t *testing.T) {
 	users := func(namespace string) *apitypes.TableChangeResponse {
 		return &apitypes.TableChangeResponse{TableName: "users", Namespace: namespace, ChangeType: "alter",
@@ -699,8 +703,29 @@ func TestPlanDirectChangesCountEachKeyspacesOwnShards(t *testing.T) {
 
 	direct := planDirectChanges(planResp)
 	require.Len(t, direct, 2)
-	assert.Equal(t, templates.DirectChangeData{Namespace: "commerce", Table: "commerce.users", Reason: "the table has ~500 rows", Shards: []string{"-80"}, TotalShards: 2}, direct[0])
-	assert.Equal(t, templates.DirectChangeData{Namespace: "customer", Table: "customer.users", Reason: "the table has ~500 rows", Shards: []string{"-40", "40-80", "80-c0", "c0-"}, TotalShards: 4}, direct[1])
+	assert.Equal(t, templates.DirectChangeData{Namespace: "commerce", Table: "users", Reason: "the table has ~500 rows", Shards: []string{"-80"}, TotalShards: 2,
+		Namespaces: []string{"commerce"}, TotalNamespaces: 2, NamespaceNoun: presentation.KeyspaceNoun}, direct[0])
+	assert.Equal(t, templates.DirectChangeData{Namespace: "customer", Table: "users", Reason: "the table has ~500 rows", Shards: []string{"-40", "40-80", "80-c0", "c0-"}, TotalShards: 4,
+		Namespaces: []string{"customer"}, TotalNamespaces: 2, NamespaceNoun: presentation.KeyspaceNoun}, direct[1])
+}
+
+// The same table runs directly, for the same reason, in three of a plan's
+// four schemas. The comment lists it once and names the three, rather than
+// repeating the line per schema.
+func TestPlanDirectChangesFoldATableAcrossSchemas(t *testing.T) {
+	change := func(namespace, table string) *apitypes.SchemaChangeResponse {
+		return &apitypes.SchemaChangeResponse{Namespace: namespace, TableChanges: []*apitypes.TableChangeResponse{{
+			TableName: table, Namespace: namespace, ChangeType: "alter", ExecutionMode: "direct", ModeReason: "the table has ~40 rows"}}}
+	}
+	planResp := &apitypes.PlanResponse{
+		DatabaseType: storage.DatabaseTypeMySQL,
+		Changes:      []*apitypes.SchemaChangeResponse{change("app_1", "flags"), change("app_2", "flags"), change("app_3", "flags"), change("app_4", "audits")},
+	}
+
+	assert.Equal(t, []templates.DirectChangeData{
+		{Namespace: "app_1", Table: "flags", Reason: "the table has ~40 rows", Namespaces: []string{"app_1", "app_2", "app_3"}, TotalNamespaces: 4, NamespaceNoun: presentation.SchemaNoun},
+		{Namespace: "app_4", Table: "audits", Reason: "the table has ~40 rows", Namespaces: []string{"app_4"}, TotalNamespaces: 4, NamespaceNoun: presentation.SchemaNoun},
+	}, planDirectChanges(planResp))
 }
 
 // A rollback whose stored plan removes a vindex is refused without
@@ -843,7 +868,7 @@ func TestRollbackPlanCommentData_CarriesPlanID(t *testing.T) {
 	// The body holds the whole cut statement, so the markers are checked by
 	// presence rather than dumped on failure.
 	body := templates.RenderRollbackPlanComment(data)
-	assert.True(t, strings.Contains(body, "the full plan is available from the CLI with `schemabot list-plans -e production plan_rb_7c41f9`."),
+	assert.True(t, strings.Contains(body, "The full plan is available from the CLI with `schemabot list-plans -e production plan_rb_7c41f9`."),
 		"cut rollback DDL names the stored rollback plan")
 	assert.False(t, strings.Contains(body, "the desired schema is in this PR's schema files"),
 		"cut rollback DDL does not point at the schema files")

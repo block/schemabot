@@ -883,6 +883,25 @@ func WriteChangeNotice(severity, heading string, changes []UnsafeChange) {
 		return
 	}
 	fmt.Println(severity + " " + heading)
+	writeNoticeChanges(changes)
+	fmt.Println()
+}
+
+// WriteDirectChangeNotice lists the changes the direct execution policy runs
+// as native MySQL DDL, then points at the page that says how such a statement
+// locks its table, the way the PR comment's linked heading does.
+func WriteDirectChangeNotice(changes []UnsafeChange) {
+	if len(changes) == 0 {
+		return
+	}
+	fmt.Println(glyph.Attention + " Direct execution: runs as native MySQL DDL, not through Spirit:")
+	writeNoticeChanges(changes)
+	fmt.Println("  " + DocsLine(ui.DirectExecutionDocURL))
+	fmt.Println()
+}
+
+// writeNoticeChanges numbers a notice's changes, each with its reason.
+func writeNoticeChanges(changes []UnsafeChange) {
 	for i, c := range changes {
 		reason := c.Reason
 		if reason == "" {
@@ -890,7 +909,6 @@ func WriteChangeNotice(severity, heading string, changes []UnsafeChange) {
 		}
 		fmt.Printf("  %d. %s: %s\n", i+1, ui.TerminalSafeLine(c.Table), ui.TerminalSafeInline(reason))
 	}
-	fmt.Println()
 }
 
 // BlockedChange is a planned change its engine refuses to run. Causes is the

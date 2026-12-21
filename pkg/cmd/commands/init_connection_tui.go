@@ -31,13 +31,13 @@ func initConnectionDestination(engine, dsn string) string {
 	case "mysql":
 		cfg, err := mysql.ParseDSN(dsn)
 		if err != nil {
-			return "Connection found; couldn’t read its destination. Check the connection string."
+			return "Connection found, but couldn’t read its destination. Check the connection string."
 		}
 		host, database = cfg.Addr, cfg.DBName
 	case "postgres":
 		cfg, err := pgx.ParseConfig(dsn)
 		if err != nil {
-			return "Connection found; couldn’t read its destination. Check the connection string."
+			return "Connection found, but couldn’t read its destination. Check the connection string."
 		}
 		host, database = net.JoinHostPort(cfg.Host, strconv.Itoa(int(cfg.Port))), cfg.Database
 	default:

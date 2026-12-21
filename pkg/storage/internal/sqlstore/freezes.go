@@ -108,6 +108,9 @@ func (s *freezeStore) Lift(ctx context.Context, identifier, liftedBy, reason str
 	if strings.TrimSpace(liftedBy) == "" {
 		return nil, fmt.Errorf("lift freeze %s: the caller who lifts it is required", identifier)
 	}
+	if err := storage.ValidateFreezeLiftReason(reason); err != nil {
+		return nil, fmt.Errorf("lift freeze %s: %w", identifier, err)
+	}
 	now := s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond)
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE environment_freezes

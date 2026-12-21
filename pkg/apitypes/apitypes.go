@@ -120,6 +120,7 @@ const (
 	ErrCodeLockNotOwned            = "lock_not_owned"            // Lock release denied because the caller is not the owner
 	ErrCodeLockInUse               = "lock_in_use"               // Lock release pinned to a lock row refused: an apply that can still change records that row as its lock; lock_holder names it
 	ErrCodeLockReplaced            = "lock_replaced"             // Lock release pinned to a lock row refused: a different lock now holds the database; nothing was released
+	ErrCodeDatabaseLocked          = "database_locked"           // Lock acquire refused: another owner holds the database lock; current_lock names it
 	ErrCodeRateLimited             = "rate_limited"              // Caller or target exceeded its request budget; retry after the advertised delay
 	ErrCodeUnsafeOptInRequired     = "unsafe_opt_in_required"    // Plan carries an unsafe change. Retry with allow_unsafe=true to consent to it
 	ErrCodePlanBlocked             = "plan_blocked"              // Plan carries a change the engine refuses; no retry or option can apply it
@@ -127,6 +128,7 @@ const (
 	ErrCodeAlreadyStopped          = "already_stopped"           // Stop refused: the schema change is already stopped and no start is queued behind it
 	ErrCodeAlreadyFinished         = "already_finished"          // Stop or cancel refused: the schema change already finished, so the command has nothing to act on
 	ErrCodeStoppedAfterStart       = "stopped_after_start"       // Start refused: a stop sent after it keeps the schema change stopped; send a new start to resume it
+	ErrCodeCheckpointExpired       = "checkpoint_expired"        // Start refused: the stopped schema change's checkpoint expired. Start a new apply, which begins the row copy over
 	ErrCodeStopUnsupportedCancel   = "stop_unsupported_cancel"   // Stop refused: the engine can't pause this schema change; cancel ends it
 	ErrCodeStopUnsupportedFinishes = "stop_unsupported_finishes" // Stop refused: the engine can't pause this schema change, which finishes on its own; follow its progress
 	ErrCodeStopUnsupported         = "stop_unsupported"          // Stop refused: the engine can't pause this schema change; cancel ends it, and progress follows it if it finishes on its own
@@ -182,6 +184,7 @@ var authoredErrorCodes = map[string]bool{
 	ErrCodeRateLimited:             true,
 	ErrCodeAlreadyFinished:         true,
 	ErrCodeStoppedAfterStart:       true,
+	ErrCodeCheckpointExpired:       true,
 	ErrCodeStopUnsupportedCancel:   true,
 	ErrCodeStopUnsupportedFinishes: true,
 	ErrCodeStopUnsupported:         true,
@@ -293,6 +296,11 @@ type ChangeGateBlocker struct {
 	// EndsAt is when the blocker ends on its own. Empty when it ends only
 	// when someone lifts it.
 	EndsAt *time.Time `json:"ends_at,omitempty"`
+	// Deployments and Databases narrow what the blocker covers in its
+	// environment. Both empty means the whole environment, and so does a
+	// server that predates them, which a refusal then words as before.
+	Deployments []string `json:"deployments,omitempty"`
+	Databases   []string `json:"databases,omitempty"`
 }
 
 // RetryAfter reports whether a client should retry this error and how long it

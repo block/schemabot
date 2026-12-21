@@ -338,7 +338,7 @@ func NewLocalClient(cfg LocalConfig, stor storage.Storage, logger *slog.Logger) 
 				return nil, fmt.Errorf("inspect MySQL target DSN for schema overrides: %w", err)
 			}
 			if hasDatabase {
-				return nil, fmt.Errorf("schema overrides require a namespace-free target DSN; the DSN already names a database")
+				return nil, fmt.Errorf("schema overrides require a namespace-free target DSN, but the DSN already names a database")
 			}
 		}
 		cfg.SchemaOverrides = maps.Clone(cfg.SchemaOverrides)
@@ -370,17 +370,17 @@ func NewLocalClient(cfg LocalConfig, stor storage.Storage, logger *slog.Logger) 
 	if cfg.Type != storage.DatabaseTypeMySQL && cfg.Type != storage.DatabaseTypeVitess && cfg.Type != storage.DatabaseTypePostgres {
 		factory, ok := cfg.EngineFactories[cfg.Type]
 		if !ok {
-			return nil, fmt.Errorf("no engine registered for database type %q", cfg.Type)
+			return nil, fmt.Errorf("%w %q", ErrEngineNotRegistered, cfg.Type)
 		}
 		if factory == nil {
-			return nil, fmt.Errorf("engine factory registered for database type %q is nil", cfg.Type)
+			return nil, fmt.Errorf("engine factory registered for database type %q is nil: %w", cfg.Type, ErrEngineNotRegistered)
 		}
 		eng, err := factory(cfg, logger)
 		if err != nil {
 			return nil, fmt.Errorf("build engine for database type %q: %w", cfg.Type, err)
 		}
 		if eng == nil {
-			return nil, fmt.Errorf("engine factory for database type %q returned a nil engine", cfg.Type)
+			return nil, fmt.Errorf("engine factory for database type %q returned a nil engine: %w", cfg.Type, ErrEngineNotRegistered)
 		}
 		customEngine = eng
 	}
@@ -588,9 +588,9 @@ func (c *LocalClient) physicalNamespace(namespace string) (string, error) {
 		served := slices.Sorted(maps.Keys(c.config.SchemaOverrides))
 		missing := &engine.MissingNamespaceError{Namespace: namespace, Available: served}
 		if c.config.Type == storage.DatabaseTypeMySQL {
-			return "", fmt.Errorf("target does not authorize MySQL namespace %q; configured schema overrides map only %v: %w", namespace, served, missing)
+			return "", fmt.Errorf("target does not authorize MySQL namespace %q, because configured schema overrides map only %v: %w", namespace, served, missing)
 		}
-		return "", fmt.Errorf("target does not authorize namespace %q; configured schema overrides map only %v: %w", namespace, served, missing)
+		return "", fmt.Errorf("target does not authorize namespace %q, because configured schema overrides map only %v: %w", namespace, served, missing)
 	}
 	c.logger.Debug("resolved schema override for namespace",
 		"database", c.config.Database,
@@ -609,7 +609,7 @@ func (c *LocalClient) canonicalNamespace(namespace string) (string, error) {
 			return canonical, nil
 		}
 	}
-	return "", fmt.Errorf("engine returned unauthorized physical namespace %q; configured schema overrides map only %v", namespace, slices.Sorted(maps.Values(c.config.SchemaOverrides)))
+	return "", fmt.Errorf("engine returned unauthorized physical namespace %q, but configured schema overrides map only %v", namespace, slices.Sorted(maps.Values(c.config.SchemaOverrides)))
 }
 
 func (c *LocalClient) physicalSchemaFiles(schemaFiles schema.SchemaFiles) (schema.SchemaFiles, error) {
@@ -644,11 +644,11 @@ func (c *LocalClient) canonicalizePlanRefusal(err error) error {
 	for i, problem := range refusal.Problems {
 		physical, file, found := strings.Cut(problem.File, "/")
 		if !found {
-			return fmt.Errorf("canonicalize refused statement location %q: the engine named no namespace; the refusal was: %s", problem.File, err.Error())
+			return fmt.Errorf("canonicalize refused statement location %q: the engine named no namespace (the refusal was: %s)", problem.File, err.Error())
 		}
 		canonical, cerr := c.canonicalNamespace(physical)
 		if cerr != nil {
-			return fmt.Errorf("canonicalize refused statement location %q: %w; the refusal was: %s", problem.File, cerr, err.Error())
+			return fmt.Errorf("canonicalize refused statement location %q: %w (the refusal was: %s)", problem.File, cerr, err.Error())
 		}
 		problems[i] = problem
 		problems[i].File = canonical + "/" + file
@@ -1112,7 +1112,7 @@ func (c *LocalClient) missingMappedNamespaceRefusal(namespace string, missing *e
 		"database", c.config.Database, "namespace", namespace, "physical_schema", missing.Namespace, "error", cause)
 	return &engine.PlanRefusedError{Err: engine.OperatorErrorf(&engine.ConfigurationRefusalError{Err: cause},
 		"namespace %q maps through the target's schema overrides to a schema that does not exist on the target. "+
-			"Create the mapped schema on the target, or correct the schema override for %q in the server config; the server log names the schema",
+			"Create the mapped schema on the target, or correct the schema override for %q in the server config. The server log names the schema",
 		namespace, namespace)}
 }
 
@@ -2048,11 +2048,11 @@ func refuseDispatchOutsideShardNarrowing(plan *storage.Plan, scope dispatchScope
 	}
 	switch {
 	case scope.finalizer:
-		return fmt.Errorf("plan %s is narrowed to shards %s, so its namespace finalizer waits until every shard has the change; refusing the finalizer dispatch", plan.PlanIdentifier, strings.Join(narrowed, ", "))
+		return fmt.Errorf("plan %s is narrowed to shards %s, so its namespace finalizer waits until every shard has the change, and SchemaBot will not dispatch the finalizer", plan.PlanIdentifier, strings.Join(narrowed, ", "))
 	case scope.shard == "":
-		return fmt.Errorf("plan %s is narrowed to shards %s, so it runs one shard at a time; refusing a dispatch that would run the whole target", plan.PlanIdentifier, strings.Join(narrowed, ", "))
+		return fmt.Errorf("plan %s is narrowed to shards %s, so it runs one shard at a time, and SchemaBot will not dispatch work that would run the whole target", plan.PlanIdentifier, strings.Join(narrowed, ", "))
 	case !slices.Contains(narrowed, scope.shard):
-		return fmt.Errorf("plan %s is narrowed to shards %s, not shard %s; refusing to run a shard the plan leaves for later", plan.PlanIdentifier, strings.Join(narrowed, ", "), scope.shard)
+		return fmt.Errorf("plan %s is narrowed to shards %s, not shard %s, so SchemaBot will not run a shard the plan leaves for later", plan.PlanIdentifier, strings.Join(narrowed, ", "), scope.shard)
 	}
 	return nil
 }
@@ -2070,9 +2070,9 @@ func (c *LocalClient) refuseShardNarrowingOutsideChanges(req *ternv1.PlanRequest
 	var cause error
 	switch {
 	case len(unchanged) > 0:
-		cause = fmt.Errorf("this plan does not change shards %s; name only shards the plan changes", strings.Join(unchanged, ", "))
+		cause = fmt.Errorf("this plan does not change shards %s. Name only shards the plan changes", strings.Join(unchanged, ", "))
 	case namesEvery:
-		cause = fmt.Errorf("this plan changes only shards %s, so narrowing it to them leaves no shard for later; plan it without naming shards", strings.Join(narrowing, ", "))
+		cause = fmt.Errorf("this plan changes only shards %s, so narrowing it to them leaves no shard for later. Plan it without naming shards", strings.Join(narrowing, ", "))
 	default:
 		return nil
 	}
@@ -2162,7 +2162,7 @@ func (c *LocalClient) resolvedNamespace(namespace string) (string, error) {
 		return "", fmt.Errorf("namespace %q is applied as %q: %w", namespace, recorded, err)
 	}
 	if applied != planned {
-		return "", fmt.Errorf("namespace %q is planned in schema %q but applied in schema %q; rename the namespace to the schema it should address", namespace, planned, applied)
+		return "", fmt.Errorf("namespace %q is planned in schema %q but applied in schema %q. Rename the namespace to the schema it should address", namespace, planned, applied)
 	}
 	return planned, nil
 }
@@ -2503,7 +2503,7 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		// namespace the config says to leave alone.
 		if len(req.GetIgnoredNamespaces()) > 0 {
 			return nil, &engine.PlanRefusedError{Err: fmt.Errorf(
-				"ignore_namespaces is not supported for MySQL targets whose DSN names a database: the whole database is diffed as one unit, so ignored namespaces %v would have their live tables planned as DROP TABLE; use a namespace-free target DSN or remove ignore_namespaces",
+				"ignore_namespaces is not supported for MySQL targets whose DSN names a database: the whole database is diffed as one unit, so ignored namespaces %v would have their live tables planned as DROP TABLE. Use a namespace-free target DSN or remove ignore_namespaces",
 				req.GetIgnoredNamespaces())}
 		}
 		// A namespace the target's entry does not select is withheld the same
@@ -2511,7 +2511,7 @@ func (c *LocalClient) planWithEngine(ctx context.Context, req *ternv1.PlanReques
 		// planned as drops too.
 		if len(req.GetUnselectedNamespaces()) > 0 {
 			return nil, &engine.PlanRefusedError{Err: fmt.Errorf(
-				"a targets entry that selects namespaces is not supported for MySQL targets whose DSN names a database: the whole database is diffed as one unit, so unselected namespaces %v would have their live tables planned as DROP TABLE; use a namespace-free target DSN or remove the entry's namespaces list",
+				"a targets entry that selects namespaces is not supported for MySQL targets whose DSN names a database: the whole database is diffed as one unit, so unselected namespaces %v would have their live tables planned as DROP TABLE. Use a namespace-free target DSN or remove the entry's namespaces list",
 				req.GetUnselectedNamespaces())}
 		}
 		return c.planNamespaceWithEngine(ctx, eng, req, database, schemaFiles, c.credentials())
@@ -2997,7 +2997,7 @@ func finalizerDispatchScope(plan *storage.Plan, namespaces []string, generationM
 	dispatched := append([]string(nil), namespaces...)
 	sort.Strings(dispatched)
 	if !slices.Equal(dispatched, planNamespaces) {
-		return "", fmt.Errorf("group_finalizer dispatch names namespaces %v but plan %s finalizes %v; a deployment-scoped dispatch must cover the plan's full finalizer set",
+		return "", fmt.Errorf("group_finalizer dispatch names namespaces %v but plan %s finalizes %v. A deployment-scoped dispatch must cover the plan's full finalizer set",
 			namespaces, plan.PlanIdentifier, planNamespaces)
 	}
 	return "", nil
@@ -3044,7 +3044,7 @@ func shardScopedDispatchOperationKey(changes []storage.TableChange, shard string
 	namespace, table := changes[0].Namespace, changes[0].Table
 	for _, ch := range changes[1:] {
 		if ch.Namespace != namespace || ch.Table != table {
-			return "", fmt.Errorf("shard-scoped dispatch mixes tables %s.%s and %s.%s; a dispatch must carry one table's changes for one shard",
+			return "", fmt.Errorf("shard-scoped dispatch mixes tables %s.%s and %s.%s. A dispatch must carry one table's changes for one shard",
 				namespace, table, ch.Namespace, ch.Table)
 		}
 	}
@@ -3054,7 +3054,7 @@ func shardScopedDispatchOperationKey(changes []storage.TableChange, shard string
 		{"table", table},
 	} {
 		if strings.Contains(component.value, "/") {
-			return "", fmt.Errorf("shard-scoped dispatch %s %q contains the shard operation key delimiter; refusing to stamp a key readers would misparse",
+			return "", fmt.Errorf("shard-scoped dispatch %s %q contains the shard operation key delimiter, so SchemaBot will not stamp a key readers would misparse",
 				component.name, component.value)
 		}
 	}
@@ -3099,7 +3099,7 @@ func (c *LocalClient) planForApplyRequest(ctx context.Context, req *ternv1.Apply
 			// without it. The refusal stays retryable: once the control plane
 			// is upgraded, its next attempt carries the plan and the step runs,
 			// whichever plane was upgraded first.
-			return nil, false, fmt.Errorf("dispatch for rollout step %s has no plan %s stored on this deployment and carries no plan to build it from; refusing to build the plan from one step's table", step, req.PlanId)
+			return nil, false, fmt.Errorf("dispatch for rollout step %s has no plan %s stored on this deployment and carries no plan to build it from, so SchemaBot will not build the plan from one step's table", step, req.PlanId)
 		}
 		c.logger.Info("Apply: building a rollout member's plan from its table step's dispatch",
 			"plan_id", req.PlanId,
@@ -3438,14 +3438,14 @@ func materializedTableChangeOperation(parser ddl.StatementParser, ch *ternv1.Tab
 			// A set of new objects is stored under its first table, so its
 			// operation is that table's create.
 			if _, setErr := ddl.ParseNewObjectSet(parser, ch.Ddl); setErr != nil {
-				return "", fmt.Errorf("parse DDL for table %q as a create set: %w; as a set of new objects: %w", ch.TableName, err, setErr)
+				return "", fmt.Errorf("parse DDL for table %q as a create set: %w, and as a set of new objects: %w", ch.TableName, err, setErr)
 			}
 			return ddl.StatementTypeToOp(ddl.StatementCreateTable), nil
 		}
 		statementType = createSet.Type
 	}
 	if statementType == ddl.StatementUnknown {
-		return "", fmt.Errorf("DDL for table %q classified outside the shared DDL vocabulary; cannot recover an operation", ch.TableName)
+		return "", fmt.Errorf("DDL for table %q classified outside the shared DDL vocabulary, so no operation can be recovered from it", ch.TableName)
 	}
 	if !statementType.IsDDL() {
 		return "", fmt.Errorf("DDL for table %q is not a DDL statement, got %s", ch.TableName, statementType)
@@ -3508,7 +3508,7 @@ func (c *LocalClient) existingIdempotentApply(ctx context.Context, req *ternv1.A
 	if existing.Environment != req.Environment || existing.Database != req.Database || existing.DatabaseType != req.Type {
 		metrics.RecordRemoteApplyDedup(ctx, req.Database, req.Environment, "key_collision_refused")
 		return nil, fmt.Errorf(
-			"idempotency key %q already maps to apply %s (env=%s database=%s type=%s); refusing to alias request (env=%s database=%s type=%s)",
+			"idempotency key %q already maps to apply %s (env=%s database=%s type=%s), so SchemaBot will not alias the request (env=%s database=%s type=%s)",
 			req.IdempotencyKey, existing.ApplyIdentifier,
 			existing.Environment, existing.Database, existing.DatabaseType,
 			req.Environment, req.Database, req.Type,
@@ -3587,7 +3587,7 @@ func deriveDispatchScope(plan *storage.Plan, req *ternv1.ApplyRequest) (dispatch
 	// stored and echoed under one target's key while its DDL ran on another's,
 	// so the dispatch is refused.
 	if memberTarget != "" && plan.Target != memberTarget {
-		return dispatchScope{}, fmt.Errorf("dispatch for rollout member target %q runs plan %s, which was produced for target %q; refusing to run one target's plan on another target's database", memberTarget, plan.PlanIdentifier, plan.Target)
+		return dispatchScope{}, fmt.Errorf("dispatch for rollout member target %q runs plan %s, which was produced for target %q, so SchemaBot will not run one target's plan on another target's database", memberTarget, plan.PlanIdentifier, plan.Target)
 	}
 	scope := dispatchScope{ddlChanges: plan.FlatDDLChanges(), memberTarget: memberTarget}
 	rolloutStep, err := dispatchRolloutStep(req, memberTarget)
@@ -3634,7 +3634,7 @@ func deriveDispatchScope(plan *storage.Plan, req *ternv1.ApplyRequest) (dispatch
 func dispatchMemberTarget(req *ternv1.ApplyRequest) (string, error) {
 	target := req.GetOptions()[dispatchMemberTargetOption]
 	if strings.Contains(target, storage.OperationKeyDelimiter) {
-		return "", fmt.Errorf("dispatch member target %q contains the operation key delimiter %q; refusing to stamp a key readers would misparse", target, storage.OperationKeyDelimiter)
+		return "", fmt.Errorf("dispatch member target %q contains the operation key delimiter %q, so SchemaBot will not stamp a key readers would misparse", target, storage.OperationKeyDelimiter)
 	}
 	return target, nil
 }
@@ -3652,13 +3652,13 @@ func dispatchRolloutStep(req *ternv1.ApplyRequest, memberTarget string) (int, er
 	}
 	step, err := strconv.Atoi(raw)
 	if err != nil || step < 1 {
-		return 0, fmt.Errorf("dispatch rollout step %q is not a positive number; refusing a dispatch whose table step cannot be read", raw)
+		return 0, fmt.Errorf("dispatch rollout step %q is not a positive number, so SchemaBot will not run a dispatch whose table step cannot be read", raw)
 	}
 	if memberTarget == "" {
-		return 0, fmt.Errorf("dispatch names rollout step %d but no member target; a table step is one target's work, so refusing to run it as the whole deployment's", step)
+		return 0, fmt.Errorf("dispatch names rollout step %d but no member target. A table step is one target's work, so SchemaBot will not run it as the whole deployment's", step)
 	}
 	if len(req.TargetShards) > 0 {
-		return 0, fmt.Errorf("dispatch names rollout step %d and target shards %v; a table step runs on a whole target, so refusing a dispatch that names both", step, req.TargetShards)
+		return 0, fmt.Errorf("dispatch names rollout step %d and target shards %v. A table step runs on a whole target, so SchemaBot will not run a dispatch that names both", step, req.TargetShards)
 	}
 	return step, nil
 }
@@ -3690,7 +3690,7 @@ func rolloutStepDDLChanges(plan *storage.Plan, dispatched []*ternv1.TableChange)
 			return nil, fmt.Errorf("ddl_change %d has no table", i)
 		}
 		if stepTable != "" && table != stepTable {
-			return nil, fmt.Errorf("the dispatch names tables %q and %q; a table step runs one table, so refusing to run two under one step", stepTable, table)
+			return nil, fmt.Errorf("the dispatch names tables %q and %q. A table step runs one table, so SchemaBot will not run two under one step", stepTable, table)
 		}
 		stepTable = table
 		step[tableKey{strings.TrimSpace(ch.Namespace), table}] = true
@@ -3750,7 +3750,7 @@ func rolloutStepDDLChanges(plan *storage.Plan, dispatched []*ternv1.TableChange)
 func operationIdentityForDispatch(scope dispatchScope) (operationKey, operationKind string, err error) {
 	if scope.memberTarget != "" {
 		if scope.shard != "" {
-			return "", "", fmt.Errorf("dispatch for member target %q is shard-scoped; the task loaders match shard work by keys that carry no target, so only whole-target work and group_finalizers are keyed by target", scope.memberTarget)
+			return "", "", fmt.Errorf("dispatch for member target %q is shard-scoped. The task loaders match shard work by keys that carry no target, so only whole-target work and group_finalizers are keyed by target", scope.memberTarget)
 		}
 		if scope.finalizer {
 			return storage.TargetOperationKey(scope.memberTarget, finalizerKeyForScope(scope)), storage.ApplyOperationKindGroupFinalizer, nil
@@ -3880,7 +3880,7 @@ func (c *LocalClient) validateDispatchAgainstManifest(ctx context.Context, req *
 	metrics.RecordRemoteApplyAttach(ctx, req.Database, req.Environment, "manifest_refused")
 	return &ternv1.ApplyResponse{
 		Accepted:     false,
-		ErrorMessage: fmt.Sprintf("operation %s is not in apply %s's generation manifest %v; refusing to attach an operation its completion gate never waits for", operationKey, apply.ApplyIdentifier, apply.ExpectedOperationKeys),
+		ErrorMessage: fmt.Sprintf("operation %s is not in apply %s's generation manifest %v, so SchemaBot will not attach an operation its completion gate never waits for", operationKey, apply.ApplyIdentifier, apply.ExpectedOperationKeys),
 	}
 }
 
@@ -3916,12 +3916,12 @@ func (c *LocalClient) refuseAttachToTerminalApply(ctx context.Context, req *tern
 	if storedState == "" {
 		return &ternv1.ApplyResponse{
 			Accepted:     false,
-			ErrorMessage: fmt.Sprintf("apply %s for this idempotency key is no longer active; operation %s cannot attach", apply.ApplyIdentifier, operationKey),
+			ErrorMessage: fmt.Sprintf("apply %s for this idempotency key is no longer active. Operation %s cannot attach", apply.ApplyIdentifier, operationKey),
 		}
 	}
 	return &ternv1.ApplyResponse{
 		Accepted:         false,
-		ErrorMessage:     fmt.Sprintf("apply %s for this idempotency key is terminal (%s); operation %s cannot attach", apply.ApplyIdentifier, storedState, operationKey),
+		ErrorMessage:     fmt.Sprintf("apply %s for this idempotency key is terminal (%s). Operation %s cannot attach", apply.ApplyIdentifier, storedState, operationKey),
 		ClosedApplyState: storedState,
 	}
 }
@@ -3951,7 +3951,7 @@ func (c *LocalClient) refuseAttachToTakenOverApply(req *ternv1.ApplyRequest, app
 			"error", err)...)
 	return &ternv1.ApplyResponse{
 		Accepted:     false,
-		ErrorMessage: fmt.Sprintf("a newer apply took over the work of apply %s; operation %s cannot attach", apply.ApplyIdentifier, operationKey),
+		ErrorMessage: fmt.Sprintf("a newer apply took over the work of apply %s. Operation %s cannot attach", apply.ApplyIdentifier, operationKey),
 	}
 }
 
@@ -4503,7 +4503,7 @@ func (c *LocalClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*ter
 				"manifest", apply.ExpectedOperationKeys)...)
 		return &ternv1.ApplyResponse{
 			Accepted:     false,
-			ErrorMessage: fmt.Sprintf("dispatch generation manifest %v does not include its own operation key %q; refusing the malformed dispatch", apply.ExpectedOperationKeys, operationKey),
+			ErrorMessage: fmt.Sprintf("dispatch generation manifest %v does not include its own operation key %q, so SchemaBot will not run the malformed dispatch", apply.ExpectedOperationKeys, operationKey),
 		}, nil
 	}
 
@@ -4732,7 +4732,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 			if err != nil {
 				return nil, err
 			}
-			settled, err := c.progressSettledRequests(ctx, reads, "progress: serving a task-less operation without its apply's settled control requests; a rejected command stays invisible to the accepting plane until the next poll", scopedOp.LogAttrs())
+			settled, err := c.progressSettledRequests(ctx, reads, "progress: serving a task-less operation without its apply's settled control requests. A rejected command stays invisible to the accepting plane until the next poll", scopedOp.LogAttrs())
 			if err != nil {
 				return nil, err
 			}
@@ -4763,7 +4763,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		}
 		c.logger.Info("Progress: serving task-less apply from operations",
 			"apply_id", apply.ApplyIdentifier, "operation_count", len(ops), "state", apply.State)
-		settled, err := c.progressSettledRequests(ctx, reads, "progress: serving a task-less apply without its settled control requests; a rejected command stays invisible to the accepting plane until the next poll", apply.LogAttrs())
+		settled, err := c.progressSettledRequests(ctx, reads, "progress: serving a task-less apply without its settled control requests. A rejected command stays invisible to the accepting plane until the next poll", apply.LogAttrs())
 		if err != nil {
 			return nil, err
 		}
@@ -5011,7 +5011,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 	// The apply record's engine is the source of truth (set at apply creation time).
 	if apply, err := reads.recordedApply(ctx, c); err == nil && apply != nil {
 		resp.ApplyId = apply.ApplyIdentifier
-		settled, err := c.progressSettledRequests(ctx, reads, "progress: serving an apply without its settled control requests; a rejected command stays invisible to the accepting plane until the next poll", apply.LogAttrs())
+		settled, err := c.progressSettledRequests(ctx, reads, "progress: serving an apply without its settled control requests. A rejected command stays invisible to the accepting plane until the next poll", apply.LogAttrs())
 		if err != nil {
 			return nil, err
 		}

@@ -1709,6 +1709,29 @@ func TestChecks(t *testing.T, h Harness) {
 		}
 	})
 
+	// A caller can name the placeholder's summary. It is written where the
+	// placeholder is written, a new row or a demoted success, and a row that
+	// already blocks keeps the summary it has.
+	t.Run("MarkPlanPendingNamedSummary", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		check := &storage.Check{Repository: "octocat/held", PullRequest: 8, HeadSHA: "head-a", Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "held_db", ChangeSummary: "Plan not generated"}
+		require.NoError(t, store.Checks().MarkPlanPending(ctx, check))
+		stored, err := store.Checks().Get(ctx, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "Plan not generated", stored.ChangeSummary)
+		assert.Equal(t, checkstate.ConclusionActionRequired, stored.Conclusion)
+
+		next := *check
+		next.HeadSHA, next.ChangeSummary = "head-b", ""
+		require.NoError(t, store.Checks().MarkPlanPending(ctx, &next))
+		stored, err = store.Checks().Get(ctx, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
+		require.NoError(t, err)
+		assert.Equal(t, "Plan not generated", stored.ChangeSummary, "a row that already blocks keeps its summary")
+		assert.Equal(t, "head-a", stored.HeadSHA)
+	})
+
 	t.Run("AggregateRenderTravelsWithUpsert", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)
@@ -1963,7 +1986,7 @@ func TestChecks(t *testing.T, h Harness) {
 			blocked.HasChanges = true
 			blocked.BlockingReason = "schema_changed_replan_failed"
 			blocked.ErrorMessage = "re-plan failed"
-			blocked.ChangeSummary = "schema changed; re-plan failed"
+			blocked.ChangeSummary = "schema changed. Re-plan failed"
 			return store.Checks().MarkBlockedForFailedRefresh(ctx, &blocked)
 		}
 
@@ -1977,7 +2000,7 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "action_required", got.Conclusion)
 		assert.Equal(t, "schema_changed_replan_failed", got.BlockingReason)
 		assert.Equal(t, "re-plan failed", got.ErrorMessage)
-		assert.Equal(t, "schema changed; re-plan failed", got.ChangeSummary)
+		assert.Equal(t, "schema changed. Re-plan failed", got.ChangeSummary)
 		assert.True(t, got.HasChanges)
 
 		// The flip raises the marker to the requests the block stands for and
@@ -2363,7 +2386,7 @@ func TestChecks(t *testing.T, h Harness) {
 		remaining, err := store.Checks().GetByPR(ctx, "org/repo", 123)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"added", "claimed", "replanned"}, checkDatabaseNames(remaining),
-			"only the listed row still as listed is deleted; a row inserted since the listing is not touched")
+			"only the listed row still as listed is deleted, and a row inserted since the listing is not touched")
 	})
 
 	// A close lists the PR's aggregate row, and before the delete runs a
@@ -2454,7 +2477,7 @@ func TestChecks(t *testing.T, h Harness) {
 		remaining, err := store.Checks().GetByPR(ctx, "org/repo", 123)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"replanned", "upserted"}, checkDatabaseNames(remaining),
-			"the rewritten rows survive the close; the untouched row is deleted")
+			"the rewritten rows survive the close, and the untouched row is deleted")
 	})
 
 	t.Run("Upsert_DBError", func(t *testing.T) {
