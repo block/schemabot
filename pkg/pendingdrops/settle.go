@@ -181,7 +181,7 @@ func settleUnderLock(ctx context.Context, logger *slog.Logger, req SettleRequest
 		return &SettleResult{Outcome: SettleMissing}, nil
 	}
 	if req.Mode == SettleResume {
-		logSettle(logger, req, "pending drops: the move's rename has not run; the apply's replay still owns it", SettleNeverMoved)
+		logSettle(logger, req, "pending drops: the move's rename has not run, so the apply's replay still owns it", SettleNeverMoved)
 		return &SettleResult{Outcome: SettleNeverMoved}, nil
 	}
 	if err := q.fence(ctx, logger, req, records); err != nil {

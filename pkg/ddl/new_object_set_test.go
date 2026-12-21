@@ -120,7 +120,7 @@ func TestParseNewObjectSetRefuses(t *testing.T) {
 			name:    "one table and its index is a create set",
 			parser:  postgres,
 			script:  "CREATE TABLE app.t (id bigint); CREATE INDEX t_id_idx ON app.t (id);",
-			wantErr: "one table and its indexes is a create set",
+			wantErr: "One table and its indexes is a create set",
 		},
 		{
 			name:    "types with no table",
@@ -168,7 +168,7 @@ func TestParseNewObjectSetRefuses(t *testing.T) {
 			name:    "a create after an alter",
 			parser:  postgres,
 			script:  "CREATE TYPE app.a AS ENUM ('x'); ALTER TABLE app.t ADD COLUMN v app.a; CREATE TABLE app.u (id bigint);",
-			wantErr: "statement 3 is CREATE TABLE after an ALTER TABLE; a set of new objects alters live tables last",
+			wantErr: "statement 3 is CREATE TABLE after an ALTER TABLE. A set of new objects alters live tables last",
 		},
 		{
 			name:    "an alter of a table the set creates",

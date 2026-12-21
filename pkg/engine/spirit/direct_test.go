@@ -182,13 +182,14 @@ func TestNewExecutionVerdicts_RejectsBadInput(t *testing.T) {
 	require.ErrorContains(t, err, "neither direct_execution_max_table_rows nor direct_execution_max_table_bytes is set")
 }
 
-// The engine never refuses a CREATE TABLE or DROP TABLE, so either is left on
-// the default path without reading the target. The DSN here points nowhere,
-// so recording a verdict for one succeeds only because no connection is made.
-// The statement is classified from its DDL, so a change whose Operation claims
-// an ALTER is still treated as the CREATE it runs. Record sets the whole
-// verdict, so a mode a change already carries is cleared.
-func TestExecutionVerdicts_NonAlterNeedsNoTarget(t *testing.T) {
+// The engine never refuses a DROP TABLE, so it is left on the default path
+// without reading the target. The DSN here points nowhere, so recording a
+// verdict for one succeeds only because no connection is made. The statement
+// is classified from its DDL, so a change whose Operation claims an ALTER is
+// still treated as the DROP it runs. Record sets the whole verdict, so a mode
+// a change already carries is cleared. A CREATE TABLE is judged against the
+// target for the privileges it needs, which the integration tests cover.
+func TestExecutionVerdicts_DropTableNeedsNoTarget(t *testing.T) {
 	verdicts, err := New(Config{}).NewExecutionVerdicts(&engine.Credentials{
 		DSN:      "root:nopass@tcp(127.0.0.1:1)/orders_db",
 		Metadata: map[string]string{"direct_execution": "true", "direct_execution_max_table_rows": "1000"},
@@ -197,9 +198,8 @@ func TestExecutionVerdicts_NonAlterNeedsNoTarget(t *testing.T) {
 	defer verdicts.Close()
 
 	for _, change := range []engine.TableChange{
-		{Table: "orders", Operation: ddl.StatementCreateTable, DDL: "CREATE TABLE `orders` (`id` bigint NOT NULL, PRIMARY KEY (`id`))", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "stale"},
 		{Table: "orders", Operation: ddl.StatementDropTable, DDL: "DROP TABLE `orders`", ExecutionMode: engine.ExecutionModeDirect, ModeReason: "stale"},
-		{Table: "orders", Operation: ddl.StatementAlterTable, DDL: "CREATE TABLE `orders` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"},
+		{Table: "orders", Operation: ddl.StatementAlterTable, DDL: "DROP TABLE `orders`", ExecutionMode: engine.ExecutionModeBlocked, ModeReason: "stale"},
 	} {
 		require.NoError(t, verdicts.Record(t.Context(), &change), change.DDL)
 		assert.Empty(t, change.ExecutionMode, change.DDL)

@@ -106,7 +106,7 @@ func checkSecretFile(path string) error {
 		return fmt.Errorf("%s is not a regular file", path)
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		return fmt.Errorf("%s is readable by other users (mode %04o); run chmod 600 on it", path, perm)
+		return fmt.Errorf("%s is readable by other users (mode %04o). Run chmod 600 on it", path, perm)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {

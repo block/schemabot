@@ -40,12 +40,14 @@ type ChangeGateRefusalData struct {
 	OverrideOnReason bool
 }
 
-// RefusingFreeze is one freeze that holds the environment.
+// RefusingFreeze is one freeze that holds the change.
 type RefusingFreeze struct {
 	ID     string
 	Reason string
 	// EndsAt is nil for a freeze that lasts until someone lifts it.
 	EndsAt *time.Time
+	// Scope is what the freeze covers in its environment.
+	Scope ui.FreezeScope
 }
 
 // RefusalOverrideRequest is a recorded request to let the change through.
@@ -67,7 +69,7 @@ const (
 	// maxListedFreezeReason and maxShownOverrideReason bound, in runes, the
 	// reasons a refusal quotes. The full reasons are on the freeze and the
 	// request.
-	maxListedFreezeReason  = 150
+	maxListedFreezeReason  = ui.MaxQuotedFreezeReason
 	maxShownOverrideReason = 300
 	// overridePlaceholder is the reason the comment shows in an --override
 	// example. It sits in a code span, so it reads as written.
@@ -82,8 +84,8 @@ const (
 // An override is approved by someone other than the commenter and the pull
 // request's author, and then the commenter runs the command again: an
 // approved override admits only the person who asked for it. A refused
-// apply-confirm has released its pending confirmation, so its retry starts
-// with apply.
+// apply-confirm keeps its pending confirmation, so its retry is
+// apply-confirm again.
 func RenderChangeGateRefusal(data ChangeGateRefusalData) string {
 	var b strings.Builder
 	blocked := "a Freeze"
@@ -96,26 +98,42 @@ func RenderChangeGateRefusal(data ChangeGateRefusalData) string {
 
 	outcome := "Nothing changed."
 	if data.CommandName == action.ApplyConfirm {
-		outcome = "Nothing was applied, and the pending confirmation was released."
+		outcome = "Nothing was applied, and the pending confirmation stays."
 	}
-	fmt.Fprintf(&b, "%s is frozen, so this command did not run. %s\n\n", ui.CodeSpan(data.Environment), outcome)
+	fmt.Fprintf(&b, "%s, so this command did not run. %s\n\n", frozenClause(data.Environment, refusingScopes(data.Freezes)), outcome)
 	writeRefusingFreezes(&b, data.Freezes)
 
 	switch request := data.Override; {
 	case request != nil:
 		writeOverrideRequested(&b, data, request)
 	case data.OverrideUnrecorded:
-		retry := "Run the command again"
-		if data.CommandName == action.ApplyConfirm {
-			retry = "Run `apply` again, then `apply-confirm` with `--override`"
-		}
 		b.WriteString("### Override not recorded\n\n")
 		b.WriteString("SchemaBot could not confirm who is asking and who wrote this pull request, so it recorded no override request. " +
-			retry + ". If this keeps happening, the SchemaBot server logs have the cause.\n")
+			"Run the command again. If this keeps happening, the SchemaBot server logs have the cause.\n")
 	default:
 		writeRefusalNextSteps(&b, data)
 	}
 	return offerSupportChannel(b.String())
+}
+
+// frozenClause says what the freezes cover, as the start of a sentence
+// (ui.FrozenClause), with each name in a code span.
+func frozenClause(environment string, scopes []ui.FreezeScope) string {
+	return ui.FrozenClause(environment, scopes, ui.CodeSpan)
+}
+
+// refusingScopes lists what each freeze covers, in order.
+func refusingScopes(freezes []RefusingFreeze) []ui.FreezeScope {
+	scopes := make([]ui.FreezeScope, 0, len(freezes))
+	for _, freeze := range freezes {
+		scopes = append(scopes, freeze.Scope)
+	}
+	return scopes
+}
+
+// freezeScopeCell is a freeze's scope as a table cell.
+func freezeScopeCell(scope ui.FreezeScope) string {
+	return tableCellText(ui.CapitalizeFirst(ui.FreezeScopeText(scope, ui.CodeSpan)))
 }
 
 // writeRefusingFreezes writes the freezes as a table, at most
@@ -124,7 +142,7 @@ func writeRefusingFreezes(b *strings.Builder, freezes []RefusingFreeze) {
 	if len(freezes) == 0 {
 		return
 	}
-	b.WriteString("| Freeze | Holds | Reason |\n| :-- | :-- | :-- |\n")
+	b.WriteString("| Freeze | Scope | Holds | Reason |\n| :-- | :-- | :-- | :-- |\n")
 	shown := freezes
 	if len(shown) > maxListedFreezes {
 		shown = shown[:maxListedFreezes]
@@ -134,7 +152,7 @@ func writeRefusingFreezes(b *strings.Builder, freezes []RefusingFreeze) {
 		if shownReason := RedactedReason(freeze.Reason, maxListedFreezeReason); shownReason != "" {
 			reason = tableCellText(markdownReason(shownReason))
 		}
-		fmt.Fprintf(b, "| %s | %s | %s |\n", inlineCodeCell(freeze.ID), ui.FreezeUntil(freeze.EndsAt), reason)
+		fmt.Fprintf(b, "| %s | %s | %s | %s |\n", inlineCodeCell(freeze.ID), freezeScopeCell(freeze.Scope), ui.FreezeUntil(freeze.EndsAt), reason)
 	}
 	switch unlisted := len(freezes) - len(shown); {
 	case unlisted == 1:
@@ -153,7 +171,7 @@ func writeRefusingFreezes(b *strings.Builder, freezes []RefusingFreeze) {
 // requests at once.
 func writeRefusalNextSteps(b *strings.Builder, data ChangeGateRefusalData) {
 	b.WriteString("### What you can do\n\n")
-	fmt.Fprintf(b, "- **Wait for %s to end**, then %s.\n", theFreezes(len(data.Freezes)), rerun(data.CommandName))
+	fmt.Fprintf(b, "- **Wait for %s to end**, then run the same command again.\n", theFreezes(len(data.Freezes)))
 	// The CLI always names --override, because an API request can be
 	// approved through the API. A pull request's request can be approved only
 	// from the pull request, by a member of an approver team, so with no team
@@ -164,9 +182,6 @@ func writeRefusalNextSteps(b *strings.Builder, data ChangeGateRefusalData) {
 		return
 	}
 	ask := "Run the same command with `" + overridePlaceholder + "`."
-	if data.CommandName == action.ApplyConfirm {
-		ask = "Run `apply` again, then run `apply-confirm` with `" + overridePlaceholder + "`."
-	}
 	if data.OverrideOnReason {
 		fmt.Fprintf(b, "- **Go ahead with a reason** if this change can't wait. %s "+
 			"SchemaBot lets it through and records your reason. No approval is needed.\n", ask)
@@ -188,15 +203,6 @@ func theFreezes(count int) string {
 	return "the freeze"
 }
 
-// rerun says how to run a refused command again. A refused apply-confirm has
-// released its pending confirmation, so its retry starts with apply.
-func rerun(command string) string {
-	if command == action.ApplyConfirm {
-		return "run `apply` again, then `apply-confirm`"
-	}
-	return "run the same command again"
-}
-
 // writeOverrideRequested writes the recorded request and the two steps that
 // let the change through: another approver approves it, then the requester
 // runs the command again.
@@ -206,7 +212,7 @@ func writeOverrideRequested(b *strings.Builder, data ChangeGateRefusalData, requ
 	// steps would send the reader to wait on nobody.
 	if len(data.Approvers) == 0 {
 		fmt.Fprintf(b, "SchemaBot recorded override request %s, but no team can approve an override from a pull request, so nobody can approve it here. "+
-			"Wait for %s to end, then %s.\n", ui.CodeSpan(request.ID), theFreezes(len(data.Freezes)), rerun(data.CommandName))
+			"Wait for %s to end, then run the same command again.\n", ui.CodeSpan(request.ID), theFreezes(len(data.Freezes)))
 		return
 	}
 	fmt.Fprintf(b, "Override request %s is waiting for a freeze approver.\n\n", ui.CodeSpan(request.ID))
@@ -231,12 +237,8 @@ func writeOverrideRequested(b *strings.Builder, data ChangeGateRefusalData, requ
 	if strings.EqualFold(request.Requester, request.Author) {
 		approver = fmt.Sprintf("A freeze approver other than @%s, who wrote this pull request,", request.Requester)
 	}
-	again := "runs this command again"
-	if data.CommandName == action.ApplyConfirm {
-		again = "runs `apply` again, then `apply-confirm`"
-	}
 	fmt.Fprintf(b, "1. %s comments:\n   ```\n   %s\n   ```\n", approver, AppendTenantFlag("schemabot freeze approve "+request.ID, data.Tenant))
-	fmt.Fprintf(b, "2. Then @%s %s.\n", request.Requester, again)
+	fmt.Fprintf(b, "2. Then @%s runs this command again.\n", request.Requester)
 }
 
 // tableCellText keeps Markdown text on one table row: a cell separator would

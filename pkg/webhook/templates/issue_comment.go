@@ -66,11 +66,52 @@ func RenderUnsupportedOverrideFlag(action string) string {
 	return fmt.Sprintf("The `--override` flag is not supported for `%s`. Only `apply`, `apply-confirm`, `start` and `cutover` take it.", action)
 }
 
+// OverrideReasonProblem is why SchemaBot refused the reason after
+// `--override`.
+type OverrideReasonProblem int
+
+const (
+	// OverrideReasonMissing is a flag with no reason after it, or only
+	// spaces in quotes.
+	OverrideReasonMissing OverrideReasonProblem = iota
+	// OverrideReasonPlaceholder is the placeholder from a command SchemaBot
+	// offered, left as it was.
+	OverrideReasonPlaceholder
+	// OverrideReasonTooLong is a reason over the length limit.
+	OverrideReasonTooLong
+)
+
+// InvalidOverrideReasonData is a PR command whose `--override` reason
+// SchemaBot refused before running it.
+type InvalidOverrideReasonData struct {
+	// Action is the command, such as action.Apply.
+	Action  string
+	Problem OverrideReasonProblem
+	// Length and Limit count characters, for OverrideReasonTooLong.
+	Length int
+	Limit  int
+}
+
+// overrideReasonExample is an --override with a reason, shown so the reader
+// sees the quotes a reason of several words needs.
+const overrideReasonExample = "`--override \"fix the index\"`"
+
 // RenderInvalidOverrideReason renders the message posted when the reason
-// after `--override` is blank or too long. problem is the validator's text,
-// which names only lengths.
-func RenderInvalidOverrideReason(action, problem string) string {
-	return fmt.Sprintf("Could not read `--override` on `%s`: %s. Give the reason in quotes, like `--override \"fix the index\"`.", action, problem)
+// after `--override` is missing, still the placeholder, or too long: each
+// says what is wrong and what to change.
+func RenderInvalidOverrideReason(data InvalidOverrideReasonData) string {
+	command := ui.CodeSpan(data.Action)
+	switch data.Problem {
+	case OverrideReasonPlaceholder:
+		return fmt.Sprintf("The reason after `--override` on %s is still the placeholder. "+
+			"Replace it with why this change can't wait, like %s, and run the command again.", command, overrideReasonExample)
+	case OverrideReasonTooLong:
+		return fmt.Sprintf("The reason after `--override` on %s is %d characters. The limit is %d. "+
+			"Shorten it and run the command again.", command, data.Length, data.Limit)
+	default:
+		return fmt.Sprintf("`--override` on %s needs a reason. "+
+			"Put why this change can't wait in quotes after it, like %s, and run the command again.", command, overrideReasonExample)
+	}
 }
 
 // RenderShardMissingEnv renders the message posted when `--shard` is given

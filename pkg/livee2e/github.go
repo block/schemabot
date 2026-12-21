@@ -121,7 +121,7 @@ func (a *GitHubApp) SignIn(ctx context.Context, schemaBotSlug string) (GitHub, e
 		return nil, inconclusiveWhenSignInUnanswered(fmt.Errorf("read GitHub App %d: %w", a.appID, err))
 	}
 	if strings.EqualFold(app.GetSlug(), schemaBotSlug) {
-		return nil, fmt.Errorf("GitHub App %d is %s, the SchemaBot App under test; the runner needs an App of its own, listed in the test database's command_apps", a.appID, app.GetSlug())
+		return nil, fmt.Errorf("GitHub App %d is %s, the SchemaBot App under test. The runner needs an App of its own, listed in the test database's command_apps", a.appID, app.GetSlug())
 	}
 	installation, _, err := appClient.Apps.GetRepositoryInstallation(ctx, a.owner, a.repo)
 	if err != nil {

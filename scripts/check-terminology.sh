@@ -1,8 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
-# Fail when "schema change" appears hyphenated in prose, or when "cutover"
-# is written as two words in the docs. The rules and their rationale live in
+# Fail when "schema change" appears hyphenated in prose, when "cutover" is
+# written as two words in the docs, or when a message sends the reader to
+# another person instead of stating the fix. The rules and their rationale live in
 # AGENTS.md (Terminology); this makes them self-maintaining instead of
 # relying on the next sweep to notice.
 #
@@ -46,6 +47,7 @@ tolerate_no_match() {
 hits=$(tolerate_no_match git grep -n -I -i 'schema-change' -- . \
         ':!TEMPLATES.md' \
         ':!scripts/check-terminology.sh' \
+        ':!scripts/test_check_terminology.py' \
         ':!scripts/generate-schema-change.sh' \
     | perl -ne 'print unless /^AGENTS\.md:(\d+):/ && $1 >= $ENV{terminology_start} && $1 < $ENV{terminology_end}' \
     | ALLOWLIST="$ALLOWLIST" perl -pe 's{https?://\S+}{}g; s{\(#[^)]*\)}{}g; s{(?<![A-Za-z0-9_-])(?:$ENV{ALLOWLIST})(?![A-Za-z0-9_-])}{}gi' \
@@ -98,4 +100,48 @@ if [ -n "$cutover_hits" ]; then
     exit 1
 fi
 
-echo 'terminology check passed: no hyphenated "schema-change" in prose, no two-word "cut over" in the docs'
+# A message names the fix itself, never another person to ask (AGENTS.md,
+# Terminology; docs/invariants.md, UX-15). Every tracked file is checked, so
+# a Go string, a test expectation, a doc, and the TEMPLATES.md preview of a
+# PR comment are held alike. The pattern matches handing the step to whoever
+# runs SchemaBot, and asking or contacting a/an/your admin or operator. "the
+# operator" is not matched, since code comments use it for the reader.
+# The words of a phrase can sit on two lines of one paragraph, since a line
+# break inside a paragraph renders as a space, so each space in the pattern
+# also matches a line break that stays inside one block, as the cutover check
+# does, including one inside a blockquote, whose next line opens with ">", or a
+# list item, whose next line is indented. A phrase split across two Go string
+# literals ("... runs " + "SchemaBot ...") is not matched, since the quotes and
+# the plus sit between its words. Files that are not text are skipped.
+HANDOFF_PATTERN='(^|[^a-z])(whoever (runs|operates|manages|administers|maintains|hosts) (your |the |this )?schemabot|who runs? your schemabot|(ask|contact) (a|an|your) ([a-z]+ )?(admin|administrator|operator|maintainer|sysadmin)s?([^a-z]|$)|(tell|contact) your ([a-z]+ )?(admin|administrator|operator|maintainer|sysadmin)s?([^a-z]|$)|contact the ([a-z]+ )?(admin|administrator|operator|maintainer)s?([^a-z]|$))'
+find_handoff() {
+    git ls-files -z -- . ':!scripts/check-terminology.sh' ':!scripts/test_check_terminology.py' | xargs -0 perl -0777 -ne '
+        next unless -T $ARGV;
+        my $text = $_;
+        if ($ARGV eq "AGENTS.md") {
+            my @lines = split /\n/, $text, -1;
+            for my $i ($ENV{terminology_start} - 1 .. $ENV{terminology_end} - 2) {
+                $lines[$i] = " " x length($lines[$i]);
+            }
+            $text = join "\n", @lines;
+        }
+        (my $pattern = $ENV{HANDOFF_PATTERN}) =~ s/ /(?:[ \t]+(?:\n(?:[ \t]*>)*)?[ \t]*|\n(?:[ \t]*>)*[ \t]*)/g;
+        while ($text =~ /$pattern/gim) {
+            my $start = $-[2];
+            my $line = 1 + (substr($text, 0, $start) =~ tr/\n//);
+            my $from = rindex($text, "\n", $start) + 1;
+            my $to = index($text, "\n", $start);
+            $to = length($text) if $to < 0;
+            print "$ARGV:$line:", substr($_, $from, $to - $from), "\n";
+        }
+    '
+}
+handoff_hits=$(HANDOFF_PATTERN="$HANDOFF_PATTERN" find_handoff)
+
+if [ -n "$handoff_hits" ]; then
+    echo "$handoff_hits"
+    echo 'error: state the fix itself instead of sending the reader to another person (see AGENTS.md, Terminology, and docs/invariants.md, UX-15)' >&2
+    exit 1
+fi
+
+echo 'terminology check passed: no hyphenated "schema-change" in prose, no two-word "cut over" in the docs, no message that sends the reader to someone else'
