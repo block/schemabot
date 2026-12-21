@@ -147,7 +147,7 @@ func setupFakeGitHubForReviewGate(
 	// Blob content
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/", func(w http.ResponseWriter, r *http.Request) {
 		sha := r.URL.Path[len("/repos/octocat/hello-world/git/blobs/"):]
-		c, ok := blobContents[sha] //nolint:staticcheck // c is used via new() generic helper
+		c, ok := blobContents[sha]
 		if !ok {
 			http.NotFound(w, r)
 			return
