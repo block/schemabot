@@ -2225,6 +2225,26 @@ func TestCheckReviewGate_OnlyThePROrganizationsTeams(t *testing.T) {
 	assert.Equal(t, []string{"octocat/global-admins"}, unreviewed.OtherReviewers)
 }
 
+// A review policy whose every team belongs to another organization fails the
+// gate with that cause, and the check summary names it.
+func TestCheckReviewGate_NoReviewerTeamInThePROrganization(t *testing.T) {
+	h, mux := setupReviewGateHandler(t, reviewGateTestConfig(func(cfg *api.ServerConfig) {
+		cfg.ReviewPolicy.AdminTeams = []string{"acme/global-admins"}
+		db := cfg.Databases["orders"]
+		db.OperatorTeams = []string{"acme/db-admins"}
+		cfg.Databases["orders"] = db
+	}))
+	registerPREndpoint(mux, "alice")
+	registerReviewsEndpoint(mux, nil)
+	client, err := h.clientForRepo("octocat/hello-world", 12345)
+	require.NoError(t, err)
+
+	_, err = h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
+
+	require.ErrorIs(t, err, errNoReviewerTeamInRepoOrg)
+	assert.Contains(t, reviewGateErrorDetail(err), "Every reviewer team configured for this database belongs to another GitHub organization.")
+}
+
 func TestCheckReviewGate_CodeownersIgnoredByDefault(t *testing.T) {
 	h, mux := setupReviewGateHandler(t, reviewGateTestConfig(func(cfg *api.ServerConfig) {
 		db := cfg.Databases["orders"]

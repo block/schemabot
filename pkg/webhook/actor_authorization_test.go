@@ -337,7 +337,7 @@ func TestAuthorizePRCommandActorReadsOnlyThePROrganizationsTeams(t *testing.T) {
 			configure: func(cfg *api.ServerConfig) {
 				cfg.PRCommandAuthorization.AdminTeams = []string{"acme/schema-admins"}
 			},
-			wantReason: api.ActorAuthReasonNoConfiguredPrincipal,
+			wantReason: api.ActorAuthReasonNoTeamInRepoOrg,
 		},
 	}
 	for name, tt := range tests {

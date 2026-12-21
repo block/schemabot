@@ -2660,7 +2660,7 @@ When enabled, SchemaBot checks PR approval before proceeding. A satisfying revie
 3. The target database's `operator_teams` or `operator_users` when `include_database_operators` is true.
 4. Matching CODEOWNERS when `include_codeowners` is true.
 
-Teams count only on PRs of repositories in their own organization, so one server can list teams from several organizations. Each PR's comments list only its own organization's teams.
+Teams count only on PRs of repositories in their own organization, so one server can list teams from several organizations. Each PR's comments list only its own organization's teams. When no reviewer team of the PR's organization is configured, the check fails and says so. A repository's `admin_teams` must belong to that repository's organization, or startup fails. See [Example: repositories in two GitHub organizations](auth.md#example-repositories-in-two-github-organizations).
 
 Repo admins sit between the global admin policy and per-database operators: they hold authority over every database whose schema changes flow through their repository — useful for monorepo maintainers — without gaining authority over databases managed through other repositories. The same principals may also run mutating PR comment commands when `pr_command_authorization` is enabled.
 

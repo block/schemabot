@@ -501,6 +501,21 @@ func TestE2EStartAndCutoverOverrideFromAPullRequest(t *testing.T) {
 	}
 }
 
+// The footer of a cutover a freeze holds names the freeze approver teams of the
+// PR's organization only, though freeze.github_teams lists another
+// organization's team too.
+func TestE2ECutoverFooterNamesOnlyThePROrganizationsApprovers(t *testing.T) {
+	f := newControlOverrideFixture(t, "apply_ce0f1003", "override_cutover_footer_db", true, "alice")
+	f.handler.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers", approveTeam}
+	apply, err := f.store.Applies().GetByApplyIdentifier(t.Context(), f.applyID)
+	require.NoError(t, err)
+
+	freeze := f.handler.cutoverFreezeForApply(t.Context(), apply)
+
+	assert.True(t, freeze.Held)
+	assert.Equal(t, []string{approveTeam}, freeze.Approvers)
+}
+
 // e2eCount runs a counting query against the SchemaBot storage database.
 func e2eCount(t *testing.T, query string, args ...any) *sql.Row {
 	t.Helper()

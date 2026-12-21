@@ -70,6 +70,17 @@ func (h *Handler) actorAuthorizationClient(
 	return client, nil
 }
 
+// renderPRCommandNotAuthorized renders the denial for data's command on repo:
+// who may run it, or, when every allowed team belongs to another
+// organization, which organization's team to add.
+func (h *Handler) renderPRCommandNotAuthorized(repo, reason string, data templates.ActorAuthorizationCommentData) string {
+	data.OperatorPrincipals, data.OtherPrincipals = h.service.Config().PRCommandAuthorizedPrincipals(repo, data.Database)
+	if reason == api.ActorAuthReasonNoTeamInRepoOrg {
+		data.RepoOrgWithoutTeams = api.RepoOwner(repo)
+	}
+	return templates.RenderPRCommandNotAuthorized(data)
+}
+
 func (h *Handler) enforcePRCommandActorAuthorization(
 	ctx context.Context,
 	client *ghclient.InstallationClient,
@@ -134,14 +145,11 @@ func (h *Handler) enforcePRCommandActorAuthorization(
 			"database_type", databaseType, "environment", environment,
 			"command", commandName, "requested_by", requestedBy,
 			"reason", result.Reason)
-		operatorPrincipals, otherPrincipals := h.service.Config().PRCommandAuthorizedPrincipals(repo, database)
-		h.postComment(repo, pr, installationID, templates.RenderPRCommandNotAuthorized(templates.ActorAuthorizationCommentData{
-			RequestedBy:        requestedBy,
-			CommandName:        commandName,
-			Database:           database,
-			Environment:        environment,
-			OperatorPrincipals: operatorPrincipals,
-			OtherPrincipals:    otherPrincipals,
+		h.postComment(repo, pr, installationID, h.renderPRCommandNotAuthorized(repo, result.Reason, templates.ActorAuthorizationCommentData{
+			RequestedBy: requestedBy,
+			CommandName: commandName,
+			Database:    database,
+			Environment: environment,
 		}))
 		return true, nil
 	}
@@ -291,8 +299,8 @@ func (h *Handler) authorizeConfiguredDatabaseActor(
 	// Only teams of the PR repository's organization can authorize: GitHub
 	// answers membership of another organization's team with an error.
 	adminTeams := api.GitHubTeamsInRepoOrg(repo, authConfig.AdminTeams)
-	repoAdminTeams, repoAdminUsers := config.RepoAdmins(repo)
-	repoAdminTeams = api.GitHubTeamsInRepoOrg(repo, repoAdminTeams)
+	configuredRepoAdminTeams, repoAdminUsers := config.RepoAdmins(repo)
+	repoAdminTeams := api.GitHubTeamsInRepoOrg(repo, configuredRepoAdminTeams)
 	operatorTeams := api.GitHubTeamsInRepoOrg(repo, dbConfig.OperatorTeams)
 	teamCount := len(adminTeams) + len(repoAdminTeams) + len(operatorTeams)
 	principalCount := teamCount + len(authConfig.AdminUsers) + len(repoAdminUsers) + len(dbConfig.OperatorUsers)
@@ -300,7 +308,8 @@ func (h *Handler) authorizeConfiguredDatabaseActor(
 	// database and repository. Fail closed instead of treating an empty policy
 	// as "allow all".
 	if principalCount == 0 {
-		return api.ActorAuthorizationResult{Reason: api.ActorAuthReasonNoConfiguredPrincipal}, nil
+		configuredTeams := len(authConfig.AdminTeams) + len(configuredRepoAdminTeams) + len(dbConfig.OperatorTeams)
+		return api.ActorAuthorizationResult{Reason: noPrincipalReason(configuredTeams)}, nil
 	}
 
 	// Global admin teams have the highest precedence and can approve any
@@ -392,6 +401,17 @@ func (h *Handler) authorizeConfiguredDatabaseActor(
 
 	// No configured user or team authorized this actor.
 	return api.ActorAuthorizationResult{Reason: api.ActorAuthReasonNotAuthorized}, nil
+}
+
+// noPrincipalReason says why a PR has nobody configured to authorize it,
+// given how many teams the config lists for it before teams of other
+// organizations are left out: either all of them belong to another
+// organization, or the config lists nobody at all.
+func noPrincipalReason(configuredTeams int) string {
+	if configuredTeams > 0 {
+		return api.ActorAuthReasonNoTeamInRepoOrg
+	}
+	return api.ActorAuthReasonNoConfiguredPrincipal
 }
 
 // isAppLogin reports whether a GitHub login belongs to an App. GitHub reserves

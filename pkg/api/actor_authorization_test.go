@@ -171,6 +171,15 @@ func TestServerConfigValidatePRCommandAuthorization(t *testing.T) {
 			wantErr: "repos.octocat/hello-world.admin_teams",
 		},
 		{
+			name: "repo admin team of another organization",
+			mutate: func(cfg *ServerConfig) {
+				cfg.Repos = map[string]RepoConfig{
+					"acme/payments": {AdminTeams: []string{"octocat/repo-admins"}},
+				}
+			},
+			wantErr: `repos.acme/payments.admin_teams contains team "octocat/repo-admins" of another organization`,
+		},
+		{
 			name: "invalid repo admin user",
 			mutate: func(cfg *ServerConfig) {
 				cfg.Repos = map[string]RepoConfig{
