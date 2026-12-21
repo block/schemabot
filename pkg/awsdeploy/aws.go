@@ -129,7 +129,7 @@ func RunSeed(ctx context.Context, client *ecs.Client, outputs Outputs) error {
 	task := described.Tasks[0]
 	for _, container := range task.Containers {
 		if container.ExitCode == nil || *container.ExitCode != 0 {
-			return fmt.Errorf("the shop sample task %s failed (%s); its output is in log group %s under seed/", taskARN, aws.ToString(task.StoppedReason), outputs.LogGroup)
+			return fmt.Errorf("the shop sample task %s failed (%s). Its output is in log group %s under seed/", taskARN, aws.ToString(task.StoppedReason), outputs.LogGroup)
 		}
 	}
 	return nil
