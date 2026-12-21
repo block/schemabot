@@ -91,7 +91,7 @@ func (h *Handler) holdAutoPlanForUntrustedAuthor(ctx context.Context, client *gh
 			append(logAttrs, "error", err)...)
 		return fmt.Errorf("store pending check state for %s#%d at %s: %w", repo, pr, headSHA, err)
 	}
-	if pending == 0 {
+	if len(pending) == 0 {
 		// Every row holds a result a requested plan wrote, perhaps blocked
 		// since by the merge gate. Fold it, so a check re-run or the merge
 		// gate's catch-up delivery publishes what is stored (MG-1).
@@ -115,7 +115,8 @@ func (h *Handler) holdAutoPlanForUntrustedAuthor(ctx context.Context, client *gh
 	// Read before posting: the failing aggregate this delivery posts is
 	// stored at this head, and is what tells a later delivery for the same
 	// commit that its comment already went out.
-	alreadyPosted, err := h.forkHoldPublishedAtHead(ctx, repo, pr, headSHA)
+	targets := h.heldAggregateTargets(repo, pending)
+	alreadyPosted, err := h.forkHoldPublishedAtHead(ctx, repo, pr, headSHA, targets)
 	if err != nil {
 		h.logger.Error("could not read the stored aggregate for a skipped auto-plan; the delivery will retry", append(logAttrs, "error", err)...)
 		return fmt.Errorf("read stored aggregate for %s#%d at %s: %w", repo, pr, headSHA, err)
@@ -126,7 +127,11 @@ func (h *Handler) holdAutoPlanForUntrustedAuthor(ctx context.Context, client *gh
 	// replaces those rows with results, which a stored aggregate block would
 	// not let through.
 	block := checkBlockReason{title: untrustedAuthorAutoPlanTitle, message: untrustedAuthorAutoPlanMessage, summaryIsSafeMarkup: true}
-	if !h.postFailingAggregatesWithBlock(ctx, client, repo, pr, headSHA, h.aggregateMessagesForAllEnvironments(block.message), block) {
+	messages := make(map[string]string, len(targets))
+	for _, target := range targets {
+		messages[target.environment] = block.message
+	}
+	if !h.postFailingAggregateTargetsWithBlock(ctx, client, repo, pr, headSHA, targets, messages, block) {
 		h.logger.Error("auto-plan skip could not post its failing aggregate; the pending check state still blocks merge and the delivery will retry", logAttrs...)
 		return fmt.Errorf("post failing aggregate for skipped auto-plan on %s#%d at %s", repo, pr, headSHA)
 	}
@@ -138,12 +143,36 @@ func (h *Handler) holdAutoPlanForUntrustedAuthor(ctx context.Context, client *gh
 	return nil
 }
 
-// forkHoldPublishedAtHead reports whether every aggregate already holds a
+// heldAggregateTargets returns the aggregates the hold fails: with allowed
+// environments configured, those of the environments that have a pending
+// row, so an environment a requested plan already covers keeps its result.
+// Without them, the single aggregate.
+func (h *Handler) heldAggregateTargets(repo string, pending map[string]bool) []aggregateCheckTarget {
+	all := h.aggregateCheckTargetsForRepo(repo)
+	if len(all) == 1 && all[0].environment == aggregateSentinel {
+		return all
+	}
+	held := make([]aggregateCheckTarget, 0, len(all))
+	for _, target := range all {
+		if pending[storage.CanonicalKey(target.environment)] {
+			held = append(held, target)
+		}
+	}
+	if len(held) == 0 {
+		// A pending row outside every published environment would leave
+		// nothing to fail. Fail every aggregate rather than none.
+		h.logger.Warn("no aggregate environment matched the pending fork PR rows; failing every aggregate", "repo", repo)
+		return all
+	}
+	return held
+}
+
+// forkHoldPublishedAtHead reports whether every aggregate in targets already holds a
 // failing Check Run posted for headSHA with no stored block, which is what
 // the hold leaves once its aggregate is posted. A plan or a fold at the head
 // replaces it.
-func (h *Handler) forkHoldPublishedAtHead(ctx context.Context, repo string, pr int, headSHA string) (bool, error) {
-	for _, target := range h.aggregateCheckTargetsForRepo(repo) {
+func (h *Handler) forkHoldPublishedAtHead(ctx context.Context, repo string, pr int, headSHA string, targets []aggregateCheckTarget) (bool, error) {
+	for _, target := range targets {
 		stored, err := h.service.Storage().Checks().Get(ctx, repo, pr, target.environment, aggregateSentinel, aggregateSentinel)
 		if err != nil {
 			return false, fmt.Errorf("read stored aggregate %q: %w", target.name, err)
@@ -168,13 +197,13 @@ func (h *Handler) postAutoPlanNotRunComment(repo string, pr int, installationID 
 
 // markUnplannedDatabasesPending stores a pending row for every database and
 // environment the PR changes that has no plan result at headSHA, and returns
-// how many rows wait for a plan.
-func (h *Handler) markUnplannedDatabasesPending(ctx context.Context, repo string, pr int, headSHA string, configs []ghclient.DiscoveredConfig) (int, error) {
+// the environments, canonically keyed, with a row that waits for a plan.
+func (h *Handler) markUnplannedDatabasesPending(ctx context.Context, repo string, pr int, headSHA string, configs []ghclient.DiscoveredConfig) (map[string]bool, error) {
 	planned, err := h.plannedAtHead(ctx, repo, pr, headSHA)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	pending := 0
+	pending := make(map[string]bool)
 	for _, cfg := range configs {
 		environments, err := h.configuredDatabaseEnvironments(cfg.Config.Database)
 		if err != nil {
@@ -189,7 +218,7 @@ func (h *Handler) markUnplannedDatabasesPending(ctx context.Context, repo string
 			if err != nil {
 				return pending, fmt.Errorf("read stored check state for %s in %s: %w", cfg.Config.Database, env, err)
 			}
-			if hasPlanResultAtHead(row, headSHA, planned[plannedSlot{env, dbType, cfg.Config.Database}]) {
+			if hasPlanResultAtHead(row, headSHA, planned[newPlannedSlot(env, dbType, cfg.Config.Database)]) {
 				continue
 			}
 			if err := h.service.Storage().Checks().MarkPlanPending(ctx, &storage.Check{
@@ -199,14 +228,19 @@ func (h *Handler) markUnplannedDatabasesPending(ctx context.Context, repo string
 			}); err != nil {
 				return pending, err
 			}
-			pending++
+			pending[storage.CanonicalKey(env)] = true
 		}
 	}
 	return pending, nil
 }
 
-// plannedSlot names one database in one environment.
+// plannedSlot names one database in one environment, canonically keyed as
+// storage keys plans and check state.
 type plannedSlot struct{ environment, databaseType, database string }
+
+func newPlannedSlot(environment, databaseType, database string) plannedSlot {
+	return plannedSlot{storage.CanonicalKey(environment), storage.CanonicalKey(databaseType), storage.CanonicalKey(database)}
+}
 
 // plannedAtHead returns the databases a stored plan covers at headSHA.
 func (h *Handler) plannedAtHead(ctx context.Context, repo string, pr int, headSHA string) (map[plannedSlot]bool, error) {
@@ -217,7 +251,7 @@ func (h *Handler) plannedAtHead(ctx context.Context, repo string, pr int, headSH
 	planned := make(map[plannedSlot]bool)
 	for _, plan := range plans {
 		if plan.HeadSHA == headSHA {
-			planned[plannedSlot{plan.Environment, plan.DatabaseType, plan.Database}] = true
+			planned[newPlannedSlot(plan.Environment, plan.DatabaseType, plan.Database)] = true
 		}
 	}
 	return planned, nil

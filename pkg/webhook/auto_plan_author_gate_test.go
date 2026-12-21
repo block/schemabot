@@ -104,3 +104,9 @@ func TestHasPlanResultAtHead(t *testing.T) {
 		})
 	}
 }
+
+// A plan stored under one spelling of an environment, engine, or database
+// matches the check row stored under another.
+func TestPlannedSlotIsCanonical(t *testing.T) {
+	assert.Equal(t, newPlannedSlot("staging", "mysql", "orders"), newPlannedSlot("Staging", "MySQL", "Orders"))
+}

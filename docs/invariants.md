@@ -2956,10 +2956,11 @@ SchemaBot plans a pull request without being asked only when the repository trus
 came from: the head branch is in the repository itself, or the author is an owner, member, or
 collaborator of it. Any other pull request that touches managed schema waits for an owner, member,
 or collaborator to ask for a plan, and until then its check is pending and never passing (MG-1,
-MG-2). A plan request from anyone else, its author included, is refused. Such a pull request is never applied: its change has to move to a branch of the
-repository first. A trust answer the code host leaves out counts as untrusted. *Breaks if violated:*
-anyone who can open a pull request from a fork makes SchemaBot connect to the repository's
-databases and run a plan against them. *Enforced:* `autoPlanAuthorTrusted` (`pkg/webhook/auto_plan_author_gate.go`), checked by
+MG-2). A plan request from anyone else, its author included, is refused. Such a pull request is
+never applied: its change has to move to a branch of the repository first. A trust answer the code
+host leaves out counts as untrusted. *Breaks if violated:* anyone who can open a pull request from
+a fork makes SchemaBot connect to the repository's databases and run a plan against them.
+*Enforced:* `autoPlanAuthorTrusted` (`pkg/webhook/auto_plan_author_gate.go`), checked by
 `dispatchAutoPlanForPR` (`pkg/webhook/pull_request.go`), which plans every pull request event,
 check re-run, and backfill; by `replanAfterTerminalApply` (`pkg/webhook/handler.go`), which
 re-plans a head that moved during an apply; and by the merge gate's sibling re-plan

@@ -3,6 +3,7 @@
 package webhook
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -238,6 +239,56 @@ func TestE2EPlanCommandOnAForkPRRequiresATrustedCommenter(t *testing.T) {
 	f.h.ServeHTTP(rr, req)
 	require.Equal(t, http.StatusOK, rr.Code)
 	waitForPassingAggregate(t, f.result.checkRuns)
+}
+
+// With staging and production checks, a member plans only staging on a fork
+// PR from an outside author. A redelivery of the PR event for the same commit
+// holds production alone, and staging's aggregate keeps the plan's result.
+func TestE2EAutoPlanHoldLeavesAPlannedEnvironmentStanding(t *testing.T) {
+	const repo = "octocat/hello-world"
+	dbName := "webhook_autoplan_fork_partial"
+	svc := setupE2EServiceMultiEnv(t, dbName)
+	svc.Config().AllowedEnvironments = []string{"staging", "production"}
+	mux, client := newFakeGitHub(t)
+	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": usersTableDDL + ";"}, fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
+	result.ForkAuthorAssociation.Store(new("CONTRIBUTOR"))
+	h := newE2EHandler(t, svc, client)
+	drainWebhookWorkOnCleanup(t, h)
+
+	servePROpened(t, h)
+	collectAggregateConclusion(t, result.checkRuns, "SchemaBot (production)", checkConclusionFailure)
+	nextCommentContaining(t, result.comments, "Plan Not Generated")
+
+	req := buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot plan -e staging", isPR: true, userLogin: "maintainer", authorAssociation: "MEMBER"}, nil)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+	collectAggregateConclusion(t, result.checkRuns, "SchemaBot (staging)", checkConclusionActionRequired)
+	ctx, cancel := context.WithTimeout(t.Context(), webhookIntegrationCheckRunDeadline)
+	defer cancel()
+	h.DrainInProcessWebhookWork(ctx)
+	require.NoError(t, ctx.Err())
+	staging, err := svc.Storage().Checks().Get(t.Context(), repo, 1, "staging", aggregateSentinel, aggregateSentinel)
+	require.NoError(t, err)
+	require.NotNil(t, staging)
+	require.Equal(t, checkConclusionActionRequired, staging.Conclusion)
+
+	ghClient, err := h.clientForRepo(repo, 12345)
+	require.NoError(t, err)
+	_, err = h.dispatchAutoPlanForPR(t.Context(), ghClient, repo, 1, "abc123", 12345, "pull_request", "opened", "", "delivery-redelivered", autoPlanOptions{})
+	require.NoError(t, err)
+	collectAggregateConclusion(t, result.checkRuns, "SchemaBot (production)", checkConclusionFailure)
+
+	after, err := svc.Storage().Checks().Get(t.Context(), repo, 1, "staging", aggregateSentinel, aggregateSentinel)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	assert.Equal(t, staging.Conclusion, after.Conclusion, "the hold must not fail an environment a requested plan covers")
+	assert.Equal(t, staging.CheckRunID, after.CheckRunID)
+	assert.Equal(t, staging.ChangeSummary, after.ChangeSummary)
+	production, err := svc.Storage().Checks().Get(t.Context(), repo, 1, "production", aggregateSentinel, aggregateSentinel)
+	require.NoError(t, err)
+	require.NotNil(t, production)
+	assert.Equal(t, checkConclusionFailure, production.Conclusion)
 }
 
 // assertNoCommentContaining fails the test when a PR comment containing want

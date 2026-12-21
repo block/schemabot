@@ -1192,11 +1192,15 @@ author included, is refused whether or not PR command authorization is on
 authorization is on, the plan is subject to it as well. The pending rows come
 back on every new commit to the fork, so each commit needs its own
 `schemabot plan`. The comment posts once for each commit whose push changes
-schema files, and a check re-run or a repeated event for the same commit does
-not post it again. A pending row shows "Plan not generated" in its database's
-Change column of the aggregate check. A commit whose plan results all stand
-already, perhaps since blocked by the merge gate, gets no pending rows, and its
-aggregate check shows what is stored.
+schema files. A check re-run or a repeated event for the same commit does not
+post it again while every held aggregate check still shows the hold. Once a
+plan for one environment updates the aggregate checks, a repeated event can
+post it again. With allowed environments configured, the hold fails only the
+aggregate checks of environments that still wait for a plan. A pending row
+shows "Plan not generated" in its database's Change column of the aggregate
+check. A row that already blocked keeps its own summary there. A commit whose
+plan results all stand already, perhaps since blocked by the merge gate, gets
+no pending rows, and its aggregate check shows what is stored.
 
 SchemaBot never applies such a PR. An apply or apply-confirm comment on it is
 refused, and the refusal says to push the change to a branch of the repository and apply from a
