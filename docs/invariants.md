@@ -2982,10 +2982,11 @@ after a re-plan, starts only while the pull request is open and not a draft. Its
 fresh from the code host when the command is decided and again before the apply starts, never from
 a cached copy, and a state that cannot be read stops the command. Commands that act on an apply
 already started, such as stop, start, cutover and cancel, stay available, and so do rollback on a
-pull request closed without merging and unlock. *Enforced:* `enforcePRReadyToApply` in
-`pkg/webhook/apply_gating.go`, which the apply and apply-confirm commands in
-`pkg/webhook/apply_handlers.go` call before they plan, and `refusePRNotReadyToApply` on the final
-PR read in `pkg/webhook/apply_execute.go` after the re-plan.
+pull request closed without merging and unlock. *Enforced:* `NotReadyToApply` in
+`pkg/api/pr_admission.go`, which `enforcePRMayApply` in `pkg/webhook/apply_gating.go` checks before
+the apply and apply-confirm commands in `pkg/webhook/apply_handlers.go` plan, and which
+`refusePRNotReadyToApply` checks on the final PR read in `pkg/webhook/apply_execute.go` after the
+re-plan.
 
 ### AZ-16: A pull request is planned on its own or applied only when its author is trusted
 
@@ -2997,16 +2998,16 @@ MG-2). A plan request from anyone else, its author included, is refused. Such a 
 never applied: its change has to move to a branch of the repository first. A trust answer the code
 host leaves out counts as untrusted. *Breaks if violated:* anyone who can open a pull request from
 a fork makes SchemaBot connect to the repository's databases and run a plan against them.
-*Enforced:* `autoPlanAuthorTrusted` (`pkg/webhook/auto_plan_author_gate.go`), checked by
+*Enforced:* `FromTrustedSource` (`pkg/api/pr_admission.go`), checked by
 `dispatchAutoPlanForPR` (`pkg/webhook/pull_request.go`), which plans every pull request event,
 check re-run, and backfill; by `replanAfterTerminalApply` (`pkg/webhook/handler.go`), which
 re-plans a head that moved during an apply; and by the merge gate's sibling re-plan
 (`pkg/webhook/merge_gate.go`), which blocks the check in place of the re-plan;
 `enforceTrustedForkPlan` (`pkg/webhook/auto_plan_author_gate.go`), which refuses the plan command
-from an untrusted commenter; and `enforceTrustedForkApply` (`pkg/webhook/apply_gating.go`), which
+from an untrusted commenter; and `enforcePRMayApply` (`pkg/webhook/apply_gating.go`), which
 refuses the apply and apply-confirm commands;
-`TestAutoPlanAuthorTrusted` and `TestReplanAfterTerminalApplySkipsAnUntrustedForkHead`
-(`pkg/webhook/auto_plan_author_gate_test.go`),
+`TestFromTrustedSource` (`pkg/api/pr_admission_test.go`), `TestPullRequestFactsAuthorTrusted` and
+`TestReplanAfterTerminalApplySkipsAnUntrustedForkHead` (`pkg/webhook/auto_plan_author_gate_test.go`),
 `TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor`,
 `TestE2EAutoPlanPlansAForkPRFromAMember`, `TestE2EApplyRefusesAForkPRFromAnOutsideAuthor`,
 `TestE2EPlanCommandOnAForkPRRequiresATrustedCommenter`,

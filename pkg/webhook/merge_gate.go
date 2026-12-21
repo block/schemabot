@@ -1217,7 +1217,7 @@ func (h *Handler) siblingAuthorTrusted(ctx context.Context, client *ghclient.Ins
 		return false, fmt.Errorf("read PR author for merge gate of %s#%d (target %s/%s in %s, apply %s): %w",
 			check.Repository, check.PullRequest, req.DatabaseType, req.DatabaseName, req.Environment, req.ApplyIdentifier, err)
 	}
-	if autoPlanAuthorTrusted(prInfo) {
+	if pullRequestFacts(prInfo).FromTrustedSource() {
 		return true, nil
 	}
 	h.logger.Warn("merge gate not re-planning a sibling PR: it comes from a fork whose author is not an owner, member, or collaborator of the repository",

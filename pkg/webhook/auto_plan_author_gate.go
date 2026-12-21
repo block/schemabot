@@ -3,8 +3,8 @@ package webhook
 import (
 	"context"
 	"fmt"
-	"strings"
 
+	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
@@ -20,22 +20,17 @@ var trustedAutoPlanAuthorAssociations = map[string]bool{
 	"COLLABORATOR": true,
 }
 
-// autoPlanAuthorTrusted reports whether SchemaBot plans a PR that changes
-// managed schema on its own, without someone asking for the plan.
-//
-// An automatic plan reads the live schema of every database the PR touches
-// and posts what it finds on the PR. A PR whose head branch lives in the
-// repository it targets was pushed by someone who can already write there,
-// and an owner, member, or collaborator of the repository is trusted the
-// same way. Anyone else, such as the author of a PR from a fork, gets a plan
-// only when an owner, member, or collaborator comments the plan command (see
-// enforceTrustedForkPlan). A fork that has been deleted has no head repository,
-// so its PR is trusted only by its author's association.
-func autoPlanAuthorTrusted(info *ghclient.PullRequestInfo) bool {
-	if info.HeadRepo != "" && strings.EqualFold(info.HeadRepo, info.BaseRepo) {
-		return true
+// pullRequestFacts is GitHub's view of a PR in the form the gates in pkg/api
+// decide on.
+func pullRequestFacts(info *ghclient.PullRequestInfo) api.PullRequest {
+	return api.PullRequest{
+		Closed:        info.IsClosed(),
+		Merged:        info.Merged,
+		Draft:         info.Draft,
+		HeadRepo:      info.HeadRepo,
+		BaseRepo:      info.BaseRepo,
+		AuthorTrusted: trustedAutoPlanAuthorAssociations[info.AuthorAssociation],
 	}
-	return trustedAutoPlanAuthorAssociations[info.AuthorAssociation]
 }
 
 // untrustedAuthorAutoPlanTitle and untrustedAuthorAutoPlanMessage are the
@@ -299,7 +294,7 @@ func (h *Handler) enforceTrustedForkPlan(ctx context.Context, client *ghclient.I
 		h.postCommandError(repo, pr, installationID, action.Plan, environment, requestedBy, "Could not verify where the pull request comes from, so the plan was blocked. Retry, and see server logs if it persists.")
 		return true
 	}
-	if autoPlanAuthorTrusted(prInfo) {
+	if pullRequestFacts(prInfo).FromTrustedSource() {
 		return false
 	}
 	h.logger.Warn("plan command refused: the PR comes from a fork whose author is not an owner, member, or collaborator, and the commenter is not one either",

@@ -820,7 +820,7 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	// The guards above and the stale-check sweep run for every PR, so a fork
 	// PR's stored check state is as current as any other PR's before the
 	// skip leaves its plans pending.
-	if !autoPlanAuthorTrusted(fresh) {
+	if !pullRequestFacts(fresh).FromTrustedSource() {
 		if err := h.holdAutoPlanForUntrustedAuthor(ctx, client, repo, pr, installationID, headSHA, fresh, configs, shouldPostComment, source, deliveryID); err != nil {
 			return autoPlanDispatch{message: "skipped: PR author is not trusted to auto-plan"}, err
 		}

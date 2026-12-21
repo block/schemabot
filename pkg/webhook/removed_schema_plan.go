@@ -198,7 +198,7 @@ func removedSchemaPlanRefusal(info *ghclient.PullRequestInfo, headSHA string) st
 		return "the pull request is not open"
 	case info.HeadSHA != headSHA:
 		return "the pull request head moved"
-	case !autoPlanAuthorTrusted(info):
+	case !pullRequestFacts(info).FromTrustedSource():
 		return "SchemaBot does not plan this pull request's author's changes on its own"
 	default:
 		return ""
