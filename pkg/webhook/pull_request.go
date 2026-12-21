@@ -656,12 +656,6 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 			changedFiles:      len(files),
 		}, nil
 	}
-	if len(configs) > 0 && !autoPlanAuthorTrusted(fresh) {
-		if err := h.holdAutoPlanForUntrustedAuthor(ctx, client, repo, pr, headSHA, fresh, configs, source, deliveryID); err != nil {
-			return autoPlanDispatch{message: "skipped: PR author is not trusted to auto-plan"}, err
-		}
-		return autoPlanDispatch{message: "skipped: PR author is not trusted to auto-plan"}, nil
-	}
 	var admission prSchemaAdmission
 	if policy.Limit > 0 {
 		if policy.Observe {
@@ -817,6 +811,16 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 			h.postPassingAggregates(ctx, c, repo, pr, headSHA, unmanaged)
 		})
 		return autoPlanDispatch{message: "no schema files in PR"}, nil
+	}
+
+	// The guards above and the stale-check sweep run for every PR, so a fork
+	// PR's stored check state is as current as any other PR's before the
+	// skip leaves its plans pending.
+	if !autoPlanAuthorTrusted(fresh) {
+		if err := h.holdAutoPlanForUntrustedAuthor(ctx, client, repo, pr, installationID, headSHA, fresh, configs, shouldPostComment, source, deliveryID); err != nil {
+			return autoPlanDispatch{message: "skipped: PR author is not trusted to auto-plan"}, err
+		}
+		return autoPlanDispatch{message: "skipped: PR author is not trusted to auto-plan"}, nil
 	}
 
 	// Discovery is complete. Publish empty environments and pending placeholders

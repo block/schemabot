@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 // A PR from a fork whose author is not an owner, member, or collaborator is
@@ -35,6 +38,8 @@ func TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor(t *testing.T) {
 	require.NotNil(t, held.Output)
 	assert.Equal(t, untrustedAuthorAutoPlanTitle, held.Output.Title)
 	assert.Equal(t, untrustedAuthorAutoPlanMessage, held.Output.Summary)
+	assert.Equal(t, templates.RenderAutoPlanNotRunForFork(templates.ForkPRData{Author: "testuser", HeadRepo: "stranger/hello-world"}),
+		nextCommentContaining(t, f.result.comments, "Plan Not Generated"))
 
 	pending, err := f.svc.Storage().Checks().Get(t.Context(), repo, 1, "staging", "mysql", dbName)
 	require.NoError(t, err)
@@ -67,15 +72,82 @@ func TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor(t *testing.T) {
 	f.h.ServeHTTP(planned, req)
 	require.Equal(t, http.StatusOK, planned.Code)
 
+	waitForPassingAggregate(t, f.result.checkRuns)
+
+	// A late redelivery of the PR event for the same commit finds the plan's
+	// result and leaves it standing.
+	client, err := f.h.clientForRepo(repo, 12345)
+	require.NoError(t, err)
+	dispatch, err := f.h.dispatchAutoPlanForPR(t.Context(), client, repo, 1, "abc123", 12345, "pull_request", "opened", "", "delivery-late", autoPlanOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "skipped: PR author is not trusted to auto-plan", dispatch.message)
+	result, err := f.svc.Storage().Checks().Get(t.Context(), repo, 1, "staging", "mysql", dbName)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, "abc123", result.HeadSHA)
+	assert.Equal(t, checkConclusionSuccess, result.Conclusion, "a redelivered event must not take back a requested plan's result")
+	assert.NotEqual(t, storage.PlanPendingSummary, result.ChangeSummary)
+}
+
+// An apply comment on a PR from a fork whose author is not an owner, member,
+// or collaborator is refused before anything is planned or locked. The
+// refusal says applies run only on a branch of the repository, names the
+// fork and its author, and says how to apply the change.
+func TestE2EApplyRefusesAForkPRFromAnOutsideAuthor(t *testing.T) {
+	dbName := "webhook_apply_fork_outsider"
+	f := setupForkAutoPlan(t, dbName, "CONTRIBUTOR")
+
+	req := buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot apply -e staging", isPR: true}, nil)
+	rr := httptest.NewRecorder()
+	f.h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	refusal := nextCommentContaining(t, f.result.comments, "Apply Blocked")
+	assert.Contains(t, refusal, "## ⛔ Apply Blocked: PR Is From a Fork — Staging")
+	assert.Contains(t, refusal, "Applies run only on a branch of this repository, or on a fork whose author is an owner, member, or collaborator.")
+	assert.Contains(t, refusal, "This PR comes from the fork `stranger/hello-world`, and @testuser is not an owner, member, or collaborator of this repository.")
+	assert.Contains(t, refusal, "Push this change to a branch of this repository, open a PR from that branch, and apply from there.")
+
+	lock, err := f.svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
+	require.NoError(t, err)
+	assert.Nil(t, lock, "a refused apply must not lock the database")
+	plans, err := f.svc.Storage().Plans().GetByPR(t.Context(), "octocat/hello-world", 1)
+	require.NoError(t, err)
+	for _, plan := range plans {
+		assert.NotEqual(t, dbName, plan.Database, "a refused apply must not plan the database")
+	}
+}
+
+// waitForPassingAggregate waits for a passing aggregate Check Run.
+func waitForPassingAggregate(t *testing.T, checkRuns <-chan checkRunCapture) {
+	t.Helper()
 	deadline := time.After(webhookIntegrationPollDeadline)
 	for {
 		select {
-		case run := <-f.result.checkRuns:
+		case run := <-checkRuns:
 			if run.Name == aggregateCheckName && run.Conclusion == checkConclusionSuccess {
 				return
 			}
 		case <-deadline:
-			require.FailNow(t, "timed out waiting for the commented plan to pass the aggregate check")
+			require.FailNow(t, "timed out waiting for a passing aggregate check")
+		}
+	}
+}
+
+// nextCommentContaining returns the next PR comment posted that contains
+// want, skipping others, and fails the test when none arrives in time.
+func nextCommentContaining(t *testing.T, comments <-chan string, want string) string {
+	t.Helper()
+	deadline := time.After(webhookIntegrationPollDeadline)
+	for {
+		select {
+		case body := <-comments:
+			if strings.Contains(body, want) {
+				return body
+			}
+		case <-deadline:
+			require.FailNowf(t, "timed out waiting for a PR comment", "want a comment containing %q", want)
+			return ""
 		}
 	}
 }
@@ -127,37 +199,9 @@ func nextAggregateCheckRun(t *testing.T, checkRuns <-chan checkRunCapture) check
 // such a PR on its own. Its check blocks instead, naming `schemabot plan` as the
 // way out, so it never passes on a plan of a schema that no longer exists.
 func TestE2EMergeGateBlocksAForkPRFromAnOutsideAuthorInsteadOfReplanning(t *testing.T) {
-	clearMergeGateRequests(t)
 	dbName := "webhook_mergegate_fork_gate"
-	svc := setupE2EService(t, dbName)
-
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
-
-	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
-	schemaFiles := map[string]string{
-		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
-	}
-	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
-	result.ForkAuthorAssociation.Store(new("CONTRIBUTOR"))
-
-	seedRefreshTargetCheck(t, svc, 1, "staging", dbName,
-		checkStatusCompleted, checkConclusionActionRequired, "1 table created")
-	h := newE2EHandler(t, svc, client)
-
-	applyIdentifier := fmt.Sprintf("apply_mergegate_fork_gate_%d", time.Now().UnixNano())
-	gateReq := recordRefreshRequest(t, svc, &storage.MergeGateRequest{
-		ApplyID:         91000101,
-		ApplyIdentifier: applyIdentifier,
-		Environment:     "staging",
-		DatabaseType:    "mysql",
-		DatabaseName:    dbName,
-		Repository:      "octocat/hello-world",
-		ChangeKey:       "2",
-		RequestedBy:     "cli:tester@host",
-	})
+	svc, h, gateReq := setupMergeGateForkSibling(t, dbName)
+	applyIdentifier := gateReq.ApplyIdentifier
 
 	h.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
 
@@ -186,6 +230,66 @@ func TestE2EMergeGateBlocksAForkPRFromAnOutsideAuthorInsteadOfReplanning(t *test
 		replanned, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
 		return err == nil && replanned != nil && replanned.BlockingReason == ""
 	}, webhookIntegrationPollDeadline, 100*time.Millisecond, "a commented plan must release the merge gate's block")
+}
+
+// A PR from a fork by an outside author that falls past the merge gate's
+// re-plan cap is blocked like any sibling past the cap, but its check names
+// `schemabot plan` rather than re-running the check, since a re-run would not
+// plan it either.
+func TestE2EMergeGateBlocksAForkPRPastTheReplanCapWithThePlanCommand(t *testing.T) {
+	dbName := "webhook_mergegate_fork_overcap"
+	svc, h, gateReq := setupMergeGateForkSibling(t, dbName)
+
+	check, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
+	require.NoError(t, err)
+	require.NotNil(t, check)
+	require.NoError(t, h.refreshPRPlanForTarget(t.Context(), gateReq, check, false, false, nil))
+
+	blocked, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
+	require.NoError(t, err)
+	require.NotNil(t, blocked)
+	assert.Equal(t, untrustedForkReplanDeferredBlock.blockingReason, blocked.BlockingReason)
+	assert.Equal(t, untrustedForkReplanDeferredBlock.message, blocked.ErrorMessage)
+	assert.Contains(t, blocked.ChangeSummary, "Comment schemabot plan to re-plan")
+	assert.NotContains(t, blocked.ChangeSummary, "Re-run this check")
+}
+
+// setupMergeGateForkSibling serves PR #1 as a PR from a fork by an outside
+// author that holds a plan for dbName, and records a merge gate request for an
+// apply on another PR that changed the database's live schema.
+func setupMergeGateForkSibling(t *testing.T, dbName string) (*api.Service, *Handler, *storage.MergeGateRequest) {
+	t.Helper()
+	clearMergeGateRequests(t)
+	svc := setupE2EService(t, dbName)
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	client := newFakeGitHubClient(t, server.URL)
+
+	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
+	schemaFiles := map[string]string{
+		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+	}
+	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
+	result.ForkAuthorAssociation.Store(new("CONTRIBUTOR"))
+
+	seedRefreshTargetCheck(t, svc, 1, "staging", dbName,
+		checkStatusCompleted, checkConclusionActionRequired, "1 table created")
+	h := newE2EHandler(t, svc, client)
+
+	applyIdentifier := fmt.Sprintf("apply_%s_%d", dbName, time.Now().UnixNano())
+	gateReq := recordRefreshRequest(t, svc, &storage.MergeGateRequest{
+		ApplyID:         91000101,
+		ApplyIdentifier: applyIdentifier,
+		Environment:     "staging",
+		DatabaseType:    "mysql",
+		DatabaseName:    dbName,
+		Repository:      "octocat/hello-world",
+		ChangeKey:       "2",
+		RequestedBy:     "cli:tester@host",
+	})
+	return svc, h, gateReq
 }
 
 // setupForkAutoPlan serves PR #1 as a PR from the fork stranger/hello-world

@@ -109,6 +109,7 @@ func previewCommentAllOutput() {
 		}},
 		{"RECONCILIATION REQUIRED (IN PROGRESS)", func() { fmt.Print(webhooktemplates.PreviewCommentSchemaReconciliationInProgress()) }},
 		{"RECONCILIATION REQUIRED (COMPLETED)", func() { fmt.Print(webhooktemplates.PreviewCommentSchemaReconciliationCompleted()) }},
+		{"PLAN NOT GENERATED (PR FROM A FORK)", func() { fmt.Print(webhooktemplates.PreviewCommentAutoPlanNotRunForFork()) }},
 		{"SCHEMA CHANGE APPLY (AUTOMATIC)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlan()) }},
 		{"SCHEMA CHANGE APPLY (DOWNGRADED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlanDowngraded()) }},
 		{"SCHEMA CHANGE APPLY (GAINED UNSAFE CHANGES)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlanGainedUnsafeChanges()) }},
@@ -324,6 +325,7 @@ func previewCommentPlanAllOutput() {
 		}},
 		{"RECONCILIATION REQUIRED (IN PROGRESS)", func() { fmt.Print(webhooktemplates.PreviewCommentSchemaReconciliationInProgress()) }},
 		{"RECONCILIATION REQUIRED (COMPLETED)", func() { fmt.Print(webhooktemplates.PreviewCommentSchemaReconciliationCompleted()) }},
+		{"PLAN NOT GENERATED (PR FROM A FORK)", func() { fmt.Print(webhooktemplates.PreviewCommentAutoPlanNotRunForFork()) }},
 		{"VITESS PLAN", func() { fmt.Print(webhooktemplates.PreviewCommentVitessPlan()) }},
 		{"VITESS PLAN: VSCHEMA REMOVAL (UNSAFE)", func() { fmt.Print(webhooktemplates.PreviewCommentVitessPlanVSchemaRemoval()) }},
 		{"POSTGRES PLAN", func() { fmt.Print(webhooktemplates.PreviewCommentPostgresPlan()) }},
@@ -443,6 +445,7 @@ func previewCommentApplyFlowAllOutput() {
 		{"APPLY BLOCKED: ALREADY APPLYING THE LATEST COMMIT", func() { fmt.Print(webhooktemplates.PreviewCommentApplyInProgressLatestCommit()) }},
 		{"APPLY BLOCKED: PR CLOSED", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedClosedPR()) }},
 		{"APPLY BLOCKED: PR MERGED", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedMergedPR()) }},
+		{"APPLY BLOCKED: PR FROM A FORK", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedForkPR()) }},
 		{"APPLY BLOCKED: BASE SCHEMA CHANGED SINCE PR DIVERGED", func() { fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejected()) }},
 		{"APPLY BLOCKED: SYMLINK TARGET CHANGED SINCE PR DIVERGED", func() {
 			fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejectedLinkTarget())

@@ -645,7 +645,7 @@ func (s *checkStore) MarkPlanPending(ctx context.Context, check *storage.Check) 
    has_changes, status, conclusion, change_summary
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`+upsert,
 		check.Repository, check.PullRequest, check.HeadSHA, check.Environment, check.DatabaseType, check.DatabaseName,
-		true, checkStatusCompleted, checkConclusionActionRequired, "Waiting for a fresh plan")
+		true, checkStatusCompleted, checkConclusionActionRequired, storage.PlanPendingSummary)
 	if err != nil {
 		return fmt.Errorf("mark plan pending for %s#%d %s/%s/%s: %w", check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, err)
 	}

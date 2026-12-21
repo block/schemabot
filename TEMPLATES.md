@@ -2065,6 +2065,18 @@ Choose one:
 </details>
 
 <details>
+<summary><a name="plan-not-generated-pr-from-a-fork"></a><strong>Plan Not Generated (PR From A Fork)</strong></summary>
+
+
+## ⚠️ Plan Not Generated
+
+Automatic plans run only on a branch of this repository, or on a fork whose author is an owner, member, or collaborator. This PR comes from the fork `stranger/orders-service`, and @stranger is not an owner, member, or collaborator of this repository.
+
+Comment `schemabot plan` to plan this commit. Applies follow the same rule, so to apply this change, push it to a branch of this repository and open a PR from that branch.
+
+</details>
+
+<details>
 <summary><a name="vitess-plan"></a><strong>Vitess Plan</strong></summary>
 
 
@@ -6889,6 +6901,21 @@ Reopen this PR, or open a new PR with the schema change, and apply from there.
 This PR is already merged, so applies can no longer run from it. SchemaBot only applies schema changes from open PRs.
 
 If the schema change still needs to be applied, open a new PR with it and apply from there.
+
+</details>
+
+<details>
+<summary><a name="apply-blocked-pr-from-a-fork"></a><strong>Apply Blocked: PR From A Fork</strong></summary>
+
+
+## ⛔ Apply Blocked: PR Is From a Fork — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+Applies run only on a branch of this repository, or on a fork whose author is an owner, member, or collaborator. This PR comes from the fork `stranger/orders-service`, and @stranger is not an owner, member, or collaborator of this repository.
+
+Push this change to a branch of this repository, open a PR from that branch, and apply from there.
 
 </details>
 

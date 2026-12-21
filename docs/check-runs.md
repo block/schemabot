@@ -520,7 +520,8 @@ Filter to environments this deployment is allowed to process
         +-- PR from a fork whose author the repository does not trust
         |        |
         |        v
-        |   per-db completed/action_required, aggregate completed/failure
+        |   per-db completed/action_required, aggregate completed/failure,
+        |   "Plan Not Generated" comment
         |   (no plan runs until a maintainer comments `schemabot plan`)
         |
         v
@@ -1176,14 +1177,23 @@ member, or collaborator of the repository. A PR from a fork by anyone else
 changes managed schema files that no one with access to the repository has
 looked at yet, so SchemaBot does not plan it against the databases on its own.
 
-For each database and environment the PR touches, SchemaBot stores a pending
-`action_required` row and fails the aggregate check with "Plan not run
-automatically". Any passing row from an earlier commit is invalidated, so the
-check never passes for a commit no plan has seen (MG-1, MG-2). A maintainer
-reads the change and comments `schemabot plan`. That plan replaces the pending
-rows, and the aggregate check follows its result. The manual plan stays subject
-to the repository's PR command authorization. The pending rows come back on
-every new commit to the fork, so each commit needs its own `schemabot plan`.
+For each database and environment the PR touches that has no plan result for
+the commit yet, SchemaBot stores a pending `action_required` row, fails the
+aggregate check with "Plan not generated", and posts a comment that names the
+fork and its author and says how to plan it
+([preview](../TEMPLATES.md#plan-not-generated-pr-from-a-fork)). Any passing row
+from an earlier commit is invalidated, so the check never passes for a commit
+no plan has seen (MG-1, MG-2). A maintainer reads the change and comments
+`schemabot plan`. That plan replaces the pending rows, and the aggregate check
+follows its result. A late or repeated event for the same commit leaves that
+result standing. The manual plan stays subject to the repository's PR command
+authorization. The pending rows come back on every new commit to the fork, so
+each commit needs its own `schemabot plan`.
+
+SchemaBot never applies such a PR. An apply comment on it is refused, and the
+refusal says to push the change to a branch of the repository and apply from a
+PR opened from that branch
+([preview](../TEMPLATES.md#apply-blocked-pr-from-a-fork)).
 
 SchemaBot re-plans a PR on its own in two other cases: after an apply settles
 on a PR whose head moved while it ran, and when another PR's apply changes a

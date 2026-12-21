@@ -848,6 +848,16 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 	}
 
 	if !replanAllowed {
+		// A PR the gate would not re-plan anyway still gets the words that
+		// name its way out: a fork PR from an outside author is re-planned
+		// only by someone commenting the plan command (AZ-15).
+		trusted, err := h.siblingAuthorTrusted(prCtx, client, req, check)
+		if err != nil {
+			return err
+		}
+		if !trusted {
+			return h.deferUntrustedForkReplan(prCtx, client, req, check)
+		}
 		return h.deferSiblingReplan(prCtx, client, req, check)
 	}
 

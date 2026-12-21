@@ -1416,7 +1416,7 @@ func registerApplyDiscoveryEndpointsDeclaring(t *testing.T, mux *http.ServeMux, 
 			"state": "open",
 			"head":  map[string]any{"sha": "abc123", "ref": "feature-branch"},
 			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
-			"user":  map[string]any{"login": "testuser"},
+			"user":  map[string]any{"login": "testuser"}, "author_association": "MEMBER",
 		}))
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {

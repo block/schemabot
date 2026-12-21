@@ -2938,24 +2938,27 @@ caller of `EnqueueAuthorizedApply` that is not allowlisted with its reason;
 plan whose repository the config does not allow (all in
 `pkg/api/apply_source_policy_guard_test.go`).
 
-### AZ-15: A pull request is planned on its own only when its author is trusted
+### AZ-15: A pull request is planned on its own or applied only when its author is trusted
 
 SchemaBot plans a pull request without being asked only when the repository trusts where the change
 came from: the head branch is in the repository itself, or the author is an owner, member, or
 collaborator of it. Any other pull request that touches managed schema waits for someone the
 repository authorizes to ask for a plan, and until then its check is pending and never passing
-(MG-1, MG-2). A trust answer the code host leaves out counts as untrusted. *Breaks if violated:*
+(MG-1, MG-2). Such a pull request is never applied: its change has to move to a branch of the
+repository first. A trust answer the code host leaves out counts as untrusted. *Breaks if violated:*
 anyone who can open a pull request from a fork makes SchemaBot connect to the repository's
 databases and run a plan against them. *Enforced:* `autoPlanAuthorTrusted` (`pkg/webhook/auto_plan_author_gate.go`), checked by
 `dispatchAutoPlanForPR` (`pkg/webhook/pull_request.go`), which plans every pull request event,
 check re-run, and backfill; by `replanAfterTerminalApply` (`pkg/webhook/handler.go`), which
 re-plans a head that moved during an apply; and by the merge gate's sibling re-plan
-(`pkg/webhook/merge_gate.go`), which blocks the check in place of the re-plan;
+(`pkg/webhook/merge_gate.go`), which blocks the check in place of the re-plan; and by
+`enforceTrustedForkApply` (`pkg/webhook/apply_gating.go`), which refuses the apply command;
 `TestAutoPlanAuthorTrusted` and `TestReplanAfterTerminalApplySkipsAnUntrustedForkHead`
 (`pkg/webhook/auto_plan_author_gate_test.go`),
 `TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor`,
-`TestE2EAutoPlanPlansAForkPRFromAMember`, and
-`TestE2EMergeGateBlocksAForkPRFromAnOutsideAuthorInsteadOfReplanning`
+`TestE2EAutoPlanPlansAForkPRFromAMember`, `TestE2EApplyRefusesAForkPRFromAnOutsideAuthor`,
+`TestE2EMergeGateBlocksAForkPRFromAnOutsideAuthorInsteadOfReplanning`, and
+`TestE2EMergeGateBlocksAForkPRPastTheReplanCapWithThePlanCommand`
 (`pkg/webhook/auto_plan_author_gate_integration_test.go`).
 
 ## Structural enforcement

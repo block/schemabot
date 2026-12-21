@@ -151,6 +151,12 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return false, nil
 	}
 
+	if blocked, gateErr := h.enforceTrustedForkApply(ctx, client, repo, pr, installationID, environment, schemaResult.Database, requestedBy, result.SuppressRetryComments); gateErr != nil {
+		return true, fmt.Errorf("apply command fork gate %s#%d: %w", repo, pr, gateErr)
+	} else if blocked {
+		return false, nil
+	}
+
 	// An earlier attempt at this delivery already pinned a plan and recorded
 	// it for apply-confirm. Planning again would pin a second plan over
 	// whatever the lock holds now, which may be an operator's unlock or a
