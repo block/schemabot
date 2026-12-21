@@ -4357,6 +4357,11 @@ func TestLocalClient_AutoTriggerCutoverCountsRefusalsTowardTheBound(t *testing.T
 			wantMessage: "cutover not accepted: schema change was not started with defer_cutover",
 		},
 		{
+			name:        "refused without a reason",
+			fake:        &fakeControlEngine{cutoverResult: &engine.ControlResult{Accepted: false}},
+			wantMessage: "cutover not accepted",
+		},
+		{
 			name:        "no answer",
 			fake:        &fakeControlEngine{cutoverNoResult: true},
 			wantMessage: "cutover not accepted: no response from engine",

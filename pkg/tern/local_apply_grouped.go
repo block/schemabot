@@ -1716,10 +1716,12 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 // cutoverRefusal returns an error for a cutover the engine answered without
 // taking it on, and nil for one it accepted. The engine is not cutting over
 // after a refusal, so the drive counts it as a failed attempt rather than a
-// success. A refusal is not permanent here: the drive sends the cutover again
-// up to the consecutive-failure bound, which then settles the apply the same
-// way a repeated hard rejection does. A missing answer reads as a refusal, as
-// it does for an operator's cutover.
+// success. A missing answer reads as a refusal, as it does for an operator's
+// cutover. Neither settles the apply at once, which makes this the exception
+// to the ControlResult contract: the drive sends the cutover again up to the
+// consecutive-failure bound, as it does after a hard rejection, so one bound
+// covers every answer that is not an acceptance. A missing answer says nothing
+// about what the engine did, so it is not settled on a single call either.
 func cutoverRefusal(result *engine.ControlResult) error {
 	if result == nil {
 		return errors.New("cutover not accepted: no response from engine")
