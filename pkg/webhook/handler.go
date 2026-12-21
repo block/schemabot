@@ -616,9 +616,9 @@ var errTerminalCheckRefreshTimedOut = errors.New("terminal check refresh reached
 // What a terminal check refresh that reached its deadline leaves on the PR,
 // by how far it got.
 const (
-	terminalCheckRefreshCutBeforeStoredCheck = "terminal check refresh reached its deadline before the stored check write was confirmed; stored check state still in progress blocks merge and is retried by terminal check reconciliation"
-	terminalCheckRefreshCutAfterStoredCheck  = "terminal check refresh reached its deadline after stored check state was completed; a Check Run still showing the apply as running blocks merge until terminal check reconciliation publishes the stored outcome or the aggregate is folded again"
-	terminalCheckRefreshCutOnStoppedApply    = "terminal check refresh reached its deadline while republishing a stopped apply's Check Run; the stored check stays in progress and blocks merge, and a Check Run still showing the apply as running is corrected when the aggregate is folded again"
+	terminalCheckRefreshCutBeforeStoredCheck = "terminal check refresh reached its deadline before the stored check write was confirmed. Stored check state still in progress blocks merge and is retried by terminal check reconciliation"
+	terminalCheckRefreshCutAfterStoredCheck  = "terminal check refresh reached its deadline after stored check state was completed. A Check Run still showing the apply as running blocks merge until terminal check reconciliation publishes the stored outcome or the aggregate is folded again"
+	terminalCheckRefreshCutOnStoppedApply    = "terminal check refresh reached its deadline while republishing a stopped apply's Check Run. The stored check stays in progress and blocks merge, and a Check Run still showing the apply as running is corrected when the aggregate is folded again"
 )
 
 func (h *Handler) terminalCheckRefreshDeadline() time.Duration {
@@ -1166,6 +1166,7 @@ func (h *Handler) commentObserverConfig(factory github.GitHubClientFactory, repo
 		Tenant:           h.deploymentTenant(),
 		EngineLogs:       h.engineLogReader(),
 		OperationsAtOnce: h.operationsAtOnceForApply,
+		CutoverFreeze:    h.cutoverFreezeForApply,
 		shardedPlans:     h.shardedPlans,
 		Logger:           h.logger,
 

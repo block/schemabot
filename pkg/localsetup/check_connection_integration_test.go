@@ -44,12 +44,12 @@ func TestCheckConnectionNamesEachPostgresFailure(t *testing.T) {
 		{
 			name: "wrong password",
 			dsn:  with(func(u *url.URL) { u.User = url.UserPassword("schemabot", password) }),
-			want: `the server rejected the password for user "schemabot"; check the user name and password in the connection string`,
+			want: `the server rejected the password for user "schemabot". Check the user name and password in the connection string`,
 		},
 		{
 			name: "missing database",
 			dsn:  with(func(u *url.URL) { u.Path = "/no_such_database" }),
-			want: `database "no_such_database" does not exist on the server; check the database name in the connection string`,
+			want: `database "no_such_database" does not exist on the server. Check the database name in the connection string`,
 		},
 		{
 			name: "sslmode=require against a server without TLS",
@@ -58,17 +58,17 @@ func TestCheckConnectionNamesEachPostgresFailure(t *testing.T) {
 				query.Set("sslmode", "require")
 				u.RawQuery = query.Encode()
 			}),
-			want: "the server does not offer TLS, which the connection's sslmode requires; connect to an endpoint that offers TLS, or change sslmode in the connection string",
+			want: "the server does not offer TLS, which the connection's sslmode requires. Connect to an endpoint that offers TLS, or change sslmode in the connection string",
 		},
 		{
 			name: "nothing listening",
 			dsn:  with(func(u *url.URL) { u.Host = net.JoinHostPort("127.0.0.1", closedPort) }),
-			want: "the server refused the connection; check that the database is running and that the host and port are right",
+			want: "the server refused the connection. Check that the database is running and that the host and port are right",
 		},
 		{
 			name: "unresolvable host",
 			dsn:  with(func(u *url.URL) { u.Host = net.JoinHostPort("schemabot-test.invalid", base.Port()) }),
-			want: "the database hostname could not be resolved; check the host in the connection string and your network connection",
+			want: "the database hostname could not be resolved. Check the host in the connection string and your network connection",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

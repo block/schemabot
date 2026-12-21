@@ -10,6 +10,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/schema"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -215,4 +216,23 @@ func TestRolloutSummaryCountsARefusedFileOnceAcrossGroups(t *testing.T) {
 	combined := combinePlanWork([]planWork{collectPlanWork(onlyAccounts), collectPlanWork(accountsAndLedgers)})
 
 	assert.Equal(t, 2, combined.withoutStatement)
+}
+
+// Each change the CLI summarizes carries the dialect of the plan's database,
+// so the summary parses a change for a set of new objects only on PostgreSQL.
+func TestCollectPlanWorkCarriesThePlanDialect(t *testing.T) {
+	for databaseType, want := range map[string]schema.Dialect{
+		"mysql":    schema.DialectMySQL,
+		"vitess":   schema.DialectMySQL,
+		"postgres": schema.DialectPostgres,
+	} {
+		result := &apitypes.PlanResponse{DatabaseType: databaseType, Changes: []*apitypes.SchemaChangeResponse{
+			{Namespace: "shop", TableChanges: []*apitypes.TableChangeResponse{
+				{TableName: "orders", ChangeType: "CREATE", DDL: "CREATE TABLE orders (id bigint)"},
+			}},
+		}}
+		work := collectPlanWork(result)
+		require.Len(t, work.allChanges, 1, databaseType)
+		assert.Equal(t, want, work.allChanges[0].Dialect, databaseType)
+	}
 }

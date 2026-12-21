@@ -9,7 +9,7 @@ import (
 )
 
 // maxStoppedByFreezeReason bounds the freeze reason a stopped comment quotes.
-const maxStoppedByFreezeReason = 150
+const maxStoppedByFreezeReason = ui.MaxQuotedFreezeReason
 
 // StoppedByFreezeNote is what a stopped comment says when a freeze with
 // running "stop" stopped the apply (AZ-11), so nobody reads the stop as an

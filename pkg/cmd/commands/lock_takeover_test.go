@@ -237,7 +237,7 @@ func TestUnlockCmdForceWithoutTerminalOrYesIsRefused(t *testing.T) {
 	out, err := runUnlockCmd(endpoint, true)
 	require.Error(t, err)
 	assert.Equal(t, "the lock on orders (mysql) is held by octo-org/orders#7 and there is no terminal to ask you on, "+
-		"so it was not released; add -y to release it without asking", err.Error())
+		"so it was not released. Add -y to release it without asking", err.Error())
 	assert.NotContains(t, out, "Force released")
 	assert.Empty(t, srv.releases, "a refused release must send nothing")
 }
@@ -490,7 +490,7 @@ func TestForcedApplyWithoutTerminalOrYesIsRefused(t *testing.T) {
 	out, err := srv.run(t, endpoint, false)
 	require.Error(t, err)
 	assert.Equal(t, "the lock on testdb (mysql) is held by cli:alice@build-host and there is no terminal to ask you on, "+
-		"so nothing was applied; add -y to take it over without asking", err.Error())
+		"so nothing was applied. Add -y to take it over without asking", err.Error())
 	assert.NotContains(t, out, "Do you want to apply")
 	assert.Empty(t, srv.releases)
 	assert.Zero(t, srv.acquires)

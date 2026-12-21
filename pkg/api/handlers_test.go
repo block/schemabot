@@ -2064,7 +2064,7 @@ func TestDeploymentLogErrorIsSanitizedAndIncludesProvenance(t *testing.T) {
 
 	// The gRPC client wraps Unimplemented with upgrade guidance before it
 	// reaches this mapping; detection must see through the wrapping.
-	got = deploymentLogError(fetch, logScope{}, fmt.Errorf("selected data plane does not support log reads; upgrade that data plane: %w", status.Error(codes.Unimplemented, "method Logs not implemented")))
+	got = deploymentLogError(fetch, logScope{}, fmt.Errorf("selected data plane does not support log reads (upgrade that data plane): %w", status.Error(codes.Unimplemented, "method Logs not implemented")))
 	assert.Equal(t, "UnsupportedCapability", got.Code)
 	assert.Equal(t, "upgrade_required", got.Reason)
 
@@ -4201,7 +4201,7 @@ func TestAPIRoutesRejectOversizedRequestBody(t *testing.T) {
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Contains(t, resp.Error, fmt.Sprintf("request body exceeds the %d MiB limit", maxAPIRequestBodyBytes>>20))
-	assert.Contains(t, resp.Error, "reduce the payload size")
+	assert.Contains(t, resp.Error, "Reduce the payload size")
 }
 
 // A request body just under the API limit passes the size check and reaches
@@ -5184,7 +5184,7 @@ func TestProgressByApplyIDWhenTernClientIsUnavailable(t *testing.T) {
 			},
 			wantStatus:   http.StatusServiceUnavailable,
 			wantCode:     apitypes.ErrCodeEngineUnavailable,
-			wantContains: "whoever runs SchemaBot can find the cause in the server log",
+			wantContains: "the cause is in the SchemaBot server log",
 		},
 		{
 			name:         "named deployment is not in the server config",
@@ -5252,7 +5252,7 @@ func TestProgressByApplyIDAnswers503WhenEngineProgressFails(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, apitypes.ErrCodeEngineUnavailable, resp.ErrorCode)
 	assert.Equal(t, "SchemaBot could not read this apply's progress from its schema change engine. "+
-		"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.", resp.Error)
+		"Retry in a moment. If it keeps failing, the cause is in the SchemaBot server log.", resp.Error)
 	assert.NotContains(t, w.Body.String(), connectionFragment)
 }
 

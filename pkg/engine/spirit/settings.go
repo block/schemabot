@@ -61,7 +61,7 @@ func RemovedSettingKeys() []string {
 func SettingsFromMetadata(metadata map[string]string) (Settings, error) {
 	for _, key := range removedSettingKeys {
 		if _, ok := metadata[key]; ok {
-			return Settings{}, fmt.Errorf("metadata key %s is no longer supported: Spirit now chooses this itself; remove the key from the database's metadata", key)
+			return Settings{}, fmt.Errorf("metadata key %s is no longer supported, because Spirit now chooses this itself. Remove the key from the database's metadata", key)
 		}
 	}
 	var settings Settings

@@ -248,7 +248,7 @@ func TestApplyLogs(t *testing.T, h Harness) {
 		assert.Nil(t, all[4].ApplyOperationID, "an apply-wide entry written under an operation lease names no operation")
 		assert.Equal(t, []string{"shop-002 drive", "whole apply", "shop-002 task", "projected by shop-001"}, messagesFor("shop-002"),
 			"the parent state one operation projects belongs to every target")
-		assert.Equal(t, []string{"shop-001 drive", "whole apply", "projected by shop-001"}, messagesFor("shop-001"), "another operation's drive and task entries stay out; the whole-apply entry belongs to every operation")
+		assert.Equal(t, []string{"shop-001 drive", "whole apply", "projected by shop-001"}, messagesFor("shop-001"), "another operation's drive and task entries stay out, and the whole-apply entry belongs to every operation")
 	})
 
 	t.Run("Append_DBError", func(t *testing.T) {

@@ -223,10 +223,10 @@ func TestDeploymentPlanGroups_CarryEachGroupsStoredPlan(t *testing.T) {
 	rest, primary, found := strings.Cut(body, "### Target `commerce/orders-001`")
 	require.True(t, found, "the primary renders under its own heading")
 	assert.Contains(t, rest, "### 2 of 3 targets\n\n- `commerce/orders-002`\n- `commerce/orders-003`", "the larger group leads")
-	assert.True(t, strings.Contains(primary, "the full plan for this target is available from the CLI with `schemabot list-plans -e production plan_reviewed`."),
+	assert.True(t, strings.Contains(primary, "The full plan for this target is available from the CLI with `schemabot list-plans -e production plan_reviewed`."),
 		"the primary's cut DDL names the primary target's plan")
 	assert.False(t, strings.Contains(body, "plan_orders_001"), "the primary's own entry identifier is never named")
-	assert.True(t, strings.Contains(rest, "the full plan for `commerce/orders-002` is available from the CLI with `schemabot list-plans -e production plan_orders_002` (every target in this group runs the same DDL)."),
+	assert.True(t, strings.Contains(rest, "The full plan for `commerce/orders-002` is available from the CLI with `schemabot list-plans -e production plan_orders_002` (every target in this group runs the same DDL)."),
 		"the group's cut DDL names its first member's plan and whose it is")
 	assert.False(t, strings.Contains(body, "plan_orders_003"), "a group names only its first member's plan")
 }
@@ -251,9 +251,9 @@ func TestReviewDriftComment_IndependentDisclosesDirectMember(t *testing.T) {
 
 			rollup, out := renderDriftComment(t, diffs, api.PlanIndependent)
 			require.True(t, rollup.Clean)
-			assert.Contains(t, out, "### Target `commerce/orders-002`\n\n```sql\nALTER TABLE `orders` ADD COLUMN `phone` varchar(32);\n```\n\n⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit\n- `orders`: table is 12 MiB, within the direct execution bound\n",
+			assert.Contains(t, out, "### Target `commerce/orders-002`\n\n```sql\nALTER TABLE `orders` ADD COLUMN `phone` varchar(32);\n```\n\n⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit\n- `orders`: table is 12 MiB, within the direct execution bound\n",
 				"the direct change is disclosed under the target and DDL that carry it")
-			assert.Equal(t, 1, strings.Count(out, "**Direct execution**"), "the target that runs nothing directly carries no disclosure")
+			assert.Equal(t, 1, strings.Count(out, "[Direct execution]("), "the target that runs nothing directly carries no disclosure")
 		})
 	}
 }
@@ -737,9 +737,8 @@ func TestReviewDriftComment_SameDDLUnderOwnSchemasGroupsOnce(t *testing.T) {
 
 	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `email`"), "the DDL renders once:\n%s", out)
 	assert.Contains(t, out, "| Target | Schema Name |\n|---|---|\n"+
-		"| `commerce/orders-001` | `orders_1_production` |\n"+
-		"| `commerce/orders-002` | `orders_2_production` |\n"+
-		"| `commerce/orders-003` | `orders_3_production` |\n")
+		"| `commerce/orders-001..003` | `orders_1..3_production` |\n",
+		"targets and schemas numbered in step read as one row of ranges")
 	assert.NotContains(t, out, "Schema Name**: `orders_1_production`", "no label claims one target's schema for all")
 	assert.NotContains(t, out, "#### Schema Name: `orders_1_production`", "no label claims one target's schema for all")
 }
