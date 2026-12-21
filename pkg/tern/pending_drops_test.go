@@ -79,7 +79,7 @@ func TestGRPCClientListPendingDrops(t *testing.T) {
 	t.Run("a list that fails names no infrastructure", func(t *testing.T) {
 		client := newRetryTestClient(t, NewServer(&pendingDropsAnsweringClient{err: errors.New("ping target: dial tcp 10.0.4.17:3306: Access denied for user 'tern'@'10.0.9.2'")}, logger))
 		_, err := client.ListPendingDrops(t.Context(), req)
-		require.ErrorContains(t, err, "list pending drops failed; see data plane logs")
+		require.ErrorContains(t, err, "list pending drops failed. See data plane logs")
 		assert.NotContains(t, err.Error(), "10.0.4.17")
 		assert.NotContains(t, err.Error(), "Access denied")
 		assert.NotErrorIs(t, err, ErrPendingDropsUnsupported)

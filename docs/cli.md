@@ -104,7 +104,7 @@ when they differ and says how to move to the new build:
 
 ```console
 $ schemabot locks
-Warning: local runtime local is running SchemaBot v0.1.88, and this is v0.1.90. Once no apply is running on it, run `schemabot local stop local`; the next command starts this build
+Warning: local runtime local is running SchemaBot v0.1.88, and this is v0.1.90. Once no apply is running on it, run `schemabot local stop local`. The next command starts this build
 No active locks.
 ```
 
@@ -697,7 +697,7 @@ the change on those shards first, then apply again without it to finish:
 ```console
 $ schemabot apply -s ./schema -e production --shard=-80
 ...
-Shards: -80 (an apply of this plan runs on these shards alone; apply again without --shard to finish)
+Shards: -80. An apply of this plan runs on these shards alone. Apply again without --shard to finish.
 
 Do you want to apply these changes? Only 'yes' will be accepted: yes
 ```
@@ -1475,8 +1475,8 @@ $ schemabot checks backfill acme/store -e production
 Scanned 3 open PRs in acme/store for SchemaBot (production).
 PR                                      MISSING CHECKS          OUTCOME
 https://github.com/acme/store/pull/412  SchemaBot (production)  no schema files in PR
-https://github.com/acme/store/pull/418  SchemaBot (production)  deferred: changes schema in 1 database (orders); 2 changed files
-https://github.com/acme/store/pull/431  SchemaBot (production)  deferred: changes schema in 4 databases (billing, catalog, orders and 1 more); 409 changed files
+https://github.com/acme/store/pull/418  SchemaBot (production)  deferred: changes schema in 1 database (orders) across 2 changed files
+https://github.com/acme/store/pull/431  SchemaBot (production)  deferred: changes schema in 4 databases (billing, catalog, orders and 1 more) across 409 changed files
 
 2 PRs change managed schema and were not planned, so their Check Runs are still missing and the merge stays blocked. Each plan reads every changed database's schema once per environment. To plan them:
   schemabot checks backfill acme/store -e production --plan --pr 418,431
@@ -1575,7 +1575,7 @@ $ schemabot checks backfill acme/store -e production
 ^C
 checks backfill canceled
 Scanned 12 open PRs in acme/store for SchemaBot (production).
-Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish; it recreates only the Check Runs still missing.
+Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish. It recreates only the Check Runs still missing.
 PR                                     MISSING CHECKS          OUTCOME
 https://github.com/acme/store/pull/1   SchemaBot (production)  created 1 Check Run
 ...
@@ -1632,7 +1632,7 @@ the report can be triaged without opening every pull request in it:
 $ schemabot checks backfill --all-repos --dry-run
 Scanned 148 open PRs in acme/ledger, acme/store for SchemaBot (staging), SchemaBot (production).
 
-Stuck Check Runs — uncompleted for over 1h (backfill does not act on existing Check Runs; investigate the apply or plan that owns each):
+Stuck Check Runs — uncompleted for over 1h (backfill does not act on existing Check Runs, so investigate the apply or plan that owns each):
 PR                                      CHECK                   STATUS       AGE      WAITING ON  REASON
 https://github.com/acme/ledger/pull/88  SchemaBot (production)  in_progress  31h0m0s  operator    reconciliation_owed
 https://github.com/acme/ledger/pull/91  SchemaBot (production)  queued       unknown  -           -
@@ -1875,19 +1875,34 @@ $ schemabot status apply-0000000000000000 --json
 {
   "error": {
     "code": "not_found",
-    "message": "no schema change found for apply \"apply-0000000000000000\" on this server; check the ID against the applies schemabot status lists"
+    "message": "no schema change found for apply \"apply-0000000000000000\" on this server. Check the ID against the applies schemabot status lists"
   }
 }
 $ echo $?
 1
 ```
 
-`apply -o json` and `rollback -o json` control their progress stream; it is not
-a single JSON response for the entire command, which also prints the plan and
-other messages. A refusal or failure ends the stream with the JSON error above,
+`apply -o json` and `rollback -o json` write only JSON on stdout. The plan,
+the lock lines, the confirmation prompt and the progress notes go to stderr,
+for the person at the terminal. With `--no-watch`, stdout is one object naming
+the new apply. A watch writes one object per poll, one per line. A plan with
+nothing to change writes `{"database": "…", "environment": "…", "outcome":
+"no_change"}`. A rollback with nothing to run because it keeps some of the
+apply's changes or leaves tables as they are also lists them, in
+`rollback_keeps`, `rollback_keeps_plan_id` and `rollback_leaves_alone`, as the
+rollback plan does. A refusal or failure ends stdout with the JSON error above,
 written on one line like the stream's other objects. An unsafe
 change without `--allow-unsafe` is refused with the code
-`unsafe_opt_in_required`, the same code the API gives it.
+`unsafe_opt_in_required`, the same code the API gives it. A change a freeze
+refuses carries the code `change_gate_refused`, and the error also carries
+`blockers` and, when SchemaBot recorded one, `override_request`, as the API's
+own refusal does (see [Freezes](freeze.md#read-a-refusal)):
+
+```console
+$ schemabot apply -s schema -e production -y -o json 2>/dev/null
+{"error":{"code":"change_gate_refused","message":"❄️ production is frozen. This change did not start. freeze-3f9a1c2e7b4d8a06  Holiday code freeze  (until lifted) If this change can't wait, run the same command with --override \"<reason>\".","blockers":[{"gate":"freeze","id":"freeze-3f9a1c2e7b4d8a06","reason":"Holiday code freeze"}]}}
+```
+
 `progress --json` prints one snapshot of the change and never opens the
 interactive watcher.
 

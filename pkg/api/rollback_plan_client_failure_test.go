@@ -48,7 +48,7 @@ func TestRollbackPlanAnswersForTernClientFailure(t *testing.T) {
 	})
 	t.Cleanup(func() { secrets.Unregister(rollbackPlanFlakyResolver) })
 	misconfigured := `the server configuration for database "orders" (deployment="brokendb", environment="staging") cannot produce a client for the schema change engine, so retrying will not help. ` +
-		"Whoever runs SchemaBot can find the cause in the server log and fix the configuration"
+		"The cause is in the SchemaBot server log. Fix it in the server config"
 
 	tests := []struct {
 		name         string
@@ -198,7 +198,7 @@ func TestRollbackPlanMisconfiguredEngineClientIsTerminal(t *testing.T) {
 			assert.True(t, IsTerminalControlError(err), "a configuration error repeats on every attempt")
 			assert.Equal(t, http.StatusInternalServerError, ControlOperationHTTPStatus(err))
 			assert.Empty(t, ControlOperationErrorCode(err), "no code tells a client to retry")
-			assert.Contains(t, err.Error(), "fix the configuration")
+			assert.Contains(t, err.Error(), "Fix it in the server config")
 		})
 	}
 }

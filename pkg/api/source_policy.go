@@ -98,7 +98,7 @@ func (c *ServerConfig) AuthorizePlanSource(req PlanSourcePolicyRequest) error {
 			return &SourcePolicyError{
 				Reason: SourcePolicyReasonUnauthorizedRepo,
 				Message: fmt.Sprintf(
-					"repo %q is not authorized for database %q; update databases.%s.allowed_repos in server config if this is intentional",
+					"repo %q is not authorized for database %q. Update databases.%s.allowed_repos in server config if this is intentional",
 					req.Repository, req.Database, req.Database,
 				),
 			}
@@ -110,7 +110,7 @@ func (c *ServerConfig) AuthorizePlanSource(req PlanSourcePolicyRequest) error {
 			return &SourcePolicyError{
 				Reason: SourcePolicyReasonUnauthorizedSchemaDir,
 				Message: fmt.Sprintf(
-					"schema path %q is not authorized for database %q; update databases.%s.allowed_dirs in server config if this is intentional",
+					"schema path %q is not authorized for database %q. Update databases.%s.allowed_dirs in server config if this is intentional",
 					req.SchemaPath, req.Database, req.Database,
 				),
 			}

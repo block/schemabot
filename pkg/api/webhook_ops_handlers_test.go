@@ -1455,7 +1455,7 @@ func TestExecuteChecksScanOfNamedPRsValidation(t *testing.T) {
 	}{
 		"page":          {ChecksScanRequest{Repo: "octo/repo", PRs: []int{1}, Page: 2}, "page does not apply to a scan of named prs"},
 		"updated since": {ChecksScanRequest{Repo: "octo/repo", PRs: []int{1}, UpdatedSince: "2026-11-19T00:00:00Z"}, "updated_since does not apply to a scan of named prs"},
-		"non-positive":  {ChecksScanRequest{Repo: "octo/repo", PRs: []int{1, 0}}, "pr numbers must be positive; got 0"},
+		"non-positive":  {ChecksScanRequest{Repo: "octo/repo", PRs: []int{1, 0}}, "pr numbers must be positive, got 0"},
 		"too many":      {ChecksScanRequest{Repo: "octo/repo", PRs: make([]int, checksScanMaxNamedPRs+1)}, "at most 30 prs per scan"},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -189,7 +189,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		// alone, so its failure (an unknown target or a refused narrowing
 		// included) answers on the comment and leaves the environment's check
 		// as its last plan of everything recorded it.
-		api.PlanFailureLog(h.logger, err)("narrowed plan failed; leaving the environment's check unchanged",
+		api.PlanFailureLog(h.logger, err)("narrowed plan failed, so the environment's check is left unchanged",
 			"repo", repo, "pr", pr, "head_sha", schemaResult.HeadSHA, "database", schemaResult.Database, "database_type", schemaResult.Type,
 			"deployment", deployment, "environment", environment, "target", target, "shards", shards, "error", err)
 		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, schemaResult.Type, err)
@@ -1612,11 +1612,11 @@ func planDirectChanges(planResp *apitypes.PlanResponse) []templates.DirectChange
 			})
 		}
 	}
-	// A plan whose direct changes span several namespaces names each table
-	// with its namespace, as its blocked changes do, so two tables that share
-	// a name read apart.
-	qualifyModeTables(direct)
-	return direct
+	// A plan whose direct changes span several namespaces names the
+	// namespaces each one runs in, as its unsafe changes do, so a change every
+	// schema runs is listed once and two tables that share a name read apart.
+	noun := templates.NamespaceNounFor(planResp.DatabaseType == storage.DatabaseTypeMySQL, planResp.DatabaseType)
+	return templates.FoldDirectNamespaces(direct, noun, planResp.NamespacesWithTableChanges())
 }
 
 // shardedDirectChanges collects direct-execution per-shard changes, grouped by

@@ -40,6 +40,9 @@ type RolloutView struct {
 	// live watcher does. The rollout footer then leaves out the stop command,
 	// so the view offers one way to stop rather than two.
 	StopByKey bool
+	// ResumeWindow is the window the rollout's start command is bound by
+	// (RolloutResumeWindow).
+	ResumeWindow apitypes.ResumeWindow
 }
 
 // RolloutCountsUnit is what the rollout's status counts count: targets once
@@ -247,7 +250,7 @@ func writeTargetTables(b *strings.Builder, v RolloutView, g presentation.Group) 
 	sortRolledTables(rolled)
 	writeRolledTables(b, rolled)
 	if converged > 0 {
-		fmt.Fprintf(b, "  %s%d of %d targets already had this schema; nothing ran there.%s\n", ANSIDim(), converged, len(g.Members), ANSIReset())
+		fmt.Fprintf(b, "  %s%d of %d targets already had this schema, so nothing ran there.%s\n", ANSIDim(), converged, len(g.Members), ANSIReset())
 	}
 	// A target no block lists is counted here instead: one that has not
 	// reported when the reporting targets run different changes, or when no
@@ -824,7 +827,7 @@ func FormatRolloutFooter(v RolloutView) string {
 	case presentation.NextActionCutover:
 		b.WriteString(FormatNextCutover(v))
 	case presentation.NextActionResume:
-		writeRolloutCommand(&b, ResumeLabel, applyCommand("start"))
+		b.WriteString(FormatStoppedStart(v.ResumeWindow, v.ApplyID, v.Environment))
 	case presentation.NextActionReviewFailure:
 		// A failed apply is recovered by a fresh apply, which resumes from
 		// where this one stopped. Progress is read by apply ID and does not

@@ -146,7 +146,7 @@ func WarnUnauthenticatedRedirect(reason, tokenOrigin, redirectOrigin string) {
 	if out == nil {
 		out = os.Stderr
 	}
-	_, _ = fmt.Fprintf(out, "Warning: not sending %s to redirect target %s because %s; the request continues unauthenticated\n",
+	_, _ = fmt.Fprintf(out, "Warning: not sending %s to redirect target %s because %s. The request continues unauthenticated.\n",
 		subject, redirectOrigin, reason)
 }
 

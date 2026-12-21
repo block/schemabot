@@ -447,7 +447,7 @@ func CheckMeshSourcesInTrustedNetworks(sources []net.IP, nets []*net.IPNet) erro
 	}
 	for _, ip := range sources {
 		if !slices.ContainsFunc(nets, func(n *net.IPNet) bool { return n.Contains(ip) }) {
-			return fmt.Errorf("forward_auth trusted_mesh_loopback_sources entry %q is outside every trusted_proxy_cidrs network: the CIDR check runs first, so requests from it would be refused; add %s/32 to trusted_proxy_cidrs", ip.String(), ip.String())
+			return fmt.Errorf("forward_auth trusted_mesh_loopback_sources entry %q is outside every trusted_proxy_cidrs network, so the CIDR check, which runs first, would refuse requests from it. Add %s/32 to trusted_proxy_cidrs", ip.String(), ip.String())
 		}
 	}
 	return nil
@@ -469,10 +469,10 @@ func ParseTrustedMeshLoopbackSources(entries []string) ([]net.IP, error) {
 			return nil, fmt.Errorf("forward_auth trusted_mesh_loopback_sources entry %q is not an IP address (list single addresses, not networks)", entry)
 		}
 		if !ip.IsLoopback() {
-			return nil, fmt.Errorf("forward_auth trusted_mesh_loopback_sources entry %q is not a loopback address; a proxy on the network is trusted with trusted_proxy_cidrs", entry)
+			return nil, fmt.Errorf("forward_auth trusted_mesh_loopback_sources entry %q is not a loopback address. Trust a proxy on the network with trusted_proxy_cidrs instead", entry)
 		}
 		if ip.Equal(net.IPv4(127, 0, 0, 1)) || ip.Equal(net.IPv6loopback) {
-			return nil, fmt.Errorf("forward_auth trusted_mesh_loopback_sources entry %q is where a kubectl port-forward arrives from; trusting it would verify identity headers the port-forward's caller supplies", entry)
+			return nil, fmt.Errorf("forward_auth trusted_mesh_loopback_sources entry %q is where a kubectl port-forward arrives from. Trusting it would verify identity headers that the port-forward's caller supplies", entry)
 		}
 		sources = append(sources, ip)
 	}

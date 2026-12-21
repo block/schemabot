@@ -35,7 +35,6 @@ func TestE2EPlanWithNoCurrentSchemaFilesExplainsInProgressApply(t *testing.T) {
 	assert.Contains(t, body, "schemabot plan -e staging -d webhook_empty_diff_apply")
 	assert.Contains(t, body, "the rollback completes, refresh the checks:", "the post-rollback step must be named")
 	assert.Contains(t, body, "```\n     schemabot plan\n     ```", "the post-rollback plan names no environment or database, so it refreshes every environment's checks")
-	assert.NotContains(t, body, "ask an operator")
 	assert.NotContains(t, body, "truncated repository tree")
 	assert.NotContains(t, body, "schemabot status")
 }
@@ -55,7 +54,6 @@ func TestE2EPlanWithNoCurrentSchemaFilesExplainsCompletedApply(t *testing.T) {
 	assert.Contains(t, body, "schemabot plan -e staging -d webhook_empty_diff_apply")
 	assert.Contains(t, body, "the rollback completes, refresh the checks:", "the post-rollback step must be named")
 	assert.Contains(t, body, "```\n     schemabot plan\n     ```", "the post-rollback plan names no environment or database, so it refreshes every environment's checks")
-	assert.NotContains(t, body, "ask an operator")
 	assert.NotContains(t, body, "truncated repository tree")
 	assert.NotContains(t, body, "Git reverting")
 }

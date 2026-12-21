@@ -372,6 +372,66 @@ schemabot apply -e staging
 </details>
 
 <details>
+<summary><a name="mysql-plan-same-tables-across-schemas"></a><strong>MySQL Plan (Same Tables Across Schemas)</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+#### Schema Names: `testapp_1`, `testapp_2`, `testapp_3`
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_created_at` (`created_at`);
+```
+
+```sql
+ALTER TABLE `flags`
+    ADD COLUMN `rollout_pct` int NOT NULL DEFAULT 0;
+```
+
+```sql
+ALTER TABLE `notes`
+    MODIFY COLUMN `body` text COLLATE utf8mb4_0900_ai_ci;
+```
+
+#### Schema Name: `testapp_4`
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_created_at` (`created_at`);
+```
+
+```sql
+ALTER TABLE `flags`
+    ADD COLUMN `rollout_pct` int NOT NULL DEFAULT 0;
+```
+
+📊 **Table sizes**:
+- `orders`: ~31.6 GB across 4 schemas · largest ~9.8 GB on `testapp_4` · smallest ~6.1 GB
+
+🔤 **Collation changes**: these columns sort and compare under a new collation after the apply.
+- `body` on `notes` in schemas `testapp_1`, `testapp_2`, `testapp_3`: `utf8mb4_general_ci` → `utf8mb4_0900_ai_ci`
+  - Trailing spaces become significant (NO PAD): `'abc'` and `'abc '` stop comparing equal.
+  - Values that differ only by accents or other characters can start comparing equal.
+
+⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit
+- `flags` in all 4 schemas: the table has \~40 rows
+
+📋 **Plan**: **11** tables to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging
+```
+
+</details>
+
+<details>
 <summary><a name="mysql-plan-partitioned-tables"></a><strong>MySQL Plan (Partitioned Tables)</strong></summary>
 
 
@@ -1212,8 +1272,8 @@ ALTER TABLE `orders`
 ```
 
 ⛔ **Cannot apply**: 2 changes the engine refuses to execute
-- `users`: dropping primary key is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again.
-- `orders`: adding foreign key constraints is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again.
+- `users`: dropping primary key is not supported. Direct execution is off for this database. Turn on `direct_execution` for it in the SchemaBot server config, then plan again.
+- `orders`: adding foreign key constraints is not supported. Direct execution is off for this database. Turn on `direct_execution` for it in the SchemaBot server config, then plan again.
 
 📋 **Plan**: **1** table to alter, **2** changes refused
 
@@ -3027,9 +3087,73 @@ schemabot apply -e staging
 
 ❄️ **`staging` is frozen, so applying this plan would be refused now.**
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `freeze-3f9a1c2e7b4d8a06` | until 2026-12-26T00:00:00Z | Holiday code freeze |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `freeze-3f9a1c2e7b4d8a06` | Whole environment | until 2026-12-26T00:00:00Z | Holiday code freeze |
+
+Wait for the freeze to end before you apply. If this change can't wait, apply with `--override` and your reason, as the command below does: SchemaBot lets it through and records your reason.
+
+```sql
+CREATE TABLE `users` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `email` varchar(255) NOT NULL,
+    `created_at` timestamp DEFAULT current_timestamp(),
+    PRIMARY KEY (`id`),
+    INDEX `idx_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+```
+
+```sql
+CREATE TABLE `orders` (
+    `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+    `user_id` bigint NOT NULL,
+    `total_cents` bigint NOT NULL,
+    `status` varchar(50) NOT NULL DEFAULT 'pending',
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+```
+
+```sql
+ALTER TABLE `products`
+    ADD INDEX `idx_category_price` (`category`, `price`);
+```
+
+📊 **Table sizes**:
+- `products`: ~1.1 GB
+
+💡 **Lint Warnings**: 2 advisory findings
+1. `users`: Column `created_at` uses `TIMESTAMP` which overflows on 2038-01-19. Consider using `DATETIME` instead.
+2. `products`: Index `idx_category` on column `category` is redundant - covered by index `idx_category_price` on columns (`category`, `price`)
+   *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
+
+📋 **Plan**: **2** tables to create, **1** table to alter
+
+
+---
+
+▶️ **To apply**, comment:
+```
+schemabot apply -e staging --override "<why it can't wait>"
+```
+
+</details>
+
+<details>
+<summary><a name="plan-of-a-change-a-freeze-of-its-database-covers"></a><strong>Plan Of A Change A Freeze Of Its Database Covers</strong></summary>
+
+
+## Schema Change Plan — Staging
+
+**Database**: `testapp` | **Type**: `MySQL` | **Schema Name**: `testapp`
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
+
+❄️ **Database `testapp` in `staging` is frozen, so applying this plan would be refused now.**
+
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `freeze-3f9a1c2e7b4d8a06` | Database `testapp` | until 2026-12-26T00:00:00Z | Data repair on testapp |
 
 Wait for the freeze to end before you apply. If this change can't wait, apply with `--override` and your reason, as the command below does: SchemaBot lets it through and records your reason.
 
@@ -3091,9 +3215,9 @@ schemabot apply -e staging --override "<why it can't wait>"
 
 ❄️ **A freeze is scheduled in `staging`.** Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs.
 
-| Freeze | Starts | Holds | Reason |
-| :-- | :-- | :-- | :-- |
-| `freeze-8c41d2e9a7f03b56` | 2026-12-19T00:00:00Z | until 2026-12-26T00:00:00Z | Holiday code freeze |
+| Freeze | Scope | Starts | Holds | Reason |
+| :-- | :-- | :-- | :-- | :-- |
+| `freeze-8c41d2e9a7f03b56` | Whole environment | 2026-12-19T00:00:00Z | until 2026-12-26T00:00:00Z | Holiday code freeze |
 
 ```sql
 CREATE TABLE `users` (
@@ -3153,9 +3277,9 @@ schemabot apply -e staging
 
 ❄️ **`staging` is frozen, so applying this plan would be refused now.**
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `freeze-3f9a1c2e7b4d8a06` | until lifted | INC-1234: payments latency |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `freeze-3f9a1c2e7b4d8a06` | Whole environment | until lifted | INC-1234: payments latency |
 
 Wait for the freeze to end before you apply. If this change can't wait, apply with `--override` and your reason, as the command below does. A freeze approver other than you and the PR author, a member of `acme/freeze-approvers`, must approve it, and then you run the command again.
 
@@ -3217,9 +3341,9 @@ schemabot apply -e staging --override "<why it can't wait>"
 
 ❄️ **`staging` is frozen, so applying this plan would be refused now.**
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `freeze-3f9a1c2e7b4d8a06` | until 2026-12-26T00:00:00Z | Holiday code freeze |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `freeze-3f9a1c2e7b4d8a06` | Whole environment | until 2026-12-26T00:00:00Z | Holiday code freeze |
 
 Wait for the freeze to end before you apply. If this change can't wait, apply with `--override` and your reason, as the command below does: SchemaBot lets it through and records your reason.
 
@@ -3947,53 +4071,9 @@ Applying restarts the copy from zero rows. To keep the work already done, apply 
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-<details>
-<summary>Schema Name of each target</summary>
-
 | Target | Schema Name |
 |---|---|
-| `us/shop-001` | `shop_1_production` |
-| `us/shop-002` | `shop_2_production` |
-| `us/shop-003` | `shop_3_production` |
-| `us/shop-004` | `shop_4_production` |
-| `us/shop-005` | `shop_5_production` |
-| `us/shop-006` | `shop_6_production` |
-| `us/shop-007` | `shop_7_production` |
-| `us/shop-008` | `shop_8_production` |
-| `us/shop-009` | `shop_9_production` |
-| `us/shop-010` | `shop_10_production` |
-| `us/shop-011` | `shop_11_production` |
-| `us/shop-012` | `shop_12_production` |
-| `us/shop-013` | `shop_13_production` |
-| `us/shop-014` | `shop_14_production` |
-| `us/shop-015` | `shop_15_production` |
-| `us/shop-016` | `shop_16_production` |
-| `us/shop-017` | `shop_17_production` |
-| `us/shop-018` | `shop_18_production` |
-| `us/shop-019` | `shop_19_production` |
-| `us/shop-020` | `shop_20_production` |
-| `us/shop-021` | `shop_21_production` |
-| `us/shop-022` | `shop_22_production` |
-| `us/shop-023` | `shop_23_production` |
-| `us/shop-024` | `shop_24_production` |
-| `us/shop-025` | `shop_25_production` |
-| `us/shop-026` | `shop_26_production` |
-| `us/shop-027` | `shop_27_production` |
-| `us/shop-028` | `shop_28_production` |
-| `us/shop-029` | `shop_29_production` |
-| `us/shop-030` | `shop_30_production` |
-| `us/shop-031` | `shop_31_production` |
-| `us/shop-032` | `shop_32_production` |
-| `us/shop-033` | `shop_33_production` |
-| `us/shop-034` | `shop_34_production` |
-| `us/shop-035` | `shop_35_production` |
-| `us/shop-036` | `shop_36_production` |
-| `us/shop-037` | `shop_37_production` |
-| `us/shop-038` | `shop_38_production` |
-| `us/shop-039` | `shop_39_production` |
-| `us/shop-040` | `shop_40_production` |
-
-</details>
+| `us/shop-001..040` | `shop_1..40_production` |
 
 ```sql
 ALTER TABLE `orders`
@@ -4027,10 +4107,7 @@ schemabot apply -e production
 | Target | Schema Names |
 |---|---|
 | `us/ledger-001` | `ledger_0`, `ledger_1`, `ledger_2`, `ledger_3` |
-| `us/ledger-002` | `ledger_4` |
-| `us/ledger-003` | `ledger_5` |
-| `us/ledger-004` | `ledger_6` |
-| `us/ledger-005` | `ledger_7` |
+| `us/ledger-002..005` | `ledger_4..7` |
 
 ```sql
 CREATE TABLE `audit_events` (
@@ -4080,12 +4157,7 @@ schemabot apply -e production
 
 | Target | Schema Name |
 |---|---|
-| `us/storefront-001` | `storefront_1` |
-| `us/storefront-002` | `storefront_2` |
-| `us/storefront-003` | `storefront_3` |
-| `us/storefront-004` | `storefront_4` |
-| `us/storefront-005` | `storefront_5` |
-| `us/storefront-006` | `storefront_6` |
+| `us/storefront-001..006` | `storefront_1..6` |
 
 ```sql
 ALTER TABLE `carts`
@@ -4805,7 +4877,7 @@ This repository is too large for GitHub to return its full tree, so SchemaBot se
 
 This SchemaBot instance has no `payments` entry under `databases` in its server configuration, so it cannot plan or apply schema changes for it. A `schemabot.yaml` declaring `database: payments` is not enough on its own: the database also has to be configured on the SchemaBot server.
 
-Check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves, or ask whoever runs SchemaBot to configure the database.
+Check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves, or add the database to the server config.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4822,7 +4894,7 @@ Check that the database name, from `-d` or from `schemabot.yaml`, matches one th
 
 The staging SchemaBot deployment has no `ledger` entry under `databases`, and this schema directory is not under any path it expects another deployment to report on.
 
-If `ledger` is new to SchemaBot, ask whoever runs SchemaBot to register it with this schema directory. If it is already registered, move the `schemabot.yaml` and its schema files under the schema directory registered for it.
+If `ledger` is new to SchemaBot, register it with this schema directory in the server config. If it is already registered, move the `schemabot.yaml` and its schema files under the schema directory registered for it.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4842,7 +4914,7 @@ The staging SchemaBot deployment has none of these databases under `databases`, 
 - `services/ledger/schema` declares database `ledger`
 - `services/payments/schema` declares database `payments`
 
-For each database that is new to SchemaBot, ask whoever runs SchemaBot to register it with its schema directory. For each one already registered, move its `schemabot.yaml` and schema files under the schema directory registered for it.
+For each database that is new to SchemaBot, register it with its schema directory in the server config. For each one already registered, move its `schemabot.yaml` and schema files under the schema directory registered for it.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4859,7 +4931,7 @@ For each database that is new to SchemaBot, ask whoever runs SchemaBot to regist
 
 The SchemaBot server configures `payments` to accept schema changes from other repositories only: this repository is not in the database's `allowed_repos`, so no `schemabot.yaml` in it can manage the database and none was searched.
 
-Ask whoever runs SchemaBot to add this repository to the database's `allowed_repos` if it should manage the database, or check that the database name, from `-d` or from `schemabot.yaml`, names the right database.
+Add this repository to the database's `allowed_repos` in the server config if it should manage the database, or check that the database name, from `-d` or from `schemabot.yaml`, names the right database.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4876,7 +4948,7 @@ Ask whoever runs SchemaBot to add this repository to the database's `allowed_rep
 
 GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server, and it has none it can search exhaustively for `payments`: the database is not configured on this instance, or its `allowed_dirs` leave the location of its config open.
 
-Ask whoever runs SchemaBot to configure the database with an `allowed_dirs` entry naming its schema directory, or check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves.
+Give the database an `allowed_dirs` entry naming its schema directory in the server config, or check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves.
 <!-- schemabot:offer-support-channel -->
 
 </details>
@@ -4920,7 +4992,7 @@ This PR changes schema under the following path(s), which SchemaBot is not confi
 
 These schema changes will **not** be planned or applied in any environment, and the SchemaBot checks on this PR do not cover them.
 
-If SchemaBot should manage them, ask whoever runs SchemaBot to add the directory to the database's `allowed_dirs` in the server config. Otherwise, remove these schema changes from this PR.
+If SchemaBot should manage them, add the directory to the database's `allowed_dirs` in the server config. Otherwise, remove these schema changes from this PR.
 <!-- schemabot:offer-support-channel -->
 
 > 💬 Support: [#schema-help](https://chat.example.com/schema-help).
@@ -5013,6 +5085,30 @@ A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2
 </details>
 
 <details>
+<summary><a name="command-outcome-unknown"></a><strong>Command Outcome Unknown</strong></summary>
+
+
+## ⚠️ Unlock Outcome Unknown
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+SchemaBot stopped before it recorded whether this command finished. Check the latest SchemaBot comments on this PR for its result before you comment the command again.
+</details>
+
+<details>
+<summary><a name="start-after-the-checkpoint-expired"></a><strong>Start After The Checkpoint Expired</strong></summary>
+
+
+## ℹ️ Nothing to Start
+
+**Environment**: `staging`
+
+*Requested by @jackjackbits at 2026-03-23 09:00:00 UTC*
+
+It can no longer resume. Its checkpoint expired at Sun, Mar 22, 14:19 UTC. Start a new apply with `schemabot apply -e staging`.
+</details>
+
+<details>
 <summary><a name="freeze-apply-refused"></a><strong>Freeze: Apply Refused</strong></summary>
 
 
@@ -5024,13 +5120,62 @@ A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2
 
 `production` is frozen, so this command did not run. Nothing changed.
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `frz-7f3a` | until lifted | SEV-1234: payments latency, page `@payments-oncall` |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-7f3a` | Whole environment | until lifted | SEV-1234: payments latency, page `@payments-oncall` |
 
 ### What you can do
 
 - **Wait for the freeze to end**, then run the same command again.
+- **Ask for an override** if this change can't wait. Run the same command with `--override "<why it can't wait>"`. A freeze approver other than you and the PR author must approve it: a member of `acme/freeze-approvers` or `acme/sre`.
+<!-- schemabot:offer-support-channel -->
+
+</details>
+
+<details>
+<summary><a name="freeze-apply-refused-by-a-freeze-of-its-database"></a><strong>Freeze: Apply Refused By A Freeze Of Its Database</strong></summary>
+
+
+## ❄️ Apply Blocked by a Freeze
+
+**Environment**: `production`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+Database `testapp` in `production` is frozen, so this command did not run. Nothing changed.
+
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-7f3a` | Database `testapp` | until lifted | Data repair on testapp |
+
+### What you can do
+
+- **Wait for the freeze to end**, then run the same command again.
+- **Ask for an override** if this change can't wait. Run the same command with `--override "<why it can't wait>"`. A freeze approver other than you and the PR author must approve it: a member of `acme/freeze-approvers` or `acme/sre`.
+<!-- schemabot:offer-support-channel -->
+
+</details>
+
+<details>
+<summary><a name="freeze-cutover-refused-by-freezes-of-different-parts"></a><strong>Freeze: Cutover Refused By Freezes Of Different Parts</strong></summary>
+
+
+## ❄️ Cutover Blocked by Freezes
+
+**Environment**: `production`
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+Parts of `production` are frozen, so this command did not run. Nothing changed.
+
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-7f3a` | Database `testapp` | until lifted | Data repair on testapp |
+| `frz-91c2` | Deployment `eu` | until 2026-01-15T18:00:00Z | EU maintenance window |
+
+### What you can do
+
+- **Wait for the freezes to end**, then run the same command again.
 - **Ask for an override** if this change can't wait. Run the same command with `--override "<why it can't wait>"`. A freeze approver other than you and the PR author must approve it: a member of `acme/freeze-approvers` or `acme/sre`.
 <!-- schemabot:offer-support-channel -->
 
@@ -5048,10 +5193,10 @@ A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2
 
 `production` is frozen, so this command did not run. Nothing changed.
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `frz-7f3a` | until lifted | SEV-1234: payments latency |
-| `frz-91c2` | until 2026-01-15T18:00:00Z | Holiday change freeze |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-7f3a` | Whole environment | until lifted | SEV-1234: payments latency |
+| `frz-91c2` | Whole environment | until 2026-01-15T18:00:00Z | Holiday change freeze |
 
 ### What you can do
 
@@ -5073,9 +5218,9 @@ A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2
 
 `production` is frozen, so this command did not run. Nothing changed.
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `frz-7f3a` | until lifted | SEV-1234: payments latency |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-7f3a` | Whole environment | until lifted | SEV-1234: payments latency |
 
 ### Override requested
 
@@ -5106,18 +5251,39 @@ Override request `ovr-0123456789abcdef` is waiting for a freeze approver.
 
 *Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
 
-`production` is frozen, so this command did not run. Nothing was applied, and the pending confirmation was released.
+`production` is frozen, so this command did not run. Nothing was applied, and the pending confirmation stays.
 
-| Freeze | Holds | Reason |
-| :-- | :-- | :-- |
-| `frz-91c2` | until 2026-01-15T18:00:00Z | Holiday change freeze |
+| Freeze | Scope | Holds | Reason |
+| :-- | :-- | :-- | :-- |
+| `frz-91c2` | Whole environment | until 2026-01-15T18:00:00Z | Holiday change freeze |
 
 ### What you can do
 
-- **Wait for the freeze to end**, then run `apply` again, then `apply-confirm`.
-- **Ask for an override** if this change can't wait. Run `apply` again, then run `apply-confirm` with `--override "<why it can't wait>"`. A freeze approver other than you and the PR author must approve it: a member of `acme/freeze-approvers` or `acme/sre`.
+- **Wait for the freeze to end**, then run the same command again.
+- **Ask for an override** if this change can't wait. Run the same command with `--override "<why it can't wait>"`. A freeze approver other than you and the PR author must approve it: a member of `acme/freeze-approvers` or `acme/sre`.
 <!-- schemabot:offer-support-channel -->
 
+</details>
+
+<details>
+<summary><a name="override-no-reason"></a><strong>Override: No Reason</strong></summary>
+
+
+`--override` on `apply` needs a reason. Put why this change can't wait in quotes after it, like `--override "fix the index"`, and run the command again.
+</details>
+
+<details>
+<summary><a name="override-placeholder-left-in"></a><strong>Override: Placeholder Left In</strong></summary>
+
+
+The reason after `--override` on `cutover` is still the placeholder. Replace it with why this change can't wait, like `--override "fix the index"`, and run the command again.
+</details>
+
+<details>
+<summary><a name="override-reason-too-long"></a><strong>Override: Reason Too Long</strong></summary>
+
+
+The reason after `--override` on `apply` is 520 characters. The limit is 500. Shorten it and run the command again.
 </details>
 
 <details>
@@ -8688,9 +8854,50 @@ ALTER TABLE `orders`
 
 ---
 
-Paused — to resume from where it stopped:
+**Resume by Sun, Mar 22, 14:19 UTC** to pick up where it stopped. After that, [its checkpoint expires](https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
 ```
 schemabot start apply-a1b2c3d4e5f6 -e staging
+```
+
+</details>
+
+<details>
+<summary><a name="stopped-can-no-longer-resume"></a><strong>Stopped, Can No Longer Resume</strong></summary>
+
+
+## Schema Change Status — Staging
+
+**Database**: `testapp` | **Apply ID**: `apply-a1b2c3d4e5f6`
+
+*Applied by @jackjackbits at 2026-03-15 14:22:00 UTC*
+
+**Status**: Stopped
+
+📊 1/2 complete · 1 stopped
+
+**Schema `testapp`**
+
+**`users`**: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 72.00%
+
+```sql
+ALTER TABLE `users`
+    ADD INDEX `idx_email` (`email`);
+```
+- Rows: 1,055,687 / 1,466,232 · ~391 MB
+
+**`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
+
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id` (`user_id`);
+```
+
+
+---
+
+**It can no longer resume.** [Its checkpoint expired](https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change). Start a new apply to begin the row copy over.
+```
+schemabot apply -e staging
 ```
 
 </details>
@@ -8900,6 +9107,57 @@ ALTER TABLE `products`
 To proceed with cutover:
 ```
 schemabot cutover apply-a1b2c3d4e5f6 -e staging
+```
+
+_Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
+
+</details>
+
+<details>
+<summary><a name="waiting-for-cutover-while-a-freeze-holds-it"></a><strong>Waiting For Cutover While A Freeze Holds It</strong></summary>
+
+
+## Schema Change Status — Staging
+
+**Database**: `testapp` | **Apply ID**: `apply-a1b2c3d4e5f6`
+
+*Applied by @jackjackbits at 2026-03-15 14:22:00 UTC*
+
+**Status**: Waiting for Cutover
+
+**3/3** table(s) ready for cutover
+
+📊 3 waiting for cutover
+
+**Schema `testapp`**
+
+**`orders`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
+
+```sql
+ALTER TABLE `orders`
+    ADD INDEX `idx_user_id` (`user_id`);
+```
+
+**`users`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
+
+```sql
+ALTER TABLE `users`
+    ADD INDEX `idx_email` (`email`);
+```
+
+**`products`**: 🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨🟨 Waiting for cutover
+
+```sql
+ALTER TABLE `products`
+    ADD INDEX `idx_price` (`price_cents`);
+```
+
+
+---
+
+A freeze holds this cutover. Wait for the freeze to end, or if the cutover can't wait, run it with your reason:
+```
+schemabot cutover apply-a1b2c3d4e5f6 -e staging --override "<why it can't wait>"
 ```
 
 _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
@@ -10455,7 +10713,7 @@ ALTER TABLE `users`
 **⛔ Rollback rejected**: 1 planned change the engine refuses to execute
 - `users`: Spirit cannot change a primary key, and the table has \~48,200 rows, over the 10,000 row bound for direct execution
 
-SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.
+SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made.
 
 </details>
 
@@ -10486,7 +10744,7 @@ ALTER TABLE app.metrics
 **⛔ Rollback rejected**: 1 planned change the engine refuses to execute
 - `metrics`: retyping a column of a partitioned table rewrites every partition, which SchemaBot does not run online
 
-SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.
+SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made.
 
 ⚠️ A PR that undoes this apply can't drop the label `'on_hold'` from the existing type `app.order_status`, since PostgreSQL can't remove an enum label.
 
@@ -10817,12 +11075,13 @@ The new apply plans again from the live schema and runs only what is not applied
 
 ```
 
-┌──────────────────────────────────┐
-│  Apply ID:  apply-a1b2c3d4e5f6   │
-│  State:     Stopped              │
-│  Started:   Jan 15 14:27:00 UTC  │
-│  Duration:  3m                   │
-└──────────────────────────────────┘
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6   │
+│  Environment:  staging              │
+│  State:        Stopped              │
+│  Started:      Jan 15 14:27:00 UTC  │
+│  Duration:     3m                   │
+└─────────────────────────────────────┘
 
 
   ── testapp ──
@@ -10837,9 +11096,37 @@ The new apply plans again from the live schema and runs only what is not applied
            ADD INDEX `idx_total_cents` (`total_cents`);
 
 
-⏹️ Apply stopped
-To resume from where it stopped:
-  schemabot start <apply_id> -e staging
+  Resume by Thu, Jan 22, 09:27 local time (14:27 UTC, 6d 23h left) to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.
+  📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change
+  schemabot start apply-a1b2c3d4e5f6 -e staging
+
+```
+</details>
+
+<details>
+<summary><a name="mysql-stopped-can-no-longer-resume"></a><strong>MySQL: Stopped, Can No Longer Resume</strong></summary>
+
+```
+
+┌────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6  │
+│  Environment:  staging             │
+│  State:        Stopped             │
+│  Started:      Jan 7 14:30:00 UTC  │
+│  Duration:     1w 1d               │
+└────────────────────────────────────┘
+
+
+  ── testapp ──
+
+     ~ users: 🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 39.34%
+       ALTER TABLE `users`
+           ADD INDEX `idx_email_created` (`email`, `created_at`);
+       • Rows: 156,342 / 397,453
+
+
+  It can no longer resume. Its checkpoint expired. Start a new apply to begin the row copy over.
+  📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change
 
 ```
 </details>
@@ -10865,6 +11152,9 @@ To resume from where it stopped:
        ALTER TABLE `users`
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
+
+To resume from where it stopped:
+  schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```
 </details>
@@ -11297,12 +11587,13 @@ The new apply plans again from the live schema and runs only what is not applied
 
 Sequential mode: User stopped mid-apply
 
-┌──────────────────────────────────┐
-│  Apply ID:  apply-a1b2c3d4e5f6   │
-│  State:     Stopped              │
-│  Started:   Jan 15 14:25:00 UTC  │
-│  Duration:  5m                   │
-└──────────────────────────────────┘
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6   │
+│  Environment:  staging              │
+│  State:        Stopped              │
+│  Started:      Jan 15 14:25:00 UTC  │
+│  Duration:     5m                   │
+└─────────────────────────────────────┘
 
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 42.06%
@@ -11318,8 +11609,9 @@ Sequential mode: User stopped mid-apply
        ALTER TABLE `users`
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
+
 To resume from where it stopped:
-  schemabot start <apply_id> -e staging
+  schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```
 </details>
@@ -12252,12 +12544,13 @@ To resume from where it stopped:
 
 ```
 
-┌──────────────────────────────────┐
-│  Apply ID:  apply-a1b2c3d4e5f6   │
-│  State:     Stopped              │
-│  Started:   Jan 15 14:22:00 UTC  │
-│  Duration:  8m                   │
-└──────────────────────────────────┘
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6   │
+│  Environment:  staging              │
+│  State:        Stopped              │
+│  Started:      Jan 15 14:22:00 UTC  │
+│  Duration:     8m                   │
+└─────────────────────────────────────┘
 
 
   ── testapp ──
@@ -12275,6 +12568,9 @@ To resume from where it stopped:
        ALTER TABLE `orders`
            ADD INDEX `idx_user_id` (`user_id`);
 
+
+To resume from where it stopped:
+  schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```
 </details>
@@ -12839,7 +13135,7 @@ ALTER TABLE `orders`
 
 ---
 
-Paused — to resume from where it stopped:
+**Resume by Sun, Mar 22, 14:19 UTC** to pick up where it stopped. After that, [its checkpoint expires](https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change) and the row copy starts over.
 ```
 schemabot start apply-a1b2c3d4e5f6 -e production
 ```
@@ -14814,7 +15110,8 @@ To stop this schema change:
            ○ payments-002: stopped at 40.00% · 32,000 / 80,000 rows
            ○ payments-003: stopped at 25.00% · 20,000 / 80,000 rows
 
-To resume from where it stopped:
+Resume by Sun, Jan 18, 09:27 local time (14:27 UTC, 2d 23h left) to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.
+  📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change
   schemabot start apply-multi-a1b2c3d4 -e production
 
 ```
@@ -15238,12 +15535,13 @@ The new apply plans again from the live schema and runs only what is not applied
 
 Sequential mode: User stopped mid-apply
 
-┌──────────────────────────────────┐
-│  Apply ID:  apply-a1b2c3d4e5f6   │
-│  State:     Stopped              │
-│  Started:   Jan 15 14:25:00 UTC  │
-│  Duration:  5m                   │
-└──────────────────────────────────┘
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6   │
+│  Environment:  staging              │
+│  State:        Stopped              │
+│  Started:      Jan 15 14:25:00 UTC  │
+│  Duration:     5m                   │
+└─────────────────────────────────────┘
 
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 42.06%
@@ -15259,8 +15557,9 @@ Sequential mode: User stopped mid-apply
        ALTER TABLE `users`
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
+
 To resume from where it stopped:
-  schemabot start <apply_id> -e staging
+  schemabot start apply-a1b2c3d4e5f6 -e staging
 ```
 </details>
 
@@ -15408,12 +15707,13 @@ and start the next table (or Ctrl+C to detach): _
 Defer cutover: Stopped by user (s)
 (all tables show stopped state in atomic mode)
 
-┌──────────────────────────────────┐
-│  Apply ID:  apply-a1b2c3d4e5f6   │
-│  State:     Stopped              │
-│  Started:   Jan 15 14:22:00 UTC  │
-│  Duration:  8m                   │
-└──────────────────────────────────┘
+┌─────────────────────────────────────┐
+│  Apply ID:     apply-a1b2c3d4e5f6   │
+│  Environment:  staging              │
+│  State:        Stopped              │
+│  Started:      Jan 15 14:22:00 UTC  │
+│  Duration:     8m                   │
+└─────────────────────────────────────┘
 
 
      ~ orders: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 72.00%
@@ -15431,8 +15731,9 @@ Defer cutover: Stopped by user (s)
            ADD INDEX `idx_email_created` (`email`, `created_at`);
        • Rows: 6,400,000 / 7,200,000
 
+
 To resume from where it stopped:
-  schemabot start <apply_id> -e staging
+  schemabot start apply-a1b2c3d4e5f6 -e staging
 
 ```
 </details>

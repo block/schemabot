@@ -228,6 +228,60 @@ func (e *RemoteDeploymentUnavailableError) Unwrap() error {
 	return e.Err
 }
 
+// ternClientUnavailableError is a failure to build the client for a deployment
+// that a later attempt can clear, such as a secrets backend call that failed.
+// A deployment missing from the server configuration, a configuration entry
+// that can never produce a client, and a resolution that panicked are not this
+// error: no retry changes them. Every other build failure is treated as one a
+// later attempt can clear, so a permanent failure is answered as retryable
+// until it is given a marker of its own.
+type ternClientUnavailableError struct {
+	Deployment string
+	Err        error
+}
+
+func (e *ternClientUnavailableError) Error() string {
+	return fmt.Sprintf("client for deployment %q unavailable: %v", e.Deployment, e.Err)
+}
+
+func (e *ternClientUnavailableError) Unwrap() error {
+	return e.Err
+}
+
+// ternClientFailure classifies a failure to build the client for deployment.
+// Only a failure a later attempt can clear is marked as unavailable, so the
+// plan and apply handlers answer it with a retryable 503. The other failures
+// keep their own handling.
+func ternClientFailure(deployment string, err error) error {
+	if ternClientFailureIsPermanent(err) {
+		return err
+	}
+	return &ternClientUnavailableError{Deployment: deployment, Err: err}
+}
+
+// ternClientFailureIsPermanent reports whether a client build failure repeats
+// on every attempt: the deployment is missing from the server configuration,
+// its configuration can never produce a client, or the resolution panicked.
+func ternClientFailureIsPermanent(err error) bool {
+	return errors.Is(err, errTernDeploymentNotConfigured) ||
+		errors.Is(err, errTernClientConfig) ||
+		errors.Is(err, errTernClientPanicked)
+}
+
+// engineUnavailableTarget reports whether err means the schema change engine
+// behind a deployment could not be reached, because its remote data plane did
+// not answer or because its client could not be built. It names the
+// deployment, and the target when one is known, for the server log.
+func engineUnavailableTarget(err error) (deployment, target string, ok bool) {
+	if remote, found := errors.AsType[*RemoteDeploymentUnavailableError](err); found {
+		return remote.Deployment, remote.Target, true
+	}
+	if client, found := errors.AsType[*ternClientUnavailableError](err); found {
+		return client.Deployment, "", true
+	}
+	return "", "", false
+}
+
 // RemotePlanRefusalError is a remote data plane declining to plan the declared
 // schema, answered as FailedPrecondition, which the data plane sends only for
 // an engine's plan refusal. Its text is the refusal's own, without the gRPC
@@ -658,7 +712,7 @@ func mergePullSchemaResponse(merged, resp *ternv1.PullSchemaResponse, requestedN
 	}
 	if requestedNamespace != "" {
 		if len(resp.Namespaces) != 1 {
-			return fmt.Errorf("pull namespace %q returned %d namespaces; expected 1", requestedNamespace, len(resp.Namespaces))
+			return fmt.Errorf("pull namespace %q returned %d namespaces, but 1 was expected", requestedNamespace, len(resp.Namespaces))
 		}
 		for responseNamespace, pulled := range resp.Namespaces {
 			if responseNamespace != requestedNamespace {
@@ -876,6 +930,13 @@ func (s *Service) handlePlan(w http.ResponseWriter, r *http.Request) {
 			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, rejectionMessage("plan", apitypes.ErrCodeActiveApplyExists, err))
 			return
 		}
+		if deployment, target, ok := engineUnavailableTarget(err); ok {
+			s.logger.Error("plan failed because the schema change engine is unavailable",
+				"database", req.Database, "environment", req.Environment, "repository", req.Repository,
+				"deployment", deployment, "target", target, "error", err)
+			s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, planUnavailableMessage(req.Database, req.Environment))
+			return
+		}
 		if s.refusedSchema(w, req, err) {
 			return
 		}
@@ -1080,7 +1141,7 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(otelcodes.Error, "tern client")
-		return nil, nil, fmt.Errorf("database %q (%s): %w", req.Database, req.Environment, err)
+		return nil, nil, fmt.Errorf("database %q (%s): %w", req.Database, req.Environment, ternClientFailure(deployment, err))
 	}
 
 	directExecution, err := s.config.DirectExecutionPolicyFor(req.Database, req.Environment, resolvedTarget.DatabaseType)
@@ -1281,6 +1342,11 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 	}
 
 	planResp := planResponseFromProto(resp)
+	// The plan names its database and that database's type: a client renders
+	// the plan's statements under the type's dialect, and without one it has
+	// no parser to format them with (UX-14).
+	planResp.Database = req.Database
+	planResp.DatabaseType = resolvedTarget.DatabaseType
 	// Record the rollout member this plan was created against (the primary, or
 	// for a narrowed plan the member it names) so the review-time drift rollup
 	// can verify the baseline still maps to that member at rollup time. Both halves are needed: one deployment can address several
@@ -1383,7 +1449,7 @@ func (s *Service) normalizeExecutionVerdict(tc *ternv1.TableChange, database, de
 	)
 	// The quoted verdict is planner output, so the reason is neutralized like
 	// any other cause an engine composes from text it did not write.
-	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize. The change is blocked because SchemaBot cannot tell how the statement would run. Ask whoever runs SchemaBot to upgrade it", tc.ExecutionMode))
+	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize. The change is blocked because SchemaBot cannot tell how the statement would run. Upgrade SchemaBot, then plan again", tc.ExecutionMode))
 	tc.ExecutionMode = engine.ExecutionModeBlocked
 }
 
@@ -1717,7 +1783,7 @@ func (s *Service) keepStoredPlanOnRoute(ctx context.Context, plan *storage.Plan)
 		s.logger.Error("plan refused: the row already stored under its identifier records a different narrowing, so it is not this plan",
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment,
 			"narrowed_to", plan.NarrowedTo, "stored_narrowed_to", existing.NarrowedTo)
-		return fmt.Errorf("plan %s narrowed to %q collides with a stored plan narrowed to %q; plan again", plan.PlanIdentifier, plan.NarrowedTo, existing.NarrowedTo)
+		return fmt.Errorf("plan %s narrowed to %q collides with a stored plan narrowed to %q. Plan again", plan.PlanIdentifier, plan.NarrowedTo, existing.NarrowedTo)
 	}
 	// The data plane records the shard narrowing on the row it stores, so a row
 	// recording another is a different plan under the same identifier, and is
@@ -1726,7 +1792,7 @@ func (s *Service) keepStoredPlanOnRoute(ctx context.Context, plan *storage.Plan)
 		s.logger.Error("plan refused: the row already stored under its identifier records a different shard narrowing, so it is not this plan",
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment,
 			"narrowed_to_shards", plan.NarrowedToShards, "stored_narrowed_to_shards", existing.NarrowedToShards)
-		return fmt.Errorf("plan %s narrowed to shards %v collides with a stored plan narrowed to shards %v; plan again", plan.PlanIdentifier, plan.NarrowedToShards, existing.NarrowedToShards)
+		return fmt.Errorf("plan %s narrowed to shards %v collides with a stored plan narrowed to shards %v. Plan again", plan.PlanIdentifier, plan.NarrowedToShards, existing.NarrowedToShards)
 	}
 	if existing.Deployment == plan.Deployment && existing.Target == plan.Target && existing.NarrowedTo == plan.NarrowedTo {
 		return nil
@@ -1756,7 +1822,10 @@ func storedNarrowingConflicts(stored, planned string) bool {
 // before createStoredApply stores the apply, or is the store itself refusing
 // and rolling back. The CLI relies on that to release the lock it took for a
 // refused apply, so a refusal added after the apply is stored must answer 5xx,
-// which the CLI reads as an unknown outcome and keeps its lock for.
+// which the CLI reads as an unknown outcome and keeps its lock for. Two 5xx
+// answers also mean nothing was stored, and the CLI releases its lock for them
+// too: change_gate_unavailable and engine_unavailable. Both are decided before
+// the store, so neither may be sent after it.
 func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 	var req ApplyRequest
 	if err := decodeStrictJSONBody(r, &req); err != nil {
@@ -1914,6 +1983,12 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		attrs := []any{"plan_id", req.PlanID}
 		if planErr, ok := errors.AsType[*applyPlanError](err); ok {
 			attrs = planErr.LogAttrs()
+		}
+		if _, target, ok := engineUnavailableTarget(err); ok {
+			s.logger.Error("apply was not attempted because the schema change engine is unavailable; no apply was recorded",
+				append(attrs, "environment", req.Environment, "target", target, "error", err)...)
+			s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable, applyUnavailableMessage(req.PlanID))
+			return
 		}
 		s.logger.Error("apply failed", append(attrs, "environment", req.Environment, "error", err)...)
 		s.writeError(w, http.StatusInternalServerError, WithRestoredTables(applyFailureMessage(req.PlanID, err), err))
@@ -2189,10 +2264,10 @@ func schemaRefusalText(err error) (string, bool) {
 }
 
 // The closing sentences of the fixed 500 messages. The cause is in the server
-// log, which only whoever runs SchemaBot can read.
+// log, never in the response.
 const (
-	internalFailureTail = "Whoever runs SchemaBot can find the cause in the server log."
-	retryFailureTail    = "If it keeps failing, whoever runs SchemaBot can find the cause in the server log."
+	internalFailureTail = "The cause is in the SchemaBot server log."
+	retryFailureTail    = "If it keeps failing, the cause is in the SchemaBot server log."
 )
 
 // pullFailureMessage is the 500 body of a failed pull. The cause can be a
@@ -2301,7 +2376,7 @@ func (s *Service) writePlanBudgetExceeded(w http.ResponseWriter, req PlanRequest
 // within the plan budget.
 func planBudgetExceededMessage(operation, database, environment string, budget time.Duration) string {
 	return fmt.Sprintf("%s for database %q in environment %q did not finish within %s, the longest a plan may take. "+
-		"Retry it, and if it runs out again, contact whoever runs SchemaBot.", operation, database, environment, budget)
+		"Retry it. If it runs out again, the cause is in the SchemaBot server log.", operation, database, environment, budget)
 }
 
 // pullUnavailableMessage is the 503 body of a pull whose remote deployment
@@ -2310,6 +2385,23 @@ func planBudgetExceededMessage(operation, database, environment string, budget t
 func pullUnavailableMessage(database, environment string) string {
 	return fmt.Sprintf("pull schema failed for database %q in environment %q: SchemaBot could not reach the deployment that serves it. "+
 		"Retry in a moment. %s", database, environment, retryFailureTail)
+}
+
+// planUnavailableMessage is the 503 body of a plan whose deployment could not
+// be reached. The cause can name the address it dialed, so it stays in the
+// server log with the deployment and target.
+func planUnavailableMessage(database, environment string) string {
+	return fmt.Sprintf("plan failed for database %q in environment %q: SchemaBot could not reach the deployment that serves it. "+
+		"Plan again in a moment. %s", database, environment, retryFailureTail)
+}
+
+// applyUnavailableMessage is the 503 body of an apply whose deployment could
+// not be reached. The client is resolved before any apply is stored, so the
+// message says nothing was recorded and the apply can be sent again. The cause
+// stays in the server log.
+func applyUnavailableMessage(planID string) string {
+	return fmt.Sprintf("apply failed for plan %s: SchemaBot could not reach the deployment that runs it. "+
+		"The apply was not attempted and nothing was recorded. Apply again in a moment. %s", planID, retryFailureTail)
 }
 
 // planFailureMessage is the 500 body of a failed plan. The cause stays in the
@@ -2763,7 +2855,7 @@ func (s *Service) queueValidatedApply(ctx context.Context, span trace.Span, plan
 		span.RecordError(err)
 		span.SetStatus(otelcodes.Error, "tern client")
 		metrics.RecordApply(ctx, plan.Repository, plan.Database, plan.Deployment, req.Environment, "error")
-		return nil, 0, fmt.Errorf("database %q (%s): %w", plan.Database, req.Environment, err)
+		return nil, 0, fmt.Errorf("database %q (%s): %w", plan.Database, req.Environment, ternClientFailure(deployment, err))
 	}
 
 	options := maps.Clone(req.Options)
@@ -3585,7 +3677,7 @@ func rejectUnconfirmedMemberDirectExecution(member applyMember, applyPlan *stora
 		return nil
 	}
 	if table := firstDirectExecutionTable(member.Plan); table != "" {
-		return &MemberWorkRefusedError{Err: fmt.Errorf("rollout member %s: plan %s runs table %q as direct-execution DDL, and an apply of the whole rollout from plan %s runs another target's direct-execution DDL only from a pull request apply-confirm on the comment that discloses it under that target; plan and apply the member with its target to run its own plan",
+		return &MemberWorkRefusedError{Err: fmt.Errorf("rollout member %s: plan %s runs table %q as direct-execution DDL, and an apply of the whole rollout from plan %s runs another target's direct-execution DDL only from a pull request apply-confirm on the comment that discloses it under that target. Plan and apply the member with its target to run its own plan",
 			member.MemberID(), member.Plan.PlanIdentifier, table, applyPlan.PlanIdentifier)}
 	}
 	return nil

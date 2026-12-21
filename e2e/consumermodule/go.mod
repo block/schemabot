@@ -38,7 +38,7 @@ require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/block/mysql v1.11.1-block.1 // indirect
 	github.com/block/pg-sprite v0.5.11 // indirect
-	github.com/block/spirit v0.21.1-0.20261220075242-a57f8103f8c4 // indirect
+	github.com/block/spirit v0.21.1-0.20261220160309-8005047d7b0a // indirect
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect

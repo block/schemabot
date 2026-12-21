@@ -25,8 +25,8 @@ import (
 type OnboardCmd struct {
 	Database          string   `short:"d" required:"" help:"Database name from SchemaBot server config"`
 	Environment       string   `short:"e" required:"" help:"Source environment to pull from"`
-	SchemaDir         string   `short:"s" required:"" help:"Directory to write schemabot.yaml to; namespace directories go in its <environment> schema root when it has one" name:"schema_dir"`
-	Type              string   `help:"Database type override; resolved from the server's registered config when omitted"`
+	SchemaDir         string   `short:"s" required:"" help:"Directory to write schemabot.yaml to. Namespace directories go in its <environment> schema root when it has one" name:"schema_dir"`
+	Type              string   `help:"Database type override. Resolved from the server's registered config when omitted"`
 	Namespaces        []string `name:"namespace" help:"Concrete live namespace to onboard. Repeat for multiple namespaces. Omit to discover all non-reserved namespaces."`
 	TemplateEnvSuffix bool     `help:"Write namespaces ending in _<environment> as _{env} directories" name:"template-env-suffix"`
 	DryRun            bool     `help:"Preview files without writing them" name:"dry-run"`
@@ -199,7 +199,7 @@ func onboardPullNamespaces(namespaces []string) ([]string, error) {
 			return nil, err
 		}
 		if schema.HasNamespaceEnvironmentPlaceholder(outputNamespace) {
-			return nil, fmt.Errorf("namespace %q must be a concrete live namespace; use --template-env-suffix to write _{env} directories when a live namespace ends with _<environment>", outputNamespace)
+			return nil, fmt.Errorf("namespace %q must be a concrete live namespace. Use --template-env-suffix to write _{env} directories when a live namespace ends with _<environment>", outputNamespace)
 		}
 		if _, ok := seen[outputNamespace]; ok {
 			return nil, fmt.Errorf("duplicate namespace %q", outputNamespace)
@@ -253,7 +253,7 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 	switch resp.Type {
 	case storage.DatabaseTypeMySQL, storage.DatabaseTypeVitess, storage.DatabaseTypePostgres:
 	default:
-		return nil, fmt.Errorf("onboard currently supports %s, %s, and %s databases; got %s", storage.DatabaseTypeMySQL, storage.DatabaseTypeVitess, storage.DatabaseTypePostgres, resp.Type)
+		return nil, fmt.Errorf("onboard supports %s, %s, and %s databases, not %s", storage.DatabaseTypeMySQL, storage.DatabaseTypeVitess, storage.DatabaseTypePostgres, resp.Type)
 	}
 	if len(resp.Namespaces) == 0 {
 		return nil, fmt.Errorf("pull schema returned no tables for database %s environment %s", resp.Database, resp.Environment)
@@ -387,9 +387,9 @@ func buildOnboardWritePlan(schemaRoot string, resp *apitypes.PullSchemaResponse,
 	}
 
 	if len(formatErrors) > 0 {
-		return nil, fmt.Errorf("onboarding refused; no files were written:\n%w\n\n"+
+		return nil, fmt.Errorf("onboarding refused. No files were written:\n%w\n\n"+
 			"To recover, use pull with --json and the same database, environment, connection, and namespace flags to retrieve the original SQL. "+
-			"Create the schema root manually, preserving every managed table, schema option, comment, and namespace artifact; format the SQL across multiple lines. "+
+			"Create the schema root manually, preserving every managed table, schema option, comment, and namespace artifact. Format the SQL across multiple lines. "+
 			"Then run plan against the source environment and require no schema changes. "+
 			"See docs/cli.md#recovering-from-onboarding-formatting-errors. "+
 			"Editing local files and rerunning onboard will not help: onboard pulls the source again", errors.Join(formatErrors...))
@@ -504,7 +504,7 @@ func rejectCaseCollisions(kind string, names []string) error {
 	for _, name := range names {
 		folded := strings.ToLower(name)
 		if previous, exists := seen[folded]; exists {
-			return fmt.Errorf("%s names %q and %q would collide on a case-insensitive filesystem; schema files must be portable across checkouts, so choose names that differ beyond letter case before onboarding", kind, previous, name)
+			return fmt.Errorf("%s names %q and %q would collide on a case-insensitive filesystem. Schema files must be portable across checkouts, so choose names that differ beyond letter case before onboarding", kind, previous, name)
 		}
 		seen[folded] = name
 	}
@@ -571,7 +571,7 @@ func refuseDeclaringADroppedTable(namespace string, tableNames, dropTables []str
 		if table != entry {
 			spelling = fmt.Sprintf(" (the target spells it %q)", table)
 		}
-		return fmt.Errorf("onboarding refused; no files were written. drop_tables entry %s%s names a table the target still has in namespace %q, so onboarding would write a schema file for it, and every later plan would refuse the repository. Apply the drop first, or remove the entry from drop_tables",
+		return fmt.Errorf("onboarding refused. No files were written. drop_tables entry %s%s names a table the target still has in namespace %q, so onboarding would write a schema file for it, and every later plan would refuse the repository. Apply the drop first, or remove the entry from drop_tables",
 			schema.QuoteIgnoreTablesEntry(entry), spelling, namespace)
 	}
 	return nil
@@ -728,11 +728,11 @@ func pulledSkippedTables(namespaces []string, pulled map[string]*apitypes.Pulled
 		}
 		for _, table := range ns.SkippedTables {
 			if schema.IsIgnoreTablePattern(table.Table) {
-				return nil, fmt.Errorf("onboarding refused; no files were written. Schema files cannot describe table %s in namespace %q (%s), and ignore_tables would read its name as a pattern. Rename the table, then onboard again",
+				return nil, fmt.Errorf("onboarding refused. No files were written. Schema files cannot describe table %s in namespace %q (%s), and ignore_tables would read its name as a pattern. Rename the table, then onboard again",
 					schema.QuoteIgnoreTablesEntry(table.Table), namespace, table.Reason)
 			}
 			if err := schema.ValidateIgnoreTables([]string{table.Table}); err != nil {
-				return nil, fmt.Errorf("onboarding refused; no files were written. Schema files cannot describe table %s in namespace %q (%s), and ignore_tables cannot name it: %w. Rename the table, then onboard again",
+				return nil, fmt.Errorf("onboarding refused. No files were written. Schema files cannot describe table %s in namespace %q (%s), and ignore_tables cannot name it (%w). Rename the table, then onboard again",
 					schema.QuoteIgnoreTablesEntry(table.Table), namespace, table.Reason, err)
 			}
 		}

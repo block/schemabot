@@ -49,8 +49,10 @@ func TestE2EApplyIsRefusedDuringAFreeze(t *testing.T) {
 	svc.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
 	svc.Config().Freeze.OverridePolicy = api.FreezeOverridePolicyApproval
 	apply := runRolloutCommand(t, svc, dbName, "schemabot apply -e "+driftEnv)
-	refusal := awaitCommentContaining(t, apply, "| `"+freezeID+"` | until lifted | incident 42 |")
+	refusal := awaitCommentContaining(t, apply, "| `"+freezeID+"` | Database `"+dbName+"` | until lifted | incident 42 |")
 	assert.Contains(t, refusal, "## ❄️ Apply Blocked by a Freeze\n")
+	assert.Contains(t, refusal, "Database `"+dbName+"` in `"+driftEnv+"` is frozen, so this command did not run.",
+		"a freeze of one database names the database, not the whole environment")
 	assert.Contains(t, refusal, "Run the same command with `--override")
 	assert.Contains(t, refusal, "must approve it: a member of `acme/freeze-approvers`.")
 
@@ -59,8 +61,9 @@ func TestE2EApplyIsRefusedDuringAFreeze(t *testing.T) {
 }
 
 // apply-confirm reaches the gate holding the pending confirmation's lock. A
-// freeze refusal releases it too, so the database is not left locked for
-// other pull requests while the freeze lasts.
+// freeze refusal keeps both the lock and the pending confirmation, so the
+// pull request keeps its place and confirming again after the freeze runs
+// the plan the operator confirmed.
 func TestE2EApplyConfirmIsRefusedDuringAFreeze(t *testing.T) {
 	dbName := "webhook_confirm_frozen"
 	svc := setupE2EService(t, dbName)
@@ -87,17 +90,15 @@ func TestE2EApplyConfirmIsRefusedDuringAFreeze(t *testing.T) {
 	svc.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
 	svc.Config().Freeze.OverridePolicy = api.FreezeOverridePolicyApproval
 	result := sendApplyConfirm(t, svc, dbName, "schemabot apply-confirm -e staging")
-	refusal := awaitCommentContaining(t, result, "| `"+freezeID+"` | until lifted | incident 43 |")
-	assert.Contains(t, refusal, "Nothing was applied, and the pending confirmation was released.")
-	assert.Contains(t, refusal, "Run `apply` again, then run `apply-confirm` with `--override")
+	refusal := awaitCommentContaining(t, result, "| `"+freezeID+"` | Database `"+dbName+"` | until lifted | incident 43 |")
+	assert.Contains(t, refusal, "Nothing was applied, and the pending confirmation stays.")
+	assert.Contains(t, refusal, "Run the same command with `--override")
 
 	requireNoApplies(t, svc, dbName)
-	requireNoApplyLock(t, svc, dbName)
-
-	// This is why the refusal says to run apply first: apply-confirm again,
-	// --override or not, finds nothing to confirm.
-	again := sendApplyConfirm(t, svc, dbName, `schemabot apply-confirm -e staging --override "hotfix"`)
-	awaitCommentContaining(t, again, "No apply lock is held for this database. Run `apply` first")
+	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
+	require.NoError(t, err)
+	require.NotNil(t, lock, "a refused apply-confirm keeps the PR's lock")
+	assert.Equal(t, "plan-pending-"+dbName, lock.PendingPlanID, "the pending confirmation stays pinned")
 }
 
 // A freeze never holds a pull request's rollback (AZ-10): a rollback undoes

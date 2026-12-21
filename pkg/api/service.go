@@ -86,11 +86,17 @@ var errTernDeploymentNotConfigured = errors.New("tern deployment not configured"
 
 // errTernClientConfig marks a Tern client the server configuration can never
 // produce: an empty or malformed endpoint, a token in the wrong shape, an
-// invalid revert window, or a DSN or token file that does not exist. Every
+// invalid revert window, a DSN or token file that does not exist, or a
+// database type with no registered engine. Every
 // attempt fails the same way until an operator fixes the configuration. A
 // failed call to a secrets backend or custom resolver is not marked, since a
 // later attempt can succeed.
 var errTernClientConfig = errors.New("tern client configuration is invalid")
+
+// errTernClientPanicked marks a client resolution that panicked. The panic is a
+// SchemaBot bug that a retry would hit again with the same input (AV-5), so a
+// caller must not answer it as a failure a later attempt can clear.
+var errTernClientPanicked = errors.New("tern client resolution panicked")
 
 // Endpoint returns the Tern endpoint for the given deployment and environment.
 // For single-deployment deployments, use DefaultDeployment ("default") as the deployment.
@@ -728,7 +734,7 @@ func (s *Service) ternClientContext(ctx context.Context, deployment, environment
 			if r := recover(); r != nil {
 				s.logger.Error("tern client resolution panicked; the request fails and the server keeps serving",
 					"deployment", deployment, "environment", environment, "panic", r, "stack", string(debug.Stack()))
-				client, err = nil, fmt.Errorf("resolve tern client for %s: panicked: %v", key, r)
+				client, err = nil, fmt.Errorf("resolve tern client for %s: panicked: %v: %w", key, r, errTernClientPanicked)
 			}
 		}()
 		return s.resolveTernClient(key, deployment, environment)
@@ -1245,6 +1251,9 @@ func (s *Service) newLocalTernClient(key, database, dbType string, envConfig Env
 		WakeOperator:                          s.wakeOperator,
 		EngineFactories:                       engineFactories,
 	}, s.storage, s.logger)
+	if errors.Is(err, tern.ErrEngineNotRegistered) {
+		return nil, fmt.Errorf("create local tern client for %s: %w: %w", key, errTernClientConfig, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create local tern client for %s: %w", key, err)
 	}

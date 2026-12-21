@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -101,6 +102,10 @@ func TestEnvironmentFreezeValidate(t *testing.T) {
 	planned.ExternalID = "event-1"
 	require.NoError(t, planned.Validate())
 
+	atLimit := valid()
+	atLimit.Reason = strings.Repeat("é", FreezeReasonMax)
+	require.NoError(t, atLimit.Validate(), "the limit counts characters, not bytes")
+
 	tests := []struct {
 		name   string
 		mutate func(*EnvironmentFreeze)
@@ -117,6 +122,8 @@ func TestEnvironmentFreezeValidate(t *testing.T) {
 		{name: "blank deployment", mutate: func(f *EnvironmentFreeze) { f.Deployments = []string{"cash", " "} }, want: "deployments must not contain an empty name"},
 		{name: "blank database", mutate: func(f *EnvironmentFreeze) { f.Databases = []string{""} }, want: "databases must not contain an empty name"},
 		{name: "reason", mutate: func(f *EnvironmentFreeze) { f.Reason = "  " }, want: "reason is required"},
+		{name: "padded reason", mutate: func(f *EnvironmentFreeze) { f.Reason = strings.Repeat(" ", FreezeReasonMax) + "incident" }, want: "freeze reason is 508 characters. The limit is 500"},
+		{name: "long reason", mutate: func(f *EnvironmentFreeze) { f.Reason = strings.Repeat("é", FreezeReasonMax+1) }, want: "freeze reason is 501 characters. The limit is 500"},
 		{name: "creator", mutate: func(f *EnvironmentFreeze) { f.CreatedBy = "" }, want: "creator is required"},
 		{name: "source", mutate: func(f *EnvironmentFreeze) { f.Source = "" }, want: "source is required"},
 		{name: "manual with external id", mutate: func(f *EnvironmentFreeze) { f.ExternalID = "x" }, want: "manual freeze has no external id"},

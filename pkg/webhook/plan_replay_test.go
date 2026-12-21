@@ -112,7 +112,7 @@ func TestReplayMatchesWebhook_TargetsUnderSchemasOfTheirOwn(t *testing.T) {
 	assert.Equal(t, []string{"ledger_3", "ledger_4", "ledger_5", "ledger_6"}, plan.Rollout.Groups[1].MemberNamespaces,
 		"the printed plan carries each target's schema")
 	assert.Equal(t, webhook, replay)
-	assert.Contains(t, replay, "| `commerce/ledger-005` | `ledger_6` |", "each target is listed beside the schema it runs under")
+	assert.Contains(t, replay, "| `commerce/ledger-002..005` | `ledger_3..6` |", "the targets numbered in step with their schemas read as one row of ranges")
 }
 
 // Targets whose plans differ fall into groups of their own, and members with

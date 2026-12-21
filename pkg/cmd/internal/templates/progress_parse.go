@@ -86,6 +86,9 @@ type ProgressOperation struct {
 	RolloutStep int
 	StartedAt   string
 	CompletedAt string
+	// ResumeWindow is how long the operation can stay stopped and still
+	// resume, and the zero window unless it is stopped (StoppedResumeWindow).
+	ResumeWindow apitypes.ResumeWindow
 }
 
 // TableProgress represents progress for a single table schema change.
@@ -300,6 +303,7 @@ func ParseProgressResponse(result *apitypes.ProgressResponse) ProgressData {
 			RolloutStep:         op.RolloutStep,
 			StartedAt:           ui.TerminalSafeLine(op.StartedAt),
 			CompletedAt:         ui.TerminalSafeLine(op.CompletedAt),
+			ResumeWindow:        StoppedResumeWindow(op.State, result.ApplyID, op.Metadata),
 		})
 	}
 

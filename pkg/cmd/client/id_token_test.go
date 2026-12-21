@@ -304,7 +304,7 @@ func TestRefreshedTokenPastLocalClock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	token, err := ResolveBearerToken(ctx, "", "", "default")
-	require.ErrorContains(t, err, "check the local clock")
+	require.ErrorContains(t, err, "Check the local clock")
 	assert.Contains(t, err.Error(), "provider's ID token lifetime")
 	assert.Equal(t, f.refreshedIDToken, token)
 	cfg, err := LoadConfig()

@@ -30,7 +30,7 @@ type ApplyCmd struct {
 	SchemaDir    string        `short:"s" required:"" help:"Schema directory with schemabot.yaml and .sql files" name:"schema_dir"`
 	Environment  string        `short:"e" required:"" help:"Target environment"`
 	Target       string        `help:"Plan and apply only this rollout member of the environment: its target, or deployment/target when the name is ambiguous" name:"target"`
-	Shards       []string      `help:"Plan and apply the schema change on these shards of a sharded target first; apply again without --shard to finish; a comma-separated list or a repeated flag, written --shard=-80,80-c0 since a name can start with -" name:"shard"`
+	Shards       []string      `help:"Plan and apply the schema change on these shards of a sharded target first. Apply again without --shard to finish. Pass a comma-separated list or repeat the flag, written --shard=-80,80-c0 since a name can start with -" name:"shard"`
 	Repository   string        `help:"Repository name (optional, for tracking)"`
 	PullRequest  int           `help:"Pull request number (optional, for tracking)" name:"pull-request"`
 	AutoApprove  bool          `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
@@ -48,8 +48,14 @@ type ApplyCmd struct {
 	LogHeartbeat time.Duration `help:"Interval between progress heartbeats in log mode" default:"10s" name:"log-heartbeat"`
 }
 
-// Run executes the apply command.
+// Run executes the apply command. Under -o json, stdout carries only the JSON
+// answer: the plan, the lock lines and the prompt go to stderr, where the
+// person at the terminal reads them.
 func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
+	return writeToTerminal(cmd.Output == OutputFormatJSON, func() error { return cmd.run(ctx, g) })
+}
+
+func (cmd *ApplyCmd) run(ctx context.Context, g *Globals) error {
 	// Read from the format the operator chose, before the watch resolves it
 	// for the terminal, so redirecting output never changes the deploy.
 	deferDeploy := reviewsDeploy(cmd.DeferDeploy, cmd.Watch, cmd.Output)
@@ -163,10 +169,11 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		// place an operator whose target has nothing to reconcile learns which
 		// live tables the plan was not shown. Every other path reaches the
 		// body, which discloses them on both of its own branches.
-		if cmd.Output != OutputFormatJSON {
-			templates.WriteExemptTables(planResult.ExemptTables, cmd.Environment)
-			writeUnmatchedDropTables(planResult)
+		if cmd.Output == OutputFormatJSON {
+			return writeNoChangeJSON(noChangeAnswer{Database: cfg.Database, Environment: cmd.Environment})
 		}
+		templates.WriteExemptTables(planResult.ExemptTables, cmd.Environment)
+		writeUnmatchedDropTables(planResult)
 		return nil
 	}
 
@@ -1858,7 +1865,7 @@ func watchApplyProgressJSON(poller *progressPoller) error {
 		if result.Summary != "" {
 			line["summary"] = result.Summary
 		}
-		if err := json.NewEncoder(os.Stdout).Encode(line); err != nil {
+		if err := json.NewEncoder(jsonStdout()).Encode(line); err != nil {
 			return err
 		}
 

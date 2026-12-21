@@ -53,10 +53,10 @@ func (cmd *LoginCmd) Run(g *Globals) error {
 	profileName := client.ResolveProfileName(cfg, g.Profile)
 	profile, ok := cfg.Profiles[profileName]
 	if !ok {
-		return fmt.Errorf("profile %q is not configured; run `%s configure` to set its endpoint before logging in", profileName, cliname.Name())
+		return fmt.Errorf("profile %q is not configured. Run `%s configure` to set its endpoint before logging in", profileName, cliname.Name())
 	}
 	if profile.Endpoint == "" {
-		return fmt.Errorf("profile %q has no endpoint; run `%s configure` to set it before logging in", profileName, cliname.Name())
+		return fmt.Errorf("profile %q has no endpoint. Run `%s configure` to set it before logging in", profileName, cliname.Name())
 	}
 
 	loginCfg, err := resolveLoginConfig(cmd.Issuer, cmd.ClientID, cmd.RedirectPort, &profile)
@@ -103,7 +103,7 @@ func (cmd *LoginCmd) Run(g *Globals) error {
 	if err := client.UpdateConfig(context.WithoutCancel(ctx), func(latest *client.Config) error {
 		current, exists := latest.Profiles[profileName]
 		if !exists || !sameEndpoint(current.Endpoint, profile.Endpoint) || current.LocalRuntime != profile.LocalRuntime || !reflect.DeepEqual(current.OIDC, profile.OIDC) {
-			return fmt.Errorf("profile %q changed its connection during login; the token was not saved to a different server", profileName)
+			return fmt.Errorf("profile %q changed its connection during login, so the token was not saved to a different server", profileName)
 		}
 		current.Token, current.RefreshToken, current.TokenExpiry = profile.Token, profile.RefreshToken, profile.TokenExpiry
 		current.TokenIssuer, current.TokenClientID = profile.TokenIssuer, profile.TokenClientID
@@ -155,7 +155,7 @@ func resolveLoginConfig(flagIssuer, flagClientID string, flagRedirectPort int, p
 	}
 	if len(missing) > 0 {
 		return client.LoginConfig{}, fmt.Errorf(
-			"OIDC %s not configured for this profile; set it under `oidc:` in the profile or pass --issuer/--client-id",
+			"OIDC %s not configured for this profile. Set it under `oidc:` in the profile or pass --issuer/--client-id",
 			strings.Join(missing, " and "))
 	}
 

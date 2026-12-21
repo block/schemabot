@@ -264,7 +264,7 @@ func (c *LocalClient) batchProgressEntry(ctx context.Context, reads *progressRea
 		c.logger.Warn("batch progress: answering an entry with no apply_operation_id with INVALID_ARGUMENT instead of the whole apply's progress",
 			reads.apply.LogAttrs()...)
 		entry.ErrorCode = int32(codes.InvalidArgument)
-		entry.ErrorMessage = fmt.Sprintf("batch progress for apply %s: apply_operation_id is required for each entry; ask Progress without one for the whole apply", reads.apply.ApplyIdentifier)
+		entry.ErrorMessage = fmt.Sprintf("batch progress for apply %s: apply_operation_id is required for each entry. Ask Progress without one for the whole apply", reads.apply.ApplyIdentifier)
 		return entry, nil
 	}
 	progress, err := c.progressFromReads(ctx, reads, applyOperationID)

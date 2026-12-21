@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
 
@@ -483,6 +484,48 @@ func PreviewCommentPlanCollationChanges() string {
 	})
 }
 
+// PreviewCommentPlanAcrossSchemas renders a plan for a database with one
+// schema per tenant, where the same tables change in every schema. Each table
+// is one line naming its schemas: its size in each, the collation move it makes
+// in three of them, and the direct execution it runs in all of them.
+func PreviewCommentPlanAcrossSchemas() string {
+	schemas := []string{"testapp_1", "testapp_2", "testapp_3", "testapp_4"}
+	orderSizes := []int64{8_400_000_000, 6_100_000_000, 7_300_000_000, 9_800_000_000}
+	var changes []KeyspaceChangeData
+	var direct []DirectChangeData
+	for i, schema := range schemas {
+		ks := KeyspaceChangeData{
+			Keyspace: schema,
+			Statements: []string{
+				"ALTER TABLE `orders` ADD INDEX `idx_created_at` (`created_at`);",
+				"ALTER TABLE `flags` ADD COLUMN `rollout_pct` int NOT NULL DEFAULT 0;",
+			},
+			TableSizes: []TableSizeData{{Table: "orders", EstimatedBytes: previewBytes(orderSizes[i])}},
+		}
+		if i < 3 {
+			ks.Statements = append(ks.Statements, "ALTER TABLE `notes` MODIFY COLUMN `body` text COLLATE utf8mb4_0900_ai_ci;")
+			ks.CollationChanges = []CollationChangeData{{
+				Table: "notes", Column: "body", From: "utf8mb4_general_ci", To: "utf8mb4_0900_ai_ci",
+				Case: engine.ComparisonUnchanged, TrailingSpaces: engine.ComparisonBecomesSensitive,
+				CanMergeValues: true,
+			}}
+		}
+		changes = append(changes, ks)
+		direct = append(direct, DirectChangeData{Namespace: schema, Table: "flags", Reason: "the table has ~40 rows"})
+	}
+	return RenderPlanComment(PlanCommentData{
+		Database:      "testapp",
+		Environment:   "staging",
+		HeadSHA:       previewHeadSHA,
+		Repository:    previewRepository,
+		RequestedBy:   previewRequestedBy,
+		IsMySQL:       true,
+		DatabaseType:  "mysql",
+		Changes:       changes,
+		DirectChanges: FoldDirectNamespaces(direct, presentation.SchemaNoun, len(schemas)),
+	})
+}
+
 // previewManyTableSizes is the table set PreviewCommentPlanManyTables indexes:
 // a spread of sizes from kilobytes to hundreds of gigabytes, in plan
 // (alphabetical) order, with two tables whose size probe returned nothing.
@@ -584,8 +627,8 @@ func PreviewCommentPlanBlocked() string {
 			},
 		},
 		BlockedChanges: previewBlockedChanges(
-			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."),
-			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported. Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."),
+			previewRefusedStatement("users", "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `tenant_id`)", "dropping primary key is not supported. Direct execution is off for this database. Turn on `direct_execution` for it in the SchemaBot server config, then plan again."),
+			previewRefusedStatement("orders", "ALTER TABLE `orders` ADD CONSTRAINT `fk_orders_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)", "adding foreign key constraints is not supported. Direct execution is off for this database. Turn on `direct_execution` for it in the SchemaBot server config, then plan again."),
 		),
 	})
 }
@@ -1222,6 +1265,21 @@ func PreviewCommentPlanFrozenUnsafe() string {
 	data := previewUnsafePlanData()
 	data.Freezes = &PlanFreezeNotice{
 		InEffect:         []RefusingFreeze{{ID: "freeze-3f9a1c2e7b4d8a06", Reason: "Holiday code freeze", EndsAt: &previewFreezeEnd}},
+		OverrideOnReason: true,
+	}
+	return RenderPlanComment(data)
+}
+
+// PreviewCommentPlanFrozenDatabase renders a plan of a change a freeze of its
+// one database covers: the notice names the database, not the whole
+// environment, and the table shows each freeze's scope.
+func PreviewCommentPlanFrozenDatabase() string {
+	data := previewPlanData()
+	data.Freezes = &PlanFreezeNotice{
+		InEffect: []RefusingFreeze{{
+			ID: "freeze-3f9a1c2e7b4d8a06", Reason: "Data repair on testapp", EndsAt: &previewFreezeEnd,
+			Scope: ui.FreezeScope{Databases: []string{"testapp"}},
+		}},
 		OverrideOnReason: true,
 	}
 	return RenderPlanComment(data)
@@ -2119,6 +2177,31 @@ func PreviewCommentStoppedAfterStartResumed() string {
 		Environment: "staging",
 		CommandName: action.Start,
 		ErrorDetail: "A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`. The PR progress comment shows where it is.",
+	})
+}
+
+// PreviewCommentCommandOutcomeUnknown renders the answer to a command whose
+// driver stopped before it recorded what the command did.
+func PreviewCommentCommandOutcomeUnknown() string {
+	return RenderCommandOutcomeUnknown(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		CommandName: action.Unlock,
+		ErrorDetail: "SchemaBot stopped before it recorded whether this command finished. " +
+			"Check the latest SchemaBot comments on this PR for its result before you comment the command again.",
+	})
+}
+
+// PreviewCommentStartCheckpointExpired renders the reply to a start on a
+// stopped schema change whose checkpoint expired: SchemaBot refuses the start
+// and names the new apply that begins the row copy over.
+func PreviewCommentStartCheckpointExpired() string {
+	return RenderNothingToControl(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-03-23 09:00:00",
+		Environment: "staging",
+		CommandName: action.Start,
+		ErrorDetail: presentation.CheckpointExpiredRefusal(previewResumeBy, "Start a new apply with `schemabot apply -e staging`."),
 	})
 }
 
@@ -3872,7 +3955,27 @@ func PreviewCommentApplyStopped() string {
 	tables[1].RowsCopied = 1055687
 	tables[1].RowsTotal = 1466232
 	tables[1].PercentComplete = 72
-	return RenderApplyStatusComment(sampleApplyData(state.Apply.Stopped, tables))
+	data := sampleApplyData(state.Apply.Stopped, tables)
+	data.ResumeWindow = apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: previewResumeBy}
+	return RenderApplyStatusComment(data)
+}
+
+// previewResumeBy is the deadline the stopped previews show for resuming.
+var previewResumeBy = time.Date(2026, 3, 22, 14, 19, 0, 0, time.UTC)
+
+// PreviewCommentApplyStoppedWindowClosed renders the stopped comment of an
+// apply that can no longer resume from where it stopped, so it offers the
+// cancel that lets a new apply begin the row copy over.
+func PreviewCommentApplyStoppedWindowClosed() string {
+	tables := sampleApplyTables()[:2]
+	tables[0].Status = state.Task.Completed
+	tables[1].Status = state.Task.Stopped
+	tables[1].RowsCopied = 1055687
+	tables[1].RowsTotal = 1466232
+	tables[1].PercentComplete = 72
+	data := sampleApplyData(state.Apply.Stopped, tables)
+	data.ResumeWindow = apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed}
+	return RenderApplyStatusComment(data)
 }
 
 // PreviewCommentApplyStoppedByFreeze renders the stopped comment of an apply
@@ -3945,6 +4048,20 @@ func PreviewCommentApplyWaitingForCutover() string {
 	}
 	data := sampleApplyData(state.Apply.WaitingForCutover, tables)
 	data.DeferCutover = true
+	return RenderApplyStatusComment(data)
+}
+
+// PreviewCommentApplyWaitingForCutoverFrozen renders a deferred apply waiting
+// for cutover while a freeze holds the cutover: the footer says so, and its
+// command carries the --override placeholder, as the plan comment's does.
+func PreviewCommentApplyWaitingForCutoverFrozen() string {
+	tables := sampleApplyTables()
+	for i := range tables {
+		tables[i].Status = state.Task.WaitingForCutover
+	}
+	data := sampleApplyData(state.Apply.WaitingForCutover, tables)
+	data.DeferCutover = true
+	data.CutoverFreeze = CutoverFreeze{Held: true, OverrideOnReason: true}
 	return RenderApplyStatusComment(data)
 }
 
@@ -4244,12 +4361,15 @@ func PreviewCommentMultiTargetApplyInProgressOneDeployment() string {
 // PreviewCommentMultiTargetApplyStopped renders a rollout stopped part-way
 // across three targets, the PR comment's side of the CLI's stopped rollout
 // preview: one target had finished, the other two stopped mid-copy, so the
-// table's line says how far the copy got across all three.
+// table's line says how far the copy got across all three. The two stopped
+// targets have their own deadlines to resume, and the one start command is
+// bound by the earlier one.
 func PreviewCommentMultiTargetApplyStopped() string {
 	const addColumn = "ALTER TABLE `orders` ADD COLUMN `source` varchar(32) DEFAULT NULL"
 	const rows = 80_000
 	var ops []presentation.Operation
 	var details []*ApplyStatusCommentData
+	resumeBy := []time.Time{{}, previewResumeBy.Add(4 * 24 * time.Hour), previewResumeBy}
 	for i, copied := range []int64{rows, 32_000, 20_000} {
 		target := fmt.Sprintf("payments-%03d", i+1)
 		opState, taskState := state.ApplyOperation.Stopped, state.Task.Stopped
@@ -4257,9 +4377,13 @@ func PreviewCommentMultiTargetApplyStopped() string {
 			opState, taskState = state.ApplyOperation.Completed, state.Task.Completed
 		}
 		ops = append(ops, presentation.Operation{Deployment: "prod", Target: target, State: opState, Parallel: true})
-		details = append(details, sampleDeploymentDetail(target, opState, []TableProgressData{
+		detail := sampleDeploymentDetail(target, opState, []TableProgressData{
 			{TableName: "orders", DDL: addColumn, Status: taskState, RowsCopied: copied, RowsTotal: rows, PercentComplete: int(copied * 100 / rows)},
-		}))
+		})
+		if !resumeBy[i].IsZero() {
+			detail.ResumeWindow = apitypes.ResumeWindow{State: apitypes.ResumeWindowOpen, ResumeBy: resumeBy[i]}
+		}
+		details = append(details, detail)
 	}
 	return RenderMultiDeploymentApplyComment(MultiDeploymentApplyData{
 		Model:       presentation.Derive(ops),
@@ -5195,6 +5319,55 @@ func PreviewCommentFreezeRefused() string {
 	})
 }
 
+// PreviewCommentFreezeRefusedDatabase renders an apply refused by a freeze
+// of the one database it changes, which names that database rather than the
+// whole environment.
+func PreviewCommentFreezeRefusedDatabase() string {
+	return RenderChangeGateRefusal(ChangeGateRefusalData{
+		TakesOverride: true,
+		CommandName:   action.Apply, Environment: "production", RequestedBy: previewRequestedBy, Timestamp: "2026-01-15 14:30:00",
+		Freezes: []RefusingFreeze{{
+			ID: "frz-7f3a", Reason: "Data repair on testapp",
+			Scope: ui.FreezeScope{Databases: []string{"testapp"}},
+		}},
+		Approvers: previewFreezeApprovers,
+	})
+}
+
+// PreviewCommentFreezeRefusedParts renders a cutover refused by two freezes
+// that cover different parts of the environment: one the database, one a
+// deployment its rollout runs on.
+func PreviewCommentFreezeRefusedParts() string {
+	return RenderChangeGateRefusal(ChangeGateRefusalData{
+		TakesOverride: true,
+		CommandName:   action.Cutover, Environment: "production", RequestedBy: previewRequestedBy, Timestamp: "2026-01-15 14:30:00",
+		Freezes: []RefusingFreeze{
+			{ID: "frz-7f3a", Reason: "Data repair on testapp", Scope: ui.FreezeScope{Databases: []string{"testapp"}}},
+			{ID: "frz-91c2", Reason: "EU maintenance window", EndsAt: &previewFreezeEnds, Scope: ui.FreezeScope{Deployments: []string{"eu"}}},
+		},
+		Approvers: previewFreezeApprovers,
+	})
+}
+
+// PreviewCommentOverrideReasonMissing renders the reply to `--override` with
+// no reason after it.
+func PreviewCommentOverrideReasonMissing() string {
+	return RenderInvalidOverrideReason(InvalidOverrideReasonData{Action: action.Apply, Problem: OverrideReasonMissing})
+}
+
+// PreviewCommentOverrideReasonPlaceholder renders the reply to an
+// `--override` that still carries the placeholder of a command SchemaBot
+// offered.
+func PreviewCommentOverrideReasonPlaceholder() string {
+	return RenderInvalidOverrideReason(InvalidOverrideReasonData{Action: action.Cutover, Problem: OverrideReasonPlaceholder})
+}
+
+// PreviewCommentOverrideReasonTooLong renders the reply to an `--override`
+// reason over the length limit.
+func PreviewCommentOverrideReasonTooLong() string {
+	return RenderInvalidOverrideReason(InvalidOverrideReasonData{Action: action.Apply, Problem: OverrideReasonTooLong, Length: 520, Limit: 500})
+}
+
 // PreviewCommentFreezeRefusedSeveral renders a cutover refused by two
 // freezes, one of which ends on its own.
 func PreviewCommentFreezeRefusedSeveral() string {
@@ -5222,8 +5395,7 @@ func PreviewCommentFreezeOverrideRequested() string {
 }
 
 // PreviewCommentFreezeApplyConfirmRefused renders a refused apply-confirm,
-// whose retry starts with apply because the refusal released its pending
-// confirmation.
+// which keeps its pending confirmation, so its retry is the same command.
 func PreviewCommentFreezeApplyConfirmRefused() string {
 	return RenderChangeGateRefusal(ChangeGateRefusalData{
 		TakesOverride: true,
