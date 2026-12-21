@@ -266,7 +266,7 @@ func (h *Handler) enforcePassingChecks(ctx context.Context, client *ghclient.Ins
 
 	checks := prChecksOf(statuses)
 	verdict := config.JudgePRChecks(checks)
-	h.flagUntrustedAggregateNamedChecks(ctx, checks, config, repo, pr, headSHA, environment)
+	h.flagUntrustedAggregateNamedChecks(ctx, checks, config, verdict.Narrowed, repo, pr, headSHA, environment)
 
 	if len(verdict.Failing) > 0 {
 		h.logger.Info("apply blocked by non-passing PR checks",
@@ -351,9 +351,8 @@ func (h *Handler) githubAppDisplayNameForRepo(repo string, client *ghclient.Inst
 // The log states the check's actual gating impact: it is treated as ordinary
 // external CI, but when required_checks narrowing is active a non-required
 // check does not block.
-func (h *Handler) flagUntrustedAggregateNamedChecks(ctx context.Context, checks []api.PRCheck, config *api.ServerConfig, repo string, pr int, headSHA, environment string) {
+func (h *Handler) flagUntrustedAggregateNamedChecks(ctx context.Context, checks []api.PRCheck, config *api.ServerConfig, narrowed bool, repo string, pr int, headSHA, environment string) {
 	aggregateBase := h.aggregateCheckNameForRepo(repo)
-	narrowed := config.NarrowsToRequiredChecks(checks)
 	for _, s := range checks {
 		if s.FromSchemaBot {
 			continue

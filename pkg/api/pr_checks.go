@@ -30,6 +30,10 @@ type PRChecksVerdict struct {
 	Unfinished []PRCheck
 	// NotReported are required checks the code host has not reported.
 	NotReported []string
+	// Narrowed reports that only the required checks counted: required_checks
+	// is set and one of them, created by an app other than SchemaBot, has
+	// reported.
+	Narrowed bool
 }
 
 // JudgePRChecks decides whether a pull request's CI lets an apply start. It
@@ -38,10 +42,9 @@ type PRChecksVerdict struct {
 // them has reported, only the required checks count; otherwise every check
 // counts except SchemaBot's own.
 func (c *ServerConfig) JudgePRChecks(checks []PRCheck) PRChecksVerdict {
-	var verdict PRChecksVerdict
-	narrowed := c.NarrowsToRequiredChecks(checks)
+	verdict := PRChecksVerdict{Narrowed: c.narrowsToRequiredChecks(checks)}
 	for _, check := range checks {
-		if check.FromSchemaBot || (narrowed && !c.IsCheckRequired(check.Name)) {
+		if check.FromSchemaBot || (verdict.Narrowed && !c.IsCheckRequired(check.Name)) {
 			continue
 		}
 		if check.Status != "completed" {
@@ -61,10 +64,9 @@ func (c *ServerConfig) JudgePRChecks(checks []PRCheck) PRChecksVerdict {
 	return verdict
 }
 
-// NarrowsToRequiredChecks reports whether only the required checks gate an
-// apply: required_checks is set and at least one of them, created by an app
-// other than SchemaBot, has reported.
-func (c *ServerConfig) NarrowsToRequiredChecks(checks []PRCheck) bool {
+// narrowsToRequiredChecks reports whether only the required checks gate an
+// apply (PRChecksVerdict.Narrowed).
+func (c *ServerConfig) narrowsToRequiredChecks(checks []PRCheck) bool {
 	if c == nil || len(c.RequiredChecks) == 0 {
 		return false
 	}

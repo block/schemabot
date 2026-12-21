@@ -37,14 +37,6 @@ func TestIsAggregateCheckName(t *testing.T) {
 	}
 }
 
-// TestFilterNonPassingNonSchemaBotChecks_SiblingAggregate covers the
-// split-deployment topology where another deployment in the promotion chain
-// publishes its aggregate Check Run under a different GitHub App. When that
-// App's slug is configured as trusted, the aggregate is classified as a
-// SchemaBot check and never blocks applies. When the App is untrusted, the
-// same-named check is treated as ordinary external CI and its non-passing
-// conclusion blocks applies — name alone can never unblock the gate, so a
-// spoofed aggregate name cannot hide a failing check.
 // TestFlagUntrustedAggregateNamedChecks verifies that the spoof/misconfig
 // signal states the check's actual gating impact: when required_checks
 // narrowing excludes a non-required untrusted aggregate-named check from the
@@ -63,7 +55,7 @@ func TestFlagUntrustedAggregateNamedChecks(t *testing.T) {
 
 		h.flagUntrustedAggregateNamedChecks(t.Context(),
 			[]api.PRCheck{untrustedAggregate},
-			nil, "octocat/hello-world", 1, "abc123", "staging")
+			nil, false, "octocat/hello-world", 1, "abc123", "staging")
 
 		assert.Contains(t, buf.String(), "will block applies unless passing")
 		assert.Contains(t, buf.String(), "app_slug=github-actions")
@@ -79,7 +71,7 @@ func TestFlagUntrustedAggregateNamedChecks(t *testing.T) {
 		}
 
 		h.flagUntrustedAggregateNamedChecks(t.Context(),
-			statuses, config, "octocat/hello-world", 1, "abc123", "staging")
+			statuses, config, true, "octocat/hello-world", 1, "abc123", "staging")
 
 		assert.Contains(t, buf.String(), "required_checks narrowing keeps it from gating applies")
 		assert.NotContains(t, buf.String(), "will block applies unless passing")
@@ -813,6 +805,34 @@ func TestEnforcePassingChecks(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, blocked, "should not block on own failed check with variant slug")
 	})
+
+	// Another deployment in the promotion chain publishes its aggregate under
+	// a different GitHub App. When that App is trusted the aggregate is
+	// SchemaBot's own and never gates; when it is not, the same name is
+	// ordinary external CI and its failure blocks, so a spoofed aggregate
+	// name cannot hide a failing check.
+	for slug, wantBlocked := range map[string]bool{"schemabot-production": false, "github-actions": true} {
+		t.Run("sibling aggregate from "+slug, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			registerCheckStatusRESTHandlers(mux, []checkStatusNode{
+				{Typename: "CheckRun", Name: "SchemaBot (production)", Status: "completed", Conclusion: "failure", AppSlug: slug},
+			})
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
+			})
+			installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot", "schemabot-production")
+			h := &Handler{
+				service:   api.New(nil, &api.ServerConfig{}, nil, testLogger()),
+				ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
+				logger:    testLogger(),
+			}
+
+			blocked, err := h.enforcePassingChecks(t.Context(), installClient, "octocat/hello-world", 1, 12345, "abc123", "staging", false)
+			require.NoError(t, err)
+			assert.Equal(t, wantBlocked, blocked)
+		})
+	}
 
 	t.Run("disabled by config", func(t *testing.T) {
 		client, _ := setupGitHubServer(t)

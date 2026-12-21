@@ -75,6 +75,7 @@ func TestJudgePRChecks(t *testing.T) {
 			want: PRChecksVerdict{
 				Unfinished:  []PRCheck{{Name: "review", Status: "queued"}},
 				NotReported: []string{"scan"},
+				Narrowed:    true,
 			},
 		},
 		{
@@ -85,7 +86,7 @@ func TestJudgePRChecks(t *testing.T) {
 				{Name: "scan", Status: "completed", Conclusion: "success"},
 				{Name: "unit", Status: "in_progress"},
 			},
-			want: PRChecksVerdict{},
+			want: PRChecksVerdict{Narrowed: true},
 		},
 		{
 			name:     "with no required check reported, every check gates",
@@ -116,4 +117,7 @@ func TestJudgePRChecks(t *testing.T) {
 			assert.Equal(t, tt.want, config.JudgePRChecks(tt.checks))
 		})
 	}
+	var unset *ServerConfig
+	failing := PRCheck{Name: "unit", Status: "completed", Conclusion: "failure"}
+	assert.Equal(t, PRChecksVerdict{Failing: []PRCheck{failing}}, unset.JudgePRChecks([]PRCheck{passing, failing}), "a server with no config still fails closed")
 }
