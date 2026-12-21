@@ -50,7 +50,7 @@ Pass `--type mysql` or `--type postgres` and `--yes` to run it without questions
 
 - **GitHub.** In the browser, create the App, tick **Also create a private test repository**, and install the App on it. The repository, `schemabot-test`, starts with the `shop` sample's schema files. `create` passes the App to SchemaBot, then opens a pull request there that adds a `note` column to `orders`, and waits for SchemaBot's plan. The App's credentials stay in `~/.schemabot/credentials`; Terraform reads them from there and keeps them in Secrets Manager. The GitHub step needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
 
-Running `create` again updates the setup to the CLI's release, and keeps the App it connected. It never changes the database type, since that would replace the database.
+Running `create` again updates the setup to the CLI's release, and keeps the App it connected, pointed at the server's webhook URL. It never changes the database type, since that would replace the database.
 
 ## Check on it
 
@@ -63,6 +63,7 @@ schemabot in us-west-2: https://sc-0a1b2c3d.ecs.us-west-2.on.aws answers
 Database: PostgreSQL, with the shop sample
 Image: ghcr.io/block/schemabot:v0.1.92
 CLI profile: aws
+GitHub App: schemabot-alex (https://github.com/settings/apps/schemabot-alex)
 Terraform folder: /Users/alex/.schemabot/aws/schemabot (state in s3://schemabot-tfstate-123456789012-us-west-2)
 
 To run it for real, `schemabot aws export` hands you the Terraform and a checklist for production.
@@ -98,4 +99,4 @@ The folder holds `main.tf`, which calls the module, and a README with the checkl
 schemabot aws destroy
 ```
 
-It asks you to type the setup's name, turns off the database's deletion protection, and deletes everything `create` made. RDS keeps a final snapshot of the server, named `<name>-final-<suffix>`; delete it in the RDS console when you no longer need it. The state bucket stays, with the history of every change. An exported setup is yours: delete it with `terraform destroy` in its folder, after turning off `deletion_protection`.
+It asks you to type the setup's name, turns off the database's deletion protection, and deletes everything `create` made. RDS keeps a final snapshot of the server, named `<name>-final-<suffix>`; delete it in the RDS console when you no longer need it. The state bucket stays, with the history of every change. So do the GitHub App and its test repository: a later `create` points the App at the new server. Delete them on GitHub when you no longer need them. An exported setup is yours: delete it with `terraform destroy` in its folder, after turning off `deletion_protection`.

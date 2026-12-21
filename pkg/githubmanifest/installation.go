@@ -65,18 +65,9 @@ const maxListedRepos = 100
 // GitHub answers only for the App's own installations, so a callback naming
 // any other installation is refused. apiURL is GitHub's API origin.
 func VerifyInstallation(ctx context.Context, apiURL *url.URL, saved Saved, id int64) (Installation, error) {
-	key, err := os.ReadFile(saved.PrivateKey)
+	appClient, appTransport, err := clientAsApp(apiURL, saved)
 	if err != nil {
-		return Installation{}, fmt.Errorf("read the private key of app %s: %w", saved.App.Slug, err)
-	}
-	appTransport, err := ghinstallation.NewAppsTransport(http.DefaultTransport, saved.App.ID, key)
-	if err != nil {
-		return Installation{}, fmt.Errorf("sign as app %s: %w", saved.App.Slug, err)
-	}
-	appTransport.BaseURL = strings.TrimSuffix(apiURL.String(), "/")
-	appClient, err := github.NewClient(github.WithTransport(appTransport), github.WithURLs(new(apiURL.String()), nil))
-	if err != nil {
-		return Installation{}, fmt.Errorf("create the API client of app %s: %w", saved.App.Slug, err)
+		return Installation{}, err
 	}
 
 	inst, _, err := appClient.Apps.GetInstallation(ctx, id)
@@ -111,4 +102,23 @@ func VerifyInstallation(ctx context.Context, apiURL *url.URL, saved Saved, id in
 	}
 	out.RepoCount = repos.GetTotalCount()
 	return out, nil
+}
+
+// clientAsApp returns a GitHub client that signs its requests as the saved
+// App, and the transport that signs them.
+func clientAsApp(apiURL *url.URL, saved Saved) (*github.Client, *ghinstallation.AppsTransport, error) {
+	key, err := os.ReadFile(saved.PrivateKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read the private key of app %s: %w", saved.App.Slug, err)
+	}
+	appTransport, err := ghinstallation.NewAppsTransport(http.DefaultTransport, saved.App.ID, key)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sign as app %s: %w", saved.App.Slug, err)
+	}
+	appTransport.BaseURL = strings.TrimSuffix(apiURL.String(), "/")
+	client, err := github.NewClient(github.WithTransport(appTransport), github.WithURLs(new(apiURL.String()), nil))
+	if err != nil {
+		return nil, nil, fmt.Errorf("create the API client of app %s: %w", saved.App.Slug, err)
+	}
+	return client, appTransport, nil
 }

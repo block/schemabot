@@ -5,14 +5,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/block/schemabot/pkg/awsdeploy"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/awsdeploy"
 )
 
 // fakeGitHub answers the gh api calls the demo pull request makes, and
@@ -175,4 +176,29 @@ func TestAWSCreateRerunCommandNamesTheSetup(t *testing.T) {
 
 	cmd.Name, cmd.Region = "trial", "eu-west-1"
 	assert.Equal(t, "schemabot aws create --name trial --region eu-west-1", cmd.rerunCommand())
+}
+
+// Status and destroy name the connected App and its settings page.
+func TestGitHubAppLabel(t *testing.T) {
+	saved := saveApp(t, filepath.Join(t.TempDir(), "credentials"), 123, "schemabot-alex")
+	app := &awsdeploy.GitHubApp{AppID: 123, PrivateKeyFile: saved.PrivateKey, WebhookSecretFile: saved.WebhookSecret}
+	assert.Equal(t, "schemabot-alex (https://github.com/organizations/acme-corp/settings/apps/schemabot-alex)", gitHubAppLabel(app))
+}
+
+// An App whose saved credentials are gone is still named, by its ID.
+func TestGitHubAppLabelWithoutCredentials(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "github-app-schemabot-alex")
+	app := &awsdeploy.GitHubApp{AppID: 123, PrivateKeyFile: filepath.Join(dir, "private-key.pem")}
+	assert.Equal(t, "ID 123, whose credentials in "+dir+" cannot be read", gitHubAppLabel(app))
+}
+
+// create stops when it cannot read the App it has to point at the server,
+// rather than leave the App sending webhooks to an old address.
+func TestPointGitHubAppNeedsTheSavedApp(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "github-app-schemabot-alex")
+	app := &awsdeploy.GitHubApp{AppID: 123, PrivateKeyFile: filepath.Join(dir, "private-key.pem")}
+	var out strings.Builder
+	err := pointGitHubApp(t.Context(), &out, githubAPIURL, app, "https://sc-0a1b2c3d.ecs.us-west-2.on.aws/webhook")
+	require.ErrorContains(t, err, "read GitHub App 123, which the setup connected")
+	assert.Empty(t, out.String())
 }

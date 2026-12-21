@@ -57,7 +57,7 @@ func FindSaved(root string) ([]Saved, error) {
 			slog.Warn("skipped a file named like a saved GitHub App; create-app saves each App in a directory", "path", dir)
 			continue
 		}
-		saved, err := readSaved(dir)
+		saved, err := ReadSaved(dir)
 		if err != nil {
 			return nil, err
 		}
@@ -67,8 +67,8 @@ func FindSaved(root string) ([]Saved, error) {
 	return found, nil
 }
 
-// readSaved reads one App directory that Save wrote.
-func readSaved(dir string) (Saved, error) {
+// ReadSaved reads one App directory that Save wrote.
+func ReadSaved(dir string) (Saved, error) {
 	data, err := os.ReadFile(filepath.Join(dir, AppFile))
 	if err != nil {
 		return Saved{}, fmt.Errorf("read the saved GitHub App in %s: %w", dir, err)
