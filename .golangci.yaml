@@ -49,6 +49,8 @@ linters:
             - '!**/pkg/api/check_environments.go'
             - '!**/pkg/api/checks_inspect.go'
             - '!**/pkg/api/webhook_ops_handlers.go'
+          # A deny entry matches every import path it prefixes, so
+          # pkg/github also denies pkg/githubmanifest, which is GitHub code too.
           deny:
             - pkg: github.com/google/go-github
               desc: 'GitHub code belongs in the GitHub adapter (pkg/github, pkg/webhook). Return a decision from here and let the adapter render and post it.'
