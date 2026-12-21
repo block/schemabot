@@ -445,6 +445,7 @@ func previewCommentApplyFlowAllOutput() {
 		{"APPLY BLOCKED: ALREADY APPLYING THE LATEST COMMIT", func() { fmt.Print(webhooktemplates.PreviewCommentApplyInProgressLatestCommit()) }},
 		{"APPLY BLOCKED: PR CLOSED", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedClosedPR()) }},
 		{"APPLY BLOCKED: PR MERGED", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedMergedPR()) }},
+		{"PLAN BLOCKED: PR FROM A FORK", func() { fmt.Print(webhooktemplates.PreviewCommentPlanBlockedForkPR()) }},
 		{"APPLY BLOCKED: PR FROM A FORK", func() { fmt.Print(webhooktemplates.PreviewCommentApplyBlockedForkPR()) }},
 		{"APPLY BLOCKED: BASE SCHEMA CHANGED SINCE PR DIVERGED", func() { fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejected()) }},
 		{"APPLY BLOCKED: SYMLINK TARGET CHANGED SINCE PR DIVERGED", func() {

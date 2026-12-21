@@ -47,6 +47,7 @@ func TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor(t *testing.T) {
 	assert.Equal(t, "abc123", pending.HeadSHA)
 	assert.Equal(t, checkStatusCompleted, pending.Status)
 	assert.Equal(t, checkConclusionActionRequired, pending.Conclusion)
+	assert.Equal(t, untrustedForkPendingSummary, pending.ChangeSummary)
 
 	plans, err := f.svc.Storage().Plans().GetByPR(t.Context(), repo, 1)
 	require.NoError(t, err)
@@ -67,7 +68,16 @@ func TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor(t *testing.T) {
 	conclusion, _ := computeAggregate(perDatabase, nil)
 	assert.NotEqual(t, checkConclusionSuccess, conclusion, "a fold over the pending state must not pass")
 
-	req := buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot plan -e staging", isPR: true}, nil)
+	// A redelivery of the PR event finds every database already held and
+	// posts no second comment.
+	client, err := f.h.clientForRepo(repo, 12345)
+	require.NoError(t, err)
+	_, err = f.h.dispatchAutoPlanForPR(t.Context(), client, repo, 1, "abc123", 12345, "pull_request", "opened", "", "delivery-redelivered", autoPlanOptions{})
+	require.NoError(t, err)
+	nextAggregateCheckRun(t, f.result.checkRuns)
+	assertNoCommentContaining(t, f.result.comments, "Plan Not Generated")
+
+	req := buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot plan -e staging", isPR: true, userLogin: "maintainer"}, nil)
 	planned := httptest.NewRecorder()
 	f.h.ServeHTTP(planned, req)
 	require.Equal(t, http.StatusOK, planned.Code)
@@ -76,8 +86,6 @@ func TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor(t *testing.T) {
 
 	// A late redelivery of the PR event for the same commit finds the plan's
 	// result and leaves it standing.
-	client, err := f.h.clientForRepo(repo, 12345)
-	require.NoError(t, err)
 	dispatch, err := f.h.dispatchAutoPlanForPR(t.Context(), client, repo, 1, "abc123", 12345, "pull_request", "opened", "", "delivery-late", autoPlanOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, "skipped: PR author is not trusted to auto-plan", dispatch.message)
@@ -87,6 +95,46 @@ func TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor(t *testing.T) {
 	assert.Equal(t, "abc123", result.HeadSHA)
 	assert.Equal(t, checkConclusionSuccess, result.Conclusion, "a redelivered event must not take back a requested plan's result")
 	assert.NotEqual(t, storage.PlanPendingSummary, result.ChangeSummary)
+	waitForPassingAggregate(t, f.result.checkRuns)
+
+	// The merge gate then blocks the plan's result because another PR changed
+	// the live schema, and its Check Run update fails. The catch-up delivery
+	// it queues for this head publishes the stored block.
+	blocked := *result
+	blocked.Conclusion = checkConclusionActionRequired
+	blocked.BlockingReason = untrustedForkReplanDeferredBlock.blockingReason
+	blocked.ErrorMessage = untrustedForkReplanDeferredBlock.message
+	require.NoError(t, f.svc.Storage().Checks().Upsert(t.Context(), &blocked))
+	_, err = f.h.dispatchAutoPlanForPR(t.Context(), client, repo, 1, "abc123", 12345, "pull_request", "synchronize", "", "delivery-merge-gate-catch-up", autoPlanOptions{})
+	require.NoError(t, err)
+	caughtUp := nextAggregateCheckRun(t, f.result.checkRuns)
+	assert.Equal(t, checkStatusCompleted, caughtUp.Status)
+	assert.NotEqual(t, checkConclusionSuccess, caughtUp.Conclusion, "the catch-up delivery must publish the merge gate's block")
+	assertNoCommentContaining(t, f.result.comments, "Plan Not Generated")
+}
+
+// A fork PR delivery that stores its pending check state but cannot post the
+// failing Check Run is retried. The Plan Not Generated comment went out on
+// the first attempt, and the retry posts the Check Run without a second
+// comment.
+func TestE2EAutoPlanHoldRetryAfterAFailedCheckRunKeepsOneComment(t *testing.T) {
+	const repo = "octocat/hello-world"
+	dbName := "webhook_autoplan_fork_check_retry"
+	f := setupForkAutoPlan(t, dbName, "NONE")
+	client, err := f.h.clientForRepo(repo, 12345)
+	require.NoError(t, err)
+
+	f.result.FailCheckRunWrites.Store(true)
+	_, err = f.h.dispatchAutoPlanForPR(t.Context(), client, repo, 1, "abc123", 12345, "pull_request", "opened", "", "delivery-first", autoPlanOptions{})
+	require.Error(t, err, "a delivery that could not post its failing Check Run must be retried")
+	nextCommentContaining(t, f.result.comments, "Plan Not Generated")
+
+	f.result.FailCheckRunWrites.Store(false)
+	_, err = f.h.dispatchAutoPlanForPR(t.Context(), client, repo, 1, "abc123", 12345, "pull_request", "opened", "", "delivery-first", autoPlanOptions{})
+	require.NoError(t, err)
+	held := nextAggregateCheckRun(t, f.result.checkRuns)
+	assert.Equal(t, checkConclusionFailure, held.Conclusion)
+	assertNoCommentContaining(t, f.result.comments, "Plan Not Generated")
 }
 
 // An apply comment on a PR from a fork whose author is not an owner, member,
@@ -115,6 +163,51 @@ func TestE2EApplyRefusesAForkPRFromAnOutsideAuthor(t *testing.T) {
 	require.NoError(t, err)
 	for _, plan := range plans {
 		assert.NotEqual(t, dbName, plan.Database, "a refused apply must not plan the database")
+	}
+}
+
+// A plan comment on a PR from a fork by an outside author runs only when an
+// owner, member, or collaborator posts it. The author's own plan comment is
+// refused, with a comment that says who can plan the PR, and nothing is
+// planned. A member's plan comment on the same PR plans it.
+func TestE2EPlanCommandOnAForkPRRequiresATrustedCommenter(t *testing.T) {
+	const repo = "octocat/hello-world"
+	dbName := "webhook_plan_fork_commenter"
+	f := setupForkAutoPlan(t, dbName, "CONTRIBUTOR")
+
+	req := buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot plan -e staging", isPR: true, authorAssociation: "CONTRIBUTOR"}, nil)
+	rr := httptest.NewRecorder()
+	f.h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	refusal := nextCommentContaining(t, f.result.comments, "Plan Blocked")
+	assert.Contains(t, refusal, "## ⛔ Plan Blocked: PR Is From a Fork — Staging")
+	assert.Contains(t, refusal, "This PR comes from the fork `stranger/hello-world`, and @testuser is not an owner, member, or collaborator of this repository.")
+	assert.Contains(t, refusal, "On such a PR, a plan runs only when an owner, member, or collaborator comments `schemabot plan`.")
+	plans, err := f.svc.Storage().Plans().GetByPR(t.Context(), repo, 1)
+	require.NoError(t, err)
+	for _, plan := range plans {
+		assert.NotEqual(t, dbName, plan.Database, "a refused plan must not plan the database")
+	}
+
+	req = buildWebhookRequest(t, webhookPayloadOpts{comment: "schemabot plan -e staging", isPR: true, userLogin: "maintainer", authorAssociation: "MEMBER", commentID: 43}, nil)
+	rr = httptest.NewRecorder()
+	f.h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+	waitForPassingAggregate(t, f.result.checkRuns)
+}
+
+// assertNoCommentContaining fails the test when a PR comment containing want
+// is already queued.
+func assertNoCommentContaining(t *testing.T, comments <-chan string, want string) {
+	t.Helper()
+	for {
+		select {
+		case comment := <-comments:
+			assert.NotContains(t, comment, want)
+		default:
+			return
+		}
 	}
 }
 

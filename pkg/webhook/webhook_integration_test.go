@@ -524,6 +524,10 @@ type planFlowResult struct {
 	// branch advancing after the PR diverged install a provider returning
 	// the moved tip and register comparison fixtures for it.
 	BaseTip atomic.Pointer[func() string]
+
+	// FailCheckRunWrites makes every Check Run create and update fail with a
+	// server error, for tests of a delivery that could not post its check.
+	FailCheckRunWrites atomic.Bool
 }
 
 func (p *planFlowResult) nextHeadSHA() string {
@@ -1126,6 +1130,10 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 	// resolves its reuse/rewind decision from that list.
 	checkRunState := &fakeCheckRunStore{}
 	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
+		if result.FailCheckRunWrites.Load() {
+			http.Error(w, "check run write failed", http.StatusInternalServerError)
+			return
+		}
 		var body checkRunCapture
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		result.checkRuns <- body
@@ -1135,6 +1143,10 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 	})
 
 	mux.HandleFunc("PATCH /repos/octocat/hello-world/check-runs/", func(w http.ResponseWriter, r *http.Request) {
+		if result.FailCheckRunWrites.Load() {
+			http.Error(w, "check run write failed", http.StatusInternalServerError)
+			return
+		}
 		var body checkRunCapture
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		result.checkRuns <- body

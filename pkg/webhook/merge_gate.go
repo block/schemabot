@@ -850,10 +850,16 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 	if !replanAllowed {
 		// A PR the gate would not re-plan anyway still gets the words that
 		// name its way out: a fork PR from an outside author is re-planned
-		// only by someone commenting the plan command (AZ-15).
+		// only by someone commenting the plan command (AZ-15). Both blocks keep
+		// the sibling from merging, so when the PR cannot be read the general
+		// block stands in rather than retrying the request for wording alone.
 		trusted, err := h.siblingAuthorTrusted(prCtx, client, req, check)
 		if err != nil {
-			return err
+			h.logger.Warn("merge gate could not read a sibling PR's author past the re-plan cap; blocking it with the general deferred re-plan wording",
+				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+				"check_head_sha", check.HeadSHA, "environment", req.Environment,
+				"database_type", req.DatabaseType, "database", req.DatabaseName, "error", err)
+			return h.deferSiblingReplan(prCtx, client, req, check)
 		}
 		if !trusted {
 			return h.deferUntrustedForkReplan(prCtx, client, req, check)

@@ -287,7 +287,7 @@ var schemaChangedReplanDeferredBlock = checkBlockReason{
 // own (AZ-15), so only a maintainer's `schemabot plan` releases it.
 var untrustedForkReplanDeferredBlock = checkBlockReason{
 	blockingReason: checkstate.BlockSchemaChangedReplanDeferred,
-	message:        "This database's live schema changed after the plan. Comment `schemabot plan` to re-plan this PR against the new schema.",
+	message:        "This database's live schema changed after the plan. An owner, member, or collaborator can comment `schemabot plan` to re-plan this PR against the new schema.",
 }
 
 // namespacePlacementRefusedBlock is used when an environment's plan was refused

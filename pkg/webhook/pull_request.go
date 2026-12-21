@@ -840,7 +840,7 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	for _, cfg := range planConfigs {
 		database := cfg.Config.Database
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleMultiEnvPlan(repo, pr, database, tenant, installationID, "", true, commandScopeDatabases, postPlanComment, 0, unmanagedPlanNote, admission)
+			h.handleMultiEnvPlan(repo, pr, database, tenant, installationID, "", "", true, commandScopeDatabases, postPlanComment, 0, unmanagedPlanNote, admission)
 		})
 	}
 

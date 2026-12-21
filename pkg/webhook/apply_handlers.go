@@ -151,7 +151,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return false, nil
 	}
 
-	if blocked, gateErr := h.enforceTrustedForkApply(ctx, client, repo, pr, installationID, environment, schemaResult.Database, requestedBy, result.SuppressRetryComments); gateErr != nil {
+	if blocked, gateErr := h.enforceTrustedForkApply(ctx, client, repo, pr, installationID, action.Apply, environment, schemaResult.Database, requestedBy, result.SuppressRetryComments); gateErr != nil {
 		return true, fmt.Errorf("apply command fork gate %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		return false, nil
@@ -1178,6 +1178,15 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 
 	if blocked, gateErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, schemaResult.Database, schemaResult.Type, environment, action.ApplyConfirm, result.SuppressRetryComments); gateErr != nil {
 		return true, fmt.Errorf("apply-confirm command actor authorization gate %s#%d: %w", repo, pr, gateErr)
+	} else if blocked {
+		return false, nil
+	}
+
+	// The apply that took the lock passed this gate already. Checking again
+	// covers an author whose access was removed between apply and
+	// apply-confirm.
+	if blocked, gateErr := h.enforceTrustedForkApply(ctx, client, repo, pr, installationID, action.ApplyConfirm, environment, schemaResult.Database, requestedBy, result.SuppressRetryComments); gateErr != nil {
+		return true, fmt.Errorf("apply-confirm command fork gate %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		return false, nil
 	}

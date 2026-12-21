@@ -404,7 +404,7 @@ func MergeGateBlockingReasons() []string {
 const SchemaRemovedAfterApplyStartedBlockingReason = "schema_removed_after_apply_started"
 
 // PlanPendingSummary is the Check.ChangeSummary MarkPlanPending stores on a
-// row that waits for a fresh plan.
+// row that waits for a fresh plan, when the caller names no summary of its own.
 const PlanPendingSummary = "Waiting for a fresh plan"
 
 type Check struct {

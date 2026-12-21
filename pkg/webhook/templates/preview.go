@@ -2338,6 +2338,13 @@ func PreviewCommentAutoPlanNotRunForFork() string {
 	return RenderAutoPlanNotRunForFork(previewForkPR)
 }
 
+// PreviewCommentPlanBlockedForkPR renders a sample plan rejection for a PR
+// from a fork whose author the repository does not trust, commented by someone
+// who is not an owner, member, or collaborator either.
+func PreviewCommentPlanBlockedForkPR() string {
+	return RenderPlanBlockedForkPR("staging", previewRequestedBy, previewForkPR)
+}
+
 // PreviewCommentApplyBlockedForkPR renders a sample apply rejection for a PR
 // from a fork whose author the repository does not trust.
 func PreviewCommentApplyBlockedForkPR() string {

@@ -386,6 +386,8 @@ type CheckStore interface {
 	// MarkPlanPending inserts a blocking placeholder or invalidates a successful
 	// result before retrying a failed plan. Existing blocking state and apply
 	// ownership are preserved; only a replacement result may restore success.
+	// The placeholder's summary is check.ChangeSummary when it is set, and
+	// PlanPendingSummary otherwise.
 	MarkPlanPending(ctx context.Context, check *Check) error
 
 	// ClearAggregateBlock clears the blocking reason on stored aggregate check

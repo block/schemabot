@@ -965,7 +965,7 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 		// push changed what the PR plans. It re-plans the one database the
 		// settled apply held the check for.
 		postPlanComment := h.replanPostsPlanComment(context.Background(), a, prInfo.HeadSHA)
-		h.handleMultiEnvPlan(a.Repository, a.PullRequest, a.Database, tenant, a.InstallationID, "", true, 1, postPlanComment, 0, nil, admission)
+		h.handleMultiEnvPlan(a.Repository, a.PullRequest, a.Database, tenant, a.InstallationID, "", "", true, 1, postPlanComment, 0, nil, admission)
 	})
 }
 

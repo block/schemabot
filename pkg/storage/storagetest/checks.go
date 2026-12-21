@@ -1709,6 +1709,29 @@ func TestChecks(t *testing.T, h Harness) {
 		}
 	})
 
+	// A caller can name the placeholder's summary. It is written where the
+	// placeholder is written, a new row or a demoted success, and a row that
+	// already blocks keeps the summary it has.
+	t.Run("MarkPlanPendingNamedSummary", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		check := &storage.Check{Repository: "octocat/held", PullRequest: 8, HeadSHA: "head-a", Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: "held_db", ChangeSummary: "Plan not generated"}
+		require.NoError(t, store.Checks().MarkPlanPending(ctx, check))
+		stored, err := store.Checks().Get(ctx, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "Plan not generated", stored.ChangeSummary)
+		assert.Equal(t, checkstate.ConclusionActionRequired, stored.Conclusion)
+
+		next := *check
+		next.HeadSHA, next.ChangeSummary = "head-b", ""
+		require.NoError(t, store.Checks().MarkPlanPending(ctx, &next))
+		stored, err = store.Checks().Get(ctx, check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName)
+		require.NoError(t, err)
+		assert.Equal(t, "Plan not generated", stored.ChangeSummary, "a row that already blocks keeps its summary")
+		assert.Equal(t, "head-a", stored.HeadSHA)
+	})
+
 	t.Run("AggregateRenderTravelsWithUpsert", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

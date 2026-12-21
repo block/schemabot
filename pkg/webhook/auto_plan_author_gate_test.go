@@ -12,6 +12,11 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
+// trustedCommenter is the author_association of a plan command from an owner,
+// member, or collaborator, which plans any PR. Tests of the plan path that are
+// not about where the PR comes from pass it.
+const trustedCommenter = "MEMBER"
+
 // Auto-plan trusts a PR whose head branch lives in the repository it targets,
 // whoever wrote it, and a PR from a fork only when GitHub reports its author as
 // an owner, member, or collaborator. A fork that has been deleted has no head
