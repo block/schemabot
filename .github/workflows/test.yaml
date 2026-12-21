@@ -173,17 +173,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Shard names name the packages they select, as the integration
-          # shards do. scripts/ci/unit-shard-packages.sh maps each name to its
-          # packages, and per-package is the exact inverse of the dedicated
-          # shard, so every package runs in exactly one shard.
+          # Shard names name the packages they select.
+          # scripts/ci/unit-shard-packages.sh maps each name to its packages,
+          # and other-packages is the exact inverse of the dedicated shards,
+          # so every package runs in exactly one shard.
           #
           # pkg/tern, pkg/webhook and pkg/webhook/templates run the longest
           # tests, and on one runner they finish after everything else has
-          # compiled and run. Peeled onto their own runner, they no longer set
-          # the wall time for the rest of the packages.
-          - shard: tern-webhook
-          - shard: per-package
+          # compiled and run. Peeled onto runners of their own, they no longer
+          # set the wall time for the rest of the packages.
+          - shard: tern
+          - shard: webhook
+          - shard: other-packages
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
         with:
@@ -228,10 +229,10 @@ jobs:
           echo "::endgroup::"
           make test-unit-go UNIT_PKGS="$(printf '%s\n' "$pkgs" | tr '\n' ' ')"
       - name: "Script tests"
-        if: matrix.shard == 'per-package'
+        if: matrix.shard == 'other-packages'
         run: make test-unit-scripts
       - name: "Consumer-module startup test"
-        if: matrix.shard == 'per-package'
+        if: matrix.shard == 'other-packages'
         run: make test-consumer-module
 
   integration:
