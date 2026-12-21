@@ -357,14 +357,16 @@ it. With a remote data plane, save the [engine log](#watch-it) too.
 
 ### End a stuck apply in storage
 
-**Use SchemaBot's storage database. Never run this SQL on the tables you
-are changing.** A manual edit can leave the apply, its operations, its
-table tasks and its pending requests in different states. Read the whole
-procedure before you write.
+**You need direct read and write access to SchemaBot's internal storage
+database.** If you only have access through the CLI or PR comments, stop
+here. Never run this SQL on the database whose schema you are changing.
+
+A manual edit can leave the apply, its operations, its table tasks and its
+pending requests in different states. Read the whole procedure before you
+write.
 
 **Pick the storage.** In local mode there is only one. Otherwise use the
-storage of [the side that is stuck](#which-part-is-stuck). Connect with
-a role that can write to that database.
+storage of [the side that is stuck](#which-part-is-stuck).
 
 - For local or control plane storage, use the apply ID from the CLI.
 - For remote data plane storage, run
