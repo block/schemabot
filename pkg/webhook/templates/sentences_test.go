@@ -107,9 +107,12 @@ var (
 	digitGroup = regexp.MustCompile(`(\d)[,:](\d)`)
 	// htmlTag drops markup such as <relative-time>, keeping its text.
 	htmlTag = regexp.MustCompile(`<[^>]+>`)
-	// listLabel drops a lead-in such as "- `users`: " or "**Reason**: ",
-	// which labels the sentence after it rather than joining a clause to it.
-	listLabel = regexp.MustCompile(`^\s*(?:[-*>]\s*|\d+\.\s+)*[^:.]{0,40}?:\s`)
+	// listLabel drops a lead-in that labels the sentence after it rather than
+	// joining a clause to it: a bold label ("**Reason**: "), a code span
+	// ("- `users`: ", which is § by then) or a plain label of one or two
+	// words ("Next step: "). Longer opening text before a colon is a clause
+	// and still counts.
+	listLabel = regexp.MustCompile(`^\s*(?:[-*>]\s*|\d+\.\s+)*(?:\*\*[^*]{1,40}?(?::\*\*|\*\*:)|§:|[\p{L}\p{N}'’]+(?: [\p{L}\p{N}'’]+)?:)\s`)
 	// word counts the words in a run between separators.
 	word = regexp.MustCompile(`[\p{L}\p{N}§'’]+`)
 	// notSchemaBotProse marks lines SchemaBot shows as another program wrote
@@ -137,10 +140,12 @@ func TestCrowdedSentencesCountsClausesNotListItems(t *testing.T) {
 		"Recreate the view, restoring its grants, comment, owner, rules, and column defaults.",
 		"- `users`: the table has 48,200 rows (over the 10,000 bound, the limit, the cap, the ceiling).",
 		"> ❌ **Error:** table orders failed: preflight check failed: values are unsafe: keep their order, and append new ones",
+		"SchemaBot refuses the apply: the freeze is active, and this work must wait, until the freeze ends, before you try again.",
 	}, "\n")
 	assert.Equal(t, []string{
 		"Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a § or § the change still needs.",
-	}, crowdedSentences(markdown))
+		"SchemaBot refuses the apply: the freeze is active, and this work must wait, until the freeze ends, before you try again.",
+	}, crowdedSentences(markdown), "a clause before a colon is not a label, so its colon still counts")
 }
 
 // crowdedSentences returns each sentence of markdown, outside code fences,
