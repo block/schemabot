@@ -124,6 +124,11 @@ type DDLChange struct {
 	// Refused marks a change an engine refuses. The summary counts it as
 	// refused rather than as work, so it never reads as a table to alter.
 	Refused bool
+	// Dialect is the SQL dialect of the database the change runs on, when the
+	// caller knows it. The summary checks a MySQL-family change for a set of
+	// new objects without parsing it, since only PostgreSQL plans hold one.
+	// Empty means the caller does not know, and the summary parses the change.
+	Dialect schema.Dialect
 }
 
 // NamespaceChange groups DDL and VSchema changes for a single namespace (keyspace/schema).
@@ -149,72 +154,73 @@ func WriteNamespaceChanges(namespaces []NamespaceChange, isMySQL bool, database 
 	singleNamespace := OmitsNamespaceHeader(names, isMySQL, database)
 
 	// Sort a copy so callers aren't affected by reordering. This keeps output
-	// stable and groups similarly named namespaces together, but collapsing
-	// still only applies to consecutive namespaces with identical changes.
-	sorted := make([]NamespaceChange, len(namespaces))
-	copy(sorted, namespaces)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].Namespace < sorted[j].Namespace
-	})
-	namespaces = sorted
-
-	// Group consecutive keyspaces with identical DDL changes for collapsing.
-	type nsGroup struct {
-		namespaces []NamespaceChange
-	}
-	var groups []nsGroup
+	// stable whatever order the server listed the namespaces in.
+	sorted := make([]NamespaceChange, 0, len(namespaces))
 	for _, ns := range namespaces {
 		if len(ns.Changes) == 0 && !ns.VSchemaChanged && !ns.Finalize {
 			continue
 		}
-		// Try to merge with previous group if DDL is identical
-		if len(groups) > 0 && collapsible(ns) {
-			prev := &groups[len(groups)-1]
-			if collapsible(prev.namespaces[0]) && ddlChangesEqual(prev.namespaces[0].Changes, ns.Changes) {
-				prev.namespaces = append(prev.namespaces, ns)
-				continue
+		sorted = append(sorted, ns)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Namespace < sorted[j].Namespace
+	})
+
+	// Namespaces whose changes are identical print them once, under a header
+	// that names every one of them, the way the PR comment does.
+	folds := presentation.FoldNamespaces(sorted,
+		func(ns NamespaceChange) string { return ns.Namespace },
+		namespaceWorkKey)
+	noun := presentation.KeyspaceNoun
+	if isMySQL {
+		noun = presentation.SchemaNoun
+	}
+	for _, fold := range folds {
+		ns := fold.Item
+		if !singleNamespace {
+			fmt.Print(formatNamespacesHeader(noun, fold.Namespaces, len(sorted)))
+		}
+		if ns.VSchemaChanged {
+			fmt.Println(indentTable + "~ VSchema:")
+			if ns.VSchemaDiff != "" {
+				fmt.Print(FormatVSchemaDiff(ns.VSchemaDiff, indentContent))
+				fmt.Println()
 			}
 		}
-		groups = append(groups, nsGroup{namespaces: []NamespaceChange{ns}})
-	}
-
-	const collapseThreshold = 6
-	const maxShown = 3
-
-	for _, g := range groups {
-		if !singleNamespace && len(g.namespaces) >= collapseThreshold {
-			// Show first few keyspace headers, then collapse the rest
-			for i, ns := range g.namespaces {
-				if i >= maxShown {
-					fmt.Printf("\n  %s... and %d more keyspaces with identical changes%s\n",
-						ANSIDim(), len(g.namespaces)-maxShown, ANSIReset())
-					break
-				}
-				fmt.Print(FormatKeyspaceHeader(ns.Namespace))
-			}
-			// Show DDL once
-			WriteSQLChanges(g.namespaces[0].Changes, dialect)
-		} else {
-			for _, ns := range g.namespaces {
-				if !singleNamespace {
-					fmt.Print(FormatKeyspaceHeader(ns.Namespace))
-				}
-				if ns.VSchemaChanged {
-					fmt.Println(indentTable + "~ VSchema:")
-					if ns.VSchemaDiff != "" {
-						fmt.Print(FormatVSchemaDiff(ns.VSchemaDiff, indentContent))
-						fmt.Println()
-					}
-				}
-				if ns.Finalize && !ns.VSchemaChanged && len(ns.Changes) == 0 {
-					fmt.Println(indentTable + "~ Finalized by the engine once every shard's DDL has landed")
-				}
-				if len(ns.Changes) > 0 {
-					WriteSQLChanges(ns.Changes, dialect)
-				}
-			}
+		if ns.Finalize && !ns.VSchemaChanged && len(ns.Changes) == 0 {
+			fmt.Println(indentTable + "~ Finalized by the engine once every shard's DDL has landed")
+		}
+		if len(ns.Changes) > 0 {
+			WriteSQLChanges(ns.Changes, dialect)
 		}
 	}
+}
+
+// formatNamespacesHeader heads the changes a fold of namespaces shares: the
+// namespace's own header for one, and for several how many of the plan's
+// namespaces they are, with their names listed beneath.
+func formatNamespacesHeader(noun presentation.Noun, namespaces []string, total int) string {
+	if len(namespaces) == 1 {
+		return FormatKeyspaceHeader(namespaces[0])
+	}
+	count := noun.Count(len(namespaces))
+	if len(namespaces) < total {
+		count = presentation.CoveragePhrase(noun, len(namespaces), total)
+	}
+	header := strings.TrimSuffix(FormatKeyspaceHeader(count), "\n")
+	return header + fmt.Sprintf("  %s%s%s\n\n", ANSIDim(), ui.TerminalSafeLine(strings.Join(namespaces, ", ")), ANSIReset())
+}
+
+// namespaceWorkKey is everything WriteNamespaceChanges prints for a
+// namespace's changes except the namespace's name, so two namespaces with the
+// same key print the same lines.
+func namespaceWorkKey(ns NamespaceChange) string {
+	var b strings.Builder
+	for _, c := range ns.Changes {
+		fmt.Fprintf(&b, "%q %q %q %t %t %q\n", c.ChangeType, c.TableName, c.DDL, c.CatalogOnly, c.Refused, c.Notes)
+	}
+	fmt.Fprintf(&b, "vschema %t %q finalize %t\n", ns.VSchemaChanged, ns.VSchemaDiff, ns.Finalize)
+	return b.String()
 }
 
 // OmitsNamespaceHeader reports whether WriteNamespaceChanges writes the
@@ -223,27 +229,6 @@ func WriteNamespaceChanges(namespaces []NamespaceChange, isMySQL bool, database 
 // namespace header, which brings its own blank line above it.
 func OmitsNamespaceHeader(namespaces []string, isMySQL bool, database string) bool {
 	return len(namespaces) == 1 && isMySQL && namespaces[0] == database
-}
-
-// collapsible reports whether a namespace renders as its DDL alone, so it can
-// collapse with neighbours that have the same DDL. A VSchema change renders
-// its own section, and a finalize renders its own line when it is the
-// namespace's only work.
-func collapsible(ns NamespaceChange) bool {
-	return !ns.VSchemaChanged && (!ns.Finalize || len(ns.Changes) > 0)
-}
-
-// ddlChangesEqual returns true if two slices of DDL changes have identical content.
-func ddlChangesEqual(a, b []DDLChange) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].ChangeType != b[i].ChangeType || a[i].DDL != b[i].DDL || a[i].TableName != b[i].TableName {
-			return false
-		}
-	}
-	return true
 }
 
 // colorizeDiffLine applies ANSI colors to a diff line: green for additions,
@@ -546,6 +531,11 @@ func newObjectSetOperation(op string) bool {
 // emits one, and no MySQL or Vitess change parses as one, so every other
 // change is counted as the single table it names.
 func newObjectSetIn(c DDLChange) (ddl.NewObjectSet, bool) {
+	if c.Dialect == schema.DialectMySQL {
+		slog.Debug("plan summary counts a MySQL-family change as one table: only PostgreSQL plans hold a set of new objects",
+			"namespace", c.Namespace, "table", c.TableName)
+		return ddl.NewObjectSet{}, false
+	}
 	parser, err := ddl.ParserForDialect(schema.DialectPostgres)
 	if err != nil {
 		slog.Warn("plan summary cannot read a set of new objects; it is counted as one table to create",
@@ -893,6 +883,25 @@ func WriteChangeNotice(severity, heading string, changes []UnsafeChange) {
 		return
 	}
 	fmt.Println(severity + " " + heading)
+	writeNoticeChanges(changes)
+	fmt.Println()
+}
+
+// WriteDirectChangeNotice lists the changes the direct execution policy runs
+// as native MySQL DDL, then points at the page that says how such a statement
+// locks its table, the way the PR comment's linked heading does.
+func WriteDirectChangeNotice(changes []UnsafeChange) {
+	if len(changes) == 0 {
+		return
+	}
+	fmt.Println(glyph.Attention + " Direct execution: runs as native MySQL DDL, not through Spirit:")
+	writeNoticeChanges(changes)
+	fmt.Println("  " + DocsLine(ui.DirectExecutionDocURL))
+	fmt.Println()
+}
+
+// writeNoticeChanges numbers a notice's changes, each with its reason.
+func writeNoticeChanges(changes []UnsafeChange) {
 	for i, c := range changes {
 		reason := c.Reason
 		if reason == "" {
@@ -900,7 +909,6 @@ func WriteChangeNotice(severity, heading string, changes []UnsafeChange) {
 		}
 		fmt.Printf("  %d. %s: %s\n", i+1, ui.TerminalSafeLine(c.Table), ui.TerminalSafeInline(reason))
 	}
-	fmt.Println()
 }
 
 // BlockedChange is a planned change its engine refuses to run. Causes is the
@@ -1122,8 +1130,12 @@ func writeUnsafeChangesList(changes []UnsafeChange) {
 // stay on the finding's line without their control runes.
 func unsafeFindingLines(changes []UnsafeChange) []string {
 	var lines []string
-	for _, c := range changes {
+	for _, fold := range foldUnsafeNamespaces(changes) {
+		c := fold.Item
 		table := ui.TerminalSafeLine(c.Table)
+		if c.PlanNamespaces > 1 && len(fold.Namespaces) > 0 {
+			table += " in " + presentation.NamespacesPhrase(presentation.NamespaceNounFor(c.PlanDatabaseType), fold.Namespaces, c.PlanNamespaces, ui.TerminalSafeLine)
+		}
 		reasons := unsafeChangeFindings(c)
 		if len(reasons) == 0 {
 			lines = append(lines, table+": "+ui.TerminalSafeLine(c.ChangeType))
@@ -1136,6 +1148,17 @@ func unsafeFindingLines(changes []UnsafeChange) []string {
 	return lines
 }
 
+// foldUnsafeNamespaces merges the unsafe changes that differ only in their
+// namespace, so a change a database runs in each of its schemas is listed
+// once, the way the PR comment lists it.
+func foldUnsafeNamespaces(changes []UnsafeChange) []presentation.NamespaceFold[UnsafeChange] {
+	return presentation.FoldNamespaces(changes,
+		func(c UnsafeChange) string { return c.Namespace },
+		func(c UnsafeChange) string {
+			return fmt.Sprintf("%q %q %q %q %q %d %q", c.Table, c.Reason, c.Reasons, c.DDL, c.ChangeType, c.PlanNamespaces, c.PlanDatabaseType)
+		})
+}
+
 // countUnsafeFindings sums the individual findings across changes so the
 // apply-blocked heading counts exactly what the list below shows; a change
 // with no parseable reason still counts once. The PR comment's
@@ -1143,7 +1166,8 @@ func unsafeFindingLines(changes []UnsafeChange) []string {
 // agree so the CLI and PR comment report the same count for the same plan.
 func countUnsafeFindings(changes []UnsafeChange) int {
 	n := 0
-	for _, c := range changes {
+	for _, fold := range foldUnsafeNamespaces(changes) {
+		c := fold.Item
 		if reasons := unsafeChangeFindings(c); len(reasons) > 0 {
 			n += len(reasons)
 		} else {

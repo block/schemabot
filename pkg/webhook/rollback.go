@@ -367,6 +367,9 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	observedPin := ""
 	if existingLock != nil {
 		observedPin = existingLock.PendingPlanID
+		// Only the row the rollback found is re-pinned: a lock an operator
+		// released while it planned is not re-created.
+		lock.ID = existingLock.ID
 	}
 	if err := lockStore.AcquireIfPendingPlanID(ctx, lock, observedPin); err != nil {
 		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)

@@ -255,7 +255,7 @@ func (s *Service) PlanDeploymentDiffs(ctx context.Context, req PlanRequest, prim
 				return nil
 			}
 			if err != nil {
-				PlanFailureLog(s.logger, err)("plan deployment diff failed; deployment will block the review rollup",
+				PlanFailureLog(s.logger, err)("plan deployment diff failed. Deployment will block the review rollup",
 					"database", req.Database,
 					"environment", req.Environment,
 					"deployment", target.Deployment,
@@ -517,10 +517,10 @@ func memberSchemaFiles(req PlanRequest, member routing.ExecutionTarget) (map[str
 		}
 		selectionErr := &NamespaceSelectionError{Database: req.Database, Environment: req.Environment, Target: member.Target, Namespace: namespace}
 		if slices.Contains(req.IgnoredNamespaces, namespace) {
-			selectionErr.reason = "ignore_namespaces withholds from this plan; remove it from one of the two"
+			selectionErr.reason = "ignore_namespaces withholds from this plan. Remove it from one of the two"
 			return nil, selectionErr
 		}
-		selectionErr.reason = fmt.Sprintf("the schema files do not declare (declared: %s); a targets entry can only select namespaces the schema directory declares",
+		selectionErr.reason = fmt.Sprintf("the schema files do not declare (declared: %s). A targets entry can only select namespaces the schema directory declares",
 			strings.Join(slices.Sorted(maps.Keys(req.SchemaFiles)), ", "))
 		return nil, selectionErr
 	}
@@ -596,7 +596,7 @@ type NamespaceCoverageError struct {
 }
 
 func (e *NamespaceCoverageError) Error() string {
-	return fmt.Sprintf("database %q environment %q declares namespaces [%s] that no targets entry selects; select each on the target that holds it, or list it in ignore_namespaces to keep it out of the rollout",
+	return fmt.Sprintf("database %q environment %q declares namespaces [%s] that no targets entry selects. Select each on the target that holds it, or list it in ignore_namespaces to keep it out of the rollout",
 		e.Database, e.Environment, strings.Join(e.Uncovered, ", "))
 }
 

@@ -287,7 +287,7 @@ func TestExecuteApplySequential_StartsNoFurtherTaskUntilTheTerminalWriteLands(t 
 // target, since the work would run alongside that apply's schema change.
 func TestExecuteApply_StandsDownWhenStartWriteEndsTheDrive(t *testing.T) {
 	refusals := map[string]error{
-		"reopen refused": fmt.Errorf("apply apply-1 is completed; update to running would reopen it: %w", storage.ErrApplyReopenRefused),
+		"reopen refused": fmt.Errorf("apply apply-1 is completed, so an update to running would reopen it: %w", storage.ErrApplyReopenRefused),
 		"lease lost":     fmt.Errorf("apply apply-1 lease taken by another driver: %w", storage.ErrApplyLeaseLost),
 		"target busy":    fmt.Errorf("apply apply-2 is active on orders/staging: %w", storage.ErrActiveApplyExists),
 	}

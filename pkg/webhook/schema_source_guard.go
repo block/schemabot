@@ -152,6 +152,6 @@ func (h *Handler) unmanagedSchemaDirMessage(repo string, unmanagedFiles []string
 		"",
 		strings.Join(lines, "\n"),
 		"",
-		"Restore the `schemabot.yaml` config for these directories, or ask whoever runs SchemaBot to remove the directory from `allowed_dirs` in the server config to offboard it.",
+		"Restore the `schemabot.yaml` config for these directories, or remove the directory from `allowed_dirs` in the server config to offboard it.",
 	}, "\n")
 }

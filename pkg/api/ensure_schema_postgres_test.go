@@ -44,7 +44,7 @@ func TestVerifyStorageSessionAffinity_RefusesLockerThatCannotVerify(t *testing.T
 	err := verifyStorageSessionAffinity(t.Context(), nil, unverifiableLocker{}, "schemabot")
 
 	require.Error(t, err)
-	assert.ErrorContains(t, err, "refusing to bootstrap storage database \"schemabot\" without cross-instance exclusion")
+	assert.ErrorContains(t, err, "Refusing to bootstrap storage database \"schemabot\" without cross-instance exclusion")
 }
 
 // The embedded PostgreSQL schema files are the source of truth for the

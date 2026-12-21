@@ -393,7 +393,7 @@ func TestPlanDeploymentDiffs_MemberHungPastTheBudgetIsLoggedAsAFailure(t *testin
 	assert.ErrorContains(t, err, "plan deployment diffs for testapp/production stopped with")
 	assert.ErrorContains(t, err, "of 2 rollout members finished")
 	assert.Nil(t, results, "a plan that ran out of budget has no rollup to report")
-	assert.Equal(t, []string{"plan deployment diff failed; deployment will block the review rollup"}, logs.atOrAbove(slog.LevelWarn),
+	assert.Equal(t, []string{"plan deployment diff failed. Deployment will block the review rollup"}, logs.atOrAbove(slog.LevelWarn),
 		"the member that hung is logged as a failed diff")
 }
 

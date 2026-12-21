@@ -48,9 +48,9 @@ import (
 // command never has to infer the operator's intent from what happened to
 // resolve.
 type storageSchemaTargetFlags struct {
-	Deployment  string `help:"Data plane whose storage to read, as named under tern_deployments in the server config; omit for the storage of the server the CLI is pointed at"`
-	Environment string `short:"e" help:"Environment of the deployment's endpoint; required with --deployment"`
-	DSN         string `help:"Connect to the storage database directly with this DSN instead of going through the API; for when the server is down"`
+	Deployment  string `help:"Data plane whose storage to read, as named under tern_deployments in the server config. Omit it for the storage of the server the CLI is pointed at"`
+	Environment string `short:"e" help:"Environment of the deployment's endpoint. Required with --deployment"`
+	DSN         string `help:"Connect to the storage database directly with this DSN instead of going through the API, for when the server is down"`
 	Config      string `help:"Server config file to resolve the storage DSN from, connecting directly instead of going through the API"`
 	Dialect     string `help:"Storage database family of --dsn (mysql or postgres) when its form does not say"`
 	// resolvedTarget is the storage database these flags name, once it has been
@@ -105,7 +105,7 @@ func (f *storageSchemaTargetFlags) direct() bool {
 func (f *storageSchemaTargetFlags) validate() error {
 	if !f.direct() {
 		if strings.TrimSpace(f.Dialect) != "" {
-			return fmt.Errorf("--dialect only applies to a direct connection: through the API the server reports its own storage dialect; pass --dsn or --config to connect directly")
+			return fmt.Errorf("--dialect only applies to a direct connection, because through the API the server reports its own storage dialect. Pass --dsn or --config to connect directly")
 		}
 		if f.Deployment == "" && f.Environment != "" {
 			return fmt.Errorf("-e %s was given without --deployment: an environment selects which of a deployment's endpoints to reach, so name the deployment too, or omit both to read the storage of the server the CLI is pointed at", f.Environment)
@@ -116,7 +116,7 @@ func (f *storageSchemaTargetFlags) validate() error {
 		return nil
 	}
 	if f.Deployment != "" {
-		return fmt.Errorf("--deployment cannot be combined with a direct connection: a DSN addresses one storage database, and reaching a data plane's storage goes through its own endpoint; drop --dsn/--config to route through the API, or drop --deployment to read the database the DSN names")
+		return fmt.Errorf("--deployment cannot be combined with a direct connection: a DSN addresses one storage database, and reaching a data plane's storage goes through its own endpoint. Drop --dsn/--config to route through the API, or drop --deployment to read the database the DSN names")
 	}
 	if f.Environment != "" {
 		return fmt.Errorf("-e cannot be combined with a direct connection: a DSN already names one database, so there is no endpoint to select")
@@ -307,8 +307,8 @@ func (cmd *StoragePlanCmd) dialectThroughAPI(ctx context.Context, endpoint strin
 type StorageApplyCmd struct {
 	storageSchemaTargetFlags `embed:""`
 	storageSchemaSourceFlags `embed:""`
-	AllowUnsafe              bool `help:"Permit the destructive statements the convergence would otherwise refuse; it widens the target's standing storage policy and never narrows it" name:"allow-unsafe"`
-	AutoApprove              bool `short:"y" help:"Skip confirmation prompt; refused with --release or --schema-dir, which are always confirmed at a terminal" name:"auto-approve"`
+	AllowUnsafe              bool `help:"Permit the destructive statements the convergence would otherwise refuse. It widens the target's standing storage policy and never narrows it" name:"allow-unsafe"`
+	AutoApprove              bool `short:"y" help:"Skip confirmation prompt. Refused with --release or --schema-dir, which are always confirmed at a terminal" name:"auto-approve"`
 	JSON                     bool `help:"Output as JSON"`
 	// Timeout is how a convergence outlives the budget a boot runs under. A
 	// booting pod gives up after minutes because a pod converging is a pod not
@@ -713,7 +713,7 @@ func crossReleaseConsequence(report *apitypes.StorageSchemaReport, running strin
   difference could not be established: this target was reached without a
   deployment config to read, or answered from a release that does not report
   it. A deployment permitting destructive storage changes drops the tables,
-  columns and indexes applied here on the next boot; one that does not keeps
+  columns and indexes applied here on the next boot. One that does not keeps
   them. Confirm which before relying on this: converge as part of the deploy
   instead, or check %s's storage policy and re-run `+"`storage plan`"+` afterwards to
   see what survived.`, running, running)
@@ -761,9 +761,9 @@ func (cmd *StorageApplyCmd) convergenceBudget() (time.Duration, error) {
 	case cmd.Timeout < 0:
 		return 0, fmt.Errorf("--timeout: a convergence budget of %s must be positive, or unset for the default of %s", cmd.Timeout, apitypes.DefaultStorageApplyTimeout)
 	case cmd.Timeout > 0 && cmd.Timeout < time.Second:
-		return 0, fmt.Errorf("--timeout: a convergence budget of %s is shorter than the one second the request carries; name a whole number of seconds", cmd.Timeout)
+		return 0, fmt.Errorf("--timeout: a convergence budget of %s is shorter than the one second the request carries. Name a whole number of seconds", cmd.Timeout)
 	case cmd.Timeout%time.Second != 0:
-		return 0, fmt.Errorf("--timeout: a convergence budget of %s is not the whole number of seconds the request carries; naming it would run under %s instead", cmd.Timeout, cmd.Timeout.Truncate(time.Second))
+		return 0, fmt.Errorf("--timeout: a convergence budget of %s is not the whole number of seconds the request carries. Naming it would run under %s instead", cmd.Timeout, cmd.Timeout.Truncate(time.Second))
 	}
 	budget, err := apitypes.ResolveStorageApplyTimeout(cmd.timeoutSeconds(), apitypes.DefaultStorageApplyTimeout)
 	if err != nil {
@@ -917,7 +917,7 @@ func (cmd *StorageApplyCmd) converge(ctx context.Context, g *Globals, flags *sto
 		// Both halves are required to say what happened; without the pair there
 		// is no way to tell a convergence that finished from one that left
 		// statements behind.
-		return nil, nil, fmt.Errorf("storage schema convergence%s returned an incomplete result; check the target's logs for whether it converged", storageSchemaTargetSuffix(flags.Deployment, flags.Environment))
+		return nil, nil, fmt.Errorf("storage schema convergence%s returned an incomplete result. Check the target's logs for whether it converged", storageSchemaTargetSuffix(flags.Deployment, flags.Environment))
 	}
 	return response.Planned, response.Remaining, nil
 }

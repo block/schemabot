@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
@@ -157,6 +158,14 @@ func stoppedAfterStartMessage(applyID, environment, tenant, applyState string, s
 	default:
 		return fmt.Sprintf("%s Apply %s is now %s. The PR progress comment shows where it is.", refused, ui.CodeSpan(applyID), ui.CodeSpan(applyState))
 	}
+}
+
+// checkpointExpiredMessage is the PR comment line for a start refused because
+// the stopped schema change's checkpoint expired, which names the comment that
+// starts a new apply.
+func checkpointExpiredMessage(expired *api.CheckpointExpiredError, environment, tenant string) string {
+	apply := ui.CodeSpan(templates.TenantCommand("schemabot apply", environment, tenant))
+	return presentation.CheckpointExpiredRefusal(expired.ExpiredAt, "Start a new apply with "+apply+".")
 }
 
 // capitalizeSentence makes a server refusal, written as a clause, read as a

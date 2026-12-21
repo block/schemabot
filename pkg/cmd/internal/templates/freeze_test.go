@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/ui"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -213,5 +214,33 @@ func TestPlanFreezesSurfacesAgree(t *testing.T) {
 		require.True(t, frozenAt >= 0 && scheduledAt >= 0, "%s names both kinds:\n%s", surface, out)
 		assert.True(t, frozenAt < inEffectAt && inEffectAt < scheduledAt, "%s lists the freeze in effect under its heading:\n%s", surface, out)
 		assert.Less(t, scheduledAt, laterAt, "%s lists the scheduled freeze under its heading:\n%s", surface, out)
+	}
+}
+
+// A freeze reason quoted beside a change is cut at the same length in the CLI
+// plan, the CLI refusal and the PR plan comment, however long it was stored:
+// the full reason is on the freeze.
+func TestQuotedFreezeReasonIsCutTheSameOnEverySurface(t *testing.T) {
+	long := strings.Repeat("x", 600)
+	freezes := []apitypes.Freeze{{ID: "freeze-aaaaaaaaaaaaaaaa", Reason: long, InEffect: true}}
+	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
+		Environment: "production", DatabaseType: "mysql", IsMySQL: true,
+		Changes: []webhooktemplates.KeyspaceChangeData{{Keyspace: "app", Statements: []string{"ALTER TABLE orders ADD COLUMN state TEXT"}}},
+		Freezes: &webhooktemplates.PlanFreezeNotice{InEffect: []webhooktemplates.RefusingFreeze{{ID: freezes[0].ID, Reason: long}}},
+	})
+	refusal := ChangeGateRefusedText(ChangeGateRefusedData{
+		Environment: "production", Operation: "apply",
+		Blockers: []apitypes.ChangeGateBlocker{{Gate: "freeze", ID: freezes[0].ID, Reason: long}},
+	})
+
+	cut := strings.Repeat("x", ui.MaxQuotedFreezeReason-1) + "…"
+	for surface, out := range map[string]string{
+		"CLI plan":        strings.Join(PlanFreezesText("production", freezes), "\n"),
+		"CLI refusal":     strings.Join(refusal, "\n"),
+		"CLI retry":       FrozenRetrySummary("production", freezes),
+		"PR plan comment": comment,
+	} {
+		assert.Contains(t, out, cut, surface)
+		assert.NotContains(t, out, strings.Repeat("x", ui.MaxQuotedFreezeReason), surface)
 	}
 }
