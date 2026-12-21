@@ -784,8 +784,9 @@ gating commit.
 ### MG-5: Apply-owned check rows are released only by their owner
 
 An ordinary plan result never overwrites an `in_progress` check row that carries an `apply_id`.
-Ownership is released by exactly three paths, and they are the whole set: apply completion,
-rollback completion, and an explicit same-head no-op recovery. *Breaks if violated:* a concurrent
+Ownership is released by exactly four paths, and they are the whole set: apply completion,
+rollback completion, an explicit same-head no-op recovery, and a no-op plan of a schema change the
+PR removed. *Breaks if violated:* a concurrent
 plan or a stale driver flips a gate that live work owns.
 
 The two completion paths are conditional on ownership: they update the row only if it still holds
@@ -804,6 +805,15 @@ copying has not yet changed the target and its plan would still report changes. 
 of the plan rather than a guard, and it is the reason this path is reached only from an operator's
 explicit plan command and is skipped outright when review-time deployment drift blocks the check.
 
+The fourth path settles a row MG-6 blocked. It fires only for the head the block was written on,
+only while the same apply still owns the row and the row is `completed` and blocked for that reason,
+and only after SchemaBot's own plan of the database at that head found no changes, no errors, and
+no blocking drift. That plan runs only while the PR is open at that head and its author is one
+SchemaBot plans for unasked (AZ-16), only when the head still declares every namespace the apply
+planned, and the PR is read again just before the settle, so a push that lands during the plan
+leaves the row blocked. Because no person asked for that plan, the owning apply having completed for the
+same PR is a guard here, read from stored records, not from the PR's current files.
+
 Everywhere else the refusal is decided, never inferred. Ownership is read and the write made in a
 single transaction with the row held, because a row count cannot answer the question: the writes
 carry no ownership guard, so a write's row count says only that the row exists, not whether the
@@ -813,15 +823,19 @@ would report a refusal that never happened, or hide one that did. *Enforced:* `a
 markers on `checks` rows, with the ownership read and the conditional write in one transaction
 under a row lock, and the three release paths (`CompleteForApply`,
 `MarkActionRequiredForApply` with its held-only form `MarkActionRequiredForHeldApply`,
-`RecoverApplyOwnedCheckWithNoOpPlan`) enumerated on the store
+`RecoverApplyOwnedCheckWithNoOpPlan`, `SettleRemovedSchemaWithNoOpPlan`) enumerated on the store
 interface (`pkg/storage/storage.go`, `pkg/storage/internal/sqlstore/checks.go`,
-`pkg/webhook/apply_check_records.go`); refusals are counted.
+`pkg/webhook/apply_check_records.go`, `pkg/webhook/removed_schema_plan.go`); refusals are counted.
 
 ### MG-6: Started applies keep blocking after the change disappears
 
 A later commit that removes the schema change must not make the aggregate pass by cleanup alone:
-the check stays blocked (`schema_removed_after_apply_started`) until the apply settles and an
-operator reconciles the target. Closing and reopening the PR does not wash this state away.
+the check stays blocked (`schema_removed_after_apply_started`) until the apply settles and the
+target is shown to match the PR. A person shows it by reconciling the target and planning it.
+SchemaBot shows it only when the apply completed for the same PR and its own plan of the database
+finds nothing to do. Closing and reopening the PR does not wash this state away.
+A plan compares only the tables the PR declares, so it cannot see objects outside them, such as
+tables an apply left behind under other names. An empty plan does not show those are gone.
 *Enforced:* stale-check cleanup and the plan that settles the rows a database left under an old
 type or in an environment it no longer has, both of which block a row a started apply owns instead
 of clearing it (`cleanupStaleChecks` and `settleLeftBehindChecks` in `pkg/webhook/pull_request.go`,
@@ -838,7 +852,10 @@ close and reopen handlers release nothing while GitHub's answer about the PR is 
 included (`pkg/webhook/pull_request.go`, `pkg/webhook/pr_close_github_outage.go`); and the
 guard block a narrowed apply writes, which keeps a reconciliation block in place instead of replacing
 it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGuardBlock` in
-`pkg/storage/internal/sqlstore/checks.go`).
+`pkg/storage/internal/sqlstore/checks.go`); and the plan SchemaBot runs for such a row when cleanup
+blocks it after its apply completed, when the apply completes later, or when someone comments a
+plan on the PR, which settles the row only on a no-op plan and leaves it blocked on any other
+result (`settleRemovedSchemaRows` in `pkg/webhook/removed_schema_plan.go`).
 
 ### MG-7: A completed rollback never shows green
 
@@ -872,8 +889,10 @@ waiting for a lucky comment or push. The exception is a block that no retry can 
 App, misconfigured check name), which blocks immediately and permanently.
 
 A block an operator owes a target a reconciliation for is not an exception to this. It converges
-too, by a person reconciling the target and then planning it — what it must not do is converge on
-its own, since that would clear the block without the divergence behind it being addressed.
+too, by a person reconciling the target and then planning it. It must not converge on its own
+while the divergence behind it may remain. The one case SchemaBot settles itself is a schema change
+the PR removed after its own apply completed: SchemaBot plans the database, and lifts the block only
+when that plan finds nothing to do within what a plan compares (MG-6).
 
 A block that stands in for a re-plan the merge gate's per-apply bound left out is the other
 exception. It converges by the PR's next plan: a re-run, a push, or a later apply with a re-plan slot
