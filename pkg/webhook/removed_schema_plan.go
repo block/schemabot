@@ -46,50 +46,78 @@ func removedSchemaRowsAmong(repo string, pr int, headSHA string, written []*stor
 	return rows
 }
 
-// planRemovedSchemaRows plans each row in the background. A plan that finds
-// the target matching what the pull request declares settles the row;
-// anything else leaves the block in place for a person to reconcile (MG-6).
-// Each plan is of one database in one environment of this pull request, so it
-// never reads or writes another pull request's rows.
-func (h *Handler) planRemovedSchemaRows(installationID int64, rows []removedSchemaRow) {
+// settleRemovedSchemaRows plans each row and settles the ones whose plan
+// finds the target matching what the pull request declares. Anything else
+// leaves the block in place for a person to reconcile (MG-6). Each plan is of
+// one database in one environment of this pull request, so it never reads or
+// writes another pull request's rows. It reports whether any row settled; the
+// caller folds the aggregate.
+func (h *Handler) settleRemovedSchemaRows(installationID int64, rows []removedSchemaRow) bool {
+	settledAny := false
 	for _, row := range rows {
-		h.goSafe(row.repo, row.pr, installationID, "", func() {
-			ctx, cancel := autoPlanContext(context.Background())
-			defer cancel()
-			h.settleRemovedSchemaRowIfTargetMatches(ctx, installationID, row)
-		})
+		ctx, cancel := autoPlanContext(context.Background())
+		if h.settleRemovedSchemaRowIfTargetMatches(ctx, installationID, row) {
+			settledAny = true
+		}
+		cancel()
 	}
+	return settledAny
+}
+
+// planRemovedSchemaRows runs settleRemovedSchemaRows in the background and
+// folds the aggregate when a row settled, for a caller that has no fold of its
+// own to run afterwards.
+func (h *Handler) planRemovedSchemaRows(installationID int64, rows []removedSchemaRow) {
+	if len(rows) == 0 {
+		return
+	}
+	first := rows[0]
+	h.goSafe(first.repo, first.pr, installationID, "", func() {
+		if !h.settleRemovedSchemaRows(installationID, rows) {
+			return
+		}
+		ctx, cancel := aggregateFoldContext()
+		defer cancel()
+		client, err := h.clientForRepo(first.repo, installationID)
+		if err != nil {
+			h.logger.Error("cannot create a GitHub client to fold the aggregate after settling a removed-schema check, so the Check Run keeps its last state",
+				append(first.logAttrs(), "error", err)...)
+			return
+		}
+		h.updateAggregateCheck(ctx, client, first.repo, first.pr, first.headSHA)
+	})
 }
 
 // settleRemovedSchemaRowIfTargetMatches plans row's database at its head and
-// settles row when the plan proves the target matches the pull request. Every
+// settles row when the plan proves the target matches the pull request, and
+// reports whether it settled. Every
 // failure keeps the row blocking: the block stands for a target that may not
 // match, and only a plan that ran clean shows otherwise.
-func (h *Handler) settleRemovedSchemaRowIfTargetMatches(ctx context.Context, installationID int64, row removedSchemaRow) {
+func (h *Handler) settleRemovedSchemaRowIfTargetMatches(ctx context.Context, installationID int64, row removedSchemaRow) bool {
 	attrs := row.logAttrs()
 	apply, err := h.removedSchemaApplyFromThisPR(ctx, row)
 	if err != nil {
 		h.logger.Warn("cannot read the apply that owns a removed-schema check, so the check keeps blocking", append(attrs, "error", err)...)
-		return
+		return false
 	}
 	if apply == nil {
-		return
+		return false
 	}
 	attrs = append(attrs, "apply_id", apply.ApplyIdentifier)
 
 	client, err := h.clientForRepo(row.repo, installationID)
 	if err != nil {
 		h.logger.Warn("cannot create a GitHub client to plan a removed-schema check, so the check keeps blocking", append(attrs, "error", err)...)
-		return
+		return false
 	}
 	matches, order, err := h.planRemovedSchemaTarget(ctx, client, row, apply)
 	if err != nil {
 		api.PlanFailureLog(h.logger, err)("plan of a removed-schema check failed, so the check keeps blocking", append(attrs, "error", err)...)
-		return
+		return false
 	}
 	if !matches {
 		h.logger.Info("plan of a removed-schema check found the target differs from the pull request, so the check keeps blocking until it is reconciled", attrs...)
-		return
+		return false
 	}
 
 	settled, err := h.service.Storage().Checks().SettleRemovedSchemaWithNoOpPlan(ctx, &storage.Check{
@@ -102,14 +130,14 @@ func (h *Handler) settleRemovedSchemaRowIfTargetMatches(ctx context.Context, ins
 	}, row.check.ApplyID, order)
 	if err != nil {
 		h.logger.Error("failed to settle a removed-schema check after a plan found the target matches, so the check keeps blocking", append(attrs, "error", err)...)
-		return
+		return false
 	}
 	if !settled {
 		h.logger.Info("removed-schema check left to the write that changed it while its plan ran", attrs...)
-		return
+		return false
 	}
 	h.logger.Info("settled a removed-schema check: a plan found the target matches the pull request", attrs...)
-	h.updateAggregateCheck(ctx, client, row.repo, row.pr, row.headSHA)
+	return true
 }
 
 // removedSchemaApplyFromThisPR returns the apply that owns row when SchemaBot

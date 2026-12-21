@@ -165,6 +165,24 @@ func TestE2ERemovedSchemaPassesWhenPlanFindsTargetMatches(t *testing.T) {
 	assert.False(t, check.HasChanges)
 	assert.Empty(t, check.ChangeSummary)
 	waitForStoredAggregate(t, s.svc, "octocat/hello-world", 1, checkStatusCompleted, checkConclusionSuccess)
+	for _, run := range capturedCheckRuns(s.flow.checkRuns) {
+		assert.NotEqual(t, checkConclusionActionRequired, run.Conclusion,
+			"the Check Run on %s must go straight to the plan's answer, never to the block the plan lifts", run.HeadSHA)
+	}
+}
+
+// capturedCheckRuns returns every Check Run write the fake GitHub has recorded
+// so far, without waiting for more.
+func capturedCheckRuns(runs chan checkRunCapture) []checkRunCapture {
+	var out []checkRunCapture
+	for {
+		select {
+		case run := <-runs:
+			out = append(out, run)
+		default:
+			return out
+		}
+	}
 }
 
 // Staging has a table the head no longer declares. The plan would drop it, so
@@ -196,19 +214,37 @@ func TestE2ERemovedSchemaKeepsBlockWhenPlanFails(t *testing.T) {
 	s.requireReconciliationOwed(t, 1, applyID)
 }
 
-// The apply is still running when the push removes its change. It can still
-// change staging, so SchemaBot plans nothing and the row keeps blocking.
-func TestE2ERemovedSchemaKeepsBlockWhileApplyRuns(t *testing.T) {
+// A push removes the schema change while its apply is still running. The row
+// keeps blocking while the apply can still change staging. Once the apply
+// completes, SchemaBot plans the database, finds staging already matches the
+// head, and the row passes without anyone pushing or commenting again.
+func TestE2ERemovedSchemaPlansOnceTheRunningApplyFinishes(t *testing.T) {
 	s := newRemovedSchemaScenario(t, "removed_schema_plan_running")
 	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
 	applyID := s.seedApply(t, 1, state.Apply.Running)
 
-	s.push(t)
+	// The drain that waits for SchemaBot's plan runs once the apply finishes.
+	s.h.cleanupStaleChecks("octocat/hello-world", 1, "abc123", 0, nil)
 
 	check := s.row(t, 1)
 	assert.Equal(t, checkStatusInProgress, check.Status)
 	assert.Equal(t, schemaRemovedAfterApplyBlock.blockingReason, check.BlockingReason)
 	assert.Equal(t, applyID, check.ApplyID)
+
+	apply, err := s.svc.Storage().Applies().Get(t.Context(), applyID)
+	require.NoError(t, err)
+	apply.State = state.Apply.Completed
+	require.NoError(t, s.svc.Storage().Applies().Update(t.Context(), apply))
+	updated, err := s.h.updateCheckRecordForApplyResult(t.Context(), "octocat/hello-world", 1, apply)
+	require.NoError(t, err)
+	require.True(t, updated)
+	s.h.DrainInProcessWebhookWork(t.Context())
+
+	check = s.row(t, 1)
+	assert.Equal(t, "abc123", check.HeadSHA)
+	assert.Equal(t, checkConclusionSuccess, check.Conclusion)
+	assert.Empty(t, check.BlockingReason)
+	assert.Zero(t, check.ApplyID)
 }
 
 // A push that leaves only a plan-only row behind settles that row as before and

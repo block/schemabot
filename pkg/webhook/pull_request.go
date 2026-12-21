@@ -1843,9 +1843,10 @@ func (h *Handler) cleanupStaleChecksInEnvironment(repo string, pr int, headSHA s
 			settled = append(settled, check)
 		}
 	}
-	// The plans run after this cleanup returns: each settles its row and folds
-	// the aggregate itself, so the fold below never waits on them.
-	defer h.planRemovedSchemaRows(installationID, removedSchemaRowsAmong(repo, pr, headSHA, settled))
+	// A row blocked because the PR removed a change whose apply completed is
+	// planned before any fold, so the Check Run goes straight from its last
+	// state to the plan's answer and never shows a block the plan lifts.
+	h.settleRemovedSchemaRows(installationID, removedSchemaRowsAmong(repo, pr, headSHA, settled))
 
 	if len(settled) == 0 {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{

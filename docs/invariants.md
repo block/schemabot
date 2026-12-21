@@ -847,9 +847,10 @@ close and reopen handlers release nothing while GitHub's answer about the PR is 
 included (`pkg/webhook/pull_request.go`, `pkg/webhook/pr_close_github_outage.go`); and the
 guard block a narrowed apply writes, which keeps a reconciliation block in place instead of replacing
 it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGuardBlock` in
-`pkg/storage/internal/sqlstore/checks.go`); and the plan cleanup starts for a row it just blocked,
-which settles the row only on a no-op plan and leaves it blocked on any other result
-(`planRemovedSchemaRows` in `pkg/webhook/removed_schema_plan.go`).
+`pkg/storage/internal/sqlstore/checks.go`); and the plan SchemaBot runs for such a row when cleanup
+blocks it after its apply completed, or when the apply completes later, which settles the row only
+on a no-op plan and leaves it blocked on any other result (`settleRemovedSchemaRows` in
+`pkg/webhook/removed_schema_plan.go`).
 
 ### MG-7: A completed rollback never shows green
 
