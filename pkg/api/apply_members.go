@@ -143,6 +143,23 @@ func reviewRoundListing(plan *storage.Plan, environment string) storage.ListPlan
 	return opts
 }
 
+// ReviewRoundPlans loads the primary target's plan stored as planID and the
+// plans its rollout round stored for the other targets, keyed by target.
+func (s *Service) ReviewRoundPlans(ctx context.Context, planID, environment string) (*storage.Plan, map[string]*storage.Plan, error) {
+	plan, err := s.storage.Plans().Get(ctx, planID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load primary target's plan %s: %w", planID, err)
+	}
+	if plan == nil {
+		return nil, nil, fmt.Errorf("primary target's plan %s was not stored", planID)
+	}
+	members, err := s.MemberPlansForReviewRound(ctx, plan, environment)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load member plans of round %s: %w", planID, err)
+	}
+	return plan, members, nil
+}
+
 func (s *Service) MemberPlansForReviewRound(ctx context.Context, plan *storage.Plan, environment string) (map[string]*storage.Plan, error) {
 	if plan.PlanIdentifier == "" {
 		return nil, fmt.Errorf("apply for %s/%s addresses several targets but its plan has no identifier to match member plans against",
