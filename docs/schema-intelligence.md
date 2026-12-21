@@ -1151,7 +1151,7 @@ live view:
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
   ALTER TABLE `orders`
-      ADD INDEX `idx_status`(`status`);
+      ADD INDEX `idx_status` (`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -1270,6 +1270,11 @@ engine reports them: PostgreSQL applies report their position through `phase`,
 `step`, `steps_total`, and `statement`; PlanetScale applies report deploy
 request fields such as `branch_name` and `deploy_request_url`. Spirit applies
 currently report progress on the table entries and do not report position fields.
+A stopped Spirit apply reports how long it can wait and still resume from where
+it stopped: `resume_window` is `open`, `open_at_most` (the database can close it
+sooner), or `closed`, and `resume_by` is the RFC 3339 deadline, absent when
+closed. Read them only while the apply is `stopped`: a later stop replaces them,
+and a resumed apply can still carry the last stop's values.
 The top-level `metadata` has one slot per key, so when an apply has more than
 one operation, each entry in `operations` also carries its own `metadata`: the
 display fields its driver last recorded for that operation, such as a
@@ -1526,7 +1531,8 @@ Response excerpt (illustrative values):
       "rows_total": 8000000,
       "estimated_bytes": 2600000000,
       "estimated_rows": 7900000,
-      "percent_complete": 25
+      "percent_complete": 25,
+      "eta_seconds": 1800
     }
   ]
 }
@@ -1535,6 +1541,10 @@ Response excerpt (illustrative values):
 Both rows report the same table under the same deployment; `target` names
 which member owns each copy. Each row's `estimated_bytes` and `estimated_rows`
 are that target's own copy of the table.
+
+A rollout's progress is read from storage, so each row's `eta_seconds` is the
+last estimate that target's driver saved, not a fresh countdown. The CLI and
+the PR comment both show the table's ETA as the slowest running target's.
 
 `already_converged` marks an operation the apply recorded completed when it was
 created, because its target already had the change: nothing ran there, so it
@@ -1702,7 +1712,7 @@ change shows its diff:
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.00% (1 of 4 shards)
        ALTER TABLE `orders`
-           ADD INDEX `idx_created_at`(`created_at`);
+           ADD INDEX `idx_created_at` (`created_at`);
        • Rows: 620 / 1,000 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
        • Shards: 4 (1 copying, 3 queued)
            ◉ -40: 62.00% · 620 / 1,000 rows · ETA: 3m 15s
@@ -1793,8 +1803,9 @@ a queued one as 0, and stays below 100 until every target is done.
 The numbers come from the engine while the apply is active, so they are as
 fresh as the last poll. Once the apply is terminal, the same endpoint answers
 from storage: rows, throttle state, and checksum counts are preserved on the
-task record along with `estimated_bytes`, and `metadata` holds the last position the engine reported; ETA
-and per-shard rows are not persisted in this view. A new attempt can display
+task record along with `estimated_bytes`, and `metadata` holds the last position the engine reported.
+`eta_seconds` is the last estimate the driver saved, and per-shard rows are not
+persisted in this view. A new attempt can display
 the prior attempt's position until its first progress save.
 
 ## What’s running across the fleet?
@@ -1830,7 +1841,7 @@ Output excerpt:
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
   ALTER TABLE `orders`
-      ADD INDEX `idx_status`(`status`);
+      ADD INDEX `idx_status` (`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -2393,7 +2404,7 @@ that member's `deployment/target` as `narrowed_to`; it says nothing about the
 environment's other members and is applied to that member alone. A plan of the
 whole rollout omits the field. Likewise, a plan of a sharded target made for
 some of its shards first carries those shards, sorted, as `narrowed_to_shards`;
-it is applied to those shards alone, so its `shards` and `changes` hold only the work it runs there, and so do the plan's change counts. A namespace's finalize and VSchema work wait for the apply that finishes every shard, so a narrowed plan carries neither. A plan of every shard omits the field. A rollback plan that brings dropped tables back from quarantine lists them as `rollback_restores`, each with its `namespace`, `table`, `drop_id`, and, when known, `estimated_rows`, `estimated_bytes`, and `expires_at`; the apply restores them, rows included, before it runs anything else. Because a plan is
+it is applied to those shards alone, so its `shards` and `changes` hold only the work it runs there, and so do the plan's change counts. A namespace's finalize and VSchema work wait for the apply that finishes every shard, so a narrowed plan carries neither. A plan of every shard omits the field. A rollback plan that brings dropped tables back from quarantine lists them as `rollback_restores`, each with its `namespace`, `table`, `drop_id`, and, when known, `estimated_rows`, `estimated_bytes`, and `expires_at`; the apply restores them, rows included, before it runs anything else. A dropped table the rollback creates again without its rows, because its copy cannot be restored, is listed in `rollback_empty_tables` with its `namespace`, `table`, and a `reason`: `no_copy` (no copy is recorded for the apply), `copy_dropped` (the copy was dropped from quarantine), `copy_missing` (the copy is no longer in quarantine, and no restore or drop of it is recorded), `copy_restored` (the copy was already restored once), `copy_never_moved` (the drop never moved the table into quarantine, so no copy exists), `copy_unconfirmed` (the copy is not yet confirmed in quarantine, and planning the rollback again once it is restores the rows), or `name_shared` (the rollback also changes a table of the same name in another namespace, and restoring this one would hold that change back). `copy_unconfirmed` is given only when no other reason keeps the table out, so waiting for the copy and planning again does restore the rows. Because a plan is
 stamped with the commit it was computed from, a caller can join it back to the
 repository to inspect the proposed change at that commit. To establish what
 actually ran, inspect the apply's task DDL and outcome through progress.

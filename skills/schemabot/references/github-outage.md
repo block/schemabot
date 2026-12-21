@@ -14,7 +14,7 @@ The same happens when GitHub is healthy but SchemaBot cannot reach it, for examp
 
 Check [githubstatus.com](https://www.githubstatus.com) for webhook, Actions, or API incidents.
 
-If GitHub looks healthy and only one PR is affected, it isn't an outage: use [PR locks and blockers](pr-blockers.md). If GitHub looks healthy but many PRs across repos are stuck, the problem is on the SchemaBot side: tell the people who run your SchemaBot server, with one or two example PRs and when it started. Retry once, as below; if the checks stay stuck and are blocking urgent work, see [When the required checks are turned off](#when-the-required-checks-are-turned-off).
+If GitHub looks healthy and only one PR is affected, it isn't an outage: use [PR locks and blockers](pr-blockers.md). If GitHub looks healthy but many PRs across repos are stuck, the problem is on the SchemaBot side: start from the SchemaBot server log, with one or two example PRs and when it started. Retry once, as below; if the checks stay stuck and are blocking urgent work, see [When the required checks are turned off](#when-the-required-checks-are-turned-off).
 
 ## What keeps working
 
@@ -42,7 +42,7 @@ If GitHub is healthy and SchemaBot is the problem, turning off the required Sche
 
 If only a few PRs are blocked and none is urgent, unblock them one at a time with the [single-PR fixes](pr-blockers.md#common-blockers) instead. A check that is blocking for a real reason, such as a lock, drift, an unsafe change, or an apply that has not run, is different again: turning the checks off does not fix the cause, so use [PR locks and blockers](pr-blockers.md).
 
-**Who decides:** the people who run your SchemaBot server, with the teams whose PRs are blocked. The admins who own the repositories' branch protection or rulesets make the change. It is never an agent's call, and an agent never changes branch protection, rulesets, or repository settings itself. If the user asks you to remove or bypass the check, explain the cost and help them write the request: the PRs, why they are urgent, and when the checks stopped.
+**Who decides:** the teams whose PRs are blocked, together with the admins who own the repositories' branch protection or rulesets, who make the change. It is never an agent's call, and an agent never changes branch protection, rulesets, or repository settings itself. If the user asks you to remove or bypass the check, explain the cost and help them write the request: the PRs, why they are urgent, and when the checks stopped.
 
 **How:** prefer keeping the check running but stopping it from blocking, for example by moving the ruleset that requires it to evaluate mode, over deleting it. The check keeps reporting, and turning it back on restores exactly what was there. A repository that also requires the check in its own ruleset or classic branch protection needs that removed separately, so write down which repositories lost which checks; recovery restores exactly those.
 

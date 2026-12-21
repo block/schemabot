@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -73,7 +73,7 @@ func TestControlCommandApplyLookupFailureKeepsStorageErrorOutOfComment(t *testin
 	var logs bytes.Buffer
 	h.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 
-	h.handleStopCommand("octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
+	_, _ = h.stopCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "testuser", planControlCommandResult())
 
 	body := requireComment(t, comments, "apply lookup failure comment")
 	assert.Contains(t, body, "SchemaBot could not look up apply `apply-123`, so the stop command did not run. "+planControlRetryLine)
@@ -315,8 +315,7 @@ func requireHeadVerificationLog(t *testing.T, logs *bytes.Buffer) {
 func TestPlanRefusedByQuotaReserveNamesTheReset(t *testing.T) {
 	plain, mux := setupGitHubServer(t)
 	reserve := &refuseSchemaReadsOutsidePublication{}
-	client := gh.NewClient(&http.Client{Transport: reserve})
-	client.BaseURL = plain.BaseURL
+	client := newGitHubClient(t, gh.WithTransport(reserve), gh.WithURLs(new(plain.BaseURL()), nil))
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")
 	h := &Handler{
 		service:   api.New(&foldStorage{checks: &foldCheckStore{}}, planControlServerConfig(), nil, testLogger()),
@@ -439,7 +438,7 @@ func TestSchemaFileCheckOnAServerWithNoStorageAsksForSetup(t *testing.T) {
 		"any command": userFacingError(err),
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, "This SchemaBot server has no storage configured, so it cannot run this command. Ask a SchemaBot operator to configure its storage.", got)
+			assert.Equal(t, "This SchemaBot server has no storage configured, so it cannot run this command. Configure its `storage` in the server config, then run the command again.", got)
 			assert.NotContains(t, got, planControlRetryLine)
 			assert.NotContains(t, got, err.Error())
 		})

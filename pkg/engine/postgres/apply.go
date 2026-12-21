@@ -3211,7 +3211,7 @@ type catalogOnlyProofError struct {
 }
 
 func (e *catalogOnlyProofError) Error() string {
-	return fmt.Sprintf("%s. Proving that the statement changes only the catalog failed: %s", e.size, e.proof)
+	return fmt.Sprintf("%s. Proving that the statement changes only the catalog failed (%s)", e.size, e.proof)
 }
 
 func (e *catalogOnlyProofError) Unwrap() error { return e.proof }

@@ -24,6 +24,7 @@ func writeMultiDeploymentProgress(data ProgressData) {
 		Tables:       data.Tables,
 		SetupPhase:   state.IsSetupPhase(data.State),
 		DeferCutover: data.Options["defer_cutover"] == "true",
+		ResumeWindow: RolloutResumeWindow(data.Operations),
 	}
 
 	writeMultiDeploymentHeader(data, model, groups)

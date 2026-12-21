@@ -70,6 +70,16 @@ func ordersDrop(state storage.PendingDropTargetState) *applyDropRecords {
 	}
 }
 
+// shardedOrdersDrop is ordersDrop with one copy on each of two shards, in
+// the given states.
+func shardedOrdersDrop(first, second storage.PendingDropTargetState) *applyDropRecords {
+	drop := ordersDrop(first)
+	copied := *drop.targets[5][0]
+	copied.Target, copied.State = "payments-staging-target-2", second
+	drop.targets[5] = append(drop.targets[5], &copied)
+	return drop
+}
+
 // ordersDropSourcePlan is a source plan of a dbType database whose apply
 // dropped orders and added a column to users.
 func ordersDropSourcePlan(dbType string) *storage.Plan {
@@ -154,6 +164,7 @@ func testRollbackRestoresAQuarantinedDrop(t *testing.T, dbType string) {
 	assert.Equal(t, []*apitypes.RollbackRestore{{
 		Namespace: "payments", Table: "orders", DropID: ordersDropID, EstimatedRows: &rows, ExpiresAt: &expires,
 	}}, resp.RollbackRestores)
+	assert.Empty(t, resp.RollbackEmptyTables, "a restored table does not come back empty")
 	assert.True(t, resp.HasChanges())
 	require.Len(t, resp.Changes, 1)
 	require.Len(t, resp.Changes[0].TableChanges, 1)
@@ -219,80 +230,115 @@ func TestRollbackPlanShowsRestoresReadsTheQuery(t *testing.T) {
 // An apply dropped payments.orders, whose copy is still in quarantine, and
 // added a column to archive.orders. The rollback withholds a restored table by
 // its name alone, which would also withhold the archive.orders reversal, so it
-// keeps the CREATE of payments.orders and plans no restore. Both tables are
-// rolled back, payments.orders without its rows.
+// keeps the CREATE of payments.orders, plans no restore, and names it as
+// coming back empty for that reason. Both tables are rolled back,
+// payments.orders without its rows. When the copy was already dropped, the
+// plan names that instead, since no copy is left that sharing the name holds
+// back. When the copy is not yet confirmed in quarantine, the plan names the
+// shared name, since planning again once it is confirmed would still create
+// the table empty.
 func TestExecuteRollbackPlanCreatesADropWhoseNameChangesInAnotherNamespace(t *testing.T) {
-	source := ordersDropSourcePlan(storage.DatabaseTypeMySQL)
-	source.Namespaces["archive"] = &storage.NamespacePlanData{
-		Tables: []storage.TableChange{
-			{Namespace: "archive", Table: "orders", Operation: "alter", DDL: "ALTER TABLE `orders` ADD COLUMN `note` text"},
-		},
-		OriginalFiles:         map[string]string{"orders.sql": "CREATE TABLE orders (id bigint primary key)"},
-		OriginalFilesCaptured: true,
-	}
-	plans := &rollbackSourcePlanStore{source: source}
-	client := ordersRollbackClient()
-	client.full.Changes = append(client.full.Changes, &ternv1.SchemaChange{
-		Namespace: "archive",
-		TableChanges: []*ternv1.TableChange{{
-			TableName: "orders", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
-			Ddl: "ALTER TABLE `orders` DROP COLUMN `note`",
-		}},
-	})
-	svc, apply := newRollbackServiceWithStorage(&rollbackDropStorage{
-		mockStorageWithPlanLookup: mockStorageWithPlanLookup{plans: plans},
-		drops:                     ordersDrop(storage.PendingDropTargetQuarantined),
-	}, client, storage.DatabaseTypeMySQL)
-
-	resp, err := svc.ExecuteRollbackPlanRestoringDrops(t.Context(), apply)
-	require.NoError(t, err)
-
-	require.Len(t, client.requests, 1, "nothing is withheld, so the full diff is the plan")
-	assert.Empty(t, resp.RollbackRestores)
-	require.NotNil(t, plans.created)
-	assert.Empty(t, plans.created.Restores())
-	var tables []string
-	for _, change := range plans.created.FlatDDLChanges() {
-		tables = append(tables, change.Namespace+"."+change.Table+":"+change.Operation)
-	}
-	assert.ElementsMatch(t, []string{"payments.orders:create", "payments.users:alter", "archive.orders:alter"}, tables)
-}
-
-// A dropped table comes back empty when its copy cannot be restored: the
-// copy was dropped for good, the table was dropped with no copy kept, or the
-// apply recorded no copy at all. The rollback keeps the CREATE TABLE and
-// plans no restore.
-func TestExecuteRollbackPlanCreatesADropWhoseCopyIsGone(t *testing.T) {
-	tests := []struct {
-		name  string
-		drops *applyDropRecords
+	for _, tc := range []struct {
+		name   string
+		copy   storage.PendingDropTargetState
+		reason string
 	}{
-		{name: "copy dropped for good", drops: ordersDrop(storage.PendingDropTargetDropped)},
-		{name: "no copy kept", drops: ordersDrop(storage.PendingDropTargetNeverMoved)},
-		{name: "copy already restored", drops: ordersDrop(storage.PendingDropTargetRestored)},
-		{name: "no copy recorded", drops: &applyDropRecords{drops: ordersDrop(storage.PendingDropTargetQuarantined).drops}},
-		{name: "no drop recorded", drops: &applyDropRecords{}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			plans := &rollbackSourcePlanStore{source: ordersDropSourcePlan(storage.DatabaseTypeMySQL)}
+		{name: "copy quarantined", copy: storage.PendingDropTargetQuarantined, reason: apitypes.RollbackEmptyNameShared},
+		{name: "copy dropped", copy: storage.PendingDropTargetDropped, reason: apitypes.RollbackEmptyCopyDropped},
+		{name: "copy not yet quarantined", copy: storage.PendingDropTargetExpected, reason: apitypes.RollbackEmptyNameShared},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := ordersDropSourcePlan(storage.DatabaseTypeMySQL)
+			source.Namespaces["archive"] = &storage.NamespacePlanData{
+				Tables: []storage.TableChange{
+					{Namespace: "archive", Table: "orders", Operation: "alter", DDL: "ALTER TABLE `orders` ADD COLUMN `note` text"},
+				},
+				OriginalFiles:         map[string]string{"orders.sql": "CREATE TABLE orders (id bigint primary key)"},
+				OriginalFilesCaptured: true,
+			}
+			plans := &rollbackSourcePlanStore{source: source}
 			client := ordersRollbackClient()
+			client.full.Changes = append(client.full.Changes, &ternv1.SchemaChange{
+				Namespace: "archive",
+				TableChanges: []*ternv1.TableChange{{
+					TableName: "orders", ChangeType: ternv1.ChangeType_CHANGE_TYPE_ALTER,
+					Ddl: "ALTER TABLE `orders` DROP COLUMN `note`",
+				}},
+			})
 			svc, apply := newRollbackServiceWithStorage(&rollbackDropStorage{
 				mockStorageWithPlanLookup: mockStorageWithPlanLookup{plans: plans},
-				drops:                     tt.drops,
+				drops:                     ordersDrop(tc.copy),
 			}, client, storage.DatabaseTypeMySQL)
 
 			resp, err := svc.ExecuteRollbackPlanRestoringDrops(t.Context(), apply)
 			require.NoError(t, err)
 
-			assertRollbackCreatesOrders(t, client, plans, resp)
+			require.Len(t, client.requests, 1, "nothing is withheld, so the full diff is the plan")
+			assert.Empty(t, resp.RollbackRestores)
+			require.NotNil(t, plans.created)
+			assert.Empty(t, plans.created.Restores())
+			var tables []string
+			for _, change := range plans.created.FlatDDLChanges() {
+				tables = append(tables, change.Namespace+"."+change.Table+":"+change.Operation)
+			}
+			assert.ElementsMatch(t, []string{"payments.orders:create", "payments.users:alter", "archive.orders:alter"}, tables)
+			assert.Equal(t, []*apitypes.RollbackEmptyTable{{Namespace: "payments", Table: "orders", Reason: tc.reason}}, resp.RollbackEmptyTables,
+				"the plan names payments.orders as coming back empty, and why")
 		})
 	}
 }
 
-// The PR comment flow plans a rollback without restores, since its comment
-// and confirm do not show them: a quarantined copy of a dropped table is
-// left where it is and the table is created empty.
+// A dropped table comes back empty when its copy cannot be restored: the
+// copy was dropped for good, the table was dropped with no copy kept, or the
+// apply recorded no copy at all. When one shard's copy is gone and another's
+// is not yet confirmed, the plan names the copy that is gone, since waiting
+// for the other one restores nothing. The rollback keeps the CREATE TABLE, plans no
+// restore, and names the table as coming back empty with the reason, on MySQL
+// and PostgreSQL alike. The stored plan records it too, so a comment rebuilt
+// from storage after a restart still says the rows are lost.
+func TestExecuteRollbackPlanCreatesADropWhoseCopyIsGone(t *testing.T) {
+	tests := []struct {
+		name   string
+		drops  *applyDropRecords
+		reason string
+	}{
+		{name: "copy dropped for good", drops: ordersDrop(storage.PendingDropTargetDropped), reason: apitypes.RollbackEmptyCopyDropped},
+		{name: "copy missing", drops: ordersDrop(storage.PendingDropTargetMissing), reason: apitypes.RollbackEmptyCopyMissing},
+		{name: "copy never moved", drops: ordersDrop(storage.PendingDropTargetNeverMoved), reason: apitypes.RollbackEmptyCopyNeverMoved},
+		{name: "copy not yet quarantined", drops: ordersDrop(storage.PendingDropTargetExpected), reason: apitypes.RollbackEmptyCopyUnconfirmed},
+		{name: "copy already restored", drops: ordersDrop(storage.PendingDropTargetRestored), reason: apitypes.RollbackEmptyCopyRestored},
+		{name: "one copy not yet quarantined and another never moved", drops: shardedOrdersDrop(storage.PendingDropTargetExpected, storage.PendingDropTargetNeverMoved), reason: apitypes.RollbackEmptyCopyNeverMoved},
+		{name: "no copy recorded", drops: &applyDropRecords{drops: ordersDrop(storage.PendingDropTargetQuarantined).drops}, reason: apitypes.RollbackEmptyNoCopy},
+		{name: "no drop recorded", drops: &applyDropRecords{}, reason: apitypes.RollbackEmptyNoCopy},
+	}
+	for _, dbType := range []string{storage.DatabaseTypeMySQL, storage.DatabaseTypePostgres} {
+		for _, tt := range tests {
+			t.Run(dbType+"/"+tt.name, func(t *testing.T) {
+				plans := &rollbackSourcePlanStore{source: ordersDropSourcePlan(dbType)}
+				client := ordersRollbackClient()
+				svc, apply := newRollbackServiceWithStorage(&rollbackDropStorage{
+					mockStorageWithPlanLookup: mockStorageWithPlanLookup{plans: plans},
+					drops:                     tt.drops,
+				}, client, dbType)
+
+				resp, err := svc.ExecuteRollbackPlanRestoringDrops(t.Context(), apply)
+				require.NoError(t, err)
+
+				assertRollbackCreatesOrders(t, client, plans, resp)
+				want := []*apitypes.RollbackEmptyTable{{Namespace: "payments", Table: "orders", Reason: tt.reason}}
+				assert.Equal(t, want, resp.RollbackEmptyTables)
+				assert.Equal(t, map[string][]storage.PlanEmptyTable{"payments": {{Table: "orders", Reason: tt.reason}}}, plans.created.EmptyTables(),
+					"the stored plan records the table as coming back empty")
+				assert.Equal(t, want, PlanContentFromStorage(plans.created).RollbackEmptyTables,
+					"the stored plan reads back the table as coming back empty")
+			})
+		}
+	}
+}
+
+// A rollback for a client that does not show restores plans none: a
+// quarantined copy of a dropped table is left where it is and the table is
+// created empty.
 func TestExecuteRollbackPlanForApplyCreatesEveryDrop(t *testing.T) {
 	plans := &rollbackSourcePlanStore{source: ordersDropSourcePlan(storage.DatabaseTypeMySQL)}
 	client := ordersRollbackClient()
@@ -344,10 +390,11 @@ func refundsRollbackPlan(alsoReverts bool) *storage.Plan {
 // rollbackApplyStorage is the storage of a service that both restores a
 // rollback's tables and queues its apply.
 type rollbackApplyStorage struct {
-	svc     *Service
-	applies *restoreApplyStore
-	created *capturingApplyStore
-	client  *restoreTernClient
+	svc       *Service
+	applies   *restoreApplyStore
+	created   *capturingApplyStore
+	client    *restoreTernClient
+	mergeGate *capturingMergeGateStore
 }
 
 // newRollbackApplyService serves plan, with shop on the one target a
@@ -360,6 +407,7 @@ func newRollbackApplyService(t *testing.T, plan *storage.Plan) rollbackApplyStor
 	client := &restoreTernClient{targets: map[string]*restoreTarget{
 		"shop-001": {server: "uuid-1", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "shop", "apply-drop")}},
 	}}
+	mergeGate := &capturingMergeGateStore{}
 	svc := newRestoreServiceWithStorage(t, &mockStorageWithApplyStores{
 		plans:      &staticPlanStore{plan: plan},
 		applies:    applies,
@@ -367,8 +415,9 @@ func newRollbackApplyService(t *testing.T, plan *storage.Plan) rollbackApplyStor
 		locks:      &emptyLockStore{},
 		applyLogs:  &noopApplyLogStore{},
 		operations: &restoreOperationStore{},
+		mergeGate:  mergeGate,
 	}, client, "shop-001")
-	return rollbackApplyStorage{svc: svc, applies: applies, created: created, client: client}
+	return rollbackApplyStorage{svc: svc, applies: applies, created: created, client: client, mergeGate: mergeGate}
 }
 
 // A rollback that restores refunds and reverts a users change renames
@@ -389,18 +438,68 @@ func TestExecuteApplyRestoresARollbacksTablesBeforeQueuingIt(t *testing.T) {
 	require.NotNil(t, env.created.apply, "the users reversal is queued after the restore")
 }
 
-// A rollback whose only work is restoring refunds restores it and stores no
-// apply: there is nothing left to run.
-func TestExecuteApplyFinishesARestoreOnlyRollbackWithoutAnApply(t *testing.T) {
+// A rollback whose only work is restoring refunds restores it, then stores
+// itself as a completed rollback apply with no tasks to run. Like a rollback a
+// drive completes, it records the merge gate request that re-plans the
+// target's other PRs and hands the apply to the PR check refresh, which blocks
+// the PR's check.
+func TestExecuteApplyStoresARestoreOnlyRollbackAsACompletedApply(t *testing.T) {
 	env := newRollbackApplyService(t, refundsRollbackPlan(false))
+	woken := 0
+	env.svc.OnMergeGateRecorded = func() { woken++ }
+	var refreshed *storage.Apply
+	env.svc.OnRestoreOnlyRollbackStored = func(apply *storage.Apply) { refreshed = apply }
 
 	resp, applyID, err := env.svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-rollback", Environment: "staging"})
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, env.client.renames())
-	assert.Equal(t, &apitypes.ApplyResponse{Accepted: true, Restored: []*apitypes.RollbackRestore{{Namespace: "shop", Table: "refunds", DropID: restoreDropID}}}, resp)
-	assert.Zero(t, applyID)
-	assert.Nil(t, env.created.apply)
+	require.NotNil(t, env.created.apply, "the restore-only rollback is stored as an apply")
+	stored := env.created.apply
+	assert.Equal(t, &apitypes.ApplyResponse{
+		Accepted:     true,
+		ApplyID:      stored.ApplyIdentifier,
+		Restored:     []*apitypes.RollbackRestore{{Namespace: "shop", Table: "refunds", DropID: restoreDropID}},
+		RestoredOnly: true,
+	}, resp)
+	assert.Equal(t, int64(123), applyID)
+	assert.Equal(t, state.Apply.Completed, stored.State)
+	assert.True(t, stored.IsRollback())
+	require.NotNil(t, stored.StartedAt)
+	require.NotNil(t, stored.CompletedAt)
+	assert.Equal(t, "shop", stored.Database)
+	assert.Equal(t, "staging", stored.Environment)
+	assert.Empty(t, env.created.taskStore.tasks, "a restore-only rollback has no tasks for a drive to run")
+
+	require.Len(t, env.mergeGate.recorded, 1)
+	assert.Equal(t, int64(123), env.mergeGate.recorded[0].ApplyID)
+	assert.Equal(t, stored.ApplyIdentifier, env.mergeGate.recorded[0].ApplyIdentifier)
+	assert.Equal(t, "shop", env.mergeGate.recorded[0].DatabaseName)
+	assert.Equal(t, 1, woken)
+	require.NotNil(t, refreshed)
+	assert.Equal(t, int64(123), refreshed.ID)
+	assert.Equal(t, stored.ApplyIdentifier, refreshed.ApplyIdentifier)
+}
+
+// When the restore-only rollback cannot be stored, the refusal names refunds,
+// which stays restored, and nothing records a merge gate request or refreshes
+// the PR check for an apply that does not exist.
+func TestExecuteApplyNamesTheRestoresWhenARestoreOnlyRollbackIsNotStored(t *testing.T) {
+	env := newRollbackApplyService(t, refundsRollbackPlan(false))
+	env.created.err = errors.New("storage unavailable")
+	env.svc.OnMergeGateRecorded = func() {}
+	refreshed := false
+	env.svc.OnRestoreOnlyRollbackStored = func(*storage.Apply) { refreshed = true }
+
+	_, _, err := env.svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-rollback", Environment: "staging"})
+	require.Error(t, err)
+
+	assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, env.client.renames())
+	kept, ok := errors.AsType[*RollbackRestoresKeptError](err)
+	require.True(t, ok, "the refusal names the restored tables: %v", err)
+	assert.Equal(t, []string{"shop.refunds"}, kept.Tables)
+	assert.Empty(t, env.mergeGate.recorded)
+	assert.False(t, refreshed)
 }
 
 // A rollback never creates empty a table it planned to restore. When the
@@ -445,13 +544,13 @@ func TestExecuteApplyRefusesARollbackWhoseRestoreDoesNotFinish(t *testing.T) {
 		{
 			name:              "the data plane predates listing pending drops",
 			breakRestore:      func(env rollbackApplyStorage) { env.client.targets["shop-001"].outdated = true },
-			want:              "cannot restore pending drops, so shop.refunds was not restored and the rollback did not start. Upgrade it, then plan the rollback again.",
+			want:              "cannot restore pending drops, so shop.refunds was not restored and the rollback stopped. Upgrade it, then plan the rollback again.",
 			dataPlaneOutdated: true,
 		},
 		{
 			name:              "the data plane lists pending drops but predates restoring them",
 			breakRestore:      func(env rollbackApplyStorage) { env.client.targets["shop-001"].restoreOutdated = true },
-			want:              "cannot restore pending drops, so shop.refunds was not restored and the rollback did not start. Upgrade it, then plan the rollback again.",
+			want:              "cannot restore pending drops, so shop.refunds was not restored and the rollback stopped. Upgrade it, then plan the rollback again.",
 			dataPlaneOutdated: true,
 		},
 	}
@@ -585,18 +684,60 @@ func TestExecuteApplyNamesRestoredTablesWhenStoringTheApplyFails(t *testing.T) {
 			assert.True(t, tc.cause(err), "the refusal keeps its cause, got %v", err)
 			assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, env.client.renames(), "refunds stays restored")
 			assert.Zero(t, applyID)
-			answer := withRestoredTables(tc.message(err), err)
+			answer := WithRestoredTables(tc.message(err), err)
 			assert.True(t, strings.HasPrefix(answer, endSentence(tc.message(err))+" "), "the cause leads the answer: %s", answer)
 			assert.Contains(t, answer, "The rollback already restored `shop.refunds` from quarantine. It stays restored, and planning the rollback again plans only the rest.")
 		})
 	}
 }
 
+// A rollback that restores refunds and then returns stops when the copy of
+// returns is gone. refunds was renamed back first and is not undone, so the
+// refusal keeps its words and status and names refunds as restored, and
+// nothing is queued.
+func TestExecuteApplyNamesTheTablesRestoredBeforeALaterTableIsRefused(t *testing.T) {
+	plan := refundsRollbackPlan(true)
+	plan.RecordRestores(map[string][]storage.PlanRestore{"shop": {
+		{Table: "refunds", DropID: restoreDropID, SourceApply: "apply-drop"},
+		{Table: "returns", DropID: "drop-5a1c9e0b7d24f318", SourceApply: "apply-drop"},
+	}})
+	env := newRollbackApplyService(t, plan)
+
+	_, applyID, err := env.svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-rollback", Environment: "staging"})
+
+	refusal, ok := errors.AsType[*pendingDropRestoreRefusal](err)
+	require.True(t, ok, "want a restore refusal, got %v", err)
+	assert.Contains(t, refusal.message, "drop-5a1c9e0b7d24f318")
+	kept, ok := errors.AsType[*RollbackRestoresKeptError](err)
+	require.True(t, ok, "the refusal names the tables restored before it")
+	assert.Equal(t, []string{"shop.refunds"}, kept.Tables)
+	assert.Equal(t, []string{"shop-001:20261208143022123_refunds"}, env.client.renames(), "refunds stays restored")
+	assert.Zero(t, applyID)
+	assert.Nil(t, env.created.apply, "nothing is queued when a restore is refused")
+	assert.Equal(t, endSentence(refusal.message)+" The rollback already restored `shop.refunds` from quarantine. It stays restored, and planning the rollback again plans only the rest.",
+		WithRestoredTables(refusal.message, err))
+}
+
+// A refusal of the first table follows no restore, so it reads as it always
+// does.
+func TestExecuteApplyRefusalOfTheFirstTableNamesNoRestore(t *testing.T) {
+	env := newRollbackApplyService(t, refundsRollbackPlan(true))
+	env.client.targets["shop-001"].copies = nil
+
+	_, _, err := env.svc.ExecuteApply(t.Context(), ApplyRequest{PlanID: "plan-rollback", Environment: "staging"})
+
+	refusal, ok := errors.AsType[*pendingDropRestoreRefusal](err)
+	require.True(t, ok, "want a restore refusal, got %v", err)
+	_, kept := errors.AsType[*RollbackRestoresKeptError](err)
+	assert.False(t, kept, "nothing was restored before the refusal")
+	assert.Equal(t, refusal.message, WithRestoredTables(refusal.message, err))
+}
+
 // An apply refusal that follows no restore reads as it always does.
 func TestWithRestoredTablesLeavesOtherRefusalsAlone(t *testing.T) {
 	err := &applyStorageError{Operation: "store apply and tasks", Plan: &storage.Plan{}, Err: errors.New("connection reset by peer")}
 
-	assert.Equal(t, applyStorageFailedMessage("plan-1"), withRestoredTables(applyStorageFailedMessage("plan-1"), err))
+	assert.Equal(t, applyStorageFailedMessage("plan-1"), WithRestoredTables(applyStorageFailedMessage("plan-1"), err))
 }
 
 // A restore-only rollback checks its target selector against the plan as an

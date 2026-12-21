@@ -160,7 +160,7 @@ func TestExecutionVerdict(t *testing.T) {
 			name:       "refuse",
 			statement:  pgplan.Statement{Route: planner.RouteRefuse, Disposition: router.DispositionRefuse},
 			wantMode:   engine.ExecutionModeBlocked,
-			wantReason: `statement for table "users" is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why`,
+			wantReason: `statement for table "users" is refused: it cannot be executed safely as written. The SchemaBot server log says why`,
 		},
 		{
 			name:             "unrecognized disposition",
@@ -262,7 +262,7 @@ func TestCreateShapeRefusalReasonCoversEveryCause(t *testing.T) {
 func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:         engine.ExecutionModeBlocked,
-		reason:       `statement for table "users" is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why`,
+		reason:       `statement for table "users" is refused: it cannot be executed safely as written. The SchemaBot server log says why`,
 		unrecognized: &unrecognizedPlannerVocabulary{kind: "create_shape_cause", value: "unknown"},
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
@@ -275,7 +275,7 @@ func TestExecutionVerdictUnknownCreateShapeCause(t *testing.T) {
 func TestExecutionVerdictEmptyCreateShapeCause(t *testing.T) {
 	assert.Equal(t, stepVerdict{
 		mode:   engine.ExecutionModeBlocked,
-		reason: `statement for table "users" is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why`,
+		reason: `statement for table "users" is refused: it cannot be executed safely as written. The SchemaBot server log says why`,
 	}, executionVerdict(pgplan.FormatVersion, "", pgplan.Statement{
 		Disposition: router.DispositionRefuse,
 	}, "public", "users", nil))
@@ -2802,7 +2802,7 @@ func TestExecutionVerdictReportsADependentFixWithNoSentence(t *testing.T) {
 			st := pgplan.Statement{Disposition: router.DispositionRefuse, Decisions: []planner.Decision{d}}
 			assert.Equal(t, stepVerdict{
 				mode:         engine.ExecutionModeBlocked,
-				reason:       `statement for table "orders" is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why`,
+				reason:       `statement for table "orders" is refused: it cannot be executed safely as written. The SchemaBot server log says why`,
 				unrecognized: &unrecognizedPlannerVocabulary{kind: "dependent_fix", value: "a-later-path"},
 			}, executionVerdict(pgplan.FormatVersion, "", st, "public", "orders", nil))
 		})

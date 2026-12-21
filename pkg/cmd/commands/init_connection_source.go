@@ -25,10 +25,10 @@ func resolveInitConnection(ref string) (string, error) {
 	}
 	dsn, err := secrets.Resolve(ref, "")
 	if err != nil {
-		return "", fmt.Errorf("could not read the connection reference; check the file path and permissions")
+		return "", fmt.Errorf("could not read the connection reference. Check the file path and permissions")
 	}
 	if strings.TrimSpace(dsn) == "" {
-		return "", fmt.Errorf("this connection is empty; choose another source or paste a connection string here")
+		return "", fmt.Errorf("this connection is empty. Choose another source or paste a connection string here")
 	}
 	return dsn, nil
 }
@@ -116,7 +116,7 @@ func saveInitConnection(runtime, database, environment, purpose, dsn string) (st
 			return "", fmt.Errorf("could not read existing private connection file")
 		}
 		if string(saved) != dsn {
-			return "", fmt.Errorf("a different connection is already saved for this runtime and database; use a different runtime or an explicit connection reference")
+			return "", fmt.Errorf("a different connection is already saved for this runtime and database. Use a different runtime or an explicit connection reference")
 		}
 		return "file:" + path, nil
 	}

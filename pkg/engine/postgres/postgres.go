@@ -2236,7 +2236,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			refusal.encoded = true
 			return refusal
 		}
-		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why", quoteName(table)))
+		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written. The SchemaBot server log says why", quoteName(table)))
 		// An absent cause is a refusal from outside the create path and an
 		// absent refused decision leaves nothing to name, so the generic
 		// sentence is the right one; only a cause, a refusal reason, or a
@@ -2586,11 +2586,11 @@ func droppedForeignKey(statement pgplan.Statement) string {
 
 // refusalFixUpgrade ends a refusal whose planner output this build does not
 // recognize: the planner is newer than the server, so the fix is an upgrade.
-const refusalFixUpgrade = ". Ask whoever runs SchemaBot to upgrade it"
+const refusalFixUpgrade = ". Upgrade SchemaBot, then plan again"
 
 // refusalFixNoPath ends a refusal for a change SchemaBot's PostgreSQL support
 // has no execution path for, where no rewrite of the statement is known to help.
-const refusalFixNoPath = ". Ask whoever runs SchemaBot how to make this change"
+const refusalFixNoPath = ". No rewrite of the statement lets SchemaBot make this change yet, so remove it from the schema files and plan again"
 
 // copyAndSwapRefusalReason refuses a statement only a full copy of the table
 // can run. Whether the planning library has that route open or not, SchemaBot

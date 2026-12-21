@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
@@ -49,6 +50,8 @@ const ApplyTargetLockWait = 10 * time.Second
 // run — without it, such a row's expired lease would be reclaimed forever,
 // ahead of every newer delivery. Rows that exhaust the budget without reaching
 // a terminal state are left for reconciliation/monitoring to surface.
+//
+// Documented in docs/webhook-recovery.md (Retries and the dead letter); update it in the same change.
 const MaxWebhookEventAttempts = 5
 
 // MaxWebhookEventPurgeBatch is the most rows one DeleteTerminalOlderThan call
@@ -602,6 +605,16 @@ func (f *EnvironmentFreeze) InEffectAt(t time.Time) bool {
 	return f.EndsAt == nil || t.Before(*f.EndsAt)
 }
 
+// EndedAt reports whether the freeze's window closed at its planned end by t
+// with nobody lifting it. Before its start a planned freeze is not in effect
+// either, so only this tells the two apart.
+func (f *EnvironmentFreeze) EndedAt(t time.Time) bool {
+	if f == nil || f.LiftedAt != nil {
+		return false
+	}
+	return f.EndsAt != nil && !t.Before(*f.EndsAt)
+}
+
 // Covers reports whether a change to database in deployment falls inside the
 // freeze's scope. Deployment and database are compared in canonical form.
 func (f *EnvironmentFreeze) Covers(deployment, database string) bool {
@@ -663,6 +676,11 @@ func (f *EnvironmentFreeze) Validate() error {
 		return errors.New("freeze databases must not contain an empty name")
 	case strings.TrimSpace(f.Reason) == "":
 		return errors.New("freeze reason is required")
+	case utf8.RuneCountInString(f.Reason) > FreezeReasonMax:
+		// The reason is counted as stored, so padding cannot carry one
+		// past the cap.
+		return fmt.Errorf("freeze reason is %d characters. The limit is %d",
+			utf8.RuneCountInString(f.Reason), FreezeReasonMax)
 	case strings.TrimSpace(f.CreatedBy) == "":
 		return errors.New("freeze creator is required")
 	case strings.TrimSpace(f.Source) == "":
@@ -689,6 +707,20 @@ const (
 // FreezeOverrideReasonMax caps an override reason so it fits on a pull
 // request.
 const FreezeOverrideReasonMax = 500
+
+// FreezeReasonMax caps a freeze reason and a lift reason. Every refusal under
+// the freeze quotes its reason, so it stays short enough to read there, like
+// an override reason, and a lift reason sits beside it on the freeze's record.
+const FreezeReasonMax = FreezeOverrideReasonMax
+
+// ValidateFreezeLiftReason refuses a lift reason longer than FreezeReasonMax,
+// counted as stored.
+func ValidateFreezeLiftReason(reason string) error {
+	if n := utf8.RuneCountInString(reason); n > FreezeReasonMax {
+		return fmt.Errorf("lift reason is %d characters. The limit is %d", n, FreezeReasonMax)
+	}
+	return nil
+}
 
 // FreezeOverrideMaxLifetime caps how long after its creation, by the
 // database clock, an override request may expire. The request is the only
@@ -940,6 +972,8 @@ const OperationKeyDelimiter = state.OperationKeyDelimiter
 // per-shard apply_operation, a shard-scoped dispatch stamps it on the data
 // plane's operation row, and the task loaders match shard-tagged task rows
 // against it to distinguish drive tasks from reflected per-shard progress rows.
+// Documented in docs/storage-schema.md (What the `tasks.shard` column holds);
+// update it in the same change.
 func ShardOperationKey(namespace, shard, table string) string {
 	return namespace + OperationKeyDelimiter + shard + OperationKeyDelimiter + table
 }
@@ -1250,6 +1284,14 @@ type PlanRestore struct {
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
+// PlanEmptyTable is a table a rollback plan creates again without its rows,
+// because no copy of it can be restored (NamespacePlanData.EmptyTables).
+type PlanEmptyTable struct {
+	Table string `json:"table"`
+	// Reason says why no copy can be restored, as the API reports it.
+	Reason string `json:"reason"`
+}
+
 // NamespacePlanData contains plan data for a single namespace. OriginalFiles is
 // captured once for the namespace and applies to every table/artifact change in
 // Tables and Artifacts.
@@ -1318,6 +1360,13 @@ type NamespacePlanData struct {
 	// quarantined, rows included, instead of creating them empty. The plan
 	// withholds these tables, so it carries no statement for them.
 	Restores []PlanRestore `json:"restores,omitempty"`
+
+	// EmptyTables lists, on a rollback plan only, the tables of this
+	// namespace the rolled-back apply dropped that the rollback creates again
+	// without their rows, each with why. The plan's CREATE TABLE statements
+	// bring them back; this records that their rows do not come with them,
+	// so a stored plan discloses it as the fresh plan did.
+	EmptyTables []PlanEmptyTable `json:"empty_tables,omitempty"`
 }
 
 // ChangesVSchema reports whether this namespace carries a VSchema change.
@@ -1809,6 +1858,45 @@ func (p *Plan) Restores() map[string][]PlanRestore {
 		restores[ns] = nsData.Restores
 	}
 	return restores
+}
+
+// RecordEmptyTables stores the tables a rollback plan creates again without
+// their rows, keyed by namespace.
+func (p *Plan) RecordEmptyTables(empty map[string][]PlanEmptyTable) {
+	if p == nil || len(empty) == 0 {
+		return
+	}
+	if p.Namespaces == nil {
+		p.Namespaces = make(map[string]*NamespacePlanData, len(empty))
+	}
+	for ns, tables := range empty {
+		nsData := p.Namespaces[ns]
+		if nsData == nil {
+			nsData = &NamespacePlanData{}
+			p.Namespaces[ns] = nsData
+		}
+		nsData.EmptyTables = slices.Clone(tables)
+	}
+}
+
+// EmptyTables returns the tables the plan creates again without their rows,
+// keyed by namespace. It is empty on every plan but a rollback that brings a
+// dropped table back empty.
+func (p *Plan) EmptyTables() map[string][]PlanEmptyTable {
+	if p == nil {
+		return nil
+	}
+	var empty map[string][]PlanEmptyTable
+	for ns, nsData := range p.Namespaces {
+		if nsData == nil || len(nsData.EmptyTables) == 0 {
+			continue
+		}
+		if empty == nil {
+			empty = make(map[string][]PlanEmptyTable)
+		}
+		empty[ns] = nsData.EmptyTables
+	}
+	return empty
 }
 
 // VSchemaNamespaces returns, in sorted order, every namespace in the plan that
@@ -4174,6 +4262,8 @@ const SynthesizedWebhookDeliveryIDPrefix = "recon:"
 // so the wait is the window plus up to one reconcile interval, and longer
 // for a head deep in a busy repository's open PR listing, which a scan
 // reaches once per cycle rather than once per pass.
+//
+// Documented in docs/webhook-recovery.md (What the scan looks at); update it in the same change.
 const WebhookEventFailedCoverageCoolOff = 30 * time.Minute
 
 // AutoPlanPullRequestActions are the pull_request actions that trigger

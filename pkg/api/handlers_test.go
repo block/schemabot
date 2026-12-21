@@ -239,6 +239,11 @@ type mockStorageWithApplyStores struct {
 	operations storage.ApplyOperationStore
 	freezes    storage.FreezeStore
 	overrides  storage.FreezeOverrideStore
+	mergeGate  storage.MergeGateRequestStore
+}
+
+func (m *mockStorageWithApplyStores) MergeGateRequests() storage.MergeGateRequestStore {
+	return m.mergeGate
 }
 
 func (m *mockStorageWithApplyStores) Plans() storage.PlanStore         { return m.plans }
@@ -2059,7 +2064,7 @@ func TestDeploymentLogErrorIsSanitizedAndIncludesProvenance(t *testing.T) {
 
 	// The gRPC client wraps Unimplemented with upgrade guidance before it
 	// reaches this mapping; detection must see through the wrapping.
-	got = deploymentLogError(fetch, logScope{}, fmt.Errorf("selected data plane does not support log reads; upgrade that data plane: %w", status.Error(codes.Unimplemented, "method Logs not implemented")))
+	got = deploymentLogError(fetch, logScope{}, fmt.Errorf("selected data plane does not support log reads (upgrade that data plane): %w", status.Error(codes.Unimplemented, "method Logs not implemented")))
 	assert.Equal(t, "UnsupportedCapability", got.Code)
 	assert.Equal(t, "upgrade_required", got.Reason)
 
@@ -4196,7 +4201,7 @@ func TestAPIRoutesRejectOversizedRequestBody(t *testing.T) {
 	var resp apitypes.ErrorResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
 	assert.Contains(t, resp.Error, fmt.Sprintf("request body exceeds the %d MiB limit", maxAPIRequestBodyBytes>>20))
-	assert.Contains(t, resp.Error, "reduce the payload size")
+	assert.Contains(t, resp.Error, "Reduce the payload size")
 }
 
 // A request body just under the API limit passes the size check and reaches
@@ -5179,7 +5184,7 @@ func TestProgressByApplyIDWhenTernClientIsUnavailable(t *testing.T) {
 			},
 			wantStatus:   http.StatusServiceUnavailable,
 			wantCode:     apitypes.ErrCodeEngineUnavailable,
-			wantContains: "whoever runs SchemaBot can find the cause in the server log",
+			wantContains: "the cause is in the SchemaBot server log",
 		},
 		{
 			name:         "named deployment is not in the server config",
@@ -5247,7 +5252,7 @@ func TestProgressByApplyIDAnswers503WhenEngineProgressFails(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, apitypes.ErrCodeEngineUnavailable, resp.ErrorCode)
 	assert.Equal(t, "SchemaBot could not read this apply's progress from its schema change engine. "+
-		"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.", resp.Error)
+		"Retry in a moment. If it keeps failing, the cause is in the SchemaBot server log.", resp.Error)
 	assert.NotContains(t, w.Body.String(), connectionFragment)
 }
 
@@ -5907,6 +5912,42 @@ func TestProgressFromLocalStorageReportsActiveTaskUnderTerminalApplyVerbatim(t *
 			assert.Zero(t, tasks.updateCalls, "reading progress must not write task rows")
 		})
 	}
+}
+
+// A multi-target apply is served from storage, so each target's copy carries
+// the ETA its driver stored on the task. The CLI rolls those up into the
+// table's ETA the same way the PR comment does, so the two read the same.
+func TestProgressFromLocalStorageCarriesEachTargetsETA(t *testing.T) {
+	opAID, opBID := int64(41), int64(42)
+	startedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	apply := &storage.Apply{ID: 40, ApplyIdentifier: "apply_rollout", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Environment: "production", Engine: storage.EngineSpirit, State: state.Apply.Running}
+	copying := func(opID *int64, identifier string, copied, total int64, percent, eta int) *storage.Task {
+		return &storage.Task{
+			ApplyID: apply.ID, ApplyOperationID: opID, TaskIdentifier: identifier, TableName: "orders", Namespace: "orders",
+			DDLAction: "alter", DDL: "ALTER TABLE orders ADD COLUMN shipped_at timestamp NULL", State: state.Task.Running,
+			RowsCopied: copied, RowsTotal: total, ProgressPercent: percent, ETASeconds: eta,
+			Database: "orders", DatabaseType: storage.DatabaseTypeMySQL, Engine: storage.EngineSpirit, Environment: "production",
+		}
+	}
+	svc := New(&mockStorageWithApplyStores{
+		tasks: &capturingTaskStore{tasks: []*storage.Task{
+			copying(&opAID, "task_orders_a", 30_000, 100_000, 30, 840),
+			copying(&opBID, "task_orders_b", 60_000, 100_000, 60, 360),
+		}},
+		operations: &staticApplyOperationStore{operations: []*storage.ApplyOperation{
+			{ID: opAID, ApplyID: apply.ID, Deployment: "orders", Target: "orders-001", OperationKind: storage.ApplyOperationKindWork, State: state.ApplyOperation.Running, StartedAt: &startedAt},
+			{ID: opBID, ApplyID: apply.ID, Deployment: "orders", Target: "orders-002", OperationKind: storage.ApplyOperationKindWork, State: state.ApplyOperation.Running, StartedAt: &startedAt},
+		}},
+	}, testServerConfig(), nil, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})))
+
+	resp, err := svc.progressFromLocalStorage(t.Context(), apply)
+
+	require.NoError(t, err)
+	require.Len(t, resp.Tables, 2)
+	assert.Equal(t, "orders-001", resp.Tables[0].Target)
+	assert.Equal(t, int64(840), resp.Tables[0].ETASeconds)
+	assert.Equal(t, "orders-002", resp.Tables[1].Target)
+	assert.Equal(t, int64(360), resp.Tables[1].ETASeconds)
 }
 
 func TestProgressFromLocalStorageSingleDeploymentOmitsOperationFields(t *testing.T) {

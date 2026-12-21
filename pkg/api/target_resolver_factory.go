@@ -63,7 +63,7 @@ func (c TargetResolverConfig) buildBackend(ctx context.Context, logger *slog.Log
 	staticConfigured := c.Configured()
 	switch {
 	case etreConfigured && staticConfigured:
-		return nil, fmt.Errorf("target_resolver configures both etre and static targets; use one discovery backend")
+		return nil, fmt.Errorf("target_resolver configures both etre and static targets. Use one discovery backend")
 	case etreConfigured:
 		return buildEtreResolvers(ctx, c.Etre, logger)
 	case staticConfigured:
@@ -302,7 +302,7 @@ func buildCredentialResolver(ctx context.Context, cfg EtreCredentialsConfig, dec
 		case decode == nil && cfg.Username == "":
 			return nil, fmt.Errorf("target_resolver.etre.credentials.username is required")
 		case decode != nil && cfg.Username != "":
-			return nil, fmt.Errorf("target_resolver.etre.credentials.username cannot be combined with an engine that decodes the secret itself (vitess, postgres); the secret names the user")
+			return nil, fmt.Errorf("target_resolver.etre.credentials.username cannot be combined with an engine that decodes the secret itself (vitess, postgres), because the secret names the user")
 		}
 		return inventory.SecretRefCredentialResolver{Username: cfg.Username, PasswordRef: cfg.PasswordRef, Decode: decode}, nil
 
@@ -313,7 +313,7 @@ func buildCredentialResolver(ctx context.Context, cfg EtreCredentialsConfig, dec
 		// optional: without it the backend reads from the caller's own account.
 		switch {
 		case cfg.Region == "":
-			return nil, fmt.Errorf("target_resolver.etre.credentials.region is required for the awssm backend; it is the data plane's home region")
+			return nil, fmt.Errorf("target_resolver.etre.credentials.region is required for the awssm backend, because it is the data plane's home region")
 		case len(cfg.ReachableRegions) > 0 && cfg.RegionAttribute == "":
 			return nil, fmt.Errorf("target_resolver.etre.credentials.reachable_regions requires region_attribute, which names the region of each target's cluster")
 		case cfg.SecretName == "":

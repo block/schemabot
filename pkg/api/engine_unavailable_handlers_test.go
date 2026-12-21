@@ -36,7 +36,7 @@ func failTernClient(svc *Service, key string, err error) {
 // the secret it used, stays in the server log with the deployment.
 func TestHandlePlanAnswersFixedMessageWhenDeploymentIsUnavailable(t *testing.T) {
 	const wantMessage = `plan failed for database "payments" in environment "staging": SchemaBot could not reach the deployment that serves it. ` +
-		`Plan again in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`
+		`Plan again in a moment. If it keeps failing, the cause is in the SchemaBot server log.`
 	tests := []struct {
 		name       string
 		client     *mockTernClient
@@ -117,7 +117,7 @@ func TestHandlePlanAnswersFixedMessageWhenDeploymentIsUnavailable(t *testing.T) 
 func TestHandleApplyAnswersNotAttemptedWhenClientCannotBeBuilt(t *testing.T) {
 	const wantMessage = `apply failed for plan plan-1: SchemaBot could not reach the deployment that runs it. ` +
 		`The apply was not attempted and nothing was recorded. Apply again in a moment. ` +
-		`If it keeps failing, whoever runs SchemaBot can find the cause in the server log.`
+		`If it keeps failing, the cause is in the SchemaBot server log.`
 	plan := executeApplyTestPlan()
 	plan.Repository = "acme/web"
 	plan.PullRequest = 42

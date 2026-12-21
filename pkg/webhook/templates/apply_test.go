@@ -2092,6 +2092,8 @@ func TestPreviewCommentApplyFailed(t *testing.T) {
 }
 
 func TestPreviewCommentApplyStopped(t *testing.T) {
+	NowFunc = func() time.Time { return previewResumeBy.Add(-7 * 24 * time.Hour) }
+	t.Cleanup(func() { NowFunc = time.Now })
 	result := PreviewCommentApplyStopped()
 
 	assert.Contains(t, result, "Schema Change Status")

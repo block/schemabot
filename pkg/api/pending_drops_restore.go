@@ -40,6 +40,17 @@ type pendingDropRestoreRefusal struct {
 
 func (r *pendingDropRestoreRefusal) Error() string { return r.message }
 
+// PendingDropRestoreRefusalMessage returns the words SchemaBot wrote for a
+// restore it declined, wrapped anywhere in err, so a surface that shows the
+// refusal never shows the text of another cause.
+func PendingDropRestoreRefusalMessage(err error) (string, bool) {
+	refusal, ok := errors.AsType[*pendingDropRestoreRefusal](err)
+	if !ok {
+		return "", false
+	}
+	return refusal.message, true
+}
+
 func refuseRestore(code string, status int, format string, args ...any) error {
 	return &pendingDropRestoreRefusal{status: status, code: code, message: fmt.Sprintf(format, args...)}
 }
