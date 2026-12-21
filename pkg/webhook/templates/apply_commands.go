@@ -297,7 +297,7 @@ func writeUnsafeChangesRejection(sb *strings.Builder, data PlanCommentData, reje
 // apply whose plan contains statements that the schema change engine refuses.
 // Unlike unsafe changes there is no opt-in flag that lets a refused statement
 // through, so the comment carries no retry instructions — the guidance is to
-// rewrite the change or contact the operators.
+// rewrite the change.
 func RenderBlockedChangesApplyRejected(data PlanCommentData) string {
 	return renderBlockedChangesRejected(data, blockedApplyRejection)
 }
@@ -332,13 +332,13 @@ var (
 	blockedRollbackRejection = blockedRejection{
 		title:    "Schema Rollback Plan",
 		heading:  "Rollback rejected",
-		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made, or contact whoever runs SchemaBot for help.",
+		fix:      "SchemaBot cannot run this rollback. Each reason names its fix: to undo the apply, open a PR that changes the schema back with that fix made.",
 		rollback: true,
 	}
 )
 
 func renderBlockedChangesRejected(data PlanCommentData, words blockedRejection) string {
-	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes), 0, func(budget *ddlBlockBudget) string {
+	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes, data.IsMySQL), 0, func(budget *ddlBlockBudget) string {
 		return renderBlockedChangesRejectedBody(data, words, budget)
 	})
 }
@@ -773,13 +773,20 @@ func RenderCannotUnlock(database, environment, applyID, applyState string) strin
 	return sb.String()
 }
 
-// RenderApplyConfirmNoChanges renders a comment when apply-confirm finds no changes.
-func RenderApplyConfirmNoChanges(database, environment string) string {
+// RenderApplyConfirmNoChanges renders a comment when an apply finds no
+// changes. lockReleased says whether the PR's lock was released; a PR that
+// held the lock before the command keeps it, and the comment says nothing
+// about it.
+func RenderApplyConfirmNoChanges(database, environment string, lockReleased bool) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, "No Changes Detected", environment)
 	writeDBLine(&sb, database)
-	sb.WriteString("\nThe database is already up to date — no schema changes needed. Lock released.\n")
+	sb.WriteString("\nThe database is already up to date — no schema changes needed.")
+	if lockReleased {
+		sb.WriteString(" Lock released.")
+	}
+	sb.WriteString("\n")
 
 	return sb.String()
 }
@@ -881,7 +888,7 @@ func RenderBaseSchemaFreshnessRejection(data BaseSchemaFreshnessRejectionData) s
 	switch {
 	case data.VerificationError:
 		sb.WriteString("SchemaBot could not verify whether this PR includes the current base branch's schema changes. The apply was rejected to avoid reverting a change that may already be on the base branch.\n\n")
-		sb.WriteString("Retry the command. If verification continues to fail, contact whoever runs SchemaBot.\n")
+		sb.WriteString("Retry the command. If verification keeps failing, the cause is in the SchemaBot server log.\n")
 	case data.SharedSchemaPeer != "" && data.LinkTarget != "":
 		fmt.Fprintf(&sb, "The base branch contains newer changes to %s, which %s, the schema of %s, reads through a symlink. That database shares a schema with this one, and this PR was compared with the older version of it.\n\n", ui.CodeSpan(data.LinkTarget), ui.CodeSpan(data.SchemaPath), ui.CodeSpan(data.SharedSchemaPeer))
 		sb.WriteString("Merge or rebase the current base branch into this PR, review the updated plan, then run `apply` again.\n")
@@ -1205,17 +1212,57 @@ func RenderApplyBlockedByUntrustedPriorEnvCheck(priorEnv, checkName string, untr
 	return offerSupportChannel(sb.String())
 }
 
+// RetryCommand is the command a blocked apply or apply-confirm asks the
+// operator to send again once the block clears, scoped and optioned as they
+// sent it. Consent leads into it when the original carried --allow-unsafe,
+// which the operator types again rather than having it copied.
+type RetryCommand struct {
+	Command string
+	Consent string
+}
+
+// ApplyRetry is the RetryCommand for a blocked apply.
+func ApplyRetry(environment, database string, opts ApplyCommandOptions) RetryCommand {
+	return RetryCommand{Command: ApplyCommand(environment, database, opts), Consent: UnsafeReconsent(opts)}
+}
+
+// ApplyConfirmRetry is the RetryCommand for a blocked apply-confirm. The block
+// keeps the pending confirmation, so the same apply-confirm runs it.
+func ApplyConfirmRetry(environment, database string, opts ApplyCommandOptions) RetryCommand {
+	return RetryCommand{
+		Command: scopedApplyCommand("schemabot apply-confirm", environment, database, confirmCommandOptions(opts)),
+		Consent: UnsafeReconsent(opts),
+	}
+}
+
 // RenderApplyBlockedByPriorEnvInProgress renders a comment when an apply is blocked
 // because a prior environment's apply is currently running.
-func RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv string) string {
+func RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv string, retry RetryCommand) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, "⏳ Apply Blocked", environment)
 	writeDBLine(&sb, database)
 	sb.WriteString("\n")
 	fmt.Fprintf(&sb, "%s is currently in progress. Wait for it to complete before applying to %s.\n\n", capitalizeFirst(priorEnv), environment)
-	fmt.Fprintf(&sb, "Once %s completes, retry:\n", priorEnv)
-	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", environment)
+	writeRerunCommand(&sb, fmt.Sprintf("Once %s completes, retry", priorEnv), retry.Consent, retry.Command, "\n")
+
+	return offerSupportChannel(sb.String())
+}
+
+// RenderApplyBlockedByPriorEnvNotOnHead renders a comment when an apply is
+// blocked because the prior environment's check has not run on the PR's
+// latest commit yet, though it ran on an earlier commit of the PR. The
+// deployment that owns the prior environment checks every push, so a check on
+// the latest commit is on its way: the next step is to wait for it, not to
+// plan the prior environment by hand.
+func RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, lastCheckedSHA, headSHA string, retry RetryCommand) string {
+	var sb strings.Builder
+
+	writeEnvironmentTitle(&sb, "⏳ Apply Blocked", environment)
+	writeDBLine(&sb, database)
+	sb.WriteString("\n")
+	fmt.Fprintf(&sb, "The `%s` check last ran on commit `%s`. It has not run on the latest commit `%s` yet. SchemaBot runs it again after every push.\n\n", checkName, shortSHA(lastCheckedSHA), shortSHA(headSHA))
+	writeRerunCommand(&sb, fmt.Sprintf("Wait for the `%s` check on `%s` to finish. Then retry", checkName, shortSHA(headSHA)), retry.Consent, retry.Command, "\n")
 
 	return offerSupportChannel(sb.String())
 }
@@ -1224,15 +1271,14 @@ func RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv stri
 // blocked because a prior environment's apply is stopped: it holds the prior
 // environment until it is started again, so it is the operator's move, not
 // something to wait for.
-func RenderApplyBlockedByStoppedPriorEnvApply(database, environment, priorEnv string) string {
+func RenderApplyBlockedByStoppedPriorEnvApply(database, environment, priorEnv string, retry RetryCommand) string {
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
 	writeDBLine(&sb, database)
 	sb.WriteString("\n")
 	fmt.Fprintf(&sb, "%s has a stopped apply. Start it again with the command on its progress comment.\n\n", capitalizeFirst(priorEnv))
-	fmt.Fprintf(&sb, "Once %s completes, retry:\n", priorEnv)
-	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", environment)
+	writeRerunCommand(&sb, fmt.Sprintf("Once %s completes, retry", priorEnv), retry.Consent, retry.Command, "\n")
 
 	return offerSupportChannel(sb.String())
 }

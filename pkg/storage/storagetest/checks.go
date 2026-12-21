@@ -784,6 +784,48 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Zero(t, stored.ApplyID, "a safely cancelled forward apply releases its ownership of the check")
 	})
 
+	// A rollback restores tables after its source apply completed and a later
+	// forward apply of the PR was cancelled. The block before the restore is
+	// not that cancelled apply's outcome, so its completed-task fence does not
+	// refuse it, while an apply newer than the one named still does.
+	t.Run("MarkActionRequiredBeforeRollbackRestoreIgnoresTheNewestApplysOutcome", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		lock := CreateLock(t, store, "restore_block_db", storage.DatabaseTypeMySQL)
+		source := CreateApplyWithStateAndEnv(t, store, lock, "restore-block-source", 715, state.Apply.Completed, "staging")
+		createCompletedTask(t, store, source, "task-dropped-the-table")
+		cancelled := CreateApplyWithStateAndEnv(t, store, lock, "restore-block-cancelled", 716, state.Apply.Cancelled, "staging")
+		check := &storage.Check{
+			Repository: lock.Repository, PullRequest: lock.PullRequest, HeadSHA: "abc",
+			Environment: "staging", DatabaseType: lock.DatabaseType, DatabaseName: lock.DatabaseName,
+			Status: "completed", Conclusion: "success",
+		}
+		require.NoError(t, store.Checks().Upsert(ctx, check))
+
+		block := *check
+		block.HasChanges = true
+		block.Conclusion = "action_required"
+		block.BlockingReason = "rollback_completed"
+		updated, err := store.Checks().MarkActionRequiredForApply(ctx, &block, cancelled)
+		require.NoError(t, err)
+		require.False(t, updated, "the outcome write of a cancelled apply refuses after completed forward work")
+
+		updated, err = store.Checks().MarkActionRequiredBeforeRollbackRestore(ctx, &block, cancelled)
+		require.NoError(t, err)
+		assert.True(t, updated, "the block before a restore lands on the newest apply")
+		stored, err := store.Checks().Get(ctx, lock.Repository, lock.PullRequest, "staging", lock.DatabaseType, lock.DatabaseName)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, "action_required", stored.Conclusion)
+		assert.Equal(t, "rollback_completed", stored.BlockingReason)
+
+		CreateApplyWithStateAndEnv(t, store, lock, "restore-block-newer", 717, state.Apply.Running, "staging")
+		updated, err = store.Checks().MarkActionRequiredBeforeRollbackRestore(ctx, &block, cancelled)
+		require.NoError(t, err)
+		assert.False(t, updated, "an apply newer than the one named keeps the row")
+	})
+
 	// Retained cancellation state requires completed forward-task evidence and
 	// remains owned by the cancelled apply, including when reconciliation
 	// repairs an older completed failure row.
@@ -1921,7 +1963,7 @@ func TestChecks(t *testing.T, h Harness) {
 			blocked.HasChanges = true
 			blocked.BlockingReason = "schema_changed_replan_failed"
 			blocked.ErrorMessage = "re-plan failed"
-			blocked.ChangeSummary = "schema changed; re-plan failed"
+			blocked.ChangeSummary = "schema changed. Re-plan failed"
 			return store.Checks().MarkBlockedForFailedRefresh(ctx, &blocked)
 		}
 
@@ -1935,7 +1977,7 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "action_required", got.Conclusion)
 		assert.Equal(t, "schema_changed_replan_failed", got.BlockingReason)
 		assert.Equal(t, "re-plan failed", got.ErrorMessage)
-		assert.Equal(t, "schema changed; re-plan failed", got.ChangeSummary)
+		assert.Equal(t, "schema changed. Re-plan failed", got.ChangeSummary)
 		assert.True(t, got.HasChanges)
 
 		// The flip raises the marker to the requests the block stands for and
@@ -2321,7 +2363,7 @@ func TestChecks(t *testing.T, h Harness) {
 		remaining, err := store.Checks().GetByPR(ctx, "org/repo", 123)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"added", "claimed", "replanned"}, checkDatabaseNames(remaining),
-			"only the listed row still as listed is deleted; a row inserted since the listing is not touched")
+			"only the listed row still as listed is deleted, and a row inserted since the listing is not touched")
 	})
 
 	// A close lists the PR's aggregate row, and before the delete runs a
@@ -2412,7 +2454,7 @@ func TestChecks(t *testing.T, h Harness) {
 		remaining, err := store.Checks().GetByPR(ctx, "org/repo", 123)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"replanned", "upserted"}, checkDatabaseNames(remaining),
-			"the rewritten rows survive the close; the untouched row is deleted")
+			"the rewritten rows survive the close, and the untouched row is deleted")
 	})
 
 	t.Run("Upsert_DBError", func(t *testing.T) {

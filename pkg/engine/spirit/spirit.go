@@ -55,6 +55,11 @@ const DefaultLockWaitTimeout = 10 * time.Second
 
 // Engine implements the engine.Engine interface for MySQL using Spirit.
 type Engine struct {
+	// ServerQuarantine lists, restores and expires the copies in the pending
+	// drops database of the server behind a target. New must set it: an
+	// Engine without one cannot answer any pending drops call.
+	*pendingdrops.ServerQuarantine
+
 	logger       *slog.Logger
 	spiritLogger *slog.Logger // Logger for Spirit (may filter debug logs)
 	linter       *lint.Linter
@@ -199,7 +204,7 @@ type runningSchemaChange struct {
 	// empty when applyIdentifier is itself the origin. canonicalSchemas maps
 	// each physical schema to the schema repository's name for it
 	// (engine.ApplyRequest.CanonicalSchemas). A quarantined table's drop ID
-	// derives from both (dropIdentity), so one ID names the copy on every
+	// derives from both (engine.DropIdentity), so one ID names the copy on every
 	// target.
 	originApplyIdentifier string
 	canonicalSchemas      map[string]string
@@ -350,6 +355,7 @@ func New(cfg Config) *Engine {
 	}
 
 	eng := &Engine{
+		ServerQuarantine:    pendingdrops.NewMySQLServerQuarantine(mysqlServer{}, logger),
 		logger:              logger,
 		linter:              lint.New(),
 		threads:             threads,
@@ -573,21 +579,11 @@ func (e *Engine) releaseDrained(rm *runningSchemaChange, exited runExit, raceWin
 	return runExit{}, false
 }
 
-// installRunningSchemaChange publishes rm as the engine's tracked schema
-// change. Accepting new work releases the previous change's drained outcome in
-// the same critical section, so no poll can ever observe the new change's
-// tracked state alongside an older change's result — one schema change's
-// outcome never bleeds into the next one's progress.
-func (e *Engine) installRunningSchemaChange(rm *runningSchemaChange) {
-	e.mu.Lock()
-	e.runningSchemaChange = rm
-	e.drainedOutcome = nil
-	e.mu.Unlock()
-}
-
-// installAndRun publishes rm like installRunningSchemaChange and starts its
-// run in the same critical section, so no halt, drain, or progress poll can
-// find the change published without the run that executes it.
+// installAndRun publishes rm as the engine's tracked schema change and starts
+// its run in the same critical section, so no halt, drain, or progress poll can
+// find the change published without the run that executes it. Accepting new
+// work releases the previous change's drained outcome under the same lock, so
+// one schema change's outcome never bleeds into the next one's progress.
 func (e *Engine) installAndRun(rm *runningSchemaChange, run func()) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -773,7 +769,7 @@ func (e *Engine) halt(ctx context.Context, selected func(*runningSchemaChange) b
 // blocking it forever.
 func waitForSchemaChangeExit(ctx context.Context, exit runExit, database string, tables []string) error {
 	if err := exit.wait(ctx); err != nil {
-		return fmt.Errorf("halt schema change on database %s tables %v: still running after %w; the target may still be locked", database, tables, err)
+		return fmt.Errorf("halt schema change on database %s tables %v: still running after %w. The target may still be locked", database, tables, err)
 	}
 	return nil
 }
@@ -1010,8 +1006,13 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 		// refuses so the operator learns at plan time how the apply will
 		// behave — routed to direct execution when the policy permits, or
 		// guaranteed to fail when it doesn't. The diff emits only CREATE,
-		// ALTER, and DROP, so every statement that can be refused here is an
-		// ALTER.
+		// ALTER, and DROP. An ALTER can be refused here for its shape or its
+		// table, and a CREATE TABLE for a privilege the target's user lacks.
+		if stmtType == ddl.StatementCreateTable {
+			if err := verdicts.recordPrivileges(ctx, &change); err != nil {
+				return nil, err
+			}
+		}
 		if verdictApplies(stmtType) {
 			currentCreateTable, ok := currentByTable[pc.TableName]
 			if !ok {

@@ -29,6 +29,7 @@ func (m WatchModel) multiDeploymentProgressSections() (string, string) {
 		SetupPhase:   state.IsSetupPhase(m.state),
 		DeferCutover: m.deferCutover,
 		StopByKey:    m.rolloutStopByKey(model),
+		ResumeWindow: templates.RolloutResumeWindow(m.operations),
 	}
 
 	var header, b strings.Builder

@@ -20,23 +20,23 @@ import (
 // pending_drops key that turns the quarantine on.
 const PendingDropsRetentionMetadataKey = "pending_drops_retention"
 
-// PendingDropsCleanupMetadataKey carries what the deployment's cleaner does
-// with this target's expired copies, as one of the PendingDropsCleanup values.
+// PendingDropsCleanupMetadataKey carries what a background cleaner does with
+// this target's expired copies, as one of the PendingDropsCleanup values. No
+// cleaner runs, so a deployment reports PendingDropsCleanupOff; the key stays
+// for clients that read it.
 const PendingDropsCleanupMetadataKey = "pending_drops_cleanup"
 
 // PendingDropsExpiryMetadataKey carries what the deployment does with an
 // expired copy a control plane recorded, as one of the PendingDropsCleanup
-// values. Unlike PendingDropsCleanupMetadataKey it does not depend on whether
-// the deployment's cleaner reaps the target: cleaners skip recorded copies,
-// and a drop of one is checked against this policy wherever the target came
-// from.
+// values. A drop of a recorded copy is checked against this policy wherever
+// the target came from.
 const PendingDropsExpiryMetadataKey = "pending_drops_expiry"
 
 // The values of PendingDropsCleanupMetadataKey and
-// PendingDropsExpiryMetadataKey. Off means this deployment
-// does not reap the target. The quarantine belongs to the server, so another
-// deployment's cleaner, or this one's for another target on the server, can
-// still drop its copies.
+// PendingDropsExpiryMetadataKey. Off means this deployment drops none of the
+// target's expired copies. The quarantine belongs to the server, so the
+// cleaner of an older SchemaBot release that reaches the same server can still
+// drop a copy no control plane recorded.
 const (
 	PendingDropsCleanupDrops  = "drops"
 	PendingDropsCleanupDryRun = "dry_run"
@@ -114,7 +114,7 @@ func (c *LocalClient) pendingDropQuarantine(action string) (engine.PendingDropQu
 	return quarantine, nil
 }
 
-// pendingDropsRetention returns the retention the deployment's cleaner applies,
+// pendingDropsRetention returns how long the deployment keeps a copy,
 // or zero when the client's metadata does not carry a valid one.
 func (c *LocalClient) pendingDropsRetention() time.Duration {
 	raw, ok := c.config.Metadata[PendingDropsRetentionMetadataKey]
@@ -131,8 +131,8 @@ func (c *LocalClient) pendingDropsRetention() time.Duration {
 	return retention
 }
 
-// pendingDropsCleanup returns what the deployment's cleaner does with this
-// target's expired copies, or UNSPECIFIED when the metadata does not say.
+// pendingDropsCleanup returns what the metadata says a background cleaner does
+// with this target's expired copies, or UNSPECIFIED when it does not say.
 func (c *LocalClient) pendingDropsCleanup() ternv1.PendingDropsCleanup {
 	return c.pendingDropsMode(PendingDropsCleanupMetadataKey)
 }
@@ -166,14 +166,18 @@ func (c *LocalClient) pendingDropsMode(key string) ternv1.PendingDropsCleanup {
 
 func pendingDropCopyProto(copied engine.PendingDrop) *ternv1.PendingDropCopy {
 	out := &ternv1.PendingDropCopy{
-		Table:           copied.Table,
-		DropId:          copied.DropID,
-		SourceSchema:    copied.SourceSchema,
-		SourceTable:     copied.SourceTable,
-		ApplyIdentifier: copied.ApplyIdentifier,
-		Rows:            copied.Rows,
-		Bytes:           copied.Bytes,
-		Recorded:        copied.Recorded,
+		QuarantineNamespace: copied.QuarantineNamespace,
+		Table:               copied.Table,
+		DropId:              copied.DropID,
+		SourceNamespace:     copied.SourceNamespace,
+		SourceTable:         copied.SourceTable,
+		ApplyIdentifier:     copied.ApplyIdentifier,
+		Rows:                copied.Rows,
+		Bytes:               copied.Bytes,
+		Recorded:            copied.Recorded,
+		NamespaceObjects:    copied.NamespaceObjects,
+		Dependents:          copied.Dependents,
+		BlockersReported:    copied.BlockersReported,
 	}
 	if !copied.QuarantinedAt.IsZero() {
 		out.QuarantinedAt = copied.QuarantinedAt.UTC().Format(time.RFC3339Nano)
@@ -229,7 +233,7 @@ func (s *Server) ListPendingDrops(ctx context.Context, req *ternv1.ListPendingDr
 		if errors.Is(err, ErrPendingDropsUnsupported) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
-		return nil, status.Error(codes.Internal, "list pending drops failed; see data plane logs")
+		return nil, status.Error(codes.Internal, "list pending drops failed. See data plane logs")
 	}
 	return resp, nil
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/block/mysql"
+	"github.com/block/spirit/pkg/check"
 	"github.com/block/spirit/pkg/checksum"
 	"github.com/block/spirit/pkg/dbconn"
 	"github.com/block/spirit/pkg/status"
@@ -528,4 +529,67 @@ func TestUnconfirmedStatementMatches(t *testing.T) {
 	known := unconfirmedStatement{host: "db-1:3306", database: "orders_db", connID: 7}
 	assert.True(t, known.matches("db-1:3306", "orders_db"))
 	assert.False(t, known.matches("db-2:3306", "orders_db"))
+}
+
+// A missing privilege fails the apply permanently with the engine's reason,
+// while a failure to read the privileges stays retryable and is not reported
+// as a refusal.
+func TestPrivilegeFailure(t *testing.T) {
+	t.Run("refusal is permanent", func(t *testing.T) {
+		refusal := fmt.Errorf("%w", &check.MissingReferencesError{Table: "child", Parents: []check.TableName{{Schema: "app", Table: "parent"}}})
+		err := privilegeFailure(refusal, nil)
+		require.Error(t, err)
+		var permanent *engine.PermanentError
+		require.ErrorAs(t, err, &permanent)
+		var message *engine.OperatorMessage
+		require.ErrorAs(t, err, &message)
+		assert.Equal(t, "`child`: to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `app`.`parent`.", message.Message)
+		assert.ErrorIs(t, err, refusal, "the log keeps the engine's refusal")
+	})
+
+	t.Run("read failure is not permanent", func(t *testing.T) {
+		readErr := errors.New("read the privileges the statement needs: connection refused")
+		err := privilegeFailure(nil, readErr)
+		require.ErrorIs(t, err, readErr)
+		var permanent *engine.PermanentError
+		assert.False(t, errors.As(err, &permanent))
+		assert.NotErrorIs(t, err, check.ErrRefused)
+	})
+
+	t.Run("held privileges pass", func(t *testing.T) {
+		assert.NoError(t, privilegeFailure(nil, nil))
+	})
+}
+
+// A missing REFERENCES grant reads as what to grant and who grants it, then
+// ends in planning again. Any other refusal keeps the engine's text.
+func TestRefusalReason(t *testing.T) {
+	cases := []struct {
+		name    string
+		refusal error
+		want    string
+	}{
+		{
+			name:    "one parent",
+			refusal: &check.MissingReferencesError{Table: "orders", Parents: []check.TableName{{Schema: "testapp", Table: "customers"}}},
+			want:    "to create its foreign key, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`.",
+		},
+		{
+			name: "three parents",
+			refusal: &check.MissingReferencesError{Table: "orders", Parents: []check.TableName{
+				{Schema: "testapp", Table: "customers"}, {Schema: "testapp", Table: "stores"}, {Schema: "billing", Table: "accounts"},
+			}},
+			want: "to create its foreign keys, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on `testapp`.`customers`, `testapp`.`stores` and `billing`.`accounts`.",
+		},
+		{
+			name:    "other refusal",
+			refusal: fmt.Errorf("insufficient privileges to run a schema change: %w", check.ErrRefused),
+			want:    "insufficient privileges to run a schema change: refused by a check",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, refusalReason(tc.refusal))
+		})
+	}
 }

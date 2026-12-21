@@ -34,15 +34,15 @@ var errSettleModeUnspecified = errors.New("settle mode is not resume or final")
 // opened.
 func validateSettlePendingDropRequest(req *ternv1.SettlePendingDropRequest) error {
 	switch {
-	case req.GetSourceSchema() == "":
-		return fmt.Errorf("%w: source_schema is required", ErrInvalidPendingDropSettleRequest)
+	case req.GetSourceNamespace() == "":
+		return fmt.Errorf("%w: source_namespace is required", ErrInvalidPendingDropSettleRequest)
 	case req.GetSourceTable() == "":
-		return fmt.Errorf("%w: source_table is required for source schema %s", ErrInvalidPendingDropSettleRequest, req.GetSourceSchema())
+		return fmt.Errorf("%w: source_table is required for source schema %s", ErrInvalidPendingDropSettleRequest, req.GetSourceNamespace())
 	case req.GetDropId() == "":
-		return fmt.Errorf("%w: drop_id is required for %s.%s", ErrInvalidPendingDropSettleRequest, req.GetSourceSchema(), req.GetSourceTable())
+		return fmt.Errorf("%w: drop_id is required for %s.%s", ErrInvalidPendingDropSettleRequest, req.GetSourceNamespace(), req.GetSourceTable())
 	}
 	if _, err := engineSettleMode(req.GetMode()); err != nil {
-		return fmt.Errorf("%w: mode must be resume or final for %s.%s: %w", ErrInvalidPendingDropSettleRequest, req.GetSourceSchema(), req.GetSourceTable(), err)
+		return fmt.Errorf("%w: mode must be resume or final for %s.%s: %w", ErrInvalidPendingDropSettleRequest, req.GetSourceNamespace(), req.GetSourceTable(), err)
 	}
 	return nil
 }
@@ -135,7 +135,7 @@ func (c *LocalClient) SettlePendingDrop(ctx context.Context, req *ternv1.SettleP
 	if err := validateSettlePendingDropRequest(req); err != nil {
 		c.logger.Warn("refused to settle a pending drop: the request does not name one move",
 			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(),
-			"source_schema", req.GetSourceSchema(), "source_table", req.GetSourceTable(), "mode", req.GetMode().String(), "error", err)
+			"source_namespace", req.GetSourceNamespace(), "source_table", req.GetSourceTable(), "mode", req.GetMode().String(), "error", err)
 		return nil, fmt.Errorf("settle a move for database %s: %w", c.config.Database, err)
 	}
 	quarantine, err := c.pendingDropQuarantine("settle pending drop")
@@ -144,13 +144,13 @@ func (c *LocalClient) SettlePendingDrop(ctx context.Context, req *ternv1.SettleP
 	}
 	mode, err := engineSettleMode(req.GetMode())
 	if err != nil {
-		return nil, fmt.Errorf("settle the move of %s.%s for database %s: %w", req.GetSourceSchema(), req.GetSourceTable(), c.config.Database, err)
+		return nil, fmt.Errorf("settle the move of %s.%s for database %s: %w", req.GetSourceNamespace(), req.GetSourceTable(), c.config.Database, err)
 	}
 	result, err := quarantine.SettlePendingDrop(ctx, &engine.SettlePendingDropRequest{
 		Credentials:            c.credentials(),
 		Database:               c.config.Database,
 		Environment:            req.GetEnvironment(),
-		SourceSchema:           req.GetSourceSchema(),
+		SourceNamespace:        req.GetSourceNamespace(),
 		SourceTable:            req.GetSourceTable(),
 		OperationKey:           req.GetOperationKey(),
 		DropID:                 req.GetDropId(),
@@ -165,16 +165,16 @@ func (c *LocalClient) SettlePendingDrop(ctx context.Context, req *ternv1.SettleP
 	if refusal, about, refused := settleRefusalOf(err); refused {
 		c.logger.Info("refused to settle pending drop",
 			"database", c.config.Database, "environment", req.GetEnvironment(), "drop_id", req.GetDropId(),
-			"source_schema", req.GetSourceSchema(), "source_table", req.GetSourceTable(), "mode", req.GetMode().String(),
+			"source_namespace", req.GetSourceNamespace(), "source_table", req.GetSourceTable(), "mode", req.GetMode().String(),
 			"refusal", refusal.String(), "reason", err)
 		return &ternv1.SettlePendingDropResponse{Refusal: refusal, RefusedCopy: about, ServerIdentity: serverIdentity}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("settle the move of %s.%s for database %s: %w", req.GetSourceSchema(), req.GetSourceTable(), c.config.Database, err)
+		return nil, fmt.Errorf("settle the move of %s.%s for database %s: %w", req.GetSourceNamespace(), req.GetSourceTable(), c.config.Database, err)
 	}
 	outcome, err := settleOutcomeProto(result.Outcome)
 	if err != nil {
-		return nil, fmt.Errorf("settle the move of %s.%s for database %s: %w", req.GetSourceSchema(), req.GetSourceTable(), c.config.Database, err)
+		return nil, fmt.Errorf("settle the move of %s.%s for database %s: %w", req.GetSourceNamespace(), req.GetSourceTable(), c.config.Database, err)
 	}
 	resp := &ternv1.SettlePendingDropResponse{Outcome: outcome, Fenced: result.Fenced, ServerIdentity: serverIdentity}
 	if outcome == ternv1.SettlePendingDropOutcome_SETTLE_PENDING_DROP_OUTCOME_MOVED {
@@ -218,10 +218,10 @@ func (c *GRPCClient) SettlePendingDrop(ctx context.Context, req *ternv1.SettlePe
 	case codes.FailedPrecondition:
 		return nil, fmt.Errorf("remote data plane has no pending drops quarantine for database %s target %s: %w: %w", req.GetDatabase(), req.GetTarget(), ErrPendingDropsUnsupported, err)
 	case codes.InvalidArgument:
-		return nil, fmt.Errorf("remote data plane rejected the settle of %s.%s for database %s target %s: %w: %w", req.GetSourceSchema(), req.GetSourceTable(), req.GetDatabase(), req.GetTarget(), ErrInvalidPendingDropSettleRequest, err)
+		return nil, fmt.Errorf("remote data plane rejected the settle of %s.%s for database %s target %s: %w: %w", req.GetSourceNamespace(), req.GetSourceTable(), req.GetDatabase(), req.GetTarget(), ErrInvalidPendingDropSettleRequest, err)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("settle the move of %s.%s for database %s target %s: %w", req.GetSourceSchema(), req.GetSourceTable(), req.GetDatabase(), req.GetTarget(), err)
+		return nil, fmt.Errorf("settle the move of %s.%s for database %s target %s: %w", req.GetSourceNamespace(), req.GetSourceTable(), req.GetDatabase(), req.GetTarget(), err)
 	}
 	return resp, nil
 }
@@ -235,7 +235,7 @@ func (s *Server) SettlePendingDrop(ctx context.Context, req *ternv1.SettlePendin
 	if err != nil {
 		s.logger.WarnContext(ctx, "settle pending drop failed",
 			"database", req.GetDatabase(), "environment", req.GetEnvironment(), "target", req.GetTarget(),
-			"drop_id", req.GetDropId(), "source_schema", req.GetSourceSchema(), "source_table", req.GetSourceTable(),
+			"drop_id", req.GetDropId(), "source_namespace", req.GetSourceNamespace(), "source_table", req.GetSourceTable(),
 			"mode", req.GetMode().String(), "error", err)
 		switch {
 		case errors.Is(err, ErrPendingDropsUnsupported):
@@ -247,7 +247,7 @@ func (s *Server) SettlePendingDrop(ctx context.Context, req *ternv1.SettlePendin
 		}
 		// The raw error can name the server's address, account, or driver
 		// internals, so the caller is told only where to look.
-		return nil, status.Error(codes.Internal, "settle pending drop failed; see data plane logs")
+		return nil, status.Error(codes.Internal, "settle pending drop failed. See data plane logs")
 	}
 	return resp, nil
 }

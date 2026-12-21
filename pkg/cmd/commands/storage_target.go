@@ -91,7 +91,7 @@ func (t *storageTarget) ensureSchemaOptions(requestAllowDestructive bool) []api.
 func resolveStorageTarget(dsnFlag, configFlag, dialectFlag string) (*storageTarget, error) {
 	directDSN := strings.TrimSpace(dsnFlag)
 	if directDSN != "" && configFlag != "" {
-		return nil, fmt.Errorf("--dsn and --config are mutually exclusive; pass the storage DSN directly or resolve it from a server config, not both")
+		return nil, fmt.Errorf("--dsn and --config are mutually exclusive. Pass the storage DSN directly or resolve it from a server config, not both")
 	}
 	if dsnFlag != "" {
 		if directDSN == "" {
@@ -109,7 +109,7 @@ func resolveStorageTarget(dsnFlag, configFlag, dialectFlag string) (*storageTarg
 		return nil, err
 	}
 	if asserted := strings.TrimSpace(strings.ToLower(dialectFlag)); asserted != "" && schema.Dialect(asserted) != configured.dialect {
-		return nil, fmt.Errorf("--dialect says %q but %s configures %q storage; drop --dialect, which only applies to a DSN passed with --dsn", asserted, configured.source, configured.dialect)
+		return nil, fmt.Errorf("--dialect says %q but %s configures %q storage. Drop --dialect, which only applies to a DSN passed with --dsn", asserted, configured.source, configured.dialect)
 	}
 	return configured.target()
 }
@@ -214,7 +214,7 @@ func directStorageDialect(dsn, dialectFlag string) (schema.Dialect, error) {
 		return asserted, nil
 	case "":
 	default:
-		return "", fmt.Errorf("unsupported storage dialect %q; SchemaBot stores its own state on %q or %q", asserted, schema.DialectMySQL, schema.DialectPostgres)
+		return "", fmt.Errorf("unsupported storage dialect %q. SchemaBot stores its own state on %q or %q", asserted, schema.DialectMySQL, schema.DialectPostgres)
 	}
 
 	if hasPostgresURLScheme(dsn) {
@@ -247,7 +247,7 @@ func directStorageDialect(dsn, dialectFlag string) (schema.Dialect, error) {
 	if _, err := postgresconn.ConnectionDSN(dsn); err == nil {
 		return schema.DialectPostgres, nil
 	}
-	return "", fmt.Errorf("cannot tell which database family --dsn addresses: it parses neither as a PostgreSQL connection string (postgres://user@host:5432/db, or host=... dbname=...) nor as a Go MySQL driver DSN (user:pass@tcp(host:3306)/db); pass --dialect %s or --dialect %s to say which",
+	return "", fmt.Errorf("cannot tell which database family --dsn addresses: it parses neither as a PostgreSQL connection string (postgres://user@host:5432/db, or host=... dbname=...) nor as a Go MySQL driver DSN (user:pass@tcp(host:3306)/db). Pass --dialect %s or --dialect %s to say which",
 		schema.DialectMySQL, schema.DialectPostgres)
 }
 

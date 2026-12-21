@@ -29,7 +29,7 @@ const (
 // The provider owns the callback's lifetime; call this once during its setup.
 func RegisterTelemetryHeartbeat(provider otelmetric.MeterProvider) error {
 	_, err := provider.Meter(meterName).Int64ObservableGauge("schemabot.telemetry.heartbeat",
-		otelmetric.WithDescription("Application metrics endpoint heartbeat; absence indicates collection or process failure"),
+		otelmetric.WithDescription("Application metrics endpoint heartbeat. Its absence indicates collection or process failure"),
 		otelmetric.WithUnit("1"),
 		otelmetric.WithInt64Callback(func(_ context.Context, observer otelmetric.Int64Observer) error {
 			observer.Observe(1, otelmetric.WithAttributes(EnvironmentAttribute("")))
@@ -625,19 +625,21 @@ var knownDirectWriteAuthStatuses = map[string]bool{
 }
 
 var knownDirectWriteAuthReasons = map[string]bool{
-	"scoped_lane_disabled":    true,
-	"target_unresolved":       true,
-	"admin_allow":             true,
-	"scoped_allow":            true,
-	"missing_identity":        true,
-	"not_admin":               true,
-	"not_database_operator":   true,
-	"environment_not_allowed": true,
-	"missing_database_config": true,
-	"freeze_allow":            true,
-	"not_freeze_admin":        true,
-	"not_freeze_approver":     true,
-	"unknown":                 true,
+	"scoped_lane_disabled":        true,
+	"target_unresolved":           true,
+	"admin_allow":                 true,
+	"scoped_allow":                true,
+	"missing_identity":            true,
+	"not_admin":                   true,
+	"not_database_operator":       true,
+	"environment_not_allowed":     true,
+	"missing_database_config":     true,
+	"freeze_allow":                true,
+	"not_freeze_admin":            true,
+	"not_freeze_approver":         true,
+	"control_allow":               true,
+	"control_identity_unverified": true,
+	"unknown":                     true,
 }
 
 // RecordDirectWriteAuthorization increments the counter for per-database
@@ -680,7 +682,7 @@ func RecordDirectWriteAuthorization(ctx context.Context, operation, database, en
 // RecordAuthDecision increments the counter for API auth decisions on the
 // direct request path (every API authorizer, including the allow-all one, so
 // unauthenticated deployments still have an alertable write signal). Labels
-// are inherently low-cardinality: tier is read/write, decision is allow/deny,
+// are inherently low-cardinality: tier is read/control/write, decision is allow/deny,
 // reason is a fixed set.
 func RecordAuthDecision(ctx context.Context, tier, decision, reason string) {
 	addCounter(ctx, "schemabot.auth_decisions.total",
@@ -1633,6 +1635,7 @@ const (
 	GitHubOperationListIssueTimeline             = "list_issue_timeline"
 	GitHubOperationListMatchingRefs              = "list_matching_refs"
 	GitHubOperationListPRFiles                   = "list_pr_files"
+	GitHubOperationListPullRequestCommits        = "list_pull_request_commits"
 	GitHubOperationListPullRequests              = "list_pull_requests"
 	GitHubOperationListPullRequestsForCommit     = "list_pull_requests_for_commit"
 	GitHubOperationListReviews                   = "list_reviews"
@@ -1857,6 +1860,7 @@ func isKnownGitHubOperation(operation string) bool {
 		GitHubOperationListIssueTimeline,
 		GitHubOperationListMatchingRefs,
 		GitHubOperationListPRFiles,
+		GitHubOperationListPullRequestCommits,
 		GitHubOperationListPullRequests,
 		GitHubOperationListPullRequestsForCommit,
 		GitHubOperationListReviews,
@@ -2667,51 +2671,6 @@ func RecordDirectExecution(ctx context.Context, database, outcome string) {
 	)
 }
 
-// RecordPendingDropsCleanupDropped increments the counter for expired
-// quarantined tables permanently dropped by the pending drops cleaner.
-func RecordPendingDropsCleanupDropped(ctx context.Context, database, environment string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_dropped_total",
-		"Total number of expired quarantined tables dropped by the pending drops cleaner", "{table}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-	)
-}
-
-// RecordPendingDropsCleanupSkipped increments the counter for quarantined
-// tables the cleaner skipped because their names carry no valid timestamp
-// prefix. A sustained nonzero rate means tables are accumulating that an
-// operator must inspect and remove manually.
-func RecordPendingDropsCleanupSkipped(ctx context.Context, database, environment string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_skipped_total",
-		"Total number of quarantined tables skipped by the cleaner due to unparseable names", "{table}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-	)
-}
-
-// RecordPendingDropsCleanupLockSkipped increments the counter for cleanup
-// passes skipped because another SchemaBot instance owns the per-target
-// advisory lock.
-func RecordPendingDropsCleanupLockSkipped(ctx context.Context, database, environment string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_lock_skipped_total",
-		"Total number of pending drops cleanup target passes skipped because another instance held the cleanup lock", "{pass}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-	)
-}
-
-// RecordPendingDropsCleanupError increments the counter for pending drops
-// cleanup failures. Failed targets and tables are retried on the next cleanup
-// pass.
-func RecordPendingDropsCleanupError(ctx context.Context, database, environment, reason string) {
-	addCounter(ctx, "schemabot.pending_drops.cleanup_errors_total",
-		"Total number of pending drops cleanup failures", "{error}",
-		attribute.String("database", database),
-		EnvironmentAttribute(environment),
-		attribute.String("reason", reason),
-	)
-}
-
 // Merge gate recording sources for RecordMergeGateRecorded.
 const (
 	// MergeGateSourceDriveTail marks a request recorded inline by the
@@ -2720,6 +2679,9 @@ const (
 	// MergeGateSourceSweep marks a request recorded by a consumer's sweep
 	// over recently completed applies that have no request.
 	MergeGateSourceSweep = "sweep"
+	// MergeGateSourceRestoreOnlyRollback marks a request recorded inline when
+	// a rollback whose only work was restoring tables is stored completed.
+	MergeGateSourceRestoreOnlyRollback = "restore_only_rollback"
 )
 
 // RecordMergeGateRecorded counts durable merge gate requests recorded

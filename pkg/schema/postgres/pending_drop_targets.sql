@@ -5,6 +5,7 @@ CREATE TABLE pending_drop_targets (
   target varchar(255) NOT NULL DEFAULT '',
   operation_key varchar(255) NOT NULL DEFAULT '',
   source_schema varchar(255) NOT NULL DEFAULT '',
+  quarantine_namespace varchar(64) NOT NULL DEFAULT '',
   quarantine_table varchar(64) NOT NULL DEFAULT '',
   quarantined_at timestamp(3) DEFAULT NULL,
   retention_seconds bigint NOT NULL DEFAULT 0,

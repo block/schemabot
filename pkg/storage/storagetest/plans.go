@@ -388,6 +388,35 @@ func TestPlans(t *testing.T, h Harness) {
 		require.NoError(t, store.Plans().MarkShown(ctx, nil))
 	})
 
+	// A rollback plan that creates dropped tables again without their rows
+	// records each with why, so the plan read back from storage still says
+	// the rows are lost.
+	t.Run("RoundTripsRollbackEmptyTables", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		plan := &storage.Plan{
+			PlanIdentifier: "plan_rollback_empty",
+			Database:       "shop",
+			DatabaseType:   storage.DatabaseTypeMySQL,
+			Deployment:     "primary",
+			Environment:    "staging",
+			Namespaces: map[string]*storage.NamespacePlanData{
+				"shop": {Tables: []storage.TableChange{{Namespace: "shop", Table: "audit_log", Operation: "create", DDL: "CREATE TABLE `audit_log` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"}}},
+			},
+			CreatedAt: time.Now().UTC().Truncate(time.Second),
+		}
+		empty := map[string][]storage.PlanEmptyTable{"shop": {{Table: "audit_log", Reason: "copy_dropped"}}}
+		plan.RecordEmptyTables(empty)
+		planID, err := store.Plans().Create(ctx, plan)
+		require.NoError(t, err)
+
+		got, err := store.Plans().GetByID(ctx, planID)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, empty, got.EmptyTables(), "the tables a rollback creates empty must round-trip through plan data")
+	})
+
 	t.Run("RoundTripsShardPlans", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

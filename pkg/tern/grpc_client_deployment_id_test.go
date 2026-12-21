@@ -131,7 +131,7 @@ func TestPersistRemoteApplyIDSurfacesStorageDeploymentConflict(t *testing.T) {
 	client, apply, operationStore := persistDeploymentIDHarness(map[int64]*storage.ApplyOperation{
 		42: {ID: 42, ApplyID: 7, Deployment: "west", OperationKey: "ns/80-/users"},
 	})
-	operationStore.saveErr = fmt.Errorf("deployment %q of apply 7 already correlates to remote apply %q; refusing to store %q for apply_operation 42: %w",
+	operationStore.saveErr = fmt.Errorf("deployment %q of apply 7 already correlates to remote apply %q, so storing %q for apply_operation 42 is refused: %w",
 		"west", "apply-remote-west", "apply-remote-other", storage.ErrRemoteApplyDeploymentIDConflict)
 	scope := applyTaskScope{multiOperation: true, operation: operationStore.ops[42]}
 

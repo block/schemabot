@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -224,7 +226,7 @@ func TestCancel_AlreadyClosedDeployRequest(t *testing.T) {
 		_, err := e.Cancel(t.Context(), controlReq())
 
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "cancel deploy request #121 (may have been deleted; state read also failed: deploy request not found)")
+		assert.Contains(t, err.Error(), "cancel deploy request #121 (it may have been deleted, and reading its state also failed: deploy request not found)")
 		assert.Contains(t, err.Error(), "The deploy request is closed.")
 	})
 
@@ -388,7 +390,7 @@ func TestCancel_CloseResponseReportingADeployIsNotAccepted(t *testing.T) {
 		{
 			name:          "deployment state has moved to queued",
 			closeResponse: &ps.DeployRequest{Number: 42, State: deployRequestClosed, DeploymentState: deployState.Queued, DeployedAt: &deployedAt},
-			wantInError:   []string{`"queued"`, "2026-01-02T03:04:05Z", "the cancel has not taken effect"},
+			wantInError:   []string{`"queued"`, "2026-01-02T03:04:05Z", "The cancel has not taken effect"},
 		},
 		{
 			name:          "deploy timestamp set while the deployment state still reads ready",
@@ -524,13 +526,71 @@ func TestCutover_NotStagedRejectionIsNotReady(t *testing.T) {
 	})
 
 	t.Run("other rejection stays a plain error", func(t *testing.T) {
-		e := newEngine(errors.New("deploy request not found"))
+		e := newEngine(fmt.Errorf("deploy request not found: %w", &ps.Error{Code: ps.ErrNotFound}))
 
 		_, err := e.Cutover(t.Context(), controlReq())
 
 		require.Error(t, err)
 		assert.False(t, engine.IsNotReady(err))
+		assert.False(t, engine.IsOutcomeUnknown(err))
 		assert.Contains(t, err.Error(), "cutover deploy request #7 (may have been deleted)")
 		assert.Contains(t, err.Error(), "deploy request not found")
 	})
+}
+
+// PlanetScale applies a deploy request on its own once the cutover call
+// reaches it, so a call that ends without an answer may still have started the
+// cutover. The engine reports those as an unknown outcome, which the drive
+// holds and resends within a bounded window, and reports an answer that
+// refuses the cutover as a plain error that fails it.
+func TestCutover_OnlyAnAnswerFromPlanetScaleIsARefusal(t *testing.T) {
+	meta, err := encodePSMetadata(&psMetadata{
+		BranchName:       "schemabot-mydb-abc",
+		DeployRequestID:  7,
+		DeployRequestURL: "https://example.test/deploys/7",
+	})
+	require.NoError(t, err)
+	controlReq := &engine.ControlRequest{
+		Database:    "mydb",
+		ResumeState: &engine.ResumeState{Metadata: meta},
+		Credentials: &engine.Credentials{Metadata: map[string]string{
+			"organization": "org",
+			"token_name":   "tn",
+			"token_value":  "tv",
+		}},
+	}
+
+	tests := []struct {
+		name        string
+		applyErr    error
+		wantUnknown bool
+	}{
+		{name: "connection dropped", applyErr: &url.Error{Op: "Post", URL: "https://api.example.test", Err: io.ErrUnexpectedEOF}, wantUnknown: true},
+		{name: "context deadline exceeded", applyErr: context.DeadlineExceeded, wantUnknown: true},
+		{name: "server error", applyErr: &ps.Error{Code: ps.ErrInternal}, wantUnknown: true},
+		{name: "unreadable answer", applyErr: &ps.Error{Code: ps.ErrResponseMalformed}, wantUnknown: true},
+		{name: "answer with no code", applyErr: &ps.Error{}, wantUnknown: true},
+		{name: "deploy request not found", applyErr: &ps.Error{Code: ps.ErrNotFound}},
+		{name: "permission denied", applyErr: &ps.Error{Code: ps.ErrPermission}},
+		{name: "invalid request", applyErr: &ps.Error{Code: ps.ErrInvalid}},
+		{name: "unprocessable request", applyErr: &ps.Error{Code: ps.ErrRetry}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := NewWithClient(slog.New(slog.NewTextHandler(os.Stdout, nil)),
+				func(_, _ string) (psclient.PSClient, error) {
+					return &applyDeployRequestErrorClient{err: tt.applyErr}, nil
+				})
+
+			_, err := e.Cutover(t.Context(), controlReq)
+
+			require.Error(t, err)
+			assert.Equal(t, tt.wantUnknown, engine.IsOutcomeUnknown(err))
+			assert.ErrorIs(t, err, tt.applyErr, "the cause stays on the error")
+			assert.Contains(t, err.Error(), "cutover deploy request #7")
+			if tt.wantUnknown {
+				assert.NotContains(t, err.Error(), "may have been deleted", "an unanswered call never showed the deploy request missing")
+			}
+		})
+	}
 }

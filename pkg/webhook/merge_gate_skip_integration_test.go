@@ -15,14 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"testing"
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -62,11 +59,7 @@ func newMergeGateSkipHarnessInRepository(t *testing.T, dbName, configDatabase st
 	clearMergeGateRequests(t)
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemaFiles := map[string]string{
 		"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
@@ -286,7 +279,7 @@ func TestE2EMergeGateFinalAttemptFailsUnreadableSiblingClosed(t *testing.T) {
 	assert.Equal(t, m.seeded.HeadSHA, after.HeadSHA)
 	assert.Equal(t, checkConclusionActionRequired, after.Conclusion)
 	assert.Equal(t, schemaChangedReplanFailedBlock.blockingReason, after.BlockingReason)
-	assert.Contains(t, after.ChangeSummary, "re-plan failed")
+	assert.Contains(t, after.ChangeSummary, "re-planning failed")
 	assert.Equal(t, finished.ID, after.PlannedThroughRequestID, "the block stands for the request, so a plan that started before it cannot replace it")
 }
 

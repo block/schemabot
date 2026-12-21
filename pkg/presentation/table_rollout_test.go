@@ -117,3 +117,23 @@ func TestTableChangeOrderPlacesATableByItsMostUrgentStatement(t *testing.T) {
 		func(i int) int { return changes[i].rank })
 	assert.Equal(t, []int{2, 1, 0}, order)
 }
+
+// A rollout alters `orders` across schemas of different names, one per
+// target, and creates it in `testapp_2` alone, and it changes `users` in both
+// `billing` and `shipping` on one target. The two `orders` statements share a
+// key, so they list together, and the two `users` tables keep their schemas,
+// so they stay two tables.
+func TestTableGroupKeysJoinATableThatSpansSchemas(t *testing.T) {
+	lines := []struct{ namespace, table string }{
+		{"", "orders"},
+		{"testapp_2", "orders"},
+		{"billing", "users"},
+		{"shipping", "users"},
+	}
+	keys := TableGroupKeys(len(lines),
+		func(i int) string { return lines[i].namespace },
+		func(i int) string { return lines[i].table })
+	assert.Equal(t, keys[0], keys[1])
+	assert.NotEqual(t, keys[2], keys[3])
+	assert.NotEqual(t, keys[0], keys[2])
+}

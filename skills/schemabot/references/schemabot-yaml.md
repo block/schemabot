@@ -38,7 +38,7 @@ The file is parsed strictly. An unknown or misspelled key, or a value SchemaBot 
 
 ## What the file does not hold
 
-These are set on the SchemaBot server, not in `schemabot.yaml`. Changing them is for whoever runs SchemaBot:
+These are set on the SchemaBot server, not in `schemabot.yaml`. Change them in the server config:
 
 - which environments a database has, and the order a change goes through them;
 - which repositories and schema directories may manage the database;

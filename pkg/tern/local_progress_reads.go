@@ -245,27 +245,42 @@ func (c *LocalClient) BatchProgress(ctx context.Context, req *ternv1.BatchProgre
 		Operations: make([]*ternv1.OperationProgress, 0, len(req.GetApplyOperationIds())),
 	}
 	for _, applyOperationID := range req.GetApplyOperationIds() {
-		entry := &ternv1.OperationProgress{ApplyOperationId: applyOperationID}
-		if applyOperationID == "" {
-			c.logger.Warn("batch progress: answering an entry with no apply_operation_id with INVALID_ARGUMENT instead of the whole apply's progress",
-				reads.apply.LogAttrs()...)
-			entry.ErrorCode = int32(codes.InvalidArgument)
-			entry.ErrorMessage = fmt.Sprintf("batch progress for apply %s: apply_operation_id is required for each entry; ask Progress without one for the whole apply", reads.apply.ApplyIdentifier)
-			resp.Operations = append(resp.Operations, entry)
-			continue
-		}
-		progress, err := c.progressFromReads(ctx, reads, applyOperationID)
+		entry, err := c.batchProgressEntry(ctx, reads, applyOperationID)
 		if err != nil {
-			c.logger.Warn("batch progress: answering one operation with the error its own progress request would fail with",
-				append(reads.apply.LogAttrs(), "apply_operation_id", applyOperationID, "error", err)...)
-			entry.ErrorCode = int32(progressErrorCode(err))
-			entry.ErrorMessage = err.Error()
-		} else {
-			entry.Progress = progress
+			return nil, err
 		}
 		resp.Operations = append(resp.Operations, entry)
 	}
 	return resp, nil
+}
+
+// batchProgressEntry answers one operation of a batch progress request: its
+// scoped progress, or the error that operation's own Progress request would
+// fail with. When the caller hung up, nobody will receive the batch, so the
+// error ends the whole call instead of answering the remaining operations.
+func (c *LocalClient) batchProgressEntry(ctx context.Context, reads *progressReads, applyOperationID string) (*ternv1.OperationProgress, error) {
+	entry := &ternv1.OperationProgress{ApplyOperationId: applyOperationID}
+	if applyOperationID == "" {
+		c.logger.Warn("batch progress: answering an entry with no apply_operation_id with INVALID_ARGUMENT instead of the whole apply's progress",
+			reads.apply.LogAttrs()...)
+		entry.ErrorCode = int32(codes.InvalidArgument)
+		entry.ErrorMessage = fmt.Sprintf("batch progress for apply %s: apply_operation_id is required for each entry. Ask Progress without one for the whole apply", reads.apply.ApplyIdentifier)
+		return entry, nil
+	}
+	progress, err := c.progressFromReads(ctx, reads, applyOperationID)
+	if err == nil {
+		entry.Progress = progress
+		return entry, nil
+	}
+	attrs := append(reads.apply.LogAttrs(), "apply_operation_id", applyOperationID, "error", err)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		c.logger.Debug("batch progress: the caller hung up, so the remaining operations are not answered", attrs...)
+		return nil, fmt.Errorf("batch progress for apply %s: %w", reads.apply.ApplyIdentifier, err)
+	}
+	c.logger.Warn("batch progress: answering one operation with the error its own progress request would fail with", attrs...)
+	entry.ErrorCode = int32(progressErrorCode(err))
+	entry.ErrorMessage = err.Error()
+	return entry, nil
 }
 
 // progressErrorCode is the gRPC status code a failed progress read is
