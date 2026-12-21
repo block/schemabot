@@ -417,6 +417,9 @@ var ErrDeferredCutoverCapacityUnverified = errors.New("could not check deferred 
 // or a *DeferredCutoverCapacityError refuses, and any other error means it
 // cannot tell. Apply creation checks capacity again.
 func (s *Service) RefuseDeferredCutover(ctx context.Context, req ApplyRequest, plan *apitypes.PlanResponse, runsMemberWork bool) error {
+	if !storage.ApplyOptionsFromMap(req.Options).DeferCutover {
+		return nil
+	}
 	nothingToDefer, err := s.DeferCutoverHasNothingToDefer(ctx, plan, req.Environment, runsMemberWork)
 	if err != nil {
 		return fmt.Errorf("check whether --defer-cutover has a cutover to defer: %w", err)
@@ -485,7 +488,7 @@ func rolloutAllChangesDirect(primary *apitypes.PlanResponse, members map[string]
 }
 
 // capacityRefusalBeforeConfirm is RefuseDeferredCutover's capacity check. It
-// returns nil when req does not defer the cutover or the apply fits.
+// returns nil when the apply fits.
 func (s *Service) capacityRefusalBeforeConfirm(ctx context.Context, req ApplyRequest) (*DeferredCutoverCapacityError, error) {
 	plan, err := s.storage.Plans().Get(ctx, req.PlanID)
 	if errors.Is(err, storage.ErrPlanNotFound) {
@@ -507,9 +510,6 @@ func (s *Service) capacityRefusalBeforeConfirm(ctx context.Context, req ApplyReq
 	}
 	options["target"] = plan.Target
 	applyOpts := storage.ApplyOptionsFromMap(options)
-	if !applyOpts.DeferCutover {
-		return nil, nil
-	}
 	// The apply takes its shard narrowing from the plan, as createStoredApply
 	// does, so the check counts only the named shards' operations.
 	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)

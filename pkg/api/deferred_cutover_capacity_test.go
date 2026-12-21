@@ -215,7 +215,7 @@ func TestRefuseDeferredCutoverAheadOfApplyCreation(t *testing.T) {
 	assert.Equal(t, ErrNothingToDefer, svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange("direct"), false))
 	assert.Equal(t, &DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Operations: 3, Drivers: 2, LiveServers: 2},
 		svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, engine, false))
-	assert.NoError(t, svc.RefuseDeferredCutover(t.Context(), ApplyRequest{PlanID: "plan-1", Environment: "staging"}, engine, false),
+	assert.NoError(t, svc.RefuseDeferredCutover(t.Context(), ApplyRequest{PlanID: "plan-1", Environment: "staging"}, plannedOrdersChange("direct"), false),
 		"an apply that does not defer is never checked")
 
 	seedLiveServers(t, svc, 2, 2, 2)
