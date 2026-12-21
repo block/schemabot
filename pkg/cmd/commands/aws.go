@@ -296,7 +296,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 				healthCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 				defer cancel()
 				if err := awsdeploy.WaitHealthy(healthCtx, http.DefaultClient, outputs.URL); err != nil {
-					return fmt.Errorf("SchemaBot was created but does not answer yet; check its logs in %s: %w", outputs.LogGroup, err)
+					return fmt.Errorf("SchemaBot was created but does not answer yet (%w). Check its logs in %s", err, outputs.LogGroup)
 				}
 				return nil
 			},
