@@ -3,6 +3,7 @@ package commands
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -139,7 +140,7 @@ func TestAWSWizardDatabaseChoice(t *testing.T) {
 func TestAWSWizardOffersToSignIn(t *testing.T) {
 	var prepared string
 	m := newTestAWSWizard(false, &prepared)
-	m.run(awsWizardSignedInMsg{err: &awsSignInNeeded{err: errors.New("no credentials")}})
+	m.run(awsWizardSignedInMsg{err: &awsSignInNeeded{err: errors.New("no credentials")}, signInCommand: []string{"aws", "sso", "login"}})
 	view := trimLineEnds(stripANSI(m.render()))
 	assert.Contains(t, view, "! You are not signed in to AWS  no credentials, or the session ended")
 	assert.Contains(t, view, "Profile default. Signing in runs aws sso login, then setup continues.")
@@ -262,4 +263,150 @@ func TestAWSWizardAnimatesTheCheck(t *testing.T) {
 	}
 	assert.NotEqual(t, first, m.render())
 	assert.True(t, strings.Contains(stripANSI(m.render()), "Checking your AWS sign-in"))
+}
+
+// With several AWS profiles and none named, the wizard asks which one to
+// use before it checks the sign-in, starting on the default profile, and
+// shows the account and role each one's config names.
+func TestAWSWizardAsksForTheProfile(t *testing.T) {
+	var prepared, used string
+	m := newTestAWSWizard(false, &prepared)
+	m.whoAmI = func() (awsIdentity, error) { return wizardIdentity, nil }
+	m.useProfile = func(profile string) error { used = profile; return nil }
+	m.stage = awsWizardFindingProfiles
+	assert.Contains(t, stripANSI(m.render()), "Finding your AWS profiles", "the screen is up before the profiles are read")
+
+	m.run(awsWizardProfilesMsg{profiles: []awsProfileChoice{
+		{Name: "default", Detail: "1111-2222-3333 · ReadOnly"},
+		{Name: "sandbox", Detail: "1234-5678-9012 · Admin"},
+		{Name: "keys", Detail: "access keys"},
+	}})
+	view := trimLineEnds(stripANSI(m.render()))
+	assert.Contains(t, view, "Which AWS profile should SchemaBot use?\n")
+	assert.Contains(t, view, "--aws-profile or AWS_PROFILE skips this.")
+	assert.Contains(t, view, "  › default  1111-2222-3333 · ReadOnly\n")
+	assert.Contains(t, view, "    sandbox  1234-5678-9012 · Admin\n")
+	assert.Contains(t, view, "    keys     access keys\n")
+	assert.NotContains(t, view, "type to filter 3", "a short list needs no filter line")
+	assert.Contains(t, view, "↑/↓ choose · type to filter · enter continue · esc cancel")
+
+	m.run(awsKey("down"))
+	m.run(awsKey("enter"))
+	assert.Equal(t, "sandbox", used)
+	assert.Equal(t, "sandbox", m.profile)
+	assert.Equal(t, awsWizardChoosingDatabase, m.stage)
+	assert.Contains(t, stripANSI(m.render()), "AWS profile sandbox")
+}
+
+// The only profile there is is used without asking.
+func TestAWSWizardUsesTheOnlyProfile(t *testing.T) {
+	var prepared, used string
+	m := newTestAWSWizard(false, &prepared)
+	m.whoAmI = func() (awsIdentity, error) { return wizardIdentity, nil }
+	m.useProfile = func(profile string) error { used = profile; return nil }
+	m.stage = awsWizardFindingProfiles
+	m.run(awsWizardProfilesMsg{profiles: []awsProfileChoice{{Name: "sandbox"}}})
+	assert.Equal(t, "sandbox", used)
+	assert.Equal(t, awsWizardChoosingDatabase, m.stage)
+}
+
+// A long profile list shows a window of it with a count of the rest, and
+// typing narrows it to the names that contain what was typed.
+func TestAWSWizardFiltersALongProfileList(t *testing.T) {
+	var prepared, used string
+	m := newTestAWSWizard(false, &prepared)
+	m.whoAmI = func() (awsIdentity, error) { return wizardIdentity, nil }
+	m.useProfile = func(profile string) error { used = profile; return nil }
+	m.stage = awsWizardFindingProfiles
+	profiles := []awsProfileChoice{{Name: "default", Detail: "1111-2222-3333 · ReadOnly"}}
+	for i := range 2000 {
+		profiles = append(profiles, awsProfileChoice{Name: fmt.Sprintf("team-%04d--admin", i), Detail: "access keys"})
+	}
+	profiles = append(profiles, awsProfileChoice{Name: "sandbox-dev--admin", Detail: "access keys"})
+	m.run(awsWizardProfilesMsg{profiles: profiles})
+
+	view := trimLineEnds(stripANSI(m.render()))
+	assert.Contains(t, view, "/ type to filter 2,002 profiles\n")
+	assert.Contains(t, view, "  › default           1111-2222-3333 · ReadOnly\n")
+	assert.Contains(t, view, "    team-0006--admin  access keys\n")
+	assert.NotContains(t, view, "team-0007--admin")
+	assert.Contains(t, view, "    1,994 more\n")
+
+	for _, key := range "sandbox" {
+		m.run(tea.KeyPressMsg{Code: key, Text: string(key)})
+	}
+	view = trimLineEnds(stripANSI(m.render()))
+	assert.Contains(t, view, "/ sandbox  1 of 2,002\n")
+	assert.Contains(t, view, "  › sandbox-dev--admin  access keys\n")
+	assert.NotContains(t, view, "default")
+
+	m.run(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	assert.Contains(t, stripANSI(m.render()), "No profile name contains sandboxx.")
+	m.run(awsKey("enter"))
+	assert.Equal(t, awsWizardChoosingProfile, m.stage, "enter does nothing while no profile matches")
+
+	m.run(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	m.run(awsKey("enter"))
+	assert.Equal(t, "sandbox-dev--admin", used)
+	assert.Equal(t, awsWizardChoosingDatabase, m.stage)
+}
+
+// A tall terminal shows as many profiles as fit, with the heading, the
+// question and the keys still on the screen, instead of a short list in a
+// window with room to spare.
+func TestAWSWizardFillsTheWindowWithProfiles(t *testing.T) {
+	var prepared string
+	m := newTestAWSWizard(false, &prepared)
+	m.stage = awsWizardFindingProfiles
+	profiles := []awsProfileChoice{{Name: "default"}}
+	for i := range 2001 {
+		profiles = append(profiles, awsProfileChoice{Name: fmt.Sprintf("team-%04d--admin", i)})
+	}
+	m.run(awsWizardProfilesMsg{profiles: profiles})
+	m.run(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	view := trimLineEnds(stripANSI(m.render()))
+	assert.Contains(t, view, "    team-0017--admin\n")
+	assert.NotContains(t, view, "team-0018--admin")
+	assert.Contains(t, view, "    1,983 more\n")
+	assert.Contains(t, view, "Which AWS profile should SchemaBot use?")
+	assert.Contains(t, view, "↑/↓ choose · type to filter · enter continue · esc cancel")
+	assert.NotContains(t, view, "pgup/pgdown", "the screen fits without scrolling")
+	assert.LessOrEqual(t, len(strings.Split(view, "\n")), 30)
+}
+
+// Cancelling is the operator saying no, not a failure: the wizard's last
+// screen says nothing was created, whether the account was known yet or not.
+func TestAWSWizardCancelSaysNothingWasCreated(t *testing.T) {
+	var prepared string
+	choosing := newTestAWSWizard(false, &prepared)
+	choosing.stage = awsWizardFindingProfiles
+	choosing.run(awsWizardProfilesMsg{profiles: []awsProfileChoice{{Name: "default"}, {Name: "sandbox"}}})
+	choosing.run(awsKey("esc"))
+	assert.Equal(t, awsWizardCancelled, choosing.outcome)
+	assert.Contains(t, trimLineEnds(stripANSI(choosing.render())), "create on AWS\n\n  Cancelled. Nothing was created.\n")
+
+	confirming := newTestAWSWizard(false, &prepared)
+	confirming.run(awsWizardSignedInMsg{identity: wizardIdentity})
+	confirming.run(awsKey("enter"))
+	confirming.run(awsKey("n"))
+	assert.Equal(t, awsWizardCancelled, confirming.outcome)
+	view := stripANSI(confirming.render())
+	assert.Contains(t, trimLineEnds(view), "Database  PostgreSQL\n\n  Cancelled. Nothing was created.\n")
+	assert.NotContains(t, view, "Error")
+}
+
+// Credentials that need a sign-in the AWS CLI cannot run end the wizard
+// with both problems and both ways out, instead of offering a command that
+// is not there.
+func TestAWSWizardSaysWhenTheAWSCLICannotSignIn(t *testing.T) {
+	var prepared string
+	m := newTestAWSWizard(false, &prepared)
+	m.run(awsWizardSignedInMsg{
+		err:    &awsSignInNeeded{err: errors.New("no credentials")},
+		cliErr: &awsCLIUnusable{problem: "is not installed", fix: "Install it with `brew install awscli`"},
+	})
+	assert.Equal(t, awsWizardFailed, m.outcome)
+	require.EqualError(t, m.err, "you are not signed in to AWS (no credentials, or the session ended), and the AWS CLI that signs you in is not installed. Install it with `brew install awscli`, then run this again. Or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY")
+	assert.Contains(t, stripANSI(m.render()), "✗ Checking your AWS sign-in")
 }
