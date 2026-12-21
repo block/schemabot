@@ -180,7 +180,7 @@ In a message, also name who acts ("SchemaBot refuses the apply", not "the apply 
 
 | Write | Not |
 |---|---|
-| Apply early enough for the change to finish before the freeze starts. During the freeze, SchemaBot refuses the apply and any `start` or `cutover` the change still needs. | Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs. |
+| Apply early enough for the change to finish before the freeze starts. During the freeze, SchemaBot refuses the `apply`, `start` and `cutover` commands. | Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs. |
 
 **Terminology:** NEVER use the word "migration" in code, comments, CLI output, or error messages. ALWAYS use "schema change" instead.
 

@@ -447,7 +447,7 @@ func PlanFreezesText(environment string, freezes []apitypes.Freeze) []string {
 			lines = append(lines, "")
 		}
 		lines = append(lines, fmt.Sprintf("%s %s in %s. %s", glyph.Frozen, presentation.ScheduledFreezesHeading(len(scheduled)), env,
-			presentation.ScheduledFreezesAdvice(len(scheduled), "start", "cutover")))
+			presentation.ScheduledFreezesAdvice(len(scheduled), func(c string) string { return c })))
 		for _, f := range scheduled {
 			lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(f.ID), quotedFreezeReason(f.Reason),
 				scopedUntil(ui.FreezeScope{Deployments: f.Deployments, Databases: f.Databases}, "starts "+freezeTime(f.StartsAt)+", "+freezeUntil(f))))

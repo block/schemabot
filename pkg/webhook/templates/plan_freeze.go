@@ -81,7 +81,7 @@ func writePlanFreezes(sb *strings.Builder, environment string, notice *PlanFreez
 	if len(notice.Scheduled) > 0 {
 		count := len(notice.Scheduled)
 		fmt.Fprintf(sb, "%s **%s in %s.** %s\n\n", glyph.Frozen, presentation.ScheduledFreezesHeading(count), env,
-			presentation.ScheduledFreezesAdvice(count, "`start`", "`cutover`"))
+			presentation.ScheduledFreezesAdvice(count, func(c string) string { return "`" + c + "`" }))
 		writeScheduledFreezes(sb, notice.Scheduled)
 	}
 }
