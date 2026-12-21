@@ -150,8 +150,32 @@ func TestRenderPlanComment_TableSizesQualifiedAcrossKeyspaces(t *testing.T) {
 	}
 	out := RenderPlanComment(data)
 
-	assert.Contains(t, out, "- `commerce.mutes`: ~1.1 GB\n")
-	assert.Contains(t, out, "- `commerce_sharded.customers`: ~23.4 GB across 2 shards\n")
+	assert.Contains(t, out, "- `mutes` in keyspace `commerce`: ~1.1 GB\n")
+	assert.Contains(t, out, "- `customers` in keyspace `commerce_sharded`: ~23.4 GB across 2 shards\n")
+}
+
+// A table every schema holds is one line with its size in each, and a table
+// only one schema holds names that schema, so the section lists each table
+// once however many schemas the database has.
+func TestRenderPlanComment_TableSizesFoldAcrossSchemas(t *testing.T) {
+	schema := func(name string, sizes ...TableSizeData) KeyspaceChangeData {
+		return KeyspaceChangeData{Keyspace: name, Statements: []string{"ALTER TABLE `orders` ADD INDEX `created_at`(`created_at`)"}, TableSizes: sizes}
+	}
+	orders := func(bytes int64) TableSizeData {
+		return TableSizeData{Table: "orders", EstimatedBytes: previewBytes(bytes)}
+	}
+	data := PlanCommentData{
+		Database: "testapp", Environment: "staging", IsMySQL: true, DatabaseType: "mysql",
+		Changes: []KeyspaceChangeData{
+			schema("app_1", orders(2_000_000_000)),
+			schema("app_2", orders(5_000_000_000), TableSizeData{Table: "audits", EstimatedBytes: previewBytes(1_130_000_000)}),
+			schema("app_3", orders(3_000_000_000)),
+		},
+	}
+
+	assert.Contains(t, RenderPlanComment(data), "📊 **Table sizes**:\n"+
+		"- `orders`: ~10.0 GB across 3 schemas · largest ~5.0 GB on `app_2` · smallest ~2.0 GB\n"+
+		"- `audits` in schema `app_2`: ~1.1 GB\n\n")
 }
 
 func TestRenderPlanComment_NoTableSizesOmitsSection(t *testing.T) {
@@ -319,10 +343,10 @@ func TestCompareTableSizesLargestFirst(t *testing.T) {
 	mid := sized("mid", 500)
 	small := sized("small", 10)
 	unknown := tableSizeEntry{name: "unknown", size: TableSizeData{Table: "unknown"}}
-	spread := tableSizeEntry{name: "spread", perTarget: []TargetTableSize{
+	spread := targetTableSizeEntries([]TargetTableSize{
 		targetSize("primary/testapp_1", "spread", 6_000),
 		targetSize("primary/testapp_2", "spread", 6_000),
-	}}
+	})[0]
 
 	want := []string{"spread", "big", "mid", "small", "unknown"}
 	inputs := [][]tableSizeEntry{

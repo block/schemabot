@@ -233,7 +233,7 @@ func (s *Server) ListPendingDrops(ctx context.Context, req *ternv1.ListPendingDr
 		if errors.Is(err, ErrPendingDropsUnsupported) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
-		return nil, status.Error(codes.Internal, "list pending drops failed; see data plane logs")
+		return nil, status.Error(codes.Internal, "list pending drops failed. See data plane logs")
 	}
 	return resp, nil
 }

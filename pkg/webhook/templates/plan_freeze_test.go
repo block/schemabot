@@ -29,7 +29,7 @@ func TestRenderPlanCommentShowsAFreezeInEffect(t *testing.T) {
 
 	notice := "❄️ **`production` is frozen, so applying this plan would be refused now.**"
 	require.Contains(t, out, notice)
-	assert.Contains(t, out, "| `freeze-3f9a1c2e7b4d8a06` | until 2026-12-02T00:00:00Z | Holiday code freeze |")
+	assert.Contains(t, out, "| `freeze-3f9a1c2e7b4d8a06` | Whole environment | until 2026-12-02T00:00:00Z | Holiday code freeze |")
 	assert.Contains(t, out, "Wait for the freeze to end before you apply. If this change can't wait, apply with `--override` and your reason, as the command below does: SchemaBot lets it through and records your reason.")
 	assert.Less(t, strings.Index(out, notice), strings.Index(out, "CREATE TABLE"), "the notice leads the DDL")
 	assert.Contains(t, out, "```\nschemabot apply -e production --override \"<why it can't wait>\"\n```", "the apply is offered with the override")
@@ -43,7 +43,7 @@ func TestRenderPlanCommentFreezeUnderTheApprovalPolicy(t *testing.T) {
 		Approvers: []string{"acme/freeze-approvers"},
 	}))
 
-	assert.Contains(t, out, "| `freeze-3f9a1c2e7b4d8a06` | until lifted | Holiday code freeze |")
+	assert.Contains(t, out, "| `freeze-3f9a1c2e7b4d8a06` | Whole environment | until lifted | Holiday code freeze |")
 	assert.Contains(t, out, "A freeze approver other than you and the PR author, a member of `acme/freeze-approvers`, must approve it, and then you run the command again.")
 	assert.Contains(t, out, `schemabot apply -e production --override "<why it can't wait>"`)
 	assert.NotContains(t, out, "records your reason")
@@ -74,7 +74,7 @@ func TestRenderPlanCommentShowsAScheduledFreeze(t *testing.T) {
 	}))
 
 	assert.Contains(t, out, "❄️ **A freeze is scheduled in `production`.** Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs.")
-	assert.Contains(t, out, "| `freeze-8c41d2e9a7f03b56` | 2026-12-01T00:00:00Z | until 2026-12-02T00:00:00Z | Launch week code freeze |")
+	assert.Contains(t, out, "| `freeze-8c41d2e9a7f03b56` | Whole environment | 2026-12-01T00:00:00Z | until 2026-12-02T00:00:00Z | Launch week code freeze |")
 	assert.NotContains(t, out, "is frozen", "nothing refuses the apply yet")
 	assert.NotContains(t, out, "--override", "an apply before the freeze starts needs no override")
 }

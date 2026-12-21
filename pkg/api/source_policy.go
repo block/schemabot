@@ -52,6 +52,9 @@ type PlanSourcePolicyRequest struct {
 // AuthorizePlanSource verifies that a trusted GitHub PR source is allowed to
 // manage the requested database. Direct operator/API paths skip this helper at
 // the caller because they do not have SchemaBot-discovered source metadata.
+//
+// Keep in sync with AZ-14 in docs/invariants.md: every request that queues an
+// apply reaches this check through Service.ExecuteApply.
 func (c *ServerConfig) AuthorizePlanSource(req PlanSourcePolicyRequest) error {
 	if c == nil {
 		return &SourcePolicyError{
@@ -95,7 +98,7 @@ func (c *ServerConfig) AuthorizePlanSource(req PlanSourcePolicyRequest) error {
 			return &SourcePolicyError{
 				Reason: SourcePolicyReasonUnauthorizedRepo,
 				Message: fmt.Sprintf(
-					"repo %q is not authorized for database %q; update databases.%s.allowed_repos in server config if this is intentional",
+					"repo %q is not authorized for database %q. Update databases.%s.allowed_repos in server config if this is intentional",
 					req.Repository, req.Database, req.Database,
 				),
 			}
@@ -107,7 +110,7 @@ func (c *ServerConfig) AuthorizePlanSource(req PlanSourcePolicyRequest) error {
 			return &SourcePolicyError{
 				Reason: SourcePolicyReasonUnauthorizedSchemaDir,
 				Message: fmt.Sprintf(
-					"schema path %q is not authorized for database %q; update databases.%s.allowed_dirs in server config if this is intentional",
+					"schema path %q is not authorized for database %q. Update databases.%s.allowed_dirs in server config if this is intentional",
 					req.SchemaPath, req.Database, req.Database,
 				),
 			}

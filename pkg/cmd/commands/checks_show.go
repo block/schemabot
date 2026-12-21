@@ -263,11 +263,11 @@ func writeMissingCheckRunLine(w io.Writer, response *apitypes.ChecksInspectRespo
 	}
 	missing := safeNames(response.MissingCheckRunNames)
 	if unconcluded := unconcludedCheckRunNames(response); len(unconcluded) > 0 {
-		_, err := fmt.Fprintf(w, "Missing on %s: %s. `sq schemabot checks backfill %s` will not recreate %s while %s has not concluded: the backfill holds a pull request whose head still carries an uncompleted Check Run.\n",
+		_, err := fmt.Fprintf(w, "Missing on %s: %s. `schemabot checks backfill %s` will not recreate %s while %s has not concluded: the backfill holds a pull request whose head still carries an uncompleted Check Run.\n",
 			shortSHA(response.HeadSHA), missing, ui.TerminalSafeLine(response.Repo), recreatesPronoun(response.MissingCheckRunNames), strings.Join(unconcluded, ", "))
 		return err
 	}
-	_, err := fmt.Fprintf(w, "Missing on %s: %s. `sq schemabot checks backfill %s` recreates %s.\n",
+	_, err := fmt.Fprintf(w, "Missing on %s: %s. `schemabot checks backfill %s` recreates %s.\n",
 		shortSHA(response.HeadSHA), missing, ui.TerminalSafeLine(response.Repo), recreatesPronoun(response.MissingCheckRunNames))
 	return err
 }

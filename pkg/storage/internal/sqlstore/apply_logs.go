@@ -120,7 +120,7 @@ func (s *applyLogStore) GetByApply(ctx context.Context, applyID int64) ([]*stora
 	}
 	defer utils.CloseAndLog(rows)
 
-	return scanApplyLogs(rows)
+	return scanRows(rows, scanApplyLogInto)
 }
 
 // GetRecentByApply returns the newest limit logs for an apply, ordered by
@@ -139,7 +139,7 @@ func (s *applyLogStore) GetRecentByApply(ctx context.Context, applyID int64, lim
 	}
 	defer utils.CloseAndLog(rows)
 
-	logs, err := scanApplyLogs(rows)
+	logs, err := scanRows(rows, scanApplyLogInto)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +202,7 @@ func (s *applyLogStore) List(ctx context.Context, filter storage.ApplyLogFilter)
 	}
 	defer utils.CloseAndLog(rows)
 
-	logs, err := scanApplyLogs(rows)
+	logs, err := scanRows(rows, scanApplyLogInto)
 	if err != nil {
 		return nil, err
 	}
@@ -446,19 +446,6 @@ func (s *applyLogStore) CountForSettledAppliesOlderThan(ctx context.Context, age
 		return 0, fmt.Errorf("count apply logs of applies settled more than %s ago: %w", age, err)
 	}
 	return count, nil
-}
-
-// scanApplyLogs scans multiple apply log rows.
-func scanApplyLogs(rows *sql.Rows) ([]*storage.ApplyLog, error) {
-	var logs []*storage.ApplyLog
-	for rows.Next() {
-		log, err := scanApplyLogInto(rows)
-		if err != nil {
-			return nil, err
-		}
-		logs = append(logs, log)
-	}
-	return logs, rows.Err()
 }
 
 // scanApplyLogInto scans apply log data from a scanner.

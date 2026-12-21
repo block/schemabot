@@ -1038,6 +1038,54 @@ func TestLocks(t *testing.T, h Harness) {
 		assert.Empty(t, stored.DisclosedCopies, "a refused re-pin must not record a disclosure on the rollback's pin")
 	})
 
+	t.Run("AcquireIfPendingPlanID re-pins only the observed row", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lockOn := func(id int64, pendingPlanID string) *storage.Lock {
+			return &storage.Lock{
+				ID:            id,
+				DatabaseName:  "observed_row_db",
+				DatabaseType:  storage.DatabaseTypeMySQL,
+				Repository:    "org/repo",
+				PullRequest:   123,
+				Owner:         "owner-a",
+				PendingPlanID: pendingPlanID,
+			}
+		}
+		get := func() *storage.Lock {
+			stored, err := store.Locks().Get(ctx, "observed_row_db", storage.DatabaseTypeMySQL)
+			require.NoError(t, err)
+			return stored
+		}
+		require.NoError(t, store.Locks().Acquire(ctx, lockOn(0, "")))
+		row := get()
+		require.NotNil(t, row)
+
+		// The observed row is re-pinned in place.
+		require.NoError(t, store.Locks().AcquireIfPendingPlanID(ctx, lockOn(row.ID, "plan-1"), ""))
+		stored := get()
+		require.NotNil(t, stored)
+		assert.Equal(t, row.ID, stored.ID)
+		assert.Equal(t, "plan-1", stored.PendingPlanID)
+
+		// The observed row was released: the acquire re-creates nothing, even
+		// though the caller observed no pin.
+		require.NoError(t, store.Locks().ForceRelease(ctx, "observed_row_db", storage.DatabaseTypeMySQL))
+		err := store.Locks().AcquireIfPendingPlanID(ctx, lockOn(row.ID, "plan-2"), "")
+		require.ErrorIs(t, err, storage.ErrLockIntentChanged)
+		assert.Nil(t, get(), "a released row must not be re-created")
+
+		// The owner claimed the key again as a new row: the caller's row is
+		// gone, so the new row is left as it is.
+		require.NoError(t, store.Locks().Acquire(ctx, lockOn(0, "")))
+		err = store.Locks().AcquireIfPendingPlanID(ctx, lockOn(row.ID, "plan-2"), "")
+		require.ErrorIs(t, err, storage.ErrLockIntentChanged)
+		stored = get()
+		require.NotNil(t, stored)
+		assert.NotEqual(t, row.ID, stored.ID)
+		assert.Empty(t, stored.PendingPlanID, "the newer row keeps its own pin")
+	})
+
 	t.Run("ForceRelease", func(t *testing.T) {
 		ctx := t.Context()
 		store := h.NewStorage(t)

@@ -677,6 +677,59 @@ An apply request carries the schema files of every namespace the plan covers and
 
 The example above is a single SchemaBot deployment that owns both environments. In environment-isolated deployments, each SchemaBot config should contain only the targets for the environments that instance owns. Use `allowed_environments` to scope each instance.
 
+### Connecting through a service mesh or gateway
+
+SchemaBot dials each address under `tern_deployments` itself and has no setting for how it connects. If a service mesh or gateway sits between the control plane and a data plane, configure the mesh to match what the client sends. The code is in `NewGRPCClient` (`pkg/tern/grpc_client.go`).
+
+```
++-------------------+            +-------------------+            +-------------------+
+| Control plane     |   HTTP/2   | Mesh or gateway   |   HTTP/2   | Data plane        |
+|                   |  no TLS    |                   |            |                   |
+| dials host:port   | ---------> | listens on port   | ---------> | serves Tern on    |
+| :authority = host |            | routes on host    |            | GRPC_PORT         |
++-------------------+            +-------------------+            +-------------------+
+```
+
+| Setting | What the control plane does |
+|---|---|
+| Address | The value must be `host:port`, because the client splits it with `net.SplitHostPort`. A value with no port, or with a scheme such as `dns:///host:9090` or `http://host:9090`, is refused as a configuration error. An IPv6 address needs brackets: `[::1]:9090`. |
+| Encryption | None. The client always uses plain-text HTTP/2. It has no TLS, mTLS, or token setting, and the Tern gRPC server that `GRPC_PORT` starts accepts plain-text connections only. To encrypt the connection, terminate TLS or mTLS in the mesh: the sidecar or gateway on the control plane side originates it, and the one on the data plane side ends it. |
+| Authority | The `:authority` header is the hostname from the address without the port. `tern.example.com:9090` sends `tern.example.com`. Match routes on the bare hostname, not on `host:port`. The port picks where the connection goes, and the host picks the route. |
+| Protocol | gRPC over HTTP/2. Every call is a unary RPC, so the mesh does not need to carry streams. Configure the listener and the upstream both for HTTP/2. |
+| Connections | The client dials on first use, one client per deployment and environment. Each client holds two connections to the address: one for most calls, and a second one, with no retries, for plans that a pull request must authorize. Expect two connections from each server for each deployment and environment you list. |
+| Load balancing | The client sets no balancing policy, so grpc-go's default applies, which uses one resolved address at a time. Point the address at one stable name, such as a mesh virtual host or a gateway, and let the mesh spread the calls. |
+| Message size | The client accepts responses up to 16 MiB (`DefaultMaxRecvMsgBytes` in `pkg/tern/grpc_client.go`), and the Tern gRPC server accepts requests up to the same 16 MiB. Raise any request or response size limit in the mesh to at least that. Neither limit is configurable (see [gRPC Mode](#grpc-mode)). |
+| Keepalive | The client sets no keepalive pings, and nothing guarantees traffic on a connection at a fixed rate. The control plane runs a `Health` sweep every 30 seconds (`RemoteDeploymentHealthCheckInterval` in `pkg/api/remote_deployment_health.go`), but it probes deployments one after another, so a sweep can take longer, and `Health` uses only the main connection: the connection for authorized plans can sit idle between plans. A mesh may close an idle connection; the client reconnects on the next call. Allow that reconnect rather than relying on the health check to keep a connection open. |
+
+Set per-call timeouts in the mesh above the deadlines the client applies when the caller sets none. The constants are in `pkg/tern/grpc_client.go`.
+
+| Calls | Default deadline |
+|---|---|
+| Progress polls, control requests (stop, start, cutover, cancel), `Health`, and every call not in the next two rows | 60 seconds (`grpcControlRPCDeadline`) |
+| `Plan`, `PlanDiff`, `PullSchema`, `Apply`, `Revert`, `SkipRevert`, `CompareSchemaFileChange`, `StorageSchemaPlan` | 5 minutes (`grpcHeavyRPCDeadline`) |
+| `StorageSchemaApply` | 61 minutes (`grpcStorageSchemaApplyDeadline`): the maximum storage apply budget (one hour, `MaxStorageApplyTimeout` in `pkg/apitypes`) plus 60 seconds, whatever budget the request names |
+
+A mesh that enforces a shorter route timeout ends those calls early. A caller that sets its own deadline keeps it.
+
+The client retries a call that fails with `UNAVAILABLE`, which is how a refused connection, a reset, or a mesh drain shows up. How many attempts a call gets depends on the call (`maxAttempts` in `retryServiceConfig`, `pkg/tern/grpc_client.go`):
+
+| Calls | Attempts |
+|---|---|
+| Reads that a person or review waits on: `PullSchema`, `Plan`, `PlanDiff`, `CompareSchemaFileChange`, `ResolveNamespaces`, `ListPendingDrops` | up to 5 attempts, with at most 15 seconds of waits between them |
+| Polls: `Progress`, `BatchProgress`, `Health`, `DriverCapacity` | up to 3 attempts, with at most 1 second of waits between them |
+| State-changing calls: `Apply`, `Cutover`, `Stop`, `Cancel`, `Start`, `Revert`, `SkipRevert`, `StorageSchemaApply`, `RestorePendingDrop`, `DropPendingDrop`, `SettlePendingDrop`, `PrunePendingDropRecords` | never retried by the client, because a repeated call could act twice |
+| Other reads: `Logs`, `StorageSchemaPlan` | never retried by the client |
+
+The exception is a `Plan` or `PlanDiff` that a pull request must authorize: it goes over the second connection, which has retries turned off, so SchemaBot can check the authorization again before each attempt it makes itself. Do not add mesh-level retries for state-changing calls, or for `Plan` and `PlanDiff`: a retry in the mesh skips the authorization check, and could resend a plan after its authorization was revoked. The retries the client already does cover a pod restart or a mesh drain that ends within the budget.
+
+On the mesh side, match three things for each environment:
+
+1. **Port.** The listener must accept the port in the address. It forwards to the port the data plane serves the Tern service on, which is the `GRPC_PORT` the data plane server starts with. That is a separate listener from its HTTP `PORT`, which does not serve the Tern service.
+2. **Host.** Route on the hostname in the address, as the `:authority` value the client sends.
+3. **Protocol.** HTTP/2 on both sides, with no TLS from the client.
+
+To check the path, call `GET /tern-health/{deployment}/{environment}` on the control plane. It sends a `Health` RPC through the same client and the same route as the rest of the traffic. The control plane also records the result of its own 30-second check as the `schemabot.remote_deployment.health` gauge. For who may reach the data plane port, see [Protect the other server connections](auth.md#protect-the-other-server-connections).
+
 ## Multi-Deployment Environments
 
 A single environment can fan out to multiple Tern deployments by replacing the scalar `target` / `deployment` pair with a `deployments` map. Each entry's key is a Tern deployment name (which MUST also exist as a key in `tern_deployments`), and each value carries the per-deployment `target`.
@@ -2346,7 +2399,7 @@ value in both places. Each hint is also scoped to its environment, so a
 wrapper that routes by environment reaches the server that wrote it:
 
 ```text
-_DDL truncated to fit GitHub's comment size limit; the full plan is available from the CLI with `acme schemabot list-plans -e staging plan_abc`._
+_DDL truncated to fit GitHub's comment size limit. The full plan is available from the CLI with `acme schemabot list-plans -e staging plan_abc`._
 ```
 
 Only terminal commands take the name. Commands a PR author comments on the
@@ -2777,7 +2830,7 @@ The authorizer proves the request came from the trusted proxy, then reads the fo
 
 - **Trust anchor (required, fail-closed).** With neither `trusted_proxy_cidrs` nor `trusted_proxy_spiffe` set, the server refuses to start. There are three modes: **CIDR only** (trust any request whose source IP is in a trusted network), **SPIFFE only** (trust any request whose XFCC carries a trusted SPIFFE ID), or **both** (require the source CIDR *and* a matching XFCC SPIFFE ID — defense in depth). `X-Forwarded-Client-Cert` (XFCC) is a spoofable HTTP header, so SPIFFE-only is safe only when the proxy sanitizes inbound XFCC and the server is not directly reachable (a service mesh) — the server logs a startup warning in that mode.
 - **Loopback sources.** On the identity-header lane, a request from a loopback address is the break-glass lane by default. A kubectl port-forward arrives that way, so its identity headers are typed by the person running it. Such a request is admitted, but its identity is not verified: features that record who acted, such as freeze attribution and override approval, treat it as unverified, and writes log a warning with reason `loopback_source`. `trusted_mesh_loopback_sources` names the loopback addresses a mesh sidecar delivers proxied requests from, such as Istio's `127.0.0.6` when the sidecar delivers to the pod IP. A request from one of them that passed the SPIFFE check is verified like any other proxied request, while a port-forward from `127.0.0.1` stays break-glass. Listing an address trusts every process in the pod's network namespace like the proxy: any of them can connect from `127.0.0.6` and send an XFCC header that names the proxy, just as it already can from the pod IP under SPIFFE-only trust. List one only when nothing else in the pod sends requests to SchemaBot. Each entry must be one loopback IP. `127.0.0.1` and `::1` are refused, including in IPv4-mapped form, and the setting requires `trusted_proxy_spiffe`: the source address does not identify the sender, so the SPIFFE check is the only check of who sent the request. With `trusted_proxy_cidrs` also set, the CIDR check runs first, so each listed address must be inside one of those networks (`127.0.0.6/32`), or the server refuses to start. Istio's IPv6 source, `::6`, is not a loopback address, so it never needs listing. The service-caller gateway lane verifies its caller whatever the source address; there, the setting changes only whether a request from a listed address is counted with reason `loopback_source`.
-- **Tiers.** Reads are open to any authenticated caller unless `read_groups` is set; writes require membership in `write_groups`, or in a database's `operator_groups` (see [Per-database write scoping](#per-database-write-scoping-forward-auth)). Only the canonical header is read, so a smuggled underscore variant (`X_Forwarded_User`) is ignored.
+- **Tiers.** Reads are open to any authenticated caller unless `read_groups` is set; writes require membership in `write_groups`, or in a database's `operator_groups` (see [Per-database write scoping](#per-database-write-scoping-forward-auth)). The control commands (`stop`, `start`, `cutover`, `cancel`, `release`, `revert`, `skip-revert`) also admit a database's `control_groups` (see [Per-database control](#per-database-control-forward-auth)). Only the canonical header is read, so a smuggled underscore variant (`X_Forwarded_User`) is ignored.
 - **Service callers (read-only).** `trusted_gateway_spiffe` + `read_service_spiffe` open a second lane for services calling as themselves: a caller-forwarding gateway terminates the caller's mTLS, verifies the client certificate, and forwards the caller's SPIFFE ID in `caller_spiffe_header`. The header is honored only when the XFCC-verified peer is a listed gateway, the forwarded caller must appear in `read_service_spiffe`, and service callers never get the write tier (denied with reason `service_caller_write`). The user and groups headers are never read on this lane, and the identity-header proxy always wins — the gateway lane is consulted only when the request did not arrive through the trusted proxy. `trusted_proxy_cidrs`, when set, gate this lane like everything else: a gateway SVID claimed from outside the trusted networks is never honored. **List a gateway only if it strips inbound copies of the caller header before setting it from the verified certificate** — otherwise any caller could forge an identity through it. The lane fails closed: gateways without callers (or callers without a gateway) refuse to start, the lane requires SPIFFE-anchored proxy trust (`trusted_proxy_spiffe`) — under CIDR-only trust an in-CIDR gateway request would be mistaken for the identity-header proxy, leaving the lane unreachable, so that combination refuses to start too — and an empty config disables the lane entirely.
 
 ### Per-database write scoping (forward-auth)
@@ -2824,6 +2877,28 @@ Group names in `operator_groups` match the same way as `read_groups`/`write_grou
 These are server-instance values owned by the platform operator. Keep them in the server's own configuration — never in repo-editable config, where a database team could grant themselves direct write with a self-merged PR.
 
 Scoped operators bypass PR source policy (`allowed_repos`/`allowed_dirs` are not evaluated for direct API plans), so a scoped grant trades the GitOps audit trail for direct access. Grant it for staging-style environments; before granting a production environment, add a trusted-source or stored-plan gate.
+
+### Per-database control (forward-auth)
+
+`control_groups` lets a database's team run the control commands from the CLI/API on *their* database only: `stop`, `start`, `cutover`, `cancel`, `release`, `revert`, and `skip-revert`. Each acts on an apply that was already reviewed and approved and brings in no change that was not reviewed, so the grant reaches every environment the database has and needs no `operator_environments` entry:
+
+```yaml
+auth:
+  type: forward_auth
+databases:
+  payments:
+    type: mysql
+    control_groups: [payments-oncall]     # forwarded groups granted the control commands
+    environments:
+      staging:
+        dsn: "env:STAGING_PAYMENTS_DSN"
+      production:
+        dsn: "env:PROD_PAYMENTS_DSN"
+```
+
+The control commands form their own tier, between read and write. The middleware admits `write_groups`, every database's `operator_groups`, and every database's `control_groups` to it; write-tier routes do not admit `control_groups`. The handler then resolves the database from the stored apply and allows a control member only on a database that lists one of their groups. A control member gets no plan, apply, rollback, lock, or settings access, and also gets the read tier, deployment-wide. `write_groups` and `operator_groups` keep their own rules for these commands, so an operator scoped to staging still needs a control grant to stop a production change.
+
+A control grant applies only to an identity the trusted proxy verified, so a request on the loopback break-glass lane cannot use it, and a gateway-verified service caller never reaches the control tier. A denied request is a `403` naming the groups that would grant it. `control_groups` requires `auth.type: forward_auth` and unique entries; either mistake is a startup error. Group names match the same way as `operator_groups`, and the same advice applies: org-qualify them on a proxy that forwards groups from more than one organization, and keep them in the server's own configuration.
 
 ## Multi-Environment Deployment
 
