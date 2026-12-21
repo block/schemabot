@@ -415,11 +415,13 @@ var ErrDeferredCutoverCapacityUnverified = errors.New("could not check deferred 
 // RefuseDeferredCutover decides, before a person confirms it, whether an apply
 // of plan that defers its cutover is refused: nil goes ahead, ErrNothingToDefer
 // or a *DeferredCutoverCapacityError refuses, and any other error means it
-// cannot tell. Apply creation checks capacity again.
+// cannot tell. Apply creation checks capacity again. plan names the plan the
+// apply would run, so req.PlanID is ignored.
 func (s *Service) RefuseDeferredCutover(ctx context.Context, req ApplyRequest, plan *apitypes.PlanResponse, runsMemberWork bool) error {
 	if !storage.ApplyOptionsFromMap(req.Options).DeferCutover {
 		return nil
 	}
+	req.PlanID = plan.PlanID
 	nothingToDefer, err := s.DeferCutoverHasNothingToDefer(ctx, plan, req.Environment, runsMemberWork)
 	if err != nil {
 		return fmt.Errorf("check whether --defer-cutover has a cutover to defer: %w", err)
@@ -449,16 +451,9 @@ func (s *Service) DeferCutoverHasNothingToDefer(ctx context.Context, plan *apity
 	if !runsMemberWork {
 		return plan.AllChangesDirect(), nil
 	}
-	stored, err := s.storage.Plans().Get(ctx, plan.PlanID)
+	_, members, err := s.ReviewRoundPlans(ctx, plan.PlanID, environment)
 	if err != nil {
-		return false, fmt.Errorf("load primary target's plan %s: %w", plan.PlanID, err)
-	}
-	if stored == nil {
-		return false, fmt.Errorf("primary target's plan %s was not stored", plan.PlanID)
-	}
-	members, err := s.MemberPlansForReviewRound(ctx, stored, environment)
-	if err != nil {
-		return false, fmt.Errorf("load member plans of round %s: %w", plan.PlanID, err)
+		return false, err
 	}
 	return rolloutAllChangesDirect(plan, members), nil
 }

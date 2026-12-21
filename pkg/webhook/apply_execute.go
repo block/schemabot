@@ -827,11 +827,11 @@ func runCancelled(ctx context.Context) (context.Context, bool) {
 // a statement runs, which statements are unsafe, the namespaces it finalizes,
 // or the VSchema it writes, gets one entry naming that part.
 func (h *Handler) rolloutPlansChangedCause(ctx context.Context, postedPlanID, planID, environment string) (*templates.PausedApplyCauseData, error) {
-	postedPrimary, posted, err := h.reviewRoundPlans(ctx, postedPlanID, environment)
+	postedPrimary, posted, err := h.service.ReviewRoundPlans(ctx, postedPlanID, environment)
 	if err != nil {
 		return nil, fmt.Errorf("load the round the apply posted: %w", err)
 	}
-	currentPrimary, current, err := h.reviewRoundPlans(ctx, planID, environment)
+	currentPrimary, current, err := h.service.ReviewRoundPlans(ctx, planID, environment)
 	if err != nil {
 		return nil, fmt.Errorf("load the round the apply re-planned: %w", err)
 	}

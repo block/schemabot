@@ -204,7 +204,7 @@ func (h *Handler) memberWorkRefusal(ctx context.Context, planID, environment str
 	if rollout.work.copyAtStake.refuses() {
 		return rollout.work.copyAtStake, nil
 	}
-	plan, members, err := h.reviewRoundPlans(ctx, planID, environment)
+	plan, members, err := h.service.ReviewRoundPlans(ctx, planID, environment)
 	if err != nil {
 		return memberRefusal{}, err
 	}
@@ -234,23 +234,6 @@ func (r memberRefusal) refuses() bool { return r.reason != "" }
 // String is the refusal as one clause, for command errors and logs.
 func (r memberRefusal) String() string {
 	return fmt.Sprintf("target %s: %s", ui.CodeSpan(r.target), r.reason)
-}
-
-// reviewRoundPlans loads the primary target's plan stored as planID and the
-// plans its rollout round stored for the other targets, keyed by target.
-func (h *Handler) reviewRoundPlans(ctx context.Context, planID, environment string) (*storage.Plan, map[string]*storage.Plan, error) {
-	plan, err := h.service.Storage().Plans().Get(ctx, planID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("load primary target's plan %s: %w", planID, err)
-	}
-	if plan == nil {
-		return nil, nil, fmt.Errorf("primary target's plan %s was not stored", planID)
-	}
-	members, err := h.service.MemberPlansForReviewRound(ctx, plan, environment)
-	if err != nil {
-		return nil, nil, fmt.Errorf("load member plans of round %s: %w", planID, err)
-	}
-	return plan, members, nil
 }
 
 // confirmCommandHasNoCutoverToDefer reports whether the apply-confirm a paused

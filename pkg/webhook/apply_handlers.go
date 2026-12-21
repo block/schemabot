@@ -500,7 +500,6 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// check that could not run leaves the command retryable.
 	if result.DeferCutover {
 		err := h.service.RefuseDeferredCutover(ctx, api.ApplyRequest{
-			PlanID:      planResp.PlanID,
 			Environment: environment,
 			Options:     map[string]string{"defer_cutover": "true"},
 			Caller:      formatGitHubCaller(requestedBy, repo, pr),

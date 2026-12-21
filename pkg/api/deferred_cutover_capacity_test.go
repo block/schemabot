@@ -253,7 +253,9 @@ func TestRefuseDeferredCutoverAheadOfApplyCreationErrors(t *testing.T) {
 	require.ErrorIs(t, err, ErrDeferredCutoverCapacityUnverified)
 	require.ErrorContains(t, err, "driver pools unavailable")
 
+	// No plan is stored, so only an apply that runs other targets' plans reads one.
 	missing, _ := newQueueApplyTestService(nil, ampleDataPlane(), &capturingApplyStore{})
+	require.Equal(t, ErrNothingToDefer, missing.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange("direct"), false))
 	require.NoError(t, missing.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange(""), false))
 	require.ErrorContains(t, missing.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange(""), true), "was not stored")
 }
@@ -606,38 +608,42 @@ func TestDeferredCutoverIsRefusedWhenTheDataPlaneCannotBeRead(t *testing.T) {
 	assert.Nil(t, applies.apply, "nothing is stored")
 }
 
-// --defer-cutover has a cutover to defer when any target the apply runs
-// carries an engine-driven change, whichever target that is. A target already
-// at the desired schema runs nothing, so it decides nothing either way.
-func TestRolloutAllChangesDirect(t *testing.T) {
-	directPrimary, enginePrimary, convergedPrimary := plannedOrdersChange("direct"), plannedOrdersChange(""), &apitypes.PlanResponse{}
-	plan := func(mode string) *storage.Plan {
-		return &storage.Plan{Namespaces: map[string]*storage.NamespacePlanData{
-			"orders": {Tables: []storage.TableChange{{Table: "orders", Operation: "alter", ExecutionMode: mode}}},
-		}}
+// An apply that runs the other targets' plans defers nothing only when every
+// target with work, the primary's included, runs only direct changes. A round
+// whose member plans cannot be matched is an error, never a refusal.
+func TestRefuseDeferredCutoverReadsTheOtherTargetsPlans(t *testing.T) {
+	direct, engine, converged := plannedOrdersChange("direct"), plannedOrdersChange(""), &apitypes.PlanResponse{PlanID: "plan-1"}
+	member := func(target, mode string) *storage.Plan {
+		return &storage.Plan{Target: target, PrimaryPlanIdentifier: "plan-1", Namespaces: map[string]*storage.NamespacePlanData{
+			"orders": {Tables: []storage.TableChange{{Table: "orders", Operation: "alter", ExecutionMode: mode}}}}}
 	}
-	converged := &storage.Plan{Namespaces: map[string]*storage.NamespacePlanData{"orders": {}}}
-
+	idle := &storage.Plan{Target: "eu", PrimaryPlanIdentifier: "plan-1"}
 	tests := []struct {
 		name    string
 		primary *apitypes.PlanResponse
-		members map[string]*storage.Plan
+		members []*storage.Plan
 		want    bool
 	}{
-		{name: "the primary target alone runs direct changes", primary: directPrimary, want: true},
-		{name: "the primary target is converged and another target runs only direct changes",
-			primary: convergedPrimary, members: map[string]*storage.Plan{"us": plan("direct"), "eu": converged}, want: true},
-		{name: "the primary target runs direct changes and another target runs an engine change",
-			primary: directPrimary, members: map[string]*storage.Plan{"us": plan("")}, want: false},
-		{name: "another target runs direct changes and the primary target runs an engine change",
-			primary: enginePrimary, members: map[string]*storage.Plan{"us": plan("direct")}, want: false},
-		{name: "every target runs only direct changes",
-			primary: directPrimary, members: map[string]*storage.Plan{"us": plan("direct")}, want: true},
-		{name: "no target has work", primary: convergedPrimary, members: map[string]*storage.Plan{"us": converged}, want: false},
+		{"the primary target alone runs direct changes", direct, nil, true},
+		{"the primary target is converged and another target runs only direct changes", converged, []*storage.Plan{member("us", "direct"), idle}, true},
+		{"the primary target runs direct changes and another target runs an engine change", direct, []*storage.Plan{member("us", "")}, false},
+		{"another target runs direct changes and the primary target runs an engine change", engine, []*storage.Plan{member("us", "direct")}, false},
+		{"every target runs only direct changes", direct, []*storage.Plan{member("us", "direct")}, true},
+		{"no target has work", converged, []*storage.Plan{idle}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, rolloutAllChangesDirect(tt.primary, tt.members))
+			svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), ampleDataPlane(), &capturingApplyStore{})
+			svc.storage.(*mockStorageWithApplyStores).plans.(*staticPlanStore).memberPlans = tt.members
+			err := svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, tt.primary, true)
+			assert.Equal(t, tt.want, errors.Is(err, ErrNothingToDefer), "error: %v", err)
 		})
 	}
+
+	unmatched := trustedQueueApplyTestPlan()
+	unmatched.PlanIdentifier = ""
+	svc, _ := newQueueApplyTestService(unmatched, ampleDataPlane(), &capturingApplyStore{})
+	err := svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, converged, true)
+	require.ErrorContains(t, err, "load member plans of round plan-1")
+	assert.NotErrorIs(t, err, ErrDeferredCutoverCapacityUnverified)
 }
