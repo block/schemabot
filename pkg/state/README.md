@@ -213,7 +213,7 @@ stateDiagram-v2
     ready_to_complete --> complete
 ```
 
-7 core states from `schema.OnlineDDLStatus` plus derived `ready_to_complete`.
+7 core states from Vitess's `OnlineDDLStatus` values plus derived `ready_to_complete`.
 
 ### Shard lifecycle
 
@@ -302,7 +302,7 @@ Two normalization layers:
 
 1. **`NormalizeTaskStatus()`** (this package) — maps engine-specific strings to canonical Task constants. Called at the parsing boundary so rendering code can compare against `Task.*` directly.
 
-2. **`NormalizeState()`** (`pkg/cmd/internal/templates/progress_parse.go`) — strips the `STATE_` prefix and lowercases (`STATE_RUNNING` → `running`). The prefix exists because protobuf enums require a common prefix by convention (see `State` enum in `tern.proto`: `STATE_PENDING`, `STATE_RUNNING`, etc.). Applied to the apply-level state and per-table status during `ParseProgressResponse()`.
+2. **`NormalizeState()`** (`pkg/state/resolve.go`) — strips the `STATE_` prefix and lowercases (`STATE_RUNNING` → `running`). The prefix exists because protobuf enums require a common prefix by convention (see `State` enum in `tern.proto`: `STATE_PENDING`, `STATE_RUNNING`, etc.). Applied to the apply-level state and per-table status during `ParseProgressResponse()` in `pkg/cmd/internal/templates/progress_parse.go`.
 
 The rendering layer (`WriteProgress`) uses normalized states to select progress bar styles and display labels (`StateLabel()`). Each state maps to a color:
 
@@ -467,7 +467,7 @@ The same logical states exist in four representations across different layers:
 | Layer | Type | Format | Example | Package |
 |-------|------|--------|---------|---------|
 | Engine | `engine.State` | lowercase | `"completed"` | `pkg/engine` |
-| Storage | `storage.TaskState` | UPPERCASE | `"COMPLETED"` | `pkg/storage` |
+| Storage | `storage.Task.State` | UPPERCASE | `"COMPLETED"` | `pkg/storage` |
 | Proto (gRPC) | `ternv1.State` | enum with `STATE_` prefix | `STATE_COMPLETED` | `pkg/proto/ternv1` |
 | Canonical | `state.Apply` / `state.Task` | lowercase | `"completed"` / `"complete"` | `pkg/state` |
 
@@ -488,7 +488,7 @@ DB.
 
 Engines report their own native states (Spirit camelCase, Vitess lowercase). The engine adapter
 (`pkg/engine/spirit`, `pkg/engine/planetscale`) translates these into `engine.State` values. From
-there, `state_converters.go` maps to the UPPERCASE `storage.TaskState` for DB persistence. Applies
+there, `state_converters.go` maps to the UPPERCASE `storage.Task.State` string for DB persistence. Applies
 store state as lowercase strings directly from `state.Apply.*`.
 
 `NormalizeTaskStatus()` in this package handles the reverse direction — raw engine strings arriving

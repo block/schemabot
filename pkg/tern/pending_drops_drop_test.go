@@ -80,7 +80,7 @@ func TestGRPCClientDropPendingDrop(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidPendingDropDropRequest)
 		assert.Equal(t, codes.InvalidArgument, status.Code(err))
 		assert.ErrorContains(t, err, "drop_id is required")
-		assert.NotContains(t, err.Error(), "see data plane logs")
+		assert.NotContains(t, err.Error(), "See data plane logs")
 	})
 	t.Run("a data plane that predates the RPC", func(t *testing.T) {
 		client := newRetryTestClient(t, &ternv1.UnimplementedTernServer{})
@@ -92,7 +92,7 @@ func TestGRPCClientDropPendingDrop(t *testing.T) {
 		answering := &pendingDropDroppingClient{err: errors.New("drop on 10.0.4.17:3306 timed out: Error 1045: Access denied for user 'tern'")}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		_, err := client.DropPendingDrop(t.Context(), req)
-		require.ErrorContains(t, err, "drop pending drop failed; see data plane logs")
+		require.ErrorContains(t, err, "drop pending drop failed. See data plane logs")
 		assert.NotContains(t, err.Error(), "10.0.4.17")
 		assert.NotContains(t, err.Error(), "Access denied")
 		assert.Equal(t, 1, answering.calls)

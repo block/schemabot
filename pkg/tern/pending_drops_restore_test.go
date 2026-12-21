@@ -103,7 +103,7 @@ func TestGRPCClientRestorePendingDrop(t *testing.T) {
 		answering := &pendingDropRestoringClient{err: errors.New("rename on 10.0.4.17:3306 timed out: Error 1045: Access denied for user 'tern'")}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		_, err := client.RestorePendingDrop(t.Context(), req)
-		require.ErrorContains(t, err, "restore pending drop failed; see data plane logs")
+		require.ErrorContains(t, err, "restore pending drop failed. See data plane logs")
 		assert.NotContains(t, err.Error(), "10.0.4.17")
 		assert.NotContains(t, err.Error(), "Access denied")
 		assert.Equal(t, 1, answering.calls)
