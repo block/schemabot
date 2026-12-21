@@ -318,10 +318,10 @@ func TestFindGitHubApp(t *testing.T) {
 	assert.Equal(t, &awsdeploy.GitHubApp{AppID: 123, PrivateKeyFile: filepath.Join(dir, "private-key.pem"), WebhookSecretFile: filepath.Join(dir, "webhook-secret")}, app)
 
 	_, err = findGitHubApp("schemabot-bob", root)
-	require.EqualError(t, err, "no GitHub App named schemabot-bob in "+root+"; the saved Apps are schemabot-alex, schemabot-old")
+	require.EqualError(t, err, "no GitHub App named schemabot-bob in "+root+". The saved Apps are schemabot-alex, schemabot-old")
 
 	_, err = findGitHubApp("schemabot-bob", filepath.Join(root, "none"))
-	require.ErrorContains(t, err, "holds no saved Apps; pass the folder that holds its app.json and private-key.pem")
+	require.ErrorContains(t, err, "holds no saved Apps. Pass the folder that holds its app.json and private-key.pem")
 }
 
 // The test repository's default branch takes changes only through a pull

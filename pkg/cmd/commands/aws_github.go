@@ -79,9 +79,9 @@ func findGitHubApp(name, credentialsDir string) (githubmanifest.Saved, error) {
 		slugs = append(slugs, app.App.Slug)
 	}
 	if len(slugs) == 0 {
-		return githubmanifest.Saved{}, fmt.Errorf("no GitHub App named %s: %s holds no saved Apps; pass the folder that holds its app.json and private-key.pem", name, credentialsDir)
+		return githubmanifest.Saved{}, fmt.Errorf("no GitHub App named %s: %s holds no saved Apps. Pass the folder that holds its app.json and private-key.pem", name, credentialsDir)
 	}
-	return githubmanifest.Saved{}, fmt.Errorf("no GitHub App named %s in %s; the saved Apps are %s", name, credentialsDir, strings.Join(slugs, ", "))
+	return githubmanifest.Saved{}, fmt.Errorf("no GitHub App named %s in %s. The saved Apps are %s", name, credentialsDir, strings.Join(slugs, ", "))
 }
 
 // pointGitHubAppStep sends the setup's App's webhooks to the server once it
