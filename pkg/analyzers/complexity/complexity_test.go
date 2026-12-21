@@ -228,7 +228,12 @@ func readBaseline(t *testing.T) map[string]int {
 
 func formatBaseline(sizes map[string]int) []byte {
 	var b strings.Builder
+	excess := 0
+	for _, size := range sizes {
+		excess += size - maxComplexity
+	}
 	fmt.Fprintf(&b, "# Functions over cyclomatic complexity %d, with their current complexity.\n", maxComplexity)
+	fmt.Fprintf(&b, "# Progress: %d functions over the limit, %d branches over it in total. Both should only go down.\n", len(sizes), excess)
 	b.WriteString("# Columns: file, function, complexity. Regenerate with:\n")
 	b.WriteString("#   go test ./pkg/analyzers/complexity -update\n")
 	for _, key := range slices.Sorted(maps.Keys(sizes)) {
