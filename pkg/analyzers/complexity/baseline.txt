@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 363 functions over the limit, 4607 branches over it in total. Both should only go down.
+# Progress: 362 functions over the limit, 4580 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -302,7 +302,6 @@ pkg/webhook/apply_handlers.go Handler.applyCommandCore 127
 pkg/webhook/apply_handlers.go Handler.applyConfirmCommandCore 50
 pkg/webhook/apply_handlers.go Handler.unlockCommandCore 39
 pkg/webhook/apply_pr_plan_drift.go unsafeChangesNotShown 21
-pkg/webhook/check_aggregate.go aggregateSummary 42
 pkg/webhook/check_aggregate_render.go Handler.refreshAggregateRolloutCounts 23
 pkg/webhook/check_prior_env.go Handler.checkPriorEnvViaGitHub 20
 pkg/webhook/check_publisher.go Handler.foldAggregateCheckRun 26
