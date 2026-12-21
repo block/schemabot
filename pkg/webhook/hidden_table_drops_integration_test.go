@@ -62,11 +62,24 @@ func hiddenTableDropPRService(t *testing.T, dbName string) *api.Service {
 	}, slog.Default())
 }
 
+func runHiddenDropRolloutCommand(t *testing.T, svc *api.Service, dbName, command string) *planFlowResult {
+	t.Helper()
+	client, mux := setupGitHubServer(t)
+	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": usersWithEmailSchema},
+		fmt.Sprintf("database: %s\ntype: mysql", dbName), dbName)
+	h := newE2EHandler(t, svc, client)
+	drainWebhookWorkOnCleanup(t, h)
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, buildWebhookRequest(t, webhookPayloadOpts{comment: command, isPR: true}, nil))
+	require.Equal(t, http.StatusOK, response.Code)
+	return result
+}
+
 func TestHiddenTableDropPRApplyMatchesItsPreviewAfterDeclarativePlan(t *testing.T) {
 	dbName := "webhook_hidden_drop_preview"
 	svc := hiddenTableDropPRService(t, dbName)
 
-	preview := runRolloutCommand(t, svc, dbName, fmt.Sprintf("schemabot plan -d %s -e %s --drop-hidden-tables _users_old", dbName, driftEnv))
+	preview := runHiddenDropRolloutCommand(t, svc, dbName, fmt.Sprintf("schemabot plan -d %s -e %s --drop-hidden-tables _users_old", dbName, driftEnv))
 	comment := awaitCommentContaining(t, preview, "DROP TABLE `_users_old`")
 	assert.Contains(t, comment, "ADD COLUMN `email`")
 	assert.Contains(t, comment, "--drop-hidden-tables _users_old")
@@ -80,10 +93,10 @@ func TestHiddenTableDropPRApplyMatchesItsPreviewAfterDeclarativePlan(t *testing.
 		})
 	}, webhookIntegrationPollDeadline, 50*time.Millisecond)
 
-	normal := runRolloutCommand(t, svc, dbName, fmt.Sprintf("schemabot plan -d %s -e %s", dbName, driftEnv))
+	normal := runHiddenDropRolloutCommand(t, svc, dbName, fmt.Sprintf("schemabot plan -d %s -e %s", dbName, driftEnv))
 	assert.NotContains(t, awaitCommentContaining(t, normal, "ADD COLUMN `email`"), "_users_old")
 
-	apply := runRolloutCommand(t, svc, dbName, fmt.Sprintf("schemabot apply -d %s -e %s --drop-hidden-tables _users_old --allow-unsafe", dbName, driftEnv))
+	apply := runHiddenDropRolloutCommand(t, svc, dbName, fmt.Sprintf("schemabot apply -d %s -e %s --drop-hidden-tables _users_old --allow-unsafe", dbName, driftEnv))
 	created := awaitRolloutApply(t, svc, dbName, apply)
 	assert.True(t, created.GetOptions().HiddenTableCleanup)
 	require.True(t, created.GetOptions().HiddenTableCleanupOwnsCheck)
@@ -105,6 +118,26 @@ func TestHiddenTableDropPRApplyMatchesItsPreviewAfterDeclarativePlan(t *testing.
 	requireTaskDDLByDeployment(t, svc, created, map[string][]string{
 		"eu": {"ADD COLUMN `email`", "DROP TABLE `_users_old`"},
 	})
+}
+
+func TestHiddenTableDropMixedApplyBlocksBeforeConfirmation(t *testing.T) {
+	dbName := "webhook_mixed_drop_pending_confirmation"
+	svc := hiddenTableDropPRService(t, dbName)
+	require.NoError(t, svc.Storage().Checks().Upsert(t.Context(), &storage.Check{
+		Repository: "octocat/hello-world", PullRequest: 1, HeadSHA: "abc123",
+		Environment: driftEnv, DatabaseType: "mysql", DatabaseName: dbName,
+		Status: checkStatusCompleted, Conclusion: checkConclusionSuccess,
+	}))
+
+	command := fmt.Sprintf("schemabot apply -d %s -e %s --drop-hidden-tables _users_old --allow-unsafe", dbName, driftEnv)
+	result := runHiddenDropRolloutCommand(t, svc, dbName, command)
+	comment := awaitCommentContaining(t, result, "Confirmation required")
+	assert.Contains(t, comment, "ADD COLUMN `email`")
+	requireNoApplies(t, svc, dbName)
+	check := rolloutCheck(t, svc, dbName)
+	assert.Equal(t, checkConclusionActionRequired, check.Conclusion)
+	assert.Zero(t, check.ApplyID)
+	assert.NotContains(t, check.ChangeSummary, "dropped")
 }
 
 func TestHiddenTableDropPRConfirmationReadsThePinnedList(t *testing.T) {
@@ -154,13 +187,13 @@ func TestHiddenTableDropPRRefusesUnmatchedNameWithOtherDDL(t *testing.T) {
 	dbName := "webhook_hidden_drop_unmatched"
 	svc := hiddenTableDropPRService(t, dbName)
 	args := fmt.Sprintf("-d %s -e %s --drop-hidden-tables _missing,_users_old", dbName, driftEnv)
-	plan := runRolloutCommand(t, svc, dbName, "schemabot plan "+args)
+	plan := runHiddenDropRolloutCommand(t, svc, dbName, "schemabot plan "+args)
 	comment := awaitCommentContaining(t, plan, "absent across the selected scope")
 	assert.Contains(t, comment, "`_missing`")
 	assert.Contains(t, comment, "ADD COLUMN `email`")
 	assert.NotContains(t, comment, "**To apply**")
 
-	apply := runRolloutCommand(t, svc, dbName, "schemabot apply "+args+" --allow-unsafe")
+	apply := runHiddenDropRolloutCommand(t, svc, dbName, "schemabot apply "+args+" --allow-unsafe")
 	assert.Contains(t, awaitCommentContaining(t, apply, "absent across the selected scope"), "_missing")
 	requireNoApplies(t, svc, dbName)
 	requireNoApplyLock(t, svc, dbName)
@@ -211,4 +244,45 @@ func TestHiddenTableDropMixedApplyVerifiesLiveSchemaBeforePassing(t *testing.T) 
 			assert.Equal(t, tc.conclusion, check.Conclusion)
 		})
 	}
+}
+
+func TestHiddenTableDropManualPlanRecoversCompletedMixedApply(t *testing.T) {
+	dbName := "webhook_mixed_drop_manual_recovery"
+	svc := setupE2ERolloutService(t, dbName, []deploymentSpec{{name: "eu", liveSchema: usersWithEmailSchema}}, api.PlanMirrored)
+	store := svc.Storage()
+	apply := &storage.Apply{
+		ApplyIdentifier: "apply_mixed_drop_manual_recovery",
+		Database:        dbName, DatabaseType: "mysql", Engine: "spirit", Environment: driftEnv,
+		Repository: "octocat/hello-world", PullRequest: 1,
+		State: state.Apply.Completed, CheckClaimHeadSHA: "abc123",
+		Options: storage.MarshalApplyOptions(storage.ApplyOptions{
+			HiddenTableCleanup: true, HiddenTableCleanupOwnsCheck: true,
+		}),
+	}
+	id, err := store.Applies().CreateWithGroupedOperations(t.Context(), apply, []*storage.ApplyOperationWithTasks{{
+		Operation: &storage.ApplyOperation{Deployment: "eu", State: state.ApplyOperation.Completed},
+	}})
+	require.NoError(t, err)
+	request := &storage.MergeGateRequest{
+		ApplyID: id, ApplyIdentifier: apply.ApplyIdentifier, Repository: apply.Repository, ChangeKey: "1",
+		Environment: apply.Environment, DatabaseType: apply.DatabaseType, DatabaseName: apply.Database,
+	}
+	recorded, err := store.MergeGateRequests().Record(t.Context(), request)
+	require.NoError(t, err)
+	require.True(t, recorded)
+
+	passing := *rolloutCheck(t, svc, dbName)
+	passing.HasChanges, passing.Status, passing.Conclusion = false, checkStatusCompleted, checkConclusionSuccess
+	for _, planOrder := range []storage.PlanOrder{storage.UnorderedPlan, storage.OrderedPlan(request.ID - 1)} {
+		recovered, err := store.Checks().RecoverApplyOwnedCheckWithNoOpPlan(t.Context(), &passing, planOrder)
+		require.NoError(t, err)
+		assert.False(t, recovered, "a plan without evidence of completion must not settle the check")
+	}
+
+	plan := runHiddenDropRolloutCommand(t, svc, dbName, fmt.Sprintf("schemabot plan -d %s -e %s", dbName, driftEnv))
+	awaitCommentContaining(t, plan, "No schema changes detected")
+	check := rolloutCheck(t, svc, dbName)
+	assert.Equal(t, checkConclusionSuccess, check.Conclusion)
+	assert.Zero(t, check.ApplyID)
+	assert.Equal(t, request.ID, check.PlannedThroughRequestID)
 }

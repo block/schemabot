@@ -771,14 +771,15 @@ rollback completion, and an explicit same-head no-op recovery. *Breaks if violat
 plan or a stale driver flips a gate that live work owns.
 
 The two completion paths are conditional on ownership: they update the row only if it still holds
-that `apply_id` and no newer apply exists for the same PR, environment, and database. Rollback
-completion is the deliberate asymmetry, since it clears the gate for a row an older apply may
-still nominally own.
+that `apply_id` and no newer apply that can claim the check exists for the same PR, environment,
+and database. A cleanup-only apply never supersedes a required check. Rollback completion can
+clear the gate for a row an older apply still nominally owns.
 
 The third path lets an operator recover a check whose owning apply never arrives. An explicit
 plan for the same head must show no changes and have no review-time deployment drift block.
 The recovery write requires an `in_progress` row with an `apply_id` and a claim that allows
-no-op recovery.
+no-op recovery. A mixed cleanup apply must have completed successfully and its merge gate request
+must have been recorded before the recovery plan began.
 
 Everywhere else the refusal is decided, never inferred. Ownership is read and the write made in a
 single transaction with the row held, because a row count cannot answer the question: the writes

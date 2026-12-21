@@ -382,6 +382,15 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return true, rollout.admissionErr
 	}
 
+	if len(result.DropHiddenTables) > 0 && (rollout.hiddenDropHasSchemaWork || rollout.blocks()) {
+		if err := h.refreshChecksBeforeHiddenDropApply(ctx, client, repo, pr, schemaResult, environment); err != nil {
+			if !result.SuppressRetryComments {
+				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
+					"SchemaBot could not verify the required check before starting this apply. Retry the command.")
+			}
+			return true, fmt.Errorf("refresh declarative check before hidden-table apply: %w", err)
+		}
+	}
 	if h.hiddenDropApplyRefused(repo, pr, installationID, environment, requestedBy, action.Apply, planResp, rollout) {
 		return false, nil
 	}

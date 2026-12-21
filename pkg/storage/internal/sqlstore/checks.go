@@ -49,6 +49,13 @@ type checkStore struct {
 	classifier ErrorClassifier
 }
 
+// newerApplyAffectsPRCheck matches check-owning apply types. Ordinary applies may
+// claim the row after creation, so their existing supersession guard stays.
+func newerApplyAffectsPRCheck(d Dialect) string {
+	return "(NOT " + d.JSONBooleanIsTrue("newer.options", []string{"hidden_table_cleanup"}) +
+		" OR " + d.JSONBooleanIsTrue("newer.options", []string{"hidden_table_cleanup_owns_check"}) + ")"
+}
+
 func canonicalizeCheck(check *storage.Check) {
 	if check == nil {
 		return
@@ -404,7 +411,8 @@ func (s *checkStore) writePlanResultUnlessApplyOwned(ctx context.Context, check 
 // schema. An ordered plan older than the row's stored position is refused in
 // the same statement, because it read the live schema before a newer apply
 // changed it and cannot prove the target matches (MG-4). A recovery raises the
-// row's position to the plan's.
+// row's position to the plan's. A mixed cleanup's check also requires
+// evidence that planning began after the owner's completion was recorded.
 func (s *checkStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, check *storage.Check, order storage.PlanOrder) (bool, error) {
 	canonicalizeCheck(check)
 	targets, withWork, refused := rolloutTargetsKeptWithSummary(check)
@@ -438,12 +446,20 @@ func (s *checkStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, che
 		  AND NOT EXISTS (
 		    SELECT 1 FROM applies owner WHERE owner.id = checks.apply_id
 		      AND `+s.dialect.JSONBooleanIsTrue("owner.options", []string{"hidden_table_cleanup_owns_check"})+`
+		      AND (
+		        owner.state != ? OR COALESCE(checks.blocking_reason, '') = ?
+		        OR NOT ? OR NOT EXISTS (
+		          SELECT 1 FROM merge_gate_requests finished
+		          WHERE finished.apply_id = owner.id AND finished.id <= ?
+		        )
+		      )
 		  )
 	`, check.HeadSHA, checkRunID, check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
 		order.ThroughRequestID,
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
 		checkStatusInProgress, check.HeadSHA,
-		!order.Ordered, order.ThroughRequestID)
+		!order.Ordered, order.ThroughRequestID,
+		state.Apply.Completed, storage.SchemaRemovedAfterApplyStartedBlockingReason, order.Ordered, order.ThroughRequestID)
 	if err != nil {
 		return false, fmt.Errorf("recover apply-owned check state with no-op plan %s#%d %s/%s/%s (head %s): %w",
 			check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, check.HeadSHA, err)
@@ -816,6 +832,7 @@ func (s *checkStore) CompleteForApply(ctx context.Context, check *storage.Check,
 		      AND newer.database_type = checks.database_type
 		      AND newer.database_name = checks.database_name
 		      AND newer.id > ?
+		      AND `+newerApplyAffectsPRCheck(s.dialect)+`
 		  )`+leasePredicate+`
 	`, args...)
 	if err != nil {
@@ -984,6 +1001,7 @@ func (s *checkStore) markActionRequiredForApply(ctx context.Context, check *stor
 		      AND newer.database_type = checks.database_type
 		      AND newer.database_name = checks.database_name
 		      AND newer.id > ?
+		      AND `+newerApplyAffectsPRCheck(s.dialect)+`
 		  )`+completedTaskPredicate+heldPredicate+leasePredicate+`
 	`, args...)
 	if err != nil {
@@ -1054,6 +1072,7 @@ func (s *checkStore) MarkCancelledApplyFailed(ctx context.Context, check *storag
 		      AND newer.database_type = checks.database_type
 		      AND newer.database_name = checks.database_name
 		      AND newer.id > ?
+		      AND `+newerApplyAffectsPRCheck(s.dialect)+`
 		  )`+s.completedForwardTaskPredicate(true)+leasePredicate+`
 	`, args...)
 	if err != nil {

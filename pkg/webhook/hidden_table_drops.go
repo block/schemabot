@@ -16,6 +16,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
@@ -65,6 +66,50 @@ func (h *Handler) postHiddenTableDropPreview(
 		return
 	}
 	h.writeJSON(w, http.StatusOK, map[string]string{"message": "plan generated successfully", "plan_id": plan.PlanID})
+}
+
+// hasDeclarativeWork excludes one-time drops but keeps drops declared in
+// schemabot.yaml, including when the command also names the table.
+func hasDeclarativeWork(changes tern.ChangeSet, requested, configured, selectedShards []string) bool {
+	isDeclarative := func(change *ternv1.TableChange) bool {
+		return change.GetChangeType() != ternv1.ChangeType_CHANGE_TYPE_DROP ||
+			!slices.Contains(requested, change.GetTableName()) || slices.Contains(configured, change.GetTableName())
+	}
+	if len(selectedShards) > 0 {
+		return slices.ContainsFunc(changes.Shards, func(shard *ternv1.ShardPlan) bool {
+			return slices.Contains(selectedShards, shard.GetShard()) && slices.ContainsFunc(shard.GetChanges(), isDeclarative)
+		})
+	}
+	return slices.ContainsFunc(changes.AuthoritativeTableChanges(), isDeclarative) ||
+		slices.ContainsFunc(changes.Changes, func(ns *ternv1.SchemaChange) bool {
+			metadata := ns.GetMetadata()
+			return apitypes.HasVSchemaWork(metadata) || metadata[apitypes.NeedsFinalizerMetadataKey] == "true"
+		})
+}
+
+// refreshChecksBeforeHiddenDropApply records any declarative work before the
+// cleanup command can pause, refuse, or dispatch. A full declarative plan
+// excludes the one-time list and verifies every target even for a scoped apply.
+func (h *Handler) refreshChecksBeforeHiddenDropApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schema *ghclient.SchemaRequestResult, environment string) error {
+	planned, err := h.planMergeGateTarget(ctx, client, schema, &storage.Check{
+		Repository: repo, PullRequest: pr, Environment: environment,
+	})
+	if err != nil {
+		return err
+	}
+	if !planned.response.HasChanges() && len(planned.response.Errors) == 0 && planned.drift.work.pending == 0 && !planned.drift.blocks() {
+		return nil
+	}
+	head, _, _, err := h.upsertPlanCheckRecord(ctx, client, repo, pr, schema, planned.response, environment, planned.drift, "")
+	if err != nil {
+		return err
+	}
+	followUp, err := h.updateAggregateCheckOnce(ctx, client, repo, pr, head)
+	h.applyAggregateFoldFollowUp(ctx, client, repo, pr, head, followUp)
+	if err == nil && aggregateFoldNeedsAnotherPass(followUp) {
+		return fmt.Errorf("aggregate check on %s#%d@%s needs another pass", repo, pr, head)
+	}
+	return err
 }
 
 func (h *Handler) hiddenDropApplyRefused(repo string, pr int, installationID int64, environment, requestedBy, command string, plan *apitypes.PlanResponse, outcome reviewDriftOutcome) bool {

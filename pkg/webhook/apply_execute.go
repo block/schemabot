@@ -274,6 +274,16 @@ func (h *Handler) executeApply(
 	if handleAdmissionError(rollout.admissionErr) {
 		return
 	}
+	if len(result.DropHiddenTables) > 0 && (rollout.hiddenDropHasSchemaWork || rollout.blocks()) {
+		if err := h.refreshChecksBeforeHiddenDropApply(ctx, client, repo, pr, schemaResult, environment); err != nil {
+			h.logger.Error("could not refresh the required check before executing a hidden-table apply",
+				"repo", repo, "pr", pr, "plan_id", planResp.PlanID, "error", err)
+			h.restoreApplyLock(ctx, pin, "declarative check refresh failed")
+			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
+				"SchemaBot could not verify the required check before executing this apply. Retry the command.")
+			return
+		}
+	}
 	if h.hiddenDropApplyRefused(repo, pr, installationID, environment, requestedBy, actionName, planResp, rollout) {
 		if storedPlan != nil {
 			h.restoreApplyLock(ctx, pin, "hidden-table drop refused")

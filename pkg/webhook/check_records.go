@@ -43,6 +43,8 @@ const (
 // column and logs.
 type reviewDriftOutcome struct {
 	hiddenDropErr error
+	// hiddenDropHasSchemaWork excludes one-time cleanup from the rollout's work.
+	hiddenDropHasSchemaWork bool
 	// verifiedApply is the completed mixed apply whose check this plan may settle.
 	verifiedApply *storage.Apply
 	admissionErr  error
@@ -753,6 +755,9 @@ type applyCheckKey struct {
 func latestApplyByCheckKey(applies []*storage.Apply) map[applyCheckKey]*storage.Apply {
 	latest := make(map[applyCheckKey]*storage.Apply, len(applies))
 	for _, apply := range applies {
+		if opts := apply.GetOptions(); opts.HiddenTableCleanup && !opts.HiddenTableCleanupOwnsCheck {
+			continue
+		}
 		key := applyCheckKey{
 			environment:  apply.Environment,
 			databaseType: apply.DatabaseType,

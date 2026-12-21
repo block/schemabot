@@ -4552,6 +4552,7 @@ func (s *applyStore) FindTerminalWithInProgressCheck(ctx context.Context, limit 
 		      AND newer.database_type = c.database_type
 		      AND newer.database_name = c.database_name
 		      AND newer.id > a.id
+		      AND `+newerApplyAffectsPRCheck(s.dialect)+`
 		  )
 		ORDER BY a.updated_at DESC
 		LIMIT ?
@@ -4623,6 +4624,7 @@ func (s *applyStore) FindTerminalWithUnpublishedCheck(ctx context.Context, settl
 		      AND newer.database_type = c.database_type
 		      AND newer.database_name = c.database_name
 		      AND newer.id > a.id
+		      AND `+newerApplyAffectsPRCheck(s.dialect)+`
 		  )
 		ORDER BY a.id
 		LIMIT ?

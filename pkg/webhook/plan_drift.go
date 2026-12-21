@@ -71,11 +71,16 @@ func plannedPrimaryMember(planResp *apitypes.PlanResponse) routing.ExecutionTarg
 // comparison is against exactly what was reviewed. primaryMember is the
 // deployment and target that plan was created against.
 func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, primaryPlan *ternv1.PlanResponse, planResp *apitypes.PlanResponse, repo string, pr int) (reviewDriftOutcome, *templates.DeploymentDriftData) {
+	var cleanupHasSchemaWork bool
+	if len(planReq.DropHiddenTables) > 0 {
+		primaryChanges := tern.ChangeSet{Changes: primaryPlan.GetChanges(), Shards: primaryPlan.GetShards()}
+		cleanupHasSchemaWork = hasDeclarativeWork(primaryChanges, planReq.DropHiddenTables, planReq.DropTables, planResp.NarrowedToShards)
+	}
 	if planNarrowed(planResp) {
 		h.logger.Info("skipping review-time drift rollup: the plan was narrowed to one rollout member or to some shards",
 			"repo", repo, "pr", pr, "database", planReq.Database, "environment", planReq.Environment,
 			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
-		return reviewDriftOutcome{state: driftNotEvaluated}, nil
+		return reviewDriftOutcome{state: driftNotEvaluated, hiddenDropHasSchemaWork: cleanupHasSchemaWork}, nil
 	}
 	primaryMember := plannedPrimaryMember(planResp)
 	if len(primaryPlan.GetErrors()) > 0 {
@@ -109,6 +114,11 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 			summary: "drift check failed (see the server logs)",
 		}, &templates.DeploymentDriftData{Computed: false}
 	}
+	if len(planReq.DropHiddenTables) > 0 && !cleanupHasSchemaWork {
+		cleanupHasSchemaWork = slices.ContainsFunc(rollup.Entries, func(entry api.DeploymentRollupEntry) bool {
+			return hasDeclarativeWork(entry.ChangeSet, planReq.DropHiddenTables, planReq.DropTables, nil)
+		})
+	}
 	planResp.HiddenTableDrops = rollup.HiddenTableDrops
 	if planResp.RunningApply != nil {
 		rollup = rollup.WithoutInvalidIndexRebuildNotes()
@@ -116,7 +126,7 @@ func (h *Handler) reviewTimeDrift(ctx context.Context, planReq api.PlanRequest, 
 	preview := reviewDriftPreview(rollup,
 		"repo", repo, "pr", pr, "database", planReq.Database, "environment", planReq.Environment)
 	if rollup.Clean {
-		return reviewDriftOutcome{state: driftClean, work: memberWorkOf(&rollup)}, preview
+		return reviewDriftOutcome{state: driftClean, work: memberWorkOf(&rollup), hiddenDropHasSchemaWork: cleanupHasSchemaWork}, preview
 	}
 	return reviewDriftOutcome{
 		state:   driftBlocked,
