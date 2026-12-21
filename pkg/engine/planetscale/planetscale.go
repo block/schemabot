@@ -383,8 +383,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -937,6 +939,35 @@ func isRetryablePSError(err error) bool {
 		}
 	}
 	return isSnapshotInProgress(err)
+}
+
+// isProviderOutage reports whether err says PlanetScale could not be reached
+// or answered as unavailable or throttled, rather than anything about the
+// request. The SDK returns a *url.Error for every failed HTTP round trip (a
+// DNS failure, a refused or reset connection, a TLS handshake timeout, a
+// timeout), returns the body read's io.EOF or io.ErrUnexpectedEOF unwrapped,
+// and reports an edge's HTML 502, 503 or 504 page as ErrResponseMalformed and
+// a body that is not its error shape as ErrInternal. A not-found, permission
+// or invalid-request answer is not an outage.
+func isProviderOutage(err error) bool {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var psErr *ps.Error
+	if errors.As(err, &psErr) {
+		switch psErr.Code {
+		case ps.ErrRetry, ps.ErrInternal, ps.ErrResponseMalformed:
+			return true
+		}
+	}
+	// The SDK drops the HTTP status from an error answered in its JSON shape,
+	// so a JSON 429 "Too many requests" carries no code and only its text says
+	// it was throttled.
+	return engine.IsTransientTransportError(err)
 }
 
 // retryDelay returns the backoff duration for a retry attempt using

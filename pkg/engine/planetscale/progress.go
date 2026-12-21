@@ -62,6 +62,9 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 		if errors.As(err, &psErr) && psErr.Code == ps.ErrNotFound {
 			return nil, engine.NewPermanentError("deploy request #%d not found: %w", meta.DeployRequestID, err)
 		}
+		if isProviderOutage(err) {
+			return nil, engine.NewOutageError(fmt.Errorf("get deploy request: %w", err))
+		}
 		return nil, fmt.Errorf("get deploy request: %w", err)
 	}
 

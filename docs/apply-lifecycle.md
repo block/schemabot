@@ -240,15 +240,16 @@ stretches every figure in this section. That is too short for a provider outage 
 keeps running without SchemaBot, as a VSchema deploy does. So a namespace's
 group finalizer, the step that publishes its VSchema once the shard work has
 landed, gets an **outage allowance** of 1 hour from when the finalizer first
-started. While every failed poll in a row is a connection or rate-limit error
-and the hour has not run out, the finalizer keeps polling at the 8-second wait:
-it stays `running` and spends no attempt. Any other kind of poll error gets no
-allowance. Once the hour has run out, the finalizer pauses and spends its
-budget as above, so a finalizer whose provider stays down and refuses
-connections fails for good about 70 minutes after it started. The hour runs
-from the finalizer's start, not the outage's, so an outage that begins 50
-minutes into the deploy gets 10 minutes of it. A re-drive never restarts the
-hour, and a `failed` finalizer is never picked up again.
+started. While the engine reports every failed poll in a row as a provider
+outage, meaning it could not reach the provider or the provider answered as
+unavailable or throttled, and the hour has not run out, the finalizer keeps
+polling at the 8-second wait: it stays `running` and spends no attempt. Any
+other kind of poll error gets no allowance. Once the hour has run out, the
+finalizer pauses and spends its budget as above, so a finalizer whose provider
+stays down and refuses connections fails for good about 70 minutes after it
+started. The hour runs from the finalizer's start, not the outage's, so an
+outage that begins 50 minutes into the deploy gets 10 minutes of it. A re-drive
+never restarts the hour, and a `failed` finalizer is never picked up again.
 
 While the finalizer rides out an outage it does not read control requests, so
 a stop or cancel issued then waits until the VSchema deploy can be observed

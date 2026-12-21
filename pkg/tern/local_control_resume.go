@@ -2811,9 +2811,11 @@ func finalizerVSchemaApplied(s engine.State) bool {
 // between polls grows while they fail (progressPollWait), so a provider that
 // throttles the drive is not polled through the budget in a few seconds.
 //
-// A run of failures that are all transport or rate-limit errors
-// (engine.IsTransientTransportError) is an outage of the progress endpoint,
-// not a fault in the deploy, which keeps running without the drive. Until
+// A run of failures that the engine all reported as a provider outage
+// (engine.OutageError: the provider could not be reached, or answered as
+// unavailable or throttled) is an outage of the progress endpoint, not a fault
+// in the deploy, which keeps running without the drive. The engine classifies
+// what it saw, so the drive checks the error's type, not its text. Until
 // outageAllowanceEnds such a run does not end the drive at the budget: the
 // drive keeps polling at the capped wait, so the outage costs the finalizer no
 // recovery attempt. Once the allowance has run out, or as soon as one failure
@@ -2826,8 +2828,8 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 	// the operation as well as the apply.
 	logAttrs := slices.Clip(append(apply.LogAttrs(), "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "operation_key", op.OperationKey))
 	consecutiveErrors := 0
-	// failuresAreOutage reports that every failure in the current run is a
-	// transport or rate-limit error.
+	// failuresAreOutage reports that the engine reported every failure in the
+	// current run as a provider outage.
 	failuresAreOutage := true
 	var nextPollWait time.Duration
 	for {
@@ -2843,7 +2845,7 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 				return "", fmt.Errorf("group_finalizer progress poll failed permanently: %w", err)
 			}
 			consecutiveErrors++
-			if !engine.IsTransientTransportError(err) {
+			if !engine.IsOutage(err) {
 				failuresAreOutage = false
 			}
 			nextPollWait = c.progressPollWait(consecutiveErrors)
@@ -2853,7 +2855,7 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 			}
 			if consecutiveErrors >= maxConsecutiveProgressPollErrors {
 				if !failuresAreOutage {
-					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, not all of them connection or rate-limit errors: %w", consecutiveErrors, err)
+					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, not all of them a provider outage: %w", consecutiveErrors, err)
 				}
 				if !time.Now().Before(outageAllowanceEnds) {
 					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, and the progress outage allowance ended at %s: %w",
@@ -2889,8 +2891,8 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 }
 
 // finalizerProgressOutageAllowance is how long after a group_finalizer first
-// starts its drives keep polling a progress endpoint that answers only with
-// transport or rate-limit errors, without pausing and so without spending a
+// starts its drives keep polling a progress endpoint whose every failure the
+// engine reports as a provider outage, without pausing and so without spending a
 // recovery attempt. Without it the operation's retry budget bounds the outage:
 // each attempt spends one run of failed polls at the capped backoff plus the
 // wait for the next claim, so the whole budget lasts minutes, and a finalizer
