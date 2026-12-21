@@ -1903,6 +1903,16 @@ $ schemabot apply -s schema -e production -y -o json 2>/dev/null
 {"error":{"code":"change_gate_refused","message":"❄️ production is frozen. This change did not start. freeze-3f9a1c2e7b4d8a06  Holiday code freeze  (until lifted) If this change can't wait, run the same command with --override \"<reason>\".","blockers":[{"gate":"freeze","id":"freeze-3f9a1c2e7b4d8a06","reason":"Holiday code freeze"}]}}
 ```
 
+An apply or rollback refused because another owner holds the database lock
+carries the code `database_locked`, the same code the API's lock acquire gives
+it. The error also carries `current_lock`, the lock that refused it, with its
+owner and, for a pull request, its repository and number:
+
+```console
+$ schemabot apply -s schema -e production -y -o json 2>/dev/null
+{"error":{"code":"database_locked","message":"database is locked","current_lock":{"id":7,"database":"shop","database_type":"mysql","owner":"github:octo/shop#42","repository":"octo/shop","pull_request":42,"created_at":"2026-12-20T09:14:02Z"}}}
+```
+
 `progress --json` prints one snapshot of the change and never opens the
 interactive watcher.
 

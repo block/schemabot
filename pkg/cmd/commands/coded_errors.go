@@ -2,6 +2,7 @@ package commands
 
 import (
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 )
 
@@ -81,3 +82,22 @@ func (e *ActiveSchemaChangeError) Error() string { return e.Summary }
 // ErrorCode is the API's code for a request refused because another apply
 // already holds the target.
 func (e *ActiveSchemaChangeError) ErrorCode() string { return apitypes.ErrCodeActiveApplyExists }
+
+// DatabaseLockedError is the refusal of an apply or rollback because another
+// owner holds the database lock. ErrorCode names it for JSON output with the
+// code the server gives a refused lock acquire, and Lock is the lock that
+// refused it, so a script learns who holds the database without parsing the
+// message. Lock is nil when the CLI could not read who holds it.
+type DatabaseLockedError struct {
+	Lock *client.LockInfo
+}
+
+func (e *DatabaseLockedError) Error() string {
+	if e.Lock == nil {
+		return "database is locked by another user"
+	}
+	return "database is locked"
+}
+
+// ErrorCode is the API's code for a lock another owner holds.
+func (e *DatabaseLockedError) ErrorCode() string { return apitypes.ErrCodeDatabaseLocked }

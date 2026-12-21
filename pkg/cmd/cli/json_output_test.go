@@ -166,6 +166,91 @@ func TestApplyAndRollbackJSONOutputIsOneJSONValue(t *testing.T) {
 	}
 }
 
+// The database lock is held by a pull request, not by the person running the
+// CLI. An apply or rollback run with -o json is refused with one JSON error
+// carrying the code database_locked and the lock that refused it, whether the
+// CLI saw the lock when it checked or only when its acquire lost a race for it,
+// so a script tells a lock refusal from any other failure and learns who holds
+// the database. The lock box still reaches the person at the terminal on stderr.
+func TestApplyAndRollbackJSONLockRefusalNamesTheHolder(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SCHEMABOT_PROFILE", "")
+	t.Setenv("SCHEMABOT_TOKEN", "fictional-json-output-test")
+	schemaDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(schemaDir, "schemabot.yaml"), []byte("database: testdb\ntype: mysql\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(schemaDir, "users.sql"), []byte("CREATE TABLE `users` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;"), 0o644))
+	plan := apitypes.PlanResponse{PlanID: "plan-example-1", Engine: "mysql", Database: "testdb", DatabaseType: "mysql", Environment: "production",
+		Changes: []*apitypes.SchemaChangeResponse{{Namespace: "testdb", TableChanges: []*apitypes.TableChangeResponse{
+			{TableName: "users", ChangeType: "CREATE", DDL: "CREATE TABLE users (id BIGINT PRIMARY KEY)"},
+		}}}}
+	held := `{"id":7,"database":"testdb","database_type":"mysql","owner":"github:octo/shop#42","repository":"octo/shop","pull_request":42}`
+
+	for name, tc := range map[string]struct {
+		args        []string
+		heldAtCheck bool
+	}{
+		"apply that finds the lock held":        {args: []string{"apply", "-s", schemaDir, "-e", "production", "-y", "-o", "json"}, heldAtCheck: true},
+		"apply whose acquire loses the lock":    {args: []string{"apply", "-s", schemaDir, "-e", "production", "-y", "-o", "json"}},
+		"rollback that finds the lock held":     {args: []string{"rollback", "apply-example-90", "-e", "production", "-y", "-o", "json"}, heldAtCheck: true},
+		"rollback whose acquire loses the lock": {args: []string{"rollback", "apply-example-90", "-e", "production", "-y", "-o", "json"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			endpoint := fakeLockedServer(t, plan, held, tc.heldAtCheck)
+
+			stdout, stderr, status := runMain(t, append(tc.args, "--endpoint", endpoint)...)
+
+			assert.Equal(t, 1, status, "stdout: %s\nstderr: %s", stdout, stderr)
+			var failure struct {
+				Error struct {
+					Code        string          `json:"code"`
+					Message     string          `json:"message"`
+					CurrentLock json.RawMessage `json:"current_lock"`
+				} `json:"error"`
+			}
+			decodeOnlyJSONValue(t, stdout, &failure)
+			assert.Equal(t, apitypes.ErrCodeDatabaseLocked, failure.Error.Code)
+			assert.Equal(t, "database is locked", failure.Error.Message)
+			assert.JSONEq(t, held, string(failure.Error.CurrentLock))
+			assert.Contains(t, stderr, "Apply blocked: database locked")
+			assert.Contains(t, stderr, "octo/shop#42")
+		})
+	}
+}
+
+// fakeLockedServer answers an apply or rollback of plan on a database whose
+// lock another owner holds: every acquire is refused naming held, and a lock
+// check sees held only when heldAtCheck is set, as when the lock was taken
+// between the check and the acquire.
+func fakeLockedServer(t *testing.T, plan apitypes.PlanResponse, held string, heldAtCheck bool) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body string
+		switch line := r.Method + " " + r.URL.Path; {
+		case line == "POST /api/plan" || line == "POST /api/rollback/plan":
+			assert.NoError(t, json.NewEncoder(w).Encode(plan))
+			return
+		case line == "GET /api/status":
+			body = `{}`
+		case line == "GET /api/locks/testdb/mysql" && heldAtCheck:
+			body = `{"lock":` + held + `}`
+		case line == "GET /api/locks/testdb/mysql":
+			body = `{"lock":null}`
+		case line == "POST /api/locks/acquire":
+			w.WriteHeader(http.StatusConflict)
+			body = `{"error":"lock is already held by another owner","error_code":"database_locked","current_lock":` + held + `}`
+		default:
+			assert.Fail(t, "unexpected request", line)
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		_, err := w.Write([]byte(body))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
 // decodeOnlyJSONValue decodes stdout into v and fails unless stdout holds that
 // one JSON value and nothing else.
 func decodeOnlyJSONValue(t *testing.T, stdout string, v any) {
