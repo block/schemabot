@@ -985,7 +985,7 @@ When the cutover opens a revert window, the command prints the `revert` and
 `skip-revert` commands once and keeps watching until the window closes. When a
 deployment fails under `on_failure: pause`, the command prints the `release`
 command and exits with an error. If the apply refused the cutover, the command
-fails, says why the cutover did not run, and names the command to try again.
+fails, says why the cutover request failed, and names the command to try again.
 
 When a [freeze](#freeze-an-environment) covers the change, **Enter** in the watch is
 refused like the command, and the change does not start. The watch's keys
