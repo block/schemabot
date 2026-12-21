@@ -176,6 +176,10 @@ func (h *Handler) executeApply(
 		h.restoreApplyLock(ctx, pin, "final PR freshness fetch failure")
 		return
 	}
+	if h.refusePRNotReadyToApply(repo, pr, installationID, freshPRInfo, actionName, environment, requestedBy) {
+		h.restoreApplyLock(ctx, pin, "the PR was closed or turned back to a draft before the apply ran")
+		return
+	}
 	targetDecision, targetErr := h.evaluatePRTarget(ctx, client, repo, freshPRInfo)
 	if targetErr != nil && stoppedByCancelledRun("PR target check", targetErr) {
 		return

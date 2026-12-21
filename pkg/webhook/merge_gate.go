@@ -850,7 +850,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 	if !replanAllowed {
 		// A PR the gate would not re-plan anyway still gets the words that
 		// name its way out: a fork PR from an outside author is re-planned
-		// only by someone commenting the plan command (AZ-15). Both blocks keep
+		// only by someone commenting the plan command (AZ-16). Both blocks keep
 		// the sibling from merging, so when the PR cannot be read the general
 		// block stands in rather than retrying the request for wording alone.
 		trusted, err := h.siblingAuthorTrusted(prCtx, client, req, check)
@@ -1207,7 +1207,7 @@ func (h *Handler) deferSiblingReplan(ctx context.Context, client *ghclient.Insta
 
 // siblingAuthorTrusted reports whether the merge gate may re-plan a sibling PR
 // on its own: SchemaBot plans a PR without being asked only when the
-// repository trusts its author (AZ-15). A GitHub failure is uncertainty and
+// repository trusts its author (AZ-16). A GitHub failure is uncertainty and
 // keeps the request retryable rather than re-planning or blocking on a guess.
 func (h *Handler) siblingAuthorTrusted(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, check *storage.Check) (bool, error) {
 	prInfo, err := client.FetchPullRequest(ctx, check.Repository, check.PullRequest)

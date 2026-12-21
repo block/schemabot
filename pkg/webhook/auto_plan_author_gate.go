@@ -199,7 +199,7 @@ func hasPlanResultAtHead(row *storage.Check, headSHA string) bool {
 
 // enforceTrustedForkPlan refuses a plan command on a PR from a fork whose
 // author the repository does not trust, unless an owner, member, or
-// collaborator commented it (AZ-15). Such a PR is never planned on its own,
+// collaborator commented it (AZ-16). Such a PR is never planned on its own,
 // and this is what keeps its author from starting the plan themselves,
 // whether or not PR command authorization is on.
 //

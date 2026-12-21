@@ -284,7 +284,7 @@ var schemaChangedReplanDeferredBlock = checkBlockReason{
 // untrustedForkReplanDeferredBlock is the merge gate's block on a sibling PR
 // from a fork whose author the repository does not trust. The live schema
 // changed under the PR's plan, and SchemaBot does not re-plan such a PR on its
-// own (AZ-15), so only a maintainer's `schemabot plan` releases it.
+// own (AZ-16), so only a maintainer's `schemabot plan` releases it.
 var untrustedForkReplanDeferredBlock = checkBlockReason{
 	blockingReason: checkstate.BlockSchemaChangedReplanDeferred,
 	message:        "This database's live schema changed after the plan. An owner, member, or collaborator can comment `schemabot plan` to re-plan this PR against the new schema.",

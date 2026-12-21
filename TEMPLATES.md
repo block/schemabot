@@ -6905,6 +6905,21 @@ If the schema change still needs to be applied, open a new PR with it and apply 
 </details>
 
 <details>
+<summary><a name="apply-blocked-pr-draft"></a><strong>Apply Blocked: PR Draft</strong></summary>
+
+
+## ⛔ Apply Blocked: PR Is a Draft — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is a draft. SchemaBot applies schema changes only from PRs that are ready for review.
+
+Mark this PR ready for review, then run the command again.
+
+</details>
+
+<details>
 <summary><a name="plan-blocked-pr-from-a-fork"></a><strong>Plan Blocked: PR From A Fork</strong></summary>
 
 
