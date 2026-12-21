@@ -2435,11 +2435,10 @@ func TestEngine_Stop_RepeatedStopReportsTheResumeWindow(t *testing.T) {
 	defer eng.Drain()
 	require.True(t, applyResult.Accepted, "Apply not accepted: %s", applyResult.Message)
 
-	// A stop reports a window only once Spirit can checkpoint, which needs a
-	// finished chunk. Spirit counts a chunk's rows when it dispatches the chunk,
-	// so one row copied can mean the first chunk has only started. With one
-	// thread, the count passes the first chunk's size only after it finishes.
-	waitForCopyProgress(t, eng, 2000)
+	// A stop reports a window only once Spirit can write a checkpoint, which
+	// copy progress alone does not show.
+	waitForCopyProgress(t, eng, 1)
+	waitForCheckpointReadiness(t, eng)
 
 	first, err := eng.Stop(ctx, &engine.ControlRequest{Database: "testdb"})
 	require.NoError(t, err, "first Stop()")
