@@ -428,9 +428,10 @@ func TestApplyConfirmCommandCoreBaseFreshnessFailureIsRetryableAndKeepsPendingLo
 	assert.Empty(t, locks.releasedIfPending, "verification failure must not conditionally release the pending lock")
 }
 
-// A verified base-schema change makes the confirmation stale and terminal;
-// releasing the observed pending intent lets the PR create a fresh plan.
-func TestApplyConfirmCommandCoreStaleBaseIsTerminalAndReleasesPendingLock(t *testing.T) {
+// A verified base-schema change makes the confirmation stale and terminal.
+// The PR keeps its lock and the pending confirmation, so confirming again is
+// rejected again and a fresh apply re-pins the lock to a fresh plan.
+func TestApplyConfirmCommandCoreStaleBaseIsTerminalAndKeepsPendingLock(t *testing.T) {
 	locks := newApplyConfirmContractLockStore()
 	h, mux, _ := newApplyGateContractHandler(t, newApplyConfirmContractStorage(locks))
 	registerCheckStatusRESTHandlers(mux, nil)
@@ -457,8 +458,9 @@ func TestApplyConfirmCommandCoreStaleBaseIsTerminalAndReleasesPendingLock(t *tes
 
 	require.NoError(t, err)
 	assert.False(t, retry, "a verified stale base is terminal")
-	assert.Empty(t, locks.released, "stale rejection must use the intent-conditional release")
-	assert.Equal(t, []string{"plan_confirm123"}, locks.releasedIfPending)
+	assert.Empty(t, locks.released, "a stale confirmation keeps the PR's lock")
+	assert.Empty(t, locks.releasedIfPending, "a stale confirmation keeps the PR's lock")
+	assert.Empty(t, locks.cleared, "a stale confirmation stays pinned")
 }
 
 // A pending lock without a loadable plan cannot attest which environment the

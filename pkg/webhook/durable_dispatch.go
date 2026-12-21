@@ -929,7 +929,7 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 		service, healthy := remoteServiceName(remoteErr.Deployment, remoteErr.Target)
 		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy,
 			"SchemaBot could not complete this command after retrying, because it could not reach the "+service+". "+
-				"Comment the command again once "+healthy+" is healthy; the SchemaBot server logs have the cause.")
+				"Comment the command again once "+healthy+" is healthy. The SchemaBot server logs have the cause.")
 		return
 	}
 	// A rollback-confirm that had nothing to roll back but could not release

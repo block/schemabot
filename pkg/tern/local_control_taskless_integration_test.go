@@ -210,7 +210,7 @@ func requireOutrunCancelSettled(t *testing.T, stor storage.Storage, applyID int6
 	assert.Equal(t, storage.ControlRequestFailed, req.Status,
 		"a cancel the schema change outran must not resolve as applied")
 	assert.Contains(t, req.ErrorMessage, "the schema change completed before the cancel could take effect")
-	assert.Contains(t, req.ErrorMessage, "the change is live on the target")
+	assert.Contains(t, req.ErrorMessage, "The change is live on the target")
 }
 
 // A queued apply can be claimed by an operator driver before its first drive

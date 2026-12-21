@@ -59,7 +59,7 @@ The operator starts queued applies and resumes applies after a missed heartbeat.
 1. Polls every 10 seconds, or sooner when woken, for queued applies and applies with stale heartbeats (no update for 1+ minute)
 2. Claims the apply with `FOR UPDATE SKIP LOCKED`, taking its lease and refreshing its heartbeat in one transaction
 3. Calls `ResumeApply()` on the appropriate Tern client
-4. **LocalClient**: Starts queued work or calls `engine.Apply()` with the same DDL — Spirit auto-detects its checkpoint table and resumes from where it left off
+4. **LocalClient**: Starts queued work or calls `Engine.Apply()` with the same DDL — Spirit auto-detects its checkpoint table and resumes from where it left off
 5. **GRPCClient**: Calls `Start()` on the remote Tern service, then spawns a local progress poller
 
 Stopped applies (user called `stop`) are not auto-resumed — the user must explicitly call `start`.

@@ -5,6 +5,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -23,7 +24,10 @@ func changeGateRefusalData(refused *api.ChangeGateRefusedError, command, tenant,
 		Approvers:          approvers,
 	}
 	for _, blocker := range refused.Blockers {
-		data.Freezes = append(data.Freezes, templates.RefusingFreeze{ID: blocker.ID, Reason: blocker.Reason, EndsAt: blocker.EndsAt})
+		data.Freezes = append(data.Freezes, templates.RefusingFreeze{
+			ID: blocker.ID, Reason: blocker.Reason, EndsAt: blocker.EndsAt,
+			Scope: ui.FreezeScope{Deployments: blocker.Deployments, Databases: blocker.Databases},
+		})
 	}
 	if request := refused.OverrideRequest; request != nil {
 		data.Override = &templates.RefusalOverrideRequest{

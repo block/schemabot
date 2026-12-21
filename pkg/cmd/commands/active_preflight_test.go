@@ -65,13 +65,13 @@ func TestRefuseActiveSchemaChange_ContinuesWhenNothingHoldsTheTarget(t *testing.
 // the state registry says.
 func TestRefuseActiveSchemaChange_RefusesEveryHoldingState(t *testing.T) {
 	cases := map[string]string{
-		state.Apply.RevertWindow:            "A schema change is active (Revert window); it holds the database until it is reverted or skip-reverted.",
-		state.Apply.FailedRetryable:         "A schema change is active (Retrying); it holds the database until it is retried or cancelled.",
-		state.Apply.Reverting:               "A schema change is active (Reverting); it releases the database when the revert finishes, which it does on its own.",
+		state.Apply.RevertWindow:            "A schema change is active (Revert window). It holds the database until it is reverted or skip-reverted.",
+		state.Apply.FailedRetryable:         "A schema change is active (Retrying). It holds the database until it is retried or cancelled.",
+		state.Apply.Reverting:               "A schema change is active (Reverting). It releases the database when the revert finishes, which it does on its own.",
 		state.Apply.Paused:                  "A schema change is active (Paused).",
 		state.Apply.Resuming:                "A schema change is active (Resuming).",
 		state.Apply.Recovering:              "A schema change is active (Recovering).",
-		state.Apply.SkippingRevert:          "A schema change is active (Skipping revert); it releases the database when the revert finishes, which it does on its own.",
+		state.Apply.SkippingRevert:          "A schema change is active (Skipping revert). It releases the database when the revert finishes, which it does on its own.",
 		state.Apply.PreparingBranch:         "A schema change is active (Preparing branch).",
 		state.Apply.ApplyingBranchChanges:   "A schema change is active (Applying changes to branch).",
 		state.Apply.ValidatingBranch:        "A schema change is active (Validating branch).",

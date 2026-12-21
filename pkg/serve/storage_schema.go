@@ -178,7 +178,7 @@ func (a *storageSchemaAdapter) StorageSchemaPlan(ctx context.Context, req *ternv
 func (a *storageSchemaAdapter) desiredSchema(files map[string]string, schemaSource, operation string) (*api.StorageSchemaSource, error) {
 	if len(files) == 0 {
 		if strings.TrimSpace(schemaSource) != "" {
-			return nil, fmt.Errorf("%w: schema_source %q was sent without schema_files: with no files this server's own embedded schema would run and be reported under that name; send the files, or drop schema_source to use the embedded schema",
+			return nil, fmt.Errorf("%w: schema_source %q was sent without schema_files: with no files this server's own embedded schema would run and be reported under that name. Send the files, or drop schema_source to use the embedded schema",
 				tern.ErrInvalidStorageSchemaRequest, schemaSource)
 		}
 		return api.EmbeddedStorageSchema(a.version), nil
@@ -284,7 +284,7 @@ func (a *storageSchemaAdapter) target(requestAllowsDestructive bool) (string, []
 		return "", nil, fmt.Errorf("resolve storage DSN for dialect %s: %w", a.dialect, err)
 	}
 	if dsn == "" {
-		return "", nil, fmt.Errorf("storage DSN not configured for dialect %s; the storage schema surface has no database to read", a.dialect)
+		return "", nil, fmt.Errorf("storage DSN not configured for dialect %s, so the storage schema surface has no database to read", a.dialect)
 	}
 	if err := a.checkBootTarget(dsn); err != nil {
 		return "", nil, err
@@ -322,8 +322,8 @@ func (a *storageSchemaAdapter) checkBootTarget(dsn string) error {
 		"boot_target", a.bootTarget.String(),
 		"configured_target", resolved.String(),
 	)
-	return fmt.Errorf("the configured storage now names %s, but this instance booted against %s; "+
-		"the storage schema surface only answers for the database this instance is running on, so restart it to adopt the new storage", resolved, a.bootTarget)
+	return fmt.Errorf("the configured storage now names %s, but this instance booted against %s. "+
+		"The storage schema surface only answers for the database this instance is running on, so restart it to adopt the new storage", resolved, a.bootTarget)
 }
 
 // checkDestructiveOptIn admits or refuses a per-request opt-in to destructive
@@ -358,8 +358,8 @@ func (a *storageSchemaAdapter) checkDestructiveOptIn(requestAllowsDestructive bo
 			"dialect", a.dialect,
 			"boot_target", a.bootTarget.String(),
 		)
-		return fmt.Errorf("%w: this server is locally hosted, which never runs destructive storage schema statements; "+
-			"re-run without the destructive opt-in to converge everything else, or address a deployed server to run them", tern.ErrInvalidStorageSchemaRequest)
+		return fmt.Errorf("%w: this server is locally hosted, which never runs destructive storage schema statements. "+
+			"Re-run without the destructive opt-in to converge everything else, or address a deployed server to run them", tern.ErrInvalidStorageSchemaRequest)
 	}
 	return nil
 }

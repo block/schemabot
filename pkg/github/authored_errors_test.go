@@ -44,7 +44,7 @@ func TestAuthoredErrorsReturnTheirWordsThroughWraps(t *testing.T) {
 		{
 			name: "database the repository is not allowed to change",
 			err:  &DatabaseNotFoundError{DatabaseName: "orders", SearchScoped: true},
-			want: "database 'orders' accepts no schema changes from this repository; the server configures no schema directories for it here",
+			want: "database 'orders' accepts no schema changes from this repository. The server configures no schema directories for it here",
 		},
 		{
 			name: "database absent from every discovered config",
@@ -95,7 +95,7 @@ func TestDatabaseNotFoundWithUnreadableConfigsSaysTheMissIsInconclusive(t *testi
 	authored, ok := errors.AsType[authoredError](fmt.Errorf("find config: %w", err))
 	require.True(t, ok)
 	text, quotesRepository := authored.AuthoredText()
-	assert.Equal(t, "database 'orders' not found. Available databases: users; "+
+	assert.Equal(t, "database 'orders' not found. Available databases: users. "+
 		"SchemaBot could not read 2 schemabot.yaml configs, so the database may be declared in one of them", text)
 	assert.NotContains(t, text, "schema/a")
 	assert.False(t, quotesRepository)
