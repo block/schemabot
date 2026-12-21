@@ -10,13 +10,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // TestTroubleshootingDocMatchesCode fails when a value or log line that
 // docs/troubleshooting.md quotes changes in code, so an operator deciding
 // whether an apply is stuck never reads a stale number or searches for a log
-// line that no longer exists. Update the guide, not this test, when it fails.
+// line that no longer exists. The CLI examples are rendered in pkg/cmd/commands.
 func TestTroubleshootingDocMatchesCode(t *testing.T) {
 	raw, err := os.ReadFile("../../docs/troubleshooting.md")
 	require.NoError(t, err)
@@ -24,15 +27,38 @@ func TestTroubleshootingDocMatchesCode(t *testing.T) {
 
 	t.Run("quoted durations", func(t *testing.T) {
 		for _, want := range []string{
-			"after about " + minutes(t, storage.ApplyLeaseStaleAfter) + " (`storage.ApplyLeaseStaleAfter`)",
-			"`updated_at` is more than " + minutes(t, storage.ApplyLeaseStaleAfter) + " old (`storage.ApplyLeaseStaleAfter`)",
-			"written no task progress to storage for " + minutes(t, storage.ApplyDriveStallAfter) + " (`storage.ApplyDriveStallAfter`)",
+			"the lease expires after about " + minutes(t, storage.ApplyLeaseStaleAfter) + ".",
+			"`updated_at` is more than " + minutes(t, storage.ApplyLeaseStaleAfter) + " old.",
+			"writes no task progress to storage for " + minutes(t, storage.ApplyDriveStallAfter) + ",",
 		} {
 			assert.Truef(t, strings.Contains(doc, want), "docs/troubleshooting.md must contain %q", want)
 		}
 	})
 
+	t.Run("messages and states", func(t *testing.T) {
+		unscoped := requireNarrowableEnvironment(&ServerConfig{}, "staging")
+		require.Error(t, unscoped)
+		unknown := (&Service{}).unconfiguredRouteMessage(&DatabaseNotConfiguredError{Database: "shipments"})
+		const unreachable = "SchemaBot could not reach the deployment that serves it."
+		assert.Contains(t, pullUnavailableMessage("shipments", "staging"), unreachable)
+		for _, want := range []string{
+			unknown, unscoped.Error(), unreachable, apitypes.ErrCodeSchemaRefused,
+			state.Label(state.Apply.WaitingForCutover), state.Label(state.Apply.Stopped),
+			state.Label(state.Apply.FailedRetryable), state.Apply.FailedRetryable,
+			strings.TrimSpace(ui.ThrottledSuffix(true)), "throttled=true",
+			"⏳ Cancel requested", "⏹️  Schema change stopped", "Checkpoint saved.",
+			"│  State:        " + state.Label(state.Apply.Running),
+		} {
+			assert.Truef(t, strings.Contains(string(raw), want), "docs/troubleshooting.md must contain %q", want)
+		}
+	})
+
 	t.Run("quoted log lines exist", func(t *testing.T) {
+		dispatch, err := os.ReadFile("../tern/grpc_client.go")
+		require.NoError(t, err)
+		const prefix = "Apply dispatched to remote Tern"
+		assert.Contains(t, string(dispatch), `"`+prefix+`: target=%s deployment=%s remote_apply_id=%s"`)
+		assert.Contains(t, doc, "`"+prefix+"`")
 		operator, err := os.ReadFile("operator.go")
 		require.NoError(t, err)
 		// quoted is what the guide tells operators to search for; logged is
