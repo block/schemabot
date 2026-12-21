@@ -278,7 +278,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		printAWSConnectGitHubNext(out, style)
 		saved, err := createGitHubApp(ctx, out, style, &setup)
 		if err != nil {
-			return fmt.Errorf("create the GitHub App; nothing was created in AWS: %w", err)
+			return fmt.Errorf("create the GitHub App (nothing was created in AWS): %w", err)
 		}
 		newApp = &saved
 	case setup.Demo != nil:
