@@ -1,0 +1,72 @@
+---
+name: pull-requests
+description: Write, update or self-review a SchemaBot pull request title and summary, including its diagrams, rendered previews and the self-review bar. Use before every gh pr create or edit of a PR body, and before handing a PR to a reviewer.
+---
+
+# Pull request titles, summaries and self-review
+
+## Title and summary
+
+- **Every PR summary follows [.github/pull_request_template.md](../../../.github/pull_request_template.md).** GitHub fills it in only for PRs opened in the browser; `gh pr create --body` and `--body-file` skip it. So start the body from that file, keep its section headings, and delete its comments and the sections that do not apply. Upgrade notes always stays, with "None" when there is nothing to do.
+- **PR titles are conventional commits: `<type>(<scope>): <sentence>`.** The type is `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `ci`, `build`, `chore`, or `deps`, and the scope is required: the user-facing area from *Commit Message Scopes* below, else the package or config key the change is about (`postgres`, `drop_tables`), else, for a change with no product area, `agents`, `readme`, `ci`, or `deps`. The sentence says what the change does in words a reviewer understands without the diff, opens with a lowercase word or a code span (put a proper noun such as PostgreSQL later in the sentence), and has no trailing period: `fix(postgres): drop the invalid index left behind when a build fails on the table's data`. A plain sentence with no prefix is a malformed title, however well it reads. The merge queue squashes, so the title becomes the commit subject on `main`, where it can no longer be fixed. Pass `--title` explicitly to `gh pr create`, never `--fill` or a commit subject. After creating the PR and after every retitle, run this check: it prints the title so you can read it against the change, and exits nonzero when the form is wrong or `gh` fails:
+
+  ```bash
+  title=$(gh pr view <n> --json title --jq .title) &&
+    printf '%s\n' "$title" &&
+    { printf '%s\n' "$title" | grep -Eq '^(feat|fix|docs|refactor|perf|test|ci|build|chore|deps)\([a-z0-9_-]+\)!?: [a-z0-9`-].*[^.]$' ||
+      { echo "PR title is not in the required form" >&2; false; }; }
+  ```
+- **PR summaries should be concise** — a short paragraph or bullet list highlighting key changes and why, not low-level implementation details. Do not include test plans, checklists, or verification details. Never reference internal company details (specific database names, staging environments, team names, internal URLs, deployment hostnames, org names, or test repo names) in PR titles or descriptions — this is a public OSS repo.
+- **Keep each paragraph of a PR summary on one line.** GitHub renders every line break in a PR body, so a paragraph whose sentences sit on separate lines shows as a stack of lines with no paragraph spacing. Separate paragraphs with a blank line. Lists, tables, and fenced blocks keep their own lines, and so do rendered previews inside `<details>`.
+- **Every PR summary carries an ASCII diagram when the change has a shape to show.** Any change to flow, architecture, state transitions, concurrency, lifecycle, or ownership gets one, so a reviewer sees the new behavior without reconstructing it from the diff. Skip it when the change has no such shape — a comment, a test, a copy edit, a dependency bump — or when the shape is small enough that one sentence states it in full, such as a one-line predicate change. Beyond that, "the prose covers it" is not a reason to skip: a flow that takes a paragraph to describe is one the reviewer needs to see.
+- **Show before and after when the change rewrites behavior rather than adding it.** Complex state changes and reworked logic are where the contrast carries the point: an after-diagram alone leaves the reviewer to hold the old behavior in their head and spot the difference themselves, which is exactly the step where a reviewer misses that a transition moved or a branch went away. Label the two, and draw them to the same shape and node order so the difference between them is the only thing that stands out. Anchor the pair in one concrete example — a realistic input run through both versions — rather than in the mechanism: boxes labelled with roles (cause, remedy, state A, state B) show how the change works and leave what an operator would actually have seen for the reviewer to work out, which is the step the diagram exists to remove. Drawn from an instance, the difference is a fact the reviewer can check against the tests rather than a claim to take on trust. A state diagram is a fine form for this as long as it traces the one apply, not the whole transition graph:
+
+  An apply is 40% through copying `orders` into its shadow table when the operator sends `cancel`.
+
+  ```
+  Before                                After
+
+  ┌──────────────────────┐              ┌──────────────────────┐
+  │ running              │              │ running              │
+  │ copy 40%             │              │ copy 40%             │
+  └──────────┬───────────┘              └──────────┬───────────┘
+             │ cancel                              │ cancel
+             ▼                                     ▼
+  ┌──────────────────────┐              ┌──────────────────────┐
+  │ cancelled            │              │ releasing            │
+  │ _orders_new left on  │ ✗ orphan     │ _orders_new moved to │
+  │ the target           │              │ pending drops        │
+  └──────────────────────┘              └──────────┬───────────┘
+                                                   │ quarantined
+                                                   ▼
+                                        ┌──────────────────────┐
+                                        │ cancelled            │
+                                        │ target clean         │
+                                        └──────────────────────┘
+  ```
+- **A before/after pair is checkable when it does four things.** Pick whatever form makes the effect visible — a flow, a state diagram, a timeline, a ruler against a limit, rendered output side by side — and then:
+  1. Draw both halves in that same form.
+  2. Name the example's inputs in the sentence above the diagram.
+  3. Mark on the diagram where the old behavior goes wrong and where the new one differs.
+  4. When the change is to what users see, follow the diagram with each version's verbatim output; the UX rule below says how to include it.
+- **Align the diagram in a second pass.** Put every diagram in a fenced code block (outside one, Markdown collapses the whitespace the alignment depends on), then re-read the finished block as a grid and fix the columns: box borders and corners line up column-for-column, a box is as wide as its widest content, and every connector meets the edge it points at. Ragged box lines are harder to read than no diagram, and they are invisible while writing one — checking is a separate pass over the rendered result, not something to trust to the first draft.
+- **UX changes show the rendered result, collapsed.** When a PR changes what users see (PR comments, check summaries, CLI output), embed the new rendering in the PR summary inside collapsed `<details>` blocks — one per scenario, using the TEMPLATES.md preview output where one exists — so reviewers see the actual UX without checking out the branch. When the change rewrites output that already exists, include the prior rendering as well, in its own collapsed block beside the new one, so the before/after pair has both halves. Links to TEMPLATES.md anchors are not a substitute; the rendering belongs in the summary itself.
+- **A rendered preview has to render.** A PR comment or check summary *is* markdown, so wrapping its preview in a fenced code block shows the reviewer the source, asterisks and all, instead of the output the change is about. Paste it as bare markdown inside the `<details>`, with a blank line after `</summary>`, and keep any fences the output itself carries. Terminal output is the exception and stays fenced, because the fence is what preserves its spacing. Balanced fences are not the check: read the pushed summary and confirm that bold, inline code, lists, and rules came out as formatting rather than as punctuation.
+- **Agent PR disclosures belong at the bottom.** When an agent writes or updates a PR summary/body, put the agent disclosure line after the summary content, not at the top.
+
+## PR Self-Review Bar
+
+Before handing a PR to the user, review it the way an operator will experience it during an incident:
+
+- **Invariants first.** Identify which entries in [docs/invariants.md](../../../docs/invariants.md) the change touches and state, per *Runtime Invariants* above, whether it upholds, extends, establishes, or weakens each one.
+- **Safety gates first.** GitHub Check Runs are a tier-0 SchemaBot safety feature. Any code that creates, stores, reconciles, or aggregates check state must fail closed. Storage uncertainty, GitHub API uncertainty, ownership ambiguity, or in-flight apply ambiguity must never be converted into a passing check.
+- **Check Run vs stored check state.** Use precise terms. A GitHub Check Run is the visible object on the PR commit. Stored check state is SchemaBot's database record used to decide what Check Run to create or update. Comments, logs, tests, and docs should make clear which one is being changed.
+- **TOCTOU review.** For async flows, webhooks, reconciliation, and background watchers, ask what happens if the latest commit on the PR branch changes, another pod writes first, an apply starts or finishes concurrently, or a rollback changes the target schema. Use conditional storage updates, ownership identifiers, and final state reloads where stale workers could otherwise overwrite newer state.
+- **Started applies remain authoritative.** Once an apply has started, a later PR commit that removes the schema change must not make the aggregate check pass by cleanup alone. Example: commit A adds a column and starts an apply; commit B removes that column before the apply finishes. The stored state must continue to block merge until an operator reconciles the target environment.
+- **Logs must answer the triage question.** Error and warning logs on critical paths should include the identifiers an operator needs: repo, PR, head SHA when relevant, environment, database type, database, apply ID or identifier, check ID or Check Run ID, and the operation being attempted. For apply/operation/task logs, build these with the `LogAttrs()` helpers (see *Go Style → Logging*) rather than hand-listing identifiers.
+- **GitHub requests are a shared budget, so price them at the largest repository.** One App installation's rate limit covers every pull request in every repository it serves, and a delivery that spends too much stops required checks from posting everywhere. Before adding a GitHub read to a webhook, check, or plan path, estimate its cost per delivery in the largest repository SchemaBot serves: files read, times directory levels walked, times commits compared, times how often the path runs per push. A read per changed file, or per directory level of one, is an outage at monorepo scale even when every test and the development deployment look fine, because neither has a monorepo's file count or push rate. Answer questions about many files with one request that covers them all (the PR diff, a recursive tree) and keep per-file reads to schema inputs (AV-15). A new delivery path that reads GitHub per changed file gets a case in `TestE2EGitHubRequestsDoNotGrowWithNonSchemaFiles`. After a release reaches staging, compare `schemabot.github.requests_total` by operation and `schemabot.github.rate_limit.remaining` with the previous release before promoting it.
+- **An upgrade never needs a new GitHub App permission.** Installs upgrade without changing their App, so a change that needs a permission they do not already grant ships behind a server config key that is off by default, and with the key on but the permission missing it serves PRs as it would with the key off and logs which permission is missing (AV-17). Mark the permission optional in [docs/github-app-setup.md](../../../docs/github-app-setup.md) and name the key there; `TestGitHubAppPermissionsAreRequiredOrGatedByConfig` fails otherwise. Say in the PR summary that turning the key on needs the permission, so the release notes carry it ([pre-tag check 6](../../../docs/release.md#6-new-github-app-permissions)).
+- **A removed server config key is retired, never deleted.** Server config parsing rejects unknown keys, so deleting a key makes every server that still sets it fail to start, and an install can upgrade straight from a release that still documented it. Keep the key parsing, ignore it, and warn at startup, as *Every release is safe to upgrade to from any earlier one* under *Guidelines* says; see [Removed or renamed config keys](../../../docs/release.md#1-removed-or-renamed-config-keys).
+- **Metrics are for what can go haywire; logs are for what is rare.** Add a new instrument only when its subject has enough volume for a rate, a trend, or a threshold to mean something and you would alert on it — retry storms, claim contention, throttling, error rates on a hot path. Log a rare dangerous branch well instead; when it should be countable, the answer is usually a new status or reason value on an existing hot-path counter rather than a counter of its own. Several existing counters predate this bar, so don't extend the pattern by copying a neighbor. When a metric does earn its place, the operator action it implies should be obvious from its name, attributes, and nearby code comments or docs. The reasoning, and which existing counters are the exception, is in [Adding New Metrics](../../../pkg/metrics/README.md#adding-new-metrics).
+- **Readability is a review gate.** Extract named helpers for compound state predicates, separate error handling from state decisions, and keep comments focused on invariants and operator-facing behavior. Avoid clever SQL, dense boolean expressions, and control flow that requires reconstructing the state machine in your head.
+- **Tests must prove documented behavior.** If a PR summary or docs mention an edge case, add focused tests for it or explicitly call out why it cannot be tested in this layer. Prefer integration-style webhook/storage tests for check-run lifecycle behavior.
