@@ -666,6 +666,23 @@ terminal and the JSON error; and
 `TestMainWritesToStderrOnlyThroughErrorLine` (`pkg/cmd/cli/cli_test.go`) holding the CLI's error
 lines to `errorLine` (`pkg/cmd/cli/cli.go`).
 
+### AV-20: A freed driver goes to the apply that holds the fewest
+
+When a driver is free to start an operation, it starts one for the apply holding the fewest drivers
+among the applies with an operation it can start, and applies holding the same number go oldest
+first. Applies that run at once therefore share the drivers, and a wide apply never keeps every
+driver while a narrower one waits behind it. Recovering an operation whose driver crashed,
+delivering a stop or cancel, and running a deploy an operator started are not ordered this way,
+and applies that wait on a person take drivers in turn instead (AV-16).
+
+*Breaks if violated:* each operation a wide apply finishes hands its driver straight back to that
+apply, so an apply that started a moment later waits for every operation of the first one.
+*Enforced:* the claim's walk over held-driver levels, `claimFewestHeldFirst` and
+`heldDriverCeilingClause` (`pkg/storage/internal/sqlstore/apply_operations.go`), which the operator
+turns on for every claim it makes (`storage.ClaimFewestHeldFirst`, `pkg/api/operator.go`), with
+`TestMySQLFewestHeldFirst` and `TestPostgresFewestHeldFirst`
+(`pkg/storage/internal/sqlstore/fewest_held_first_test.go`).
+
 ## Merge gate (MG)
 
 The GitHub Check Run gate is the tier-0 safety feature: it is what stands between a schema PR
