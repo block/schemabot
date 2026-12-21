@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
@@ -890,16 +892,19 @@ func failedCutoverRequest(reason, retryCommand string) error {
 	return authored(fmt.Sprintf("%s. To try again, run '%s'", text, retryCommand), errors.New(text))
 }
 
-// cutoverRequestFailed joins a lead-in to the reason a cutover request failed.
-// The lead-in claims only that the request failed, because a refusal is not
-// the only reason: a cutover whose outcome SchemaBot could not confirm also
-// fails its request, and that cutover may have run. A refusal's reason already
-// says the cutover did not run.
+// cutoverRequestFailed puts the reason a cutover request failed after a
+// lead-in, as a sentence of its own so the message does not open with a
+// "prefix: detail" chain. The lead-in claims only that the request failed,
+// because a refusal is not the only reason: a cutover whose outcome SchemaBot
+// could not confirm also fails its request, and that cutover may have run. A
+// refusal's reason already says the cutover did not run.
 func cutoverRequestFailed(leadIn, reason string) string {
-	if reason = strings.TrimRight(reason, ". "); reason != "" {
-		return leadIn + ": " + reason
+	reason = strings.TrimRight(reason, ". ")
+	if reason == "" {
+		return leadIn
 	}
-	return leadIn
+	first, size := utf8.DecodeRuneInString(reason)
+	return leadIn + ". " + string(unicode.ToUpper(first)) + reason[size:]
 }
 
 // finishAfterCutover renders the outcome of an apply that reached a terminal

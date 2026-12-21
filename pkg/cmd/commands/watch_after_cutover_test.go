@@ -38,7 +38,7 @@ func TestWatchAfterCutover_RefusedCutoverReportsWhyItDidNotRun(t *testing.T) {
 	require.Error(t, err)
 	message, ok := usermsg.Of(err)
 	require.True(t, ok, "the failure must carry its own operator message")
-	assert.Equal(t, "cutover request failed: the cutover was refused: a replica is lagging. To try again, run 'schemabot cutover "+scriptedApplyID+" -e staging'.", message)
+	assert.Equal(t, "cutover request failed. The cutover was refused: a replica is lagging. To try again, run 'schemabot cutover "+scriptedApplyID+" -e staging'.", message)
 	assert.NotContains(t, out, "To run the cutover for")
 }
 

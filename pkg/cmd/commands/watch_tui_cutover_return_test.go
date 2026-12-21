@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -8,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -155,7 +157,7 @@ func TestWatchModel_RefusedCutoverShowsWhyAndCanBeRetried(t *testing.T) {
 	m = updated.(WatchModel)
 
 	assert.False(t, m.cuttingOver())
-	assert.Contains(t, stripANSI(m.View().Content), "✗ The cutover request failed: a replica is lagging. Press Enter to try again.")
+	assert.Contains(t, stripANSI(m.View().Content), "✗ The cutover request failed. A replica is lagging. Press Enter to try again.")
 	pressEnter(t, m)
 }
 
@@ -181,7 +183,7 @@ func TestWatchModel_RefusalAfterACuttingOverPollShowsWhy(t *testing.T) {
 	m = updated.(WatchModel)
 
 	assert.False(t, m.cuttingOver())
-	assert.Contains(t, stripANSI(m.View().Content), "✗ The cutover request failed: the cutover was refused: a replica is lagging. Press Enter to try again.")
+	assert.Contains(t, stripANSI(m.View().Content), "✗ The cutover request failed. The cutover was refused: a replica is lagging. Press Enter to try again.")
 }
 
 // Once the requested cutover has run and the rollout stops at the next
@@ -231,4 +233,69 @@ func TestWatchModel_FailedRequestWhileCuttingOverIsNotARefusal(t *testing.T) {
 
 	assert.Empty(t, m.changeGateAnswer)
 	assert.NotContains(t, stripANSI(m.View().Content), "a replica is lagging")
+}
+
+// A cutover whose call fails at Enter never tells the watcher which request
+// is its own. A request another operator sends later, and the apply refuses,
+// is not reported as this watcher's, and the footer keeps the answer to the
+// watcher's own Enter.
+func TestWatchModel_AnotherOperatorsRefusalAfterAFailedEnterIsNotThisCutovers(t *testing.T) {
+	original := callCutoverAPI
+	t.Cleanup(func() { callCutoverAPI = original })
+	callCutoverAPI = func(_, _, _ string) (*apitypes.ControlResponse, error) {
+		return nil, errors.New("connection reset")
+	}
+	waiting := state.ApplyOperation.WaitingForCutover
+	poll := func(m WatchModel, progress *apitypes.ProgressResponse) WatchModel {
+		updated, _ := m.Update(parseProgressResult(progress))
+		return updated.(WatchModel)
+	}
+	m := pollRollout(waitingWatchModel(state.Apply.WaitingForCutover), waiting, waiting, "")
+	m = pressEnter(t, m)
+	require.NotEmpty(t, m.errorMsg, "the failed call is reported")
+
+	m = poll(m, withCutoverRequest(twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting), storage.ControlRequestPending))
+	m = poll(m, withFailedCutoverRequest(twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting), 1, "a replica is lagging"))
+
+	assert.Empty(t, m.changeGateAnswer)
+	assert.NotContains(t, stripANSI(m.View().Content), "a replica is lagging")
+}
+
+// A refusal ends the watcher's following of its request. When the apply later
+// leaves waiting for cutover and comes back to it, with no cutover asked for
+// in between, the footer does not show the old refusal again.
+func TestWatchModel_RefusalIsNotShownAgainAfterTheApplyReturnsToWaiting(t *testing.T) {
+	original := callCutoverAPI
+	t.Cleanup(func() { callCutoverAPI = original })
+	callCutoverAPI = func(_, _, _ string) (*apitypes.ControlResponse, error) {
+		return &apitypes.ControlResponse{Accepted: true}, nil
+	}
+	waiting, cutting := state.ApplyOperation.WaitingForCutover, state.ApplyOperation.CuttingOver
+	poll := func(m WatchModel, progress *apitypes.ProgressResponse) WatchModel {
+		updated, _ := m.Update(parseProgressResult(progress))
+		return updated.(WatchModel)
+	}
+	m := pollRollout(waitingWatchModel(state.Apply.WaitingForCutover), waiting, waiting, "")
+	m = pressEnter(t, m)
+	m = poll(m, withCutoverRequest(twoDeploymentRollout(state.Apply.CuttingOver, cutting, waiting), storage.ControlRequestPending))
+	refused := withFailedCutoverRequest(twoDeploymentRollout(state.Apply.WaitingForCutover, waiting, waiting), 1, "a replica is lagging")
+	m = poll(m, refused)
+	require.NotEmpty(t, m.changeGateAnswer, "the refusal is shown once")
+
+	m = poll(m, withFailedCutoverRequest(twoDeploymentRollout(state.Apply.Stopped, waiting, waiting), 1, "a replica is lagging"))
+	require.Empty(t, m.changeGateAnswer, "a stopped apply clears the footer")
+	m = poll(m, refused)
+
+	assert.Empty(t, m.changeGateAnswer, "the earlier refusal is not shown again")
+}
+
+// A failed request whose reason is empty still says the request failed and
+// what to do next, on both surfaces.
+func TestCutoverRequestFailedWithoutAReasonKeepsTheLeadIn(t *testing.T) {
+	assert.Equal(t, "✗ The cutover request failed", cutoverRequestFailed("✗ The cutover request failed", ""))
+	assert.Equal(t, "✗ The cutover request failed", cutoverRequestFailed("✗ The cutover request failed", " . "))
+
+	message, ok := usermsg.Of(failedCutoverRequest("", "schemabot cutover apply-1 -e staging"))
+	require.True(t, ok)
+	assert.Equal(t, "cutover request failed. To try again, run 'schemabot cutover apply-1 -e staging'.", message)
 }

@@ -355,8 +355,11 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			// After any error the polled state says whether the cutover began,
 			// and Enter can ask for it again, which the server answers as
-			// already in progress when it did.
+			// already in progress when it did. The watch on the request ends
+			// too: the call did not say which request, if any, is this
+			// watcher's, so a later failed request may be another operator's.
 			m.cutoverTriggered = false
+			m.cutover = nil
 		}
 		// Continue polling - next tick will fetch updated state
 
