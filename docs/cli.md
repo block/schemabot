@@ -1910,7 +1910,7 @@ owner and, for a pull request, its repository and number:
 
 ```console
 $ schemabot apply -s schema -e production -y -o json 2>/dev/null
-{"error":{"code":"database_locked","message":"database is locked","current_lock":{"id":7,"database":"shop","database_type":"mysql","owner":"github:octo/shop#42","repository":"octo/shop","pull_request":42,"created_at":"2026-12-20T09:14:02Z"}}}
+{"error":{"code":"database_locked","message":"shop is locked by another owner. Wait for their schema change to finish, or ask them to release the lock with `schemabot unlock -d shop`.","current_lock":{"id":7,"database":"shop","database_type":"mysql","owner":"github:octo/shop#42","repository":"octo/shop","pull_request":42,"created_at":"2026-12-20T09:14:02Z"}}}
 ```
 
 `progress --json` prints one snapshot of the change and never opens the

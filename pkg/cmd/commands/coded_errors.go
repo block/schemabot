@@ -1,8 +1,11 @@
 package commands
 
 import (
+	"fmt"
+
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
+	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/usermsg"
 )
 
@@ -89,7 +92,8 @@ func (e *ActiveSchemaChangeError) ErrorCode() string { return apitypes.ErrCodeAc
 // refused it, so a script learns who holds the database without parsing the
 // message. Lock is nil when the CLI could not read who holds it.
 type DatabaseLockedError struct {
-	Lock *client.LockInfo
+	Database string
+	Lock     *client.LockInfo
 }
 
 func (e *DatabaseLockedError) Error() string {
@@ -101,3 +105,15 @@ func (e *DatabaseLockedError) Error() string {
 
 // ErrorCode is the API's code for a lock another owner holds.
 func (e *DatabaseLockedError) ErrorCode() string { return apitypes.ErrCodeDatabaseLocked }
+
+// UserMessage names the locked database and the next step: wait for the
+// holder or ask them to release the lock, or, when the CLI could not read who
+// holds it, look the holder up first.
+func (e *DatabaseLockedError) UserMessage() string {
+	if e.Lock == nil {
+		return fmt.Sprintf("%s is locked, and the CLI could not read who holds the lock. Run `%s` to see who holds it, then wait for them or ask them to release it.",
+			e.Database, cliname.Command("locks"))
+	}
+	return fmt.Sprintf("%s is locked by another owner. Wait for their schema change to finish, or ask them to release the lock with `%s`.",
+		e.Database, cliname.Command("unlock", "-d", e.Database))
+}

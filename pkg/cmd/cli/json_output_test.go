@@ -209,7 +209,7 @@ func TestApplyAndRollbackJSONLockRefusalNamesTheHolder(t *testing.T) {
 			}
 			decodeOnlyJSONValue(t, stdout, &failure)
 			assert.Equal(t, apitypes.ErrCodeDatabaseLocked, failure.Error.Code)
-			assert.Equal(t, "database is locked", failure.Error.Message)
+			assert.Contains(t, failure.Error.Message, "is locked by another owner. Wait for their schema change to finish, or ask them to release the lock with `schemabot unlock -d ")
 			assert.JSONEq(t, held, string(failure.Error.CurrentLock))
 			assert.Contains(t, stderr, "Apply blocked: database locked")
 			assert.Contains(t, stderr, "octo/shop#42")

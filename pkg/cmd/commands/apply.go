@@ -527,7 +527,7 @@ func acquiredLockID(lock *client.LockInfo) int64 {
 // the refusal, which carries that lock for JSON output.
 func refuseHeldLock(database, dbType string, held *client.LockInfo) error {
 	if held == nil {
-		return &DatabaseLockedError{}
+		return &DatabaseLockedError{Database: database}
 	}
 	templates.WriteLockConflict(templates.LockConflictData{
 		Database:     database,
@@ -537,7 +537,7 @@ func refuseHeldLock(database, dbType string, held *client.LockInfo) error {
 		PullRequest:  held.PullRequest,
 		CreatedAt:    held.CreatedAt,
 	})
-	return &DatabaseLockedError{Lock: held}
+	return &DatabaseLockedError{Database: database, Lock: held}
 }
 
 // lockKeptReason says why --yield kept the lock for an apply that
