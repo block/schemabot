@@ -176,6 +176,12 @@ The hook uses `--new-from-rev` to only flag issues introduced by the current bra
 
 **Write simple, plain English with proper grammar.** This applies everywhere people read our words: PR comments, check summaries, CLI output, error messages, logs, docs, code comments, identifiers, commit messages, and PR titles and descriptions. Prefer a short, human-readable explanation over a clever or compressed one. Use real dictionary words, and write full sentences with a clear subject and verb. Don't coin words or force a verb into an adjective. For example, write "the tables it never started", not "the unbegun tables". If a phrase only works as a coinage or as jargon the reader has to decode, rewrite the sentence.
 
+In a message, also name who acts ("SchemaBot refuses the apply", not "the apply is refused" when the reader needs to know who refuses it). Point each pronoun at one thing named just before it, in the same number: after "Freezes are scheduled", write "before the first one starts", not "before it starts". Don't leave out a verb the reader has to fill in, as in "and so is a start". Read the rendered preview aloud before you commit it. `TestRenderedPreviewsReadAsPlainEnglish` (UX-17) fails on a preview sentence with more than three clause breaks, and review catches the rest.
+
+| Write | Not |
+|---|---|
+| Apply early enough for the change to finish before the freeze starts. During the freeze, SchemaBot refuses the apply and any `start` or `cutover` the change still needs. | Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs. |
+
 **Terminology:** NEVER use the word "migration" in code, comments, CLI output, or error messages. ALWAYS use "schema change" instead.
 
 **"schema change" is never hyphenated.** In prose — PR comments, check summaries, CLI output, error messages, docs, code comments — write "schema change", never "schema-change".
