@@ -176,16 +176,8 @@ func (s *freezeOverrideStore) listForTarget(ctx context.Context, target storage.
 	}
 	defer utils.CloseAndLog(rows)
 
-	var requests []*storage.FreezeOverrideRequest
-	for rows.Next() {
-		request, err := scanFreezeOverride(rows)
-		if err != nil {
-			return nil, fmt.Errorf("list %s freeze override requests for %s %s in %s: %w",
-				state, target.Action, target.TargetID, target.Environment, err)
-		}
-		requests = append(requests, request)
-	}
-	if err := rows.Err(); err != nil {
+	requests, err := scanRows(rows, scanFreezeOverride)
+	if err != nil {
 		return nil, fmt.Errorf("list %s freeze override requests for %s %s in %s: %w",
 			state, target.Action, target.TargetID, target.Environment, err)
 	}
@@ -200,7 +192,7 @@ func (s *freezeOverrideStore) getByID(ctx context.Context, id int64) (*storage.F
 	`, id))
 }
 
-func scanFreezeOverride(row interface{ Scan(dest ...any) error }) (*storage.FreezeOverrideRequest, error) {
+func scanFreezeOverride(row scanner) (*storage.FreezeOverrideRequest, error) {
 	var (
 		request    storage.FreezeOverrideRequest
 		prAuthor   sql.NullString

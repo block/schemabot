@@ -901,7 +901,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		logger.Warn("engine was refused the target because another run of a schema change holds it; this driver hands the apply back without recording a failure",
 			append(apply.MutableLogAttrs(), "engine_error", result.ErrorMessage)...)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
-			"The target is held by another run of a schema change; the apply is handed back to start again once it lets go", "", "")
+			"The target is held by another run of a schema change. The apply is handed back to start again once it lets go", "", "")
 		return true
 	}
 	if engineGotPastTheRefusal(result) {
@@ -1047,7 +1047,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 			logger.Error("task progress could not be persisted; this driver halts the engine and exits, leaving the apply for a later drive",
 				append(apply.MutableLogAttrs(), "consecutive_write_failures", ps.progressWriteFailures, "value_rejected", errors.Is(syncErr, storage.ErrValueRejected), "error", syncErr)...)
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventInfo, storage.LogSourceSchemaBot,
-				"Task progress could not be recorded; the drive stopped the schema change and handed the apply back. See server logs.", "", "")
+				"Task progress could not be recorded. The drive stopped the schema change and handed the apply back. See server logs.", "", "")
 			return true
 		}
 		logger.Warn("failed to persist task progress; the drive retries the write at the next poll",
@@ -1674,7 +1674,7 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 		}
 		if !ps.cutoverNotReadyEscalated {
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
-				fmt.Sprintf("Cutover has not been accepted by the engine backend for %s; SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(notReadyFor.Round(time.Second))), "", "")
+				fmt.Sprintf("Cutover has not been accepted by the engine backend for %s. SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(notReadyFor.Round(time.Second))), "", "")
 			ps.cutoverNotReadyEscalated = true
 		}
 		logger.Error("auto-cutover has been rejected as not-ready beyond the staging window; the engine backend is not staging the cutover and the drive keeps retrying",
@@ -1877,7 +1877,7 @@ func (c *LocalClient) resolveOrRetryAutoSkipRevert(ctx context.Context, logger *
 	// so the timeline promises no more than that: a drive that claims the
 	// apply later asks the engine again and records its answer.
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
-		fmt.Sprintf("The engine refused to close the revert window: %s. SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", refusal.Error()), "", "")
+		fmt.Sprintf("The engine refused to close the revert window (%s). SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", refusal.Error()), "", "")
 }
 
 // reportAutoSkipRevertFailure logs a failed automatic skip-revert that the
@@ -1895,7 +1895,7 @@ func (c *LocalClient) reportAutoSkipRevertFailure(ctx context.Context, logger *s
 	}
 	if !ps.autoSkipRevertEscalated {
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
-			fmt.Sprintf("The engine has not accepted the skip-revert for %s; the revert window stays open and SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(failingFor.Round(time.Second))), "", "")
+			fmt.Sprintf("The engine has not accepted the skip-revert for %s. The revert window stays open and SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(failingFor.Round(time.Second))), "", "")
 		ps.autoSkipRevertEscalated = true
 	}
 	logger.Error("auto-skip revert has been failing beyond the escalation window; the revert window stays open and the drive keeps retrying",

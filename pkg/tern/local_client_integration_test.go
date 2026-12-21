@@ -2818,17 +2818,17 @@ func TestLocalClient_ResumeApplyDeferredCutoverAbsentSentinelFailsWhenWorkRemain
 	require.NoError(t, err)
 	require.NotNil(t, storedApply)
 	assert.Equal(t, state.Apply.Failed, storedApply.State)
-	assert.Contains(t, storedApply.ErrorMessage, "manual reconciliation required")
+	assert.Contains(t, storedApply.ErrorMessage, "manual reconciliation is required")
 
 	storedTask, err := stor.Tasks().Get(ctx, task.TaskIdentifier)
 	require.NoError(t, err)
 	require.NotNil(t, storedTask)
 	assert.Equal(t, state.Task.Failed, storedTask.State)
-	assert.Contains(t, storedTask.ErrorMessage, "manual reconciliation required")
+	assert.Contains(t, storedTask.ErrorMessage, "manual reconciliation is required")
 
 	logs, err := stor.ApplyLogs().GetByApply(ctx, applyID)
 	require.NoError(t, err)
-	assert.True(t, hasLogMessageContaining(logs, "manual reconciliation required"))
+	assert.True(t, hasLogMessageContaining(logs, "manual reconciliation is required"))
 }
 
 // This scenario covers an operator-owned grouped start where remote execution is
@@ -3140,7 +3140,7 @@ func TestLocalClient_ResumeApplyStartRefusedOverAFailedTask(t *testing.T) {
 	assert.Equal(t, 0, resumeEngine.applyCount, "the refusal must come before any engine hand-off")
 	assert.Equal(t, 0, resumeEngine.planCalls, "the refusal must come before the re-plan")
 
-	want := "start refused: table orders failed before the apply was stopped (" + failure + "); plan the schema change again and apply the new plan"
+	want := "start refused: table orders failed before the apply was stopped (" + failure + "). Plan the schema change again and apply the new plan"
 	storedApply, err := stor.Applies().Get(ctx, applyID)
 	require.NoError(t, err)
 	require.NotNil(t, storedApply)

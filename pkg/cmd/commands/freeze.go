@@ -27,11 +27,11 @@ type FreezeCmd struct {
 // FreezeCreateCmd sets an environment freeze.
 type FreezeCreateCmd struct {
 	Environment string   `short:"e" required:"" help:"Environment to freeze"`
-	Reason      string   `required:"" help:"Why the freeze is set; shown wherever it holds a change"`
-	Running     string   `help:"What happens to applies already pending or running in scope: continue (default) lets them finish; stop stops them when the freeze is set"`
+	Reason      string   `required:"" help:"Why the freeze is set. Shown wherever it holds a change"`
+	Running     string   `help:"What happens to applies already pending or running in scope: continue (default) lets them finish, and stop stops them when the freeze is set"`
 	Deployment  []string `help:"Limit the freeze to this deployment (repeatable)"`
 	Database    []string `help:"Limit the freeze to this database (repeatable)"`
-	Planned     bool     `help:"Schedule a planned freeze; needs --end"`
+	Planned     bool     `help:"Schedule a planned freeze. Needs --end"`
 	Start       string   `help:"When the freeze starts, RFC3339 (default: now)"`
 	End         string   `help:"When the freeze ends, RFC3339 (default: until lifted)"`
 }
@@ -73,14 +73,16 @@ func (cmd *FreezeCreateCmd) Run(g *Globals) error {
 	return nil
 }
 
-// parseFreezeTime reads an optional RFC3339 flag value.
+// parseFreezeTime reads an optional RFC3339 flag value. Go's layout error
+// names the layout's parts rather than the value's, so the error says what to
+// write instead.
 func parseFreezeTime(flag, value string) (*time.Time, error) {
 	if value == "" {
 		return nil, nil
 	}
 	t, err := time.Parse(time.RFC3339, value)
 	if err != nil {
-		return nil, fmt.Errorf("%s must be an RFC3339 time such as 2026-12-01T09:00:00Z: %w", flag, err)
+		return nil, fmt.Errorf("%s %q is not a date and time SchemaBot can read. Write it as RFC3339 with a time zone, such as 2026-12-25T09:00:00Z", flag, value)
 	}
 	return &t, nil
 }

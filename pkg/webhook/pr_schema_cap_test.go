@@ -300,7 +300,7 @@ func TestAutoPlanReportsAPushTheSameWayWhereverItIsNoticed(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.True(t, dispatch.headMoved, "a push means the delivery's head was never planned")
-			assert.Equal(t, "auto-plan discarded because a new commit was pushed during discovery; the push's own delivery plans it", dispatch.message)
+			assert.Equal(t, "auto-plan discarded because a new commit was pushed during discovery. The push's own delivery plans it", dispatch.message)
 		})
 	}
 }

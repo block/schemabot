@@ -90,7 +90,7 @@ func TestPostChangeGateRefusal(t *testing.T) {
 	body := posted()
 	assert.Contains(t, body, "## ❄️ Apply Blocked by a Freeze\n")
 	assert.Contains(t, body, "*Requested by @alice")
-	assert.Contains(t, body, "| `frz-1` | until lifted | rpc error: code = Unavailable during the outage |")
+	assert.Contains(t, body, "| `frz-1` | Whole environment | until lifted | rpc error: code = Unavailable during the outage |")
 	assert.NotContains(t, body, "could not reach")
 
 	unavailable := &api.ChangeGateUnavailableError{Gate: "freeze", Err: errors.New("storage down")}

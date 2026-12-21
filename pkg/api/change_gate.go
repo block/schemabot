@@ -56,6 +56,11 @@ type changeGateInput struct {
 	// Override is the requester's trimmed reason for asking an approver to
 	// override the blockers. Empty when none was given.
 	Override string
+	// Precheck asks what the gates would decide without admitting the
+	// change: an override that would admit it is neither recorded nor
+	// counted, because the gate that admits the change runs again and does
+	// both. A refusal is the change's answer, so it is recorded as usual.
+	Precheck bool
 }
 
 // changeGate is one check an apply, start or cutover must pass at a
@@ -89,10 +94,12 @@ func (g freezeGate) Blockers(ctx context.Context, in changeGateInput) ([]apitype
 			continue
 		}
 		blockers = append(blockers, apitypes.ChangeGateBlocker{
-			Gate:   g.Name(),
-			ID:     freeze.Identifier,
-			Reason: freeze.Reason,
-			EndsAt: freeze.EndsAt,
+			Gate:        g.Name(),
+			ID:          freeze.Identifier,
+			Reason:      freeze.Reason,
+			EndsAt:      freeze.EndsAt,
+			Deployments: freeze.Deployments,
+			Databases:   freeze.Databases,
 		})
 	}
 	return blockers, nil
@@ -275,10 +282,7 @@ func (s *Service) checkChangeGates(ctx context.Context, in changeGateInput, call
 		return ctx, nil, &ChangeGateUnavailableError{Checkpoint: in.Checkpoint, Gate: "override", Err: err}
 	}
 	if approved != nil {
-		for _, gate := range distinctChangeGateNames(blockers) {
-			metrics.RecordChangeGateOverride(ctx, in.Environment, gate, string(in.Checkpoint))
-		}
-		s.logger.Info("change gate admitted the change on an approved override", append(attrs,
+		s.recordOverrideAdmission(ctx, in, blockers, "change gate admitted the change on an approved override", append(attrs,
 			"override_request", approved.Identifier, "requested_by", approved.RequestedBy, "approved_by", approved.ApprovedBy,
 			"reason", approved.Reason, "blockers", approved.Blockers)...)
 		return admitCtx, approved, nil
@@ -292,10 +296,7 @@ func (s *Service) checkChangeGates(ctx context.Context, in changeGateInput, call
 			return ctx, nil, &ChangeGateUnavailableError{Checkpoint: in.Checkpoint, Gate: "override", Err: err}
 		}
 		if admitted != nil {
-			for _, gate := range distinctChangeGateNames(blockers) {
-				metrics.RecordChangeGateOverride(ctx, in.Environment, gate, string(in.Checkpoint))
-			}
-			s.logger.Info("change gate admitted the change on the requester's override reason", append(attrs,
+			s.recordOverrideAdmission(ctx, in, blockers, "change gate admitted the change on the requester's override reason", append(attrs,
 				"override_request", admitted.Identifier, "requested_by", admitted.RequestedBy,
 				"reason", admitted.Reason, "blockers", admitted.Blockers)...)
 			return admitCtx, admitted, nil
@@ -328,6 +329,19 @@ func (s *Service) checkChangeGates(ctx context.Context, in changeGateInput, call
 	}
 	s.logger.Warn("change gate refused the change", append(attrs, "blockers", changeGateBlockerIDs(blockers))...)
 	return ctx, nil, refusal
+}
+
+// recordOverrideAdmission counts and logs a change an override admitted. A
+// precheck admits nothing, so it records nothing: the gate that admits the
+// change does.
+func (s *Service) recordOverrideAdmission(ctx context.Context, in changeGateInput, blockers []apitypes.ChangeGateBlocker, message string, attrs ...any) {
+	if in.Precheck {
+		return
+	}
+	for _, gate := range distinctChangeGateNames(blockers) {
+		metrics.RecordChangeGateOverride(ctx, in.Environment, gate, string(in.Checkpoint))
+	}
+	s.logger.Info(message, attrs...)
 }
 
 // approvedOverride returns the first override request a second person
@@ -415,6 +429,10 @@ func (s *Service) overrideOnReason(ctx context.Context, in changeGateInput, bloc
 	request, err := s.newOverrideRequest(ctx, in, blockers)
 	if err != nil || request == nil {
 		return nil, err
+	}
+	if in.Precheck {
+		// Unsaved: the gate that admits the change records its own.
+		return request, nil
 	}
 	return overrides.CreateOnReason(ctx, request)
 }
@@ -623,19 +641,28 @@ func (e *ChangeGateRefusedError) Error() string {
 // reason never runs into the text around it. For example:
 //
 //	production is frozen by freeze frz-1 until lifted. Reason: SEV-1234. Retry after it ends or is lifted.
+//	Database orders in production is frozen by freeze frz-2 until lifted. Retry after it ends or is lifted.
 func (e *ChangeGateRefusedError) Blocked() string {
 	var b strings.Builder
+	frozen := ui.FrozenClause(e.Environment, blockerScopes(e.Blockers), func(name string) string { return name })
 	switch len(e.Blockers) {
 	case 0:
-		b.WriteString(e.Environment + " is frozen.")
+		b.WriteString(frozen + ".")
 	case 1:
 		blocker := e.Blockers[0]
-		fmt.Fprintf(&b, "%s is frozen by %s %s %s.", e.Environment, blocker.Gate, blocker.ID, blockerUntil(blocker))
+		fmt.Fprintf(&b, "%s by %s %s %s.", frozen, blocker.Gate, blocker.ID, blockerUntil(blocker))
 		writeBlockerReason(&b, blocker.Reason)
 	default:
-		fmt.Fprintf(&b, "%s is frozen by %d freezes.", e.Environment, len(e.Blockers))
+		fmt.Fprintf(&b, "%s by %d freezes.", frozen, len(e.Blockers))
+		// When every freeze covers the same part, the sentence above named it,
+		// so each freeze's own sentence need not repeat it.
+		_, shared := ui.SharedFreezeScope(blockerScopes(e.Blockers))
 		for _, blocker := range e.Blockers {
-			fmt.Fprintf(&b, " %s %s lasts %s.", capitalizeFirst(blocker.Gate), blocker.ID, blockerUntil(blocker))
+			covers := ""
+			if !shared {
+				covers = blockerCovers(blocker)
+			}
+			fmt.Fprintf(&b, " %s %s%s lasts %s.", capitalizeFirst(blocker.Gate), blocker.ID, covers, blockerUntil(blocker))
 			writeBlockerReason(&b, blocker.Reason)
 		}
 	}
@@ -645,6 +672,27 @@ func (e *ChangeGateRefusedError) Blocked() string {
 		b.WriteString(" Retry after it ends or is lifted.")
 	}
 	return b.String()
+}
+
+// blockerScopes lists what each blocker covers, in order.
+func blockerScopes(blockers []apitypes.ChangeGateBlocker) []ui.FreezeScope {
+	scopes := make([]ui.FreezeScope, 0, len(blockers))
+	for _, blocker := range blockers {
+		scopes = append(scopes, ui.FreezeScope{Deployments: blocker.Deployments, Databases: blocker.Databases})
+	}
+	return scopes
+}
+
+// blockerCovers names what a blocker narrowed to part of its environment
+// covers, as " covers database orders and", for a refusal that lists several
+// blockers. A blocker of the whole environment needs no words: the sentence
+// before it named the environment.
+func blockerCovers(blocker apitypes.ChangeGateBlocker) string {
+	scope := ui.FreezeScope{Deployments: blocker.Deployments, Databases: blocker.Databases}
+	if scope.WholeEnvironment() {
+		return ""
+	}
+	return " covers " + ui.FreezeScopeText(scope, func(name string) string { return name }) + " and"
 }
 
 // blockerUntil says when a blocker ends, in the words every surface uses.

@@ -32,7 +32,7 @@ E2E_GRPC_MD_RUN ?= TestGRPCMultiDeploy
 # reproducing on CI runners.
 export COMPOSE_BAKE := false
 
-.PHONY: help lint lint-fix setup docs-toc check-docs-toc docs-assets templates check-templates check-terminology check-vulnerabilities test test-unit test-consumer-module test-e2e test-e2e-grpc test-e2e-grpc-multideploy test-e2e-k8s test-e2e-k8s-multi-target test-e2e-local-down test-e2e-mysql test-e2e-vitess test-integration test-localscale build-localscale-image test-coverage build install clean proto up up-telemetry up-grpc down down-grpc status mysql logs logs-grpc test-endpoints plan-testapp apply-testapp seed-testapp seed-testapp-large seed-vitess demo demo-full demo-vitess demo-grpc demo-grpc-logs wait-healthy wait-healthy-grpc wait-localscale cli
+.PHONY: help lint lint-fix setup docs-toc check-docs-toc check-docs-refs docs-assets templates check-templates check-terminology check-vulnerabilities test test-unit test-consumer-module test-e2e test-e2e-grpc test-e2e-grpc-multideploy test-e2e-k8s test-e2e-k8s-multi-target test-e2e-local-down test-e2e-mysql test-e2e-vitess test-integration test-localscale build-localscale-image test-coverage build install clean proto up up-telemetry up-grpc down down-grpc status mysql logs logs-grpc test-endpoints plan-testapp apply-testapp seed-testapp seed-testapp-large seed-vitess demo demo-full demo-vitess demo-grpc demo-grpc-logs wait-healthy wait-healthy-grpc wait-localscale cli
 
 # Multi-line message definitions
 define HELP_HEADER
@@ -190,6 +190,9 @@ check-docs-toc: ## Fail if a Table of Contents behind TOC markers is stale
 	@python3 -B -m unittest discover -s scripts -p 'test_gen_doc_toc.py'
 	@python3 scripts/gen-doc-toc.py --check
 
+check-docs-refs: ## Fail if a doc cites a repo path or Go name that no longer exists
+	@go run ./cmd/docrefs-check
+
 docs-assets: templates ## Re-render the PR mock-ups and animations the docs embed (needs gh, Chrome, ImageMagick, Node.js/Playwright)
 	@python3 scripts/prepare-pr-demo.py
 	@python3 scripts/prepare-pr-postgres-demo.py
@@ -206,7 +209,7 @@ templates: build ## Regenerate TEMPLATES.md from the current binary
 check-templates: build ## Fail if TEMPLATES.md is stale
 	@scripts/update-templates.sh --check
 
-check-terminology: ## Fail if "schema change" is hyphenated in prose or "cutover" is split in the docs
+check-terminology: ## Fail if "schema change" is hyphenated, "cutover" is split, or a message sends the reader to someone else
 	@scripts/check-terminology.sh
 
 check-vulnerabilities: ## Fail if the code calls into a known vulnerability
@@ -651,6 +654,7 @@ test: proto test-unit test-consumer-module test-integration test-e2e ## Run all 
 test-unit: ## Run unit tests with race detection
 	$(GOTEST) -race ./...
 	python3 -B -m unittest discover -s scripts -p 'test_e2e_seed.py'
+	python3 -B -m unittest discover -s scripts -p 'test_check_terminology.py'
 
 # Verify schemabot's startup surface from a consumer module that pins a newer
 # OpenTelemetry SDK than this repo. Host binaries embedding schemabot resolve
