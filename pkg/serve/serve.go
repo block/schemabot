@@ -607,18 +607,21 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		IdleTimeout:  60 * time.Second,
 	}
 
-	go func() {
+	// Each Serve closes its listener when it returns, so the run waits for both
+	// before it returns and holds no socket afterwards.
+	var serving sync.WaitGroup
+	serving.Go(func() {
 		srv.logger.Info("starting http server", "port", port)
 		if err := server.Serve(httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http server: %w", err)
 		}
-	}()
-	go func() {
+	})
+	serving.Go(func() {
 		srv.logger.Info("starting metrics server", "port", metricsPort)
 		if err := metricsServer.Serve(metricsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("metrics server: %w", err)
 		}
-	}()
+	})
 
 	if poller != nil {
 		poller.Start(backgroundCtx)
@@ -656,6 +659,9 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 
 	srv.logger.Info("shutting down server")
 	shutdownErr := errors.Join(server.Shutdown(shutdownCtx), metricsServer.Shutdown(shutdownCtx))
+	// A Serve that had not started when Shutdown ran returns as soon as it
+	// starts, closing its listener on the way out.
+	serving.Wait()
 	return errors.Join(runErr, shutdownErr)
 }
 
@@ -1162,8 +1168,8 @@ func pinnedStorageDSN(dialect schema.Dialect, bootDSN string, cfg *api.ServerCon
 				"booted_against", boot.String(),
 				"now_configured", resolved.String(),
 				"dialect", dialect)
-			return "", fmt.Errorf("the configured storage now names %s, but this server booted against %s; "+
-				"its storage schema was converged on the database it booted against, so restart it to adopt the new storage", resolved, boot)
+			return "", fmt.Errorf("the configured storage now names %s, but this server booted against %s. "+
+				"Its storage schema was converged on the database it booted against, so restart it to adopt the new storage", resolved, boot)
 		}
 		return next, nil
 	}
@@ -1520,7 +1526,7 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 	// Single-database fallback selects the one database in config with a local
 	// DSN for env. It requires an environment to select against.
 	if env == "" {
-		return nil, fmt.Errorf("TERN_ENVIRONMENT is required for single-database gRPC mode; set it or configure target_resolver")
+		return nil, fmt.Errorf("TERN_ENVIRONMENT is required for single-database gRPC mode. Set it or configure target_resolver")
 	}
 
 	// A single LocalClient serves exactly one database, so selection must be
@@ -1541,7 +1547,7 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 	case 1:
 		// Exactly one database matches — serve it below.
 	default:
-		return nil, fmt.Errorf("environment %q matches %d databases with local DSNs (%s); single-database gRPC mode serves one database — configure target_resolver to route multiple", env, len(matches), strings.Join(matches, ", "))
+		return nil, fmt.Errorf("environment %q matches %d databases with local DSNs (%s). Single-database gRPC mode serves one database. Configure target_resolver to route several", env, len(matches), strings.Join(matches, ", "))
 	}
 
 	dbName := matches[0]
@@ -1728,7 +1734,7 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 	if previousRepoWebhookSecret != "" && repoWebhookSecret == "" {
 		// Rotating to an empty secret would turn repository webhook dispatch
 		// off and refuse every delivery still signed with the old secret.
-		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set but github.repo-webhook-secret resolved to an empty value; set repo-webhook-secret to the new secret")
+		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set but github.repo-webhook-secret resolved to an empty value. Set repo-webhook-secret to the new secret")
 	}
 
 	ghClient := ghclient.NewClient(creds.AppID, []byte(creds.PrivateKey), logger,
@@ -1837,11 +1843,11 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 	// secret being rotated out has nothing to verify here. Refuse it rather
 	// than accept a rotation that does nothing.
 	if serverConfig.GitHub.PreviousRepoWebhookSecret != "" {
-		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set, but repository webhooks are not served when apps: is configured; remove it")
+		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set, but repository webhooks are not served when apps: is configured. Remove it")
 	}
 	for _, e := range entries {
 		if e.cfg.PreviousRepoWebhookSecret != "" {
-			return webhookRuntime{}, fmt.Errorf("app %q sets previous-repo-webhook-secret, but repository webhooks are not served when apps: is configured; remove it", e.name)
+			return webhookRuntime{}, fmt.Errorf("app %q sets previous-repo-webhook-secret, but repository webhooks are not served when apps: is configured. Remove it", e.name)
 		}
 		privateKey, err := e.cfg.ResolvePrivateKey()
 		if err != nil {
@@ -2036,8 +2042,8 @@ func validateStorageRetentionWindows(cfg *api.ServerConfig) error {
 		return nil
 	}
 	return fmt.Errorf("storage_retention.webhook_events is %s, shorter than the %s the webhook reconciler still reads: "+
-		"its lookback is %s (WEBHOOK_RECONCILE_LOOKBACK, or its default when unset) plus a %s grace plus a %s failed-delivery cool-off; "+
-		"set storage_retention.webhook_events to at least %s, or shorten WEBHOOK_RECONCILE_LOOKBACK",
+		"its lookback is %s (WEBHOOK_RECONCILE_LOOKBACK, or its default when unset) plus a %s grace plus a %s failed-delivery cool-off. "+
+		"Set storage_retention.webhook_events to at least %s, or shorten WEBHOOK_RECONCILE_LOOKBACK",
 		window, coverage.Total(), coverage.Lookback, coverage.Grace, coverage.FailedCoverageCoolOff, coverage.Total())
 }
 
@@ -2126,7 +2132,7 @@ func checkSuiteRecoveryOptions(logger *slog.Logger) []webhook.HandlerOption {
 // function. The local host injects its private-token authorizer separately and
 // rejects service authentication configuration before Build.
 func buildServerAuthorizer(ctx context.Context, cfg *api.ServerConfig, logger *slog.Logger) (auth.Authorizer, error) {
-	return buildAuthorizer(ctx, cfg.Auth, cfg.PRCommandAuthorization.AdminTeams, cfg.ScopedWriteGroupUnion(), logger)
+	return buildAuthorizer(ctx, cfg.Auth, cfg.PRCommandAuthorization.AdminTeams, cfg.ScopedWriteGroupUnion(), cfg.ControlGroupUnion(), logger)
 }
 
 // buildAuthorizer selects the API authorizer from config. The default
@@ -2136,8 +2142,9 @@ func buildServerAuthorizer(ctx context.Context, cfg *api.ServerConfig, logger *s
 // rather than silently disabling auth.
 // operatorGroups is the union of every database's operator_groups; forward-auth
 // admits its members to the write tier, with per-database enforcement in the
-// handlers.
-func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, operatorGroups []string, logger *slog.Logger) (auth.Authorizer, error) {
+// handlers. controlGroups is the union of every database's control_groups;
+// forward-auth admits its members to the control tier only.
+func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, operatorGroups, controlGroups []string, logger *slog.Logger) (auth.Authorizer, error) {
 	// Embedders can pass a config that never went through the config
 	// loader's validation. Validate it here, before choosing an
 	// authenticator, so a rule the loader enforces, such as tokens listed
@@ -2174,6 +2181,7 @@ func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, opera
 			"read_groups", len(fa.ReadGroups),
 			"write_groups", len(fa.WriteGroups),
 			"operator_groups", len(operatorGroups),
+			"control_groups", len(controlGroups),
 			"trusted_gateway_spiffe", len(fa.TrustedGatewaySPIFFE),
 			"read_service_spiffe", len(fa.ReadServiceSPIFFE),
 			"trusted_mesh_loopback_sources", len(fa.TrustedMeshLoopbackSources))
@@ -2186,6 +2194,7 @@ func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, opera
 			ReadGroups:                 fa.ReadGroups,
 			WriteGroups:                fa.WriteGroups,
 			OperatorGroups:             operatorGroups,
+			ControlGroups:              controlGroups,
 			TrustedGatewaySPIFFE:       fa.TrustedGatewaySPIFFE,
 			CallerSPIFFEHeader:         fa.CallerSPIFFEHeader,
 			ReadServiceSPIFFE:          fa.ReadServiceSPIFFE,

@@ -184,7 +184,7 @@ func (s *Service) handleLockAcquire(w http.ResponseWriter, r *http.Request) {
 			"repository", req.Repository, "database", req.Database, "database_type", req.DatabaseType,
 			"owner", req.Owner)
 		s.writeError(w, http.StatusInternalServerError,
-			fmt.Sprintf("lock on database %q was released before this acquire could be confirmed; nothing is held, retry", req.Database))
+			fmt.Sprintf("lock on database %q was released before this acquire could be confirmed. Nothing is held, so retry the acquire", req.Database))
 		return
 	}
 	if scoped && !s.scopedLockAcquireHeld(w, r, req, lock.ID, acquired) {
@@ -215,7 +215,7 @@ func (s *Service) writeLockReadBackFailed(w http.ResponseWriter, r *http.Request
 	}
 	s.logger.Error("lock acquire created the lock but could not read it back; the lock stays held under this owner and is not reported held", attrs...)
 	s.writeError(w, http.StatusInternalServerError,
-		fmt.Sprintf("lock on database %q was acquired but could not be read back, so it is not reported held; the lock may be held under owner %q: retry the acquire to confirm it, or release it under that owner",
+		fmt.Sprintf("lock on database %q was acquired but could not be read back, so it is not reported held. The lock may be held under owner %q. Retry the acquire to confirm it, or release it under that owner",
 			req.Database, req.Owner))
 }
 
@@ -520,7 +520,7 @@ func (s *Service) releaseScopedLock(w http.ResponseWriter, r *http.Request, req 
 		s.logger.Warn("scoped lock release refused: the lock was released and acquired again after it was checked; the new lock stays held",
 			logAttrs...)
 		s.writeError(w, http.StatusConflict,
-			fmt.Sprintf("lock on database %q was released and acquired again while this release ran; nothing was released, check the lock and retry", req.Database))
+			fmt.Sprintf("lock on database %q was released and acquired again while this release ran. Nothing was released. Check the lock and retry", req.Database))
 		return
 	}
 	if errors.Is(err, storage.ErrLockNotOwned) {
@@ -674,16 +674,16 @@ func (s *Service) scopedLockDenialMessage(operation, action string, lock *storag
 	database := lock.DatabaseName
 	switch refusal {
 	case lockRefusalAcquirerUnrecorded:
-		return fmt.Sprintf("%s on database %q: the lock is held under owner %q, the owner you sent, but records no verified acquirer (a lock taken by a server version that did not record acquirers, by a PR apply, or through the loopback break-glass lane records none), so no operator grant covers %s it; a deployment write group (%s) may release it",
+		return fmt.Sprintf("%s on database %q: the lock is held under owner %q, the owner you sent, but records no verified acquirer (a lock taken by a server version that did not record acquirers, by a PR apply, or through the loopback break-glass lane records none), so no operator grant covers %s it. A deployment write group (%s) may release it",
 			operation, database, lock.Owner, action, writeGroups)
 	case lockRefusalAcquirerNoOperatorGroup:
-		return fmt.Sprintf("%s on database %q: the lock was acquired by a caller in none of the database's operator groups, so no operator grant covers %s it; a deployment write group (%s) may release it",
+		return fmt.Sprintf("%s on database %q: the lock was acquired by a caller in none of the database's operator groups, so no operator grant covers %s it. A deployment write group (%s) may release it",
 			operation, database, action, writeGroups)
 	case lockRefusalAcquirerOtherOperatorGroup:
-		return fmt.Sprintf("%s on database %q: the lock was acquired under operator groups (%s), and you are a member of none of them; a member of one of those groups or of a deployment write group (%s) may release it",
+		return fmt.Sprintf("%s on database %q: the lock was acquired under operator groups (%s), and you are a member of none of them. A member of one of those groups or of a deployment write group (%s) may release it",
 			operation, database, strings.Join(lock.Acquirer.OperatorGroups, ", "), writeGroups)
 	default:
-		return fmt.Sprintf("%s on database %q: your operator grant does not cover %s this lock; a deployment write group (%s) may release it",
+		return fmt.Sprintf("%s on database %q: your operator grant does not cover %s this lock. A deployment write group (%s) may release it",
 			operation, database, action, writeGroups)
 	}
 }
@@ -695,7 +695,7 @@ func (s *Service) scopedLockDenialMessage(operation, action string, lock *storag
 // fits a caller who ran any of them.
 func (s *Service) scopedLockAcquirerUnverifiedMessage(database string) string {
 	writeGroups := strings.Join(s.config.Auth.ForwardAuth.WriteGroups, ", ")
-	return fmt.Sprintf("lock_acquire on database %q: your identity is not verified, so the lock could not record who took it, and only a deployment write group (%s) could release it; this request took no lock. Retry through the authenticated gateway, or ask a member of a deployment write group to run the command for you",
+	return fmt.Sprintf("lock_acquire on database %q: your identity is not verified, so the lock could not record who took it, and only a deployment write group (%s) could release it. This request took no lock. Retry through the authenticated gateway, or ask a member of a deployment write group to run the command for you",
 		database, writeGroups)
 }
 

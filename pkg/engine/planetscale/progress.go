@@ -262,7 +262,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 // stuck cancel visible to an operator.
 const cancelInFlightWarnAfter = 15 * time.Minute
 
-const cancelInFlightTooLongLog = "deploy request cancel has not settled; the apply stays active until PlanetScale reports the deploy request cancelled or failed; check the deploy request's deployment status in PlanetScale"
+const cancelInFlightTooLongLog = "deploy request cancel has not settled. The apply stays active until PlanetScale reports the deploy request cancelled or failed. Check the deploy request's deployment status in PlanetScale"
 
 // warnOnCancelInFlightTooLong warns when a deploy request has stayed in
 // in_progress_cancel for longer than cancelInFlightWarnAfter. The outcome is

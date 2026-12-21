@@ -57,6 +57,11 @@ type Freeze struct {
 	// InEffect reports whether the freeze blocks changes now.
 	InEffect bool `json:"in_effect"`
 
+	// Ended reports a freeze whose window closed at its planned end with
+	// nobody lifting it, by the same clock as InEffect. A planned freeze
+	// before its start has neither.
+	Ended bool `json:"ended,omitempty"`
+
 	// StopSweep reports the stops that setting the freeze issued. Only the
 	// response to creating a freeze with running "stop" that is in effect at
 	// once has it.

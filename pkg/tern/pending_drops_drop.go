@@ -232,7 +232,7 @@ func (s *Server) DropPendingDrop(ctx context.Context, req *ternv1.DropPendingDro
 		}
 		// The raw error can name the server's address, account, or driver
 		// internals, so the caller is told only where to look.
-		return nil, status.Error(codes.Internal, "drop pending drop failed; see data plane logs")
+		return nil, status.Error(codes.Internal, "drop pending drop failed. See data plane logs")
 	}
 	return resp, nil
 }

@@ -245,7 +245,7 @@ are sure.
 Two records pair each copy with its source, since a quarantined name does not
 record which schema the table came from. The apply log writes a line of the
 form
-``table `app`.`users` quarantined as `_pending_drops`.`20260610143022123_users` (drop-3e9b0c7d21a4f586); recoverable until the pending drops retention period expires``
+``table `app`.`users` quarantined as `_pending_drops`.`20260610143022123_users` (drop-3e9b0c7d21a4f586). It is recoverable until the pending drops retention period expires``
 for every table it quarantines. The quarantine log,
 `_pending_drops`.`schemabot_quarantine_log`, records the same pairing on the
 target itself, one row per copy with the apply that moved it and the copy's

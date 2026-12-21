@@ -21,12 +21,12 @@ type StatusCmd struct {
 	Database    string `short:"d" help:"Database name (show apply history)"`
 	Environment string `short:"e" help:"Environment filter"`
 	Deployment  string `help:"Deployment filter"`
-	Last        string `help:"Only show applies active within this window, for example 6h or 2d; counts the latest activity on the apply or any of its deployments, so a long-running change stays listed; by default the list is bounded by --limit alone"`
-	State       string `help:"Only show applies in this state, for example running, completed, or failed_retryable; cannot be combined with --failed"`
-	Limit       int    `short:"n" help:"Maximum recent applies to show; without --state or --failed these are the finished ones, listed below every active apply (default 20, max 1000)"`
+	Last        string `help:"Only show applies active within this window, for example 6h or 2d. The latest activity on the apply or any of its deployments counts, so a long-running change stays listed. By default the list is bounded by --limit alone"`
+	State       string `help:"Only show applies in this state, for example running, completed, or failed_retryable. Cannot be combined with --failed"`
+	Limit       int    `short:"n" help:"Maximum recent applies to show. Without --state or --failed these are the finished ones, listed below every active apply (default 20, max 1000)"`
 	Failed      bool   `help:"Show only failed recent applies" name:"failed"`
-	After       string `help:"Show the page that follows this apply ID, the last one a previous page showed; repeat that page's filters"`
-	All         bool   `help:"List every matching apply, page by page; with --json the pages merge into one applies array"`
+	After       string `help:"Show the page that follows this apply ID, the last one a previous page showed. Repeat that page's filters"`
+	All         bool   `help:"List every matching apply, page by page. With --json the pages merge into one applies array"`
 	ExternalID  bool   `help:"Show external engine apply IDs" name:"external-id"`
 	JSON        bool   `help:"Output as JSON"`
 }
@@ -45,10 +45,10 @@ func (cmd *StatusCmd) Run(g *Globals) error {
 
 	if cmd.After != "" || cmd.All {
 		if cmd.ApplyIDArg != "" {
-			return fmt.Errorf("--after and --all page the recent applies list; drop them to show one apply")
+			return fmt.Errorf("--after and --all page the recent applies list. Drop them to show one apply")
 		}
 		if cmd.Database != "" {
-			return fmt.Errorf("--after and --all page the recent applies list; -d already shows every apply for the database")
+			return fmt.Errorf("--after and --all page the recent applies list, and -d already shows every apply for the database")
 		}
 	}
 
@@ -121,7 +121,7 @@ func (cmd *StatusCmd) getStatus(endpoint string, opts client.StatusOptions) (*ap
 		return nil, err
 	}
 	if result.StartingAfter != opts.After {
-		return nil, fmt.Errorf("the server did not continue after apply %s; it predates paging, so it cannot show the next page", opts.After)
+		return nil, fmt.Errorf("the server did not continue after apply %s. It predates paging, so it cannot show the next page", opts.After)
 	}
 	return result, nil
 }
@@ -257,7 +257,7 @@ func getAllStatusPages(endpoint string, opts client.StatusOptions) (*apitypes.St
 			return nil, fmt.Errorf("fetch the status page after apply %s: %w", opts.After, err)
 		}
 		if page.StartingAfter != opts.After {
-			return nil, fmt.Errorf("the server did not continue after apply %s; it predates paging, so --all cannot list every apply", opts.After)
+			return nil, fmt.Errorf("the server did not continue after apply %s. It predates paging, so --all cannot list every apply", opts.After)
 		}
 		merged.Applies = append(merged.Applies, page.Applies...)
 		merged.ActiveCount += page.ActiveCount
@@ -324,10 +324,10 @@ func showApplyByID(endpoint, applyID, environment string, outputJSON, showLoader
 // answer sends the operator to the applies the server does list.
 func applyNotFound(applyID string) error {
 	if environment, ok := cliname.RouteValue("-e"); ok && environment != "" {
-		return &NotFoundError{Message: fmt.Sprintf("apply %s isn't in %s; it may have run in another environment. Rerun with -e <environment>.",
+		return &NotFoundError{Message: fmt.Sprintf("apply %s isn't in %s. It may have run in another environment. Rerun with -e <environment>.",
 			ui.TerminalSafeLine(applyID), ui.TerminalSafeLine(environment))}
 	}
-	return &NotFoundError{Message: fmt.Sprintf("no schema change found for apply %q on this server; check the ID against the applies %s lists",
+	return &NotFoundError{Message: fmt.Sprintf("no schema change found for apply %q on this server. Check the ID against the applies %s lists",
 		applyID, cliname.Command("status"))}
 }
 
@@ -377,7 +377,7 @@ func getAllHistoryPages(endpoint, database, environment string) (*apitypes.Datab
 			return nil, fmt.Errorf("fetch the history page of %s after apply %s: %w", database, after, err)
 		}
 		if page.StartingAfter != after {
-			return nil, fmt.Errorf("the server did not continue after apply %s; it predates paging, so -d cannot list every apply", after)
+			return nil, fmt.Errorf("the server did not continue after apply %s. It predates paging, so -d cannot list every apply", after)
 		}
 		merged.Applies = append(merged.Applies, page.Applies...)
 	}

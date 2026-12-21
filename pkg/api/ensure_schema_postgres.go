@@ -685,7 +685,7 @@ func refuseQualifiedRelation(parser ddl.StatementParser, statement, table, subje
 		return nil
 	}
 	return fmt.Errorf(
-		"schema file for table %q declares %s in schema %q; a storage schema file names its relations unqualified, because the convergence resolves them through the connection's own current schema",
+		"schema file for table %q declares %s in schema %q. A storage schema file names its relations unqualified, because the convergence resolves them through the connection's own current schema",
 		table, subject, qualifier)
 }
 
@@ -713,7 +713,7 @@ func postgresExpectationsFor(parser ddl.StatementParser, table, file string) (po
 		return postgresTableExpectations{}, fmt.Errorf("classify the first statement of the schema file for table %q: %w", table, err)
 	}
 	if statementType != ddl.StatementCreateTable {
-		return postgresTableExpectations{}, fmt.Errorf("schema file for table %q must begin with CREATE TABLE; it begins with %s", table, statementType)
+		return postgresTableExpectations{}, fmt.Errorf("schema file for table %q must begin with CREATE TABLE. It begins with %s", table, statementType)
 	}
 	if created != table {
 		return postgresTableExpectations{}, fmt.Errorf("schema file for table %q declares table %q", table, created)
@@ -739,7 +739,7 @@ func postgresExpectationsFor(parser ddl.StatementParser, table, file string) (po
 		}
 		if indexName == "" {
 			return postgresTableExpectations{}, fmt.Errorf(
-				"schema file for table %q contains a statement the additive convergence cannot track: %q; only named standalone CREATE INDEX statements may follow CREATE TABLE",
+				"schema file for table %q contains a statement the additive convergence cannot track: %q. Only named standalone CREATE INDEX statements may follow CREATE TABLE",
 				table, statement)
 		}
 		if indexTable != table {
@@ -972,12 +972,12 @@ func readEmbeddedPostgresSchemaFiles() ([]string, map[string]string, error) {
 // what SchemaBot loses, why nothing else would have reported it, and the two
 // endpoints that fix it, because a pod that refuses to boot has no other
 // surface to say it on.
-const pooledStorageRefusal = "refusing to bootstrap storage database %q: the storage connection does not keep one PostgreSQL session per connection, " +
-	"which is the signature of a transaction-mode connection pooler (PgBouncer pool_mode=transaction, a hosted platform's pooled endpoint, " +
+const pooledStorageRefusal = "refusing to bootstrap storage database %q: the storage connection does not keep one PostgreSQL session per connection (%w). " +
+	"That is the signature of a transaction-mode connection pooler (PgBouncer pool_mode=transaction, a hosted platform's pooled endpoint, " +
 	"or a proxy that has stopped pinning sessions). SchemaBot serializes this bootstrap across pods, and one apply per deployment at runtime, " +
 	"with session-scoped advisory locks that such a pooler grants without excluding anyone, so two pods would converge this schema and later " +
 	"drive the same apply at once. Point the storage DSN at the database's direct session endpoint (on hosted platforms this is usually the " +
-	"standard PostgreSQL port rather than the pooled one), or run the pooler in session pool mode: %w"
+	"standard PostgreSQL port rather than the pooled one), or run the pooler in session pool mode"
 
 // pooledStorageError is the storage refusal for a pooler that the engine,
 // rather than the bootstrap's own probe, found while planning or applying.
@@ -1037,7 +1037,7 @@ type sessionAffinityVerifier interface {
 func verifyStorageSessionAffinity(ctx context.Context, db *sql.DB, locker namedlock.Locker, database string) error {
 	verifier, ok := locker.(sessionAffinityVerifier)
 	if !ok {
-		return fmt.Errorf("storage locker %T cannot verify that its advisory locks hold one PostgreSQL session; refusing to bootstrap storage database %q without cross-instance exclusion", locker, database)
+		return fmt.Errorf("storage locker %T cannot verify that its advisory locks hold one PostgreSQL session. Refusing to bootstrap storage database %q without cross-instance exclusion", locker, database)
 	}
 	if err := verifier.VerifySessionAffinity(ctx, db); err != nil {
 		if errors.Is(err, namedlock.ErrNoSessionAffinity) {
@@ -1099,7 +1099,7 @@ func acquirePostgresEnsureSchemaLock(ctx context.Context, dsn string, logger *sl
 			// taken. Nothing ran, and saying so is the whole answer: the run
 			// they stopped changed nothing, and the one they were queued
 			// behind is still going.
-			return nil, fmt.Errorf("stopped while waiting for advisory lock %q; this run changed nothing, and the convergence it was queued behind is still running: %w", ensureSchemaLockName, err)
+			return nil, fmt.Errorf("stopped while waiting for advisory lock %q (%w). This run changed nothing, and the convergence it was queued behind is still running", ensureSchemaLockName, err)
 		}
 		return nil, fmt.Errorf("acquire advisory lock: %w", err)
 	}

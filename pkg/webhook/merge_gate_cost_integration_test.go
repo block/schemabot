@@ -247,7 +247,7 @@ func TestE2EMergeGateGitHubRequestsDoNotGrowWithAppliesTimesSiblings(t *testing.
 			}
 			assert.Equal(t, schemaChangedReplanDeferredBlock.message, check.ErrorMessage)
 			assert.Equal(t, checkConclusionActionRequired, check.Conclusion)
-			assert.Contains(t, check.ChangeSummary, "re-run this check to re-plan")
+			assert.Contains(t, check.ChangeSummary, "Re-run this check to re-plan")
 			deferred[pr] = true
 		}
 		return deferred

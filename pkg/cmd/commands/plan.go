@@ -18,7 +18,6 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
-	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
@@ -29,8 +28,8 @@ import (
 type PlanCmd struct {
 	SchemaDir   string   `short:"s" help:"Schema directory with schemabot.yaml and .sql files" default:"." name:"schema_dir"`
 	Environment string   `short:"e" help:"Target environment (omit to show all environments)"`
-	Target      string   `help:"Plan only this rollout member of the environment: its target, or deployment/target when the name is ambiguous; requires -e" name:"target"`
-	Shards      []string `help:"Plan the schema change for these shards of a sharded target first, so an apply of the plan runs on them alone; a comma-separated list or a repeated flag, written --shard=-80,80-c0 since a name can start with -; requires -e" name:"shard"`
+	Target      string   `help:"Plan only this rollout member of the environment: its target, or deployment/target when the name is ambiguous. Requires -e" name:"target"`
+	Shards      []string `help:"Plan the schema change for these shards of a sharded target first, so an apply of the plan runs on them alone. Pass a comma-separated list or repeat the flag, written --shard=-80,80-c0 since a name can start with -. Requires -e" name:"shard"`
 	Repository  string   `help:"Repository name (optional, for tracking)"`
 	PullRequest int      `help:"Pull request number (optional, for tracking)" name:"pull-request"`
 	JSON        bool     `help:"Output as JSON"`
@@ -39,14 +38,14 @@ type PlanCmd struct {
 // Run executes the plan command.
 func (cmd *PlanCmd) Run(g *Globals) error {
 	if cmd.Target != "" && cmd.Environment == "" {
-		errMsg := "--target names a rollout member of one environment; pass -e with it"
+		errMsg := "--target names a rollout member of one environment. Pass -e with it"
 		if cmd.JSON {
 			return client.ExitWithJSON("invalid_request", errMsg)
 		}
 		return fmt.Errorf("%s", errMsg)
 	}
 	if len(cmd.Shards) > 0 && cmd.Environment == "" {
-		errMsg := "--shard names shards of one environment's target; pass -e with it"
+		errMsg := "--shard names shards of one environment's target. Pass -e with it"
 		if cmd.JSON {
 			return client.ExitWithJSON("invalid_request", errMsg)
 		}
@@ -482,7 +481,8 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, environment string, isA
 	// while one does the rollout gets no such verdict and each settled group
 	// says so under its own heading instead.
 	settled := len(work) > 0 && !slices.ContainsFunc(work, func(w planWork) bool { return !w.empty() }) && len(rollout.Attention) == 0
-	var rolloutWork []planWork
+	rolloutWork, sectioned := writeRolloutSections(rollout, plans, work, isApply)
+	order = groupsToList(order, work, sectioned)
 	for _, i := range order {
 		group := rollout.Groups[i]
 		members := group.Members
@@ -498,7 +498,7 @@ func writeRolloutPlanBody(result *apitypes.PlanResponse, environment string, isA
 			}
 			continue
 		}
-		writeChangeDetail(plans[i], work[i], isApply)
+		writeChangeDetail(plans[i], work[i], isApply, disclosureTargets{})
 		// Under its group's heading, a blocked change names the members it
 		// is refused on.
 		templates.WriteBlockedChanges(templates.BlockedChangeNotices(plans[i]), presentation.BlockedChangesHeading, "")
@@ -804,6 +804,7 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 		}
 	}
 	// Collect DDL changes, grouped by namespace
+	dialect := schema.DialectForDatabaseType(result.DatabaseType)
 	for _, tbl := range tables {
 		ns := renderedNamespace(tbl.Namespace, result.Database)
 		w.namespaceMap[ns] = append(w.namespaceMap[ns], templates.DDLChange{
@@ -814,6 +815,7 @@ func collectPlanWork(result *apitypes.PlanResponse) planWork {
 			CatalogOnly: tbl.LabeledCatalogOnly(),
 			Notes:       tbl.Notes,
 			Refused:     refused[[2]string{ns, tbl.DDL}],
+			Dialect:     dialect,
 		})
 	}
 	for _, c := range w.namespaceMap {
@@ -965,7 +967,7 @@ func writeChangesBody(result *apitypes.PlanResponse, environment string, isApply
 		writeUnmatchedDropTables(result)
 		return
 	}
-	writeChangeDetail(result, w, isApply)
+	writeChangeDetail(result, w, isApply, disclosureTargets{})
 
 	// Show advisory (non-error) lint violations
 	lintViolations := result.LintNonErrors()
@@ -1007,7 +1009,7 @@ func writePlanGuidance(result *apitypes.PlanResponse, isApply bool) {
 // writeChangeDetail writes one plan's DDL and VSchema changes grouped by
 // namespace, then its direct-execution and unsafe-change disclosures. It
 // writes no summary, so a rollout can close every group's detail with one.
-func writeChangeDetail(result *apitypes.PlanResponse, w planWork, isApply bool) {
+func writeChangeDetail(result *apitypes.PlanResponse, w planWork, isApply bool, on disclosureTargets) {
 	// Build VSchema diff map by keyspace for merging into namespace changes
 	vsDiffByKS := make(map[string]string)
 	for _, vc := range w.vschemaChanges {
@@ -1033,18 +1035,51 @@ func writeChangeDetail(result *apitypes.PlanResponse, w planWork, isApply bool) 
 		templates.WriteNamespaceChanges(nsChanges, !isVitess, result.Database, schema.DialectForDatabaseType(result.DatabaseType))
 	}
 
-	// A direct-execution change runs as native DDL that blocks writes to its
-	// table for as long as it runs, so it is disclosed under the plan that runs
-	// it, with the reason the policy routed it there.
-	templates.WriteChangeNotice(glyph.Attention, "Direct execution: runs as native MySQL DDL, not through Spirit, and blocks writes to the table while it runs:", directChangeNotices(result))
+	// A direct-execution change runs as native DDL rather than an online copy,
+	// so it is disclosed under the plan that runs it, with the reason the policy
+	// routed it there and the docs that say what it does to the table.
+	templates.WriteDirectChangeNotice(on.name(directChangeNotices(result), on.direct))
 
 	// Check for unsafe changes and show with ⚠️ (attention — the changes await consent)
 	// Skip in apply context — apply shows its own 🚨 warning via WriteUnsafeWarningAllowed.
 	// A refused change is listed once, as refused, so it is left out here.
-	unsafeChanges := result.DisclosedUnsafeChanges()
+	unsafeChanges := on.name(result.DisclosedUnsafeChanges(), on.unsafe)
 	if len(unsafeChanges) > 0 && !isApply {
 		templates.WriteUnsafeChangesWarning(unsafeChanges)
 	}
+}
+
+// writeRolloutSections lists the statements of a rollout whose groups share
+// them once each, under the members that run them, as the PR comment does,
+// and reports whether it did, with the work it listed. A rollout the
+// sections cannot list keeps every group.
+func writeRolloutSections(rollout *apitypes.PlanRolloutResponse, plans []*apitypes.PlanResponse, work []planWork, isApply bool) ([]planWork, bool) {
+	noun := templates.RolloutNoun(rollout)
+	sections, sectioned := rolloutStatementSections(noun, rollout, plans, work)
+	if !sectioned {
+		return nil, false
+	}
+	for _, sec := range sections {
+		fmt.Print(templates.FormatRolloutGroupHeading(noun, sec.members, rollout.Members, opensOnNamespaceHeader(sec.plan, sec.work)))
+		writeChangeDetail(sec.plan, sec.work, isApply, sec.on)
+	}
+	var listed []planWork
+	for _, w := range work {
+		if !w.empty() {
+			listed = append(listed, w)
+		}
+	}
+	return listed, true
+}
+
+// groupsToList is the groups, from order, still to list under their own
+// headings: every group, or once the sections listed the changes, those with
+// none, which still say so under their own headings.
+func groupsToList(order []int, work []planWork, sectioned bool) []int {
+	if !sectioned {
+		return order
+	}
+	return slices.DeleteFunc(order, func(i int) bool { return !work[i].empty() })
 }
 
 // directChangeNotices lists the plan's direct-execution changes one per
@@ -1052,6 +1087,11 @@ func writeChangeDetail(result *apitypes.PlanResponse, w planWork, isApply bool) 
 // shard of a namespace is named once, and the same table run directly in two
 // namespaces is named in each. When the notices span more than one namespace,
 // each table is qualified with its namespace so the two entries read apart.
+//
+// A notice carries the DDL of the first statement that runs directly on its
+// table. The engine plans one statement per table, and the direct execution
+// policy decides it by the table's size, so a table's notice in one namespace
+// stands for its only statement there.
 func directChangeNotices(result *apitypes.PlanResponse) []templates.UnsafeChange {
 	type notice struct {
 		namespace string
@@ -1060,17 +1100,20 @@ func directChangeNotices(result *apitypes.PlanResponse) []templates.UnsafeChange
 	var found []notice
 	seen := make(map[[3]string]bool)
 	namespaces := make(map[string]bool)
+	// A plan that changes several namespaces names each notice's namespace,
+	// even when only one of them runs anything directly, so the notice says
+	// which namespace's table blocks writes.
 	add := func(namespace string, tc *apitypes.TableChangeResponse) {
+		ns := renderedNamespace(cmp.Or(namespace, tc.Namespace), result.Database)
+		namespaces[ns] = true
 		if !tc.DirectExecution() {
 			return
 		}
-		ns := renderedNamespace(cmp.Or(namespace, tc.Namespace), result.Database)
 		key := [3]string{ns, tc.TableName, tc.ModeReason}
 		if seen[key] {
 			return
 		}
 		seen[key] = true
-		namespaces[ns] = true
 		found = append(found, notice{namespace: ns, change: tc})
 	}
 	for _, sc := range result.Changes {
@@ -1095,7 +1138,7 @@ func directChangeNotices(result *apitypes.PlanResponse) []templates.UnsafeChange
 		if len(namespaces) > 1 {
 			table = n.namespace + "." + table
 		}
-		notices = append(notices, templates.UnsafeChange{Table: table, Reason: n.change.ModeReason, ChangeType: n.change.ChangeType})
+		notices = append(notices, templates.UnsafeChange{Table: table, Reason: n.change.ModeReason, DDL: n.change.DDL, ChangeType: n.change.ChangeType})
 	}
 	return notices
 }
@@ -1187,9 +1230,12 @@ func planFingerprint(result *apitypes.PlanResponse) string {
 		return "no-changes"
 	}
 
+	// An unsafe finding's line names the namespace it holds in, so two
+	// environments whose findings hold in different namespaces render apart
+	// even when the DDL and the findings read the same.
 	var unsafeFindings []string
 	for _, change := range result.UnsafeChanges() {
-		unsafeFindings = append(unsafeFindings, change.Table+":"+change.ChangeType+":"+change.Reason)
+		unsafeFindings = append(unsafeFindings, fmt.Sprintf("%s:%d:%s:%s:%s", renderedNamespace(change.Namespace, result.Database), change.PlanNamespaces, change.Table, change.ChangeType, change.Reason))
 	}
 	// A refusal is part of what the plan's output says, so two plans that run
 	// the same DDL but are refused differently render apart.

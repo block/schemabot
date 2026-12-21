@@ -58,6 +58,6 @@ func TestEnginePlanRefusesWhatThePlanningRoleCannotRead(t *testing.T) {
 			"orders.sql": "CREATE TABLE orders (id bigint PRIMARY KEY, customer_id bigint REFERENCES customers (id))",
 		}}})
 		assert.True(t, engine.IsPlanRefused(err), "%v", err)
-		assert.EqualError(t, err, `grant SchemaBot's role SELECT on the table a foreign key references, then re-plan: permission denied for table customers (SQLSTATE 42501; file "public"/"orders.sql")`)
+		assert.EqualError(t, err, `grant SchemaBot's role SELECT on the table a foreign key references, then re-plan: permission denied for table customers (SQLSTATE 42501, file "public"/"orders.sql")`)
 	})
 }

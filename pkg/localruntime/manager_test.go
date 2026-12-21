@@ -372,7 +372,7 @@ func TestExitedDuringStartupIgnoresAnotherStartsFailure(t *testing.T) {
 	require.NoError(t, writeJSON(filepath.Join(dir, "manifest.json"), Record{ID: filepath.Base(dir), Generation: "later", State: "failed", Failure: "parse config file: field later not found"}))
 
 	err := manager.exitedDuringStartup("earlier")
-	assert.Equal(t, "local runtime exited during startup; inspect "+filepath.Join(dir, "runtime.log"), err.Error())
+	assert.Equal(t, "local runtime exited during startup. Inspect "+filepath.Join(dir, "runtime.log"), err.Error())
 
 	err = manager.exitedDuringStartup("later")
 	assert.Equal(t, "local runtime exited during startup: parse config file: field later not found (full log: "+filepath.Join(dir, "runtime.log")+")", err.Error())
@@ -441,7 +441,7 @@ func TestOtherBuildNamesVersionsOnlyWhenTheyDiffer(t *testing.T) {
 			refusal := &OtherBuildError{ID: "orders-dev", RuntimeVersion: tc.runtimeVersion, Version: tc.version}
 			assert.EqualError(t, refusal, "local runtime orders-dev is running "+tc.build)
 			connection := Connection{Record: Record{ID: "orders-dev", Version: tc.runtimeVersion}, OtherBuild: true}
-			assert.Equal(t, "local runtime orders-dev is running "+tc.build+". Once no apply is running on it, run `schemabot local stop orders-dev`; the next command starts this build",
+			assert.Equal(t, "local runtime orders-dev is running "+tc.build+". Once no apply is running on it, run `schemabot local stop orders-dev`. The next command starts this build",
 				OtherBuildWarning("schemabot", connection, tc.version))
 		})
 	}

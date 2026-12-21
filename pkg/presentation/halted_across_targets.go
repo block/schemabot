@@ -5,6 +5,7 @@ import (
 
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // A table rolled up across a rollout's targets leads its line with one of
@@ -112,4 +113,43 @@ func HaltedAcrossTargetsLabel(status string, began bool) string {
 	default:
 		return status
 	}
+}
+
+// StoppedProgress is how far a stopped table got across its targets: the rows
+// its targets copied of the rows they had to copy, the percent its bar fills,
+// and the percent its line reads.
+type StoppedProgress struct {
+	Copied, Total int64
+	Percent       int
+	Text          string
+}
+
+// StoppedAcrossTargets is how far a stopped table got across its targets, so
+// the CLI and the PR comment both show where a stopped rollout left the table
+// rather than only that it stopped (UX-7). A target that completed the change
+// counts in full, and every other target counts the rows it copied, capped at
+// its own total. It cannot use SumTargetRows, which leaves stopped targets out
+// because their rows are not progressing: here the rows a stopped target
+// copied are the point. ok is false when a target's rows are not known, since
+// a bar would then guess at how far that target got.
+func StoppedAcrossTargets(parts []Part) (StoppedProgress, bool) {
+	var p StoppedProgress
+	for _, part := range parts {
+		if part.RowsTotal <= 0 {
+			return StoppedProgress{}, false
+		}
+		p.Total += part.RowsTotal
+		if state.IsState(part.Status, state.Task.Completed, state.Task.RevertWindow) {
+			p.Copied += part.RowsTotal
+			continue
+		}
+		p.Copied += ui.ClampRows(part.RowsCopied, part.RowsTotal)
+	}
+	if p.Total == 0 {
+		return StoppedProgress{}, false
+	}
+	whole := min(int(p.Copied*100/p.Total), 99)
+	p.Percent = ui.RowCopyDisplayPercent(whole, p.Copied)
+	p.Text = AcrossTargetsPercent(whole, true, p.Copied, p.Total)
+	return p, true
 }

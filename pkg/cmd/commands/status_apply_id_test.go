@@ -31,7 +31,7 @@ func statusByApplyIDServer(t *testing.T, status int, body string) *httptest.Serv
 // the server has no record of.
 func TestStatusByApplyIDReportsEngineUnavailableAsError(t *testing.T) {
 	server := statusByApplyIDServer(t, http.StatusServiceUnavailable,
-		`{"error":"SchemaBot could not read this apply's progress from its schema change engine. Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.","error_code":"engine_unavailable"}`)
+		`{"error":"SchemaBot could not read this apply's progress from its schema change engine. Retry in a moment. If it keeps failing, the cause is in the SchemaBot server log.","error_code":"engine_unavailable"}`)
 
 	err := (&StatusCmd{ApplyIDArg: "apply-example-1", JSON: true}).Run(&Globals{Endpoint: server.URL})
 
@@ -82,7 +82,7 @@ func TestStatusByApplyIDReportsUnknownApplyAsNotFound(t *testing.T) {
 		require.ErrorAs(t, err, &notFound, "json=%v", outputJSON)
 		assert.Equal(t, apitypes.ErrCodeNotFound, notFound.ErrorCode())
 		assert.Contains(t, err.Error(), `no schema change found for apply "apply-example-1" on this server`)
-		assert.Contains(t, err.Error(), "check the ID against the applies")
+		assert.Contains(t, err.Error(), "Check the ID against the applies")
 		assert.Equal(t, 1, ExitCodeFor(err))
 	}
 }
