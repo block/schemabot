@@ -1642,8 +1642,8 @@ row it found and only while that row still carries the plan it found (`AcquireIf
 
 ## Control operations (CO)
 
-Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and the Control
-Operations section of [AGENTS.md](../AGENTS.md).
+Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and
+[control-operations.md](../.agents/rules/control-operations.md).
 
 ### CO-1: Durable before acknowledged
 
@@ -3044,7 +3044,8 @@ relevant registry to a hand-maintained list.
 ## Engineering rules live in AGENTS.md
 
 The process-level rules that keep this codebase reviewable belong in
-[AGENTS.md](../AGENTS.md) rather than here: never silently fail, error early and never swallow,
+[AGENTS.md](../AGENTS.md), its area rules such as [go.md](../.agents/rules/go.md), and the
+[pull-requests skill](../.agents/skills/pull-requests/SKILL.md) rather than here: never silently fail, error early and never swallow,
 no silent branch cases, wrap errors with identifiers, logs answer the triage question, name
 compound predicates, one owner closes a handle, tests prove documented behavior. This document
 holds invariants about the **running system**; that one holds invariants about **how we write
