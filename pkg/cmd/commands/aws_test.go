@@ -145,9 +145,9 @@ func TestAWSSetupCommandsWaitForEachOther(t *testing.T) {
 	require.NoError(t, err)
 
 	_, _, _, err = loadLockedAWSSetup("trial")
-	require.ErrorContains(t, err, "another `schemabot aws` command is working on trial; wait for it to finish")
-	require.ErrorContains(t, (&AWSExportCmd{awsSetupFlags: awsSetupFlags{Name: "trial"}}).Run(), "wait for it to finish")
-	require.ErrorContains(t, (&AWSDestroyCmd{awsSetupFlags: awsSetupFlags{Name: "trial"}}).Run(t.Context()), "wait for it to finish")
+	require.ErrorContains(t, err, "another `schemabot aws` command is working on trial. Wait for it to finish")
+	require.ErrorContains(t, (&AWSExportCmd{awsSetupFlags: awsSetupFlags{Name: "trial"}}).Run(), "Wait for it to finish")
+	require.ErrorContains(t, (&AWSDestroyCmd{awsSetupFlags: awsSetupFlags{Name: "trial"}}).Run(t.Context()), "Wait for it to finish")
 
 	unlock()
 	_, setup, release, err := loadLockedAWSSetup("trial")

@@ -28,7 +28,7 @@ func Export(dir, target string) error {
 	case err != nil:
 		return fmt.Errorf("read %s: %w", target, err)
 	case len(entries) > 0:
-		return fmt.Errorf("%s is not empty; export into a new folder", target)
+		return fmt.Errorf("%s is not empty. Export into a new folder", target)
 	}
 	if err := os.MkdirAll(target, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", target, err)

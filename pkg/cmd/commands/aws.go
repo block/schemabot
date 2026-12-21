@@ -77,7 +77,7 @@ func (s awsSetup) refuseExported(command string) error {
 	if s.ExportedTo == "" {
 		return nil
 	}
-	return fmt.Errorf("%s was exported to %s and is managed there now; run Terraform in that folder instead of `%s aws %s`", s.Name, s.ExportedTo, cliname.Name(), command)
+	return fmt.Errorf("%s was exported to %s and is managed there now. Run Terraform in that folder instead of `%s aws %s`", s.Name, s.ExportedTo, cliname.Name(), command)
 }
 
 // liveAWSSetup is the setup a create builds on: the recorded one, unless a
@@ -413,7 +413,7 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 // AWSExportCmd copies a setup's Terraform into a folder the user owns.
 type AWSExportCmd struct {
 	awsSetupFlags
-	Dir string `arg:"" optional:"" help:"Folder to export into; it must be empty or not exist (default: ./<name>-terraform)"`
+	Dir string `arg:"" optional:"" help:"Folder to export into. It must be empty or not exist (default: ./<name>-terraform)"`
 }
 
 func (cmd *AWSExportCmd) Run() error {
@@ -506,7 +506,7 @@ func (f awsSetupFlags) nameFlag() string {
 func lockAWSSetup(dir, name string) (release func(), err error) {
 	lock, err := filelock.Lock(filepath.Join(dir, awsSetupLockFile))
 	if errors.Is(err, filelock.ErrBusy) {
-		return nil, fmt.Errorf("another `%s aws` command is working on %s; wait for it to finish", cliname.Name(), name)
+		return nil, fmt.Errorf("another `%s aws` command is working on %s. Wait for it to finish", cliname.Name(), name)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("lock setup %s: %w", name, err)
