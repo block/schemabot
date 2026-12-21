@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,4 +52,20 @@ func TestDropRefusesAPolicyThatKeepsCopies(t *testing.T) {
 			require.ErrorIs(t, err, tc.want)
 		}
 	}
+}
+
+// A refusal names the copy it refuses where the copy is: a PostgreSQL copy in
+// its own quarantine schema, and a MySQL copy in the pending drops database.
+func TestRefusedErrorNamesTheCopyWhereItIs(t *testing.T) {
+	postgres := &RefusedError{
+		Copy:   Copy{Schema: "_pending_drops_20261215090000000_orders", Table: "orders", SourceSchema: "public", SourceTable: "orders"},
+		Reason: ErrMoveFenced,
+	}
+	assert.Equal(t, "_pending_drops_20261215090000000_orders.orders, copy of public.orders: "+ErrMoveFenced.Error(), postgres.Error())
+
+	mysql := &RefusedError{
+		Copy:   Copy{Table: "20261215090000000_orders", SourceSchema: "shop", SourceTable: "orders"},
+		Reason: ErrRecordChanged,
+	}
+	assert.Equal(t, Database+".20261215090000000_orders, copy of shop.orders: "+ErrRecordChanged.Error(), mysql.Error())
 }

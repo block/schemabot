@@ -203,6 +203,22 @@ func TestApplyReleasesItsLockWhenTheServerRefusesTheApply(t *testing.T) {
 	assert.Contains(t, out, "🔓 Lock released for testdb (mysql)")
 }
 
+// The server could not reach the engine of the deployment that would run the
+// apply, so it answers 503 engine_unavailable before storing anything. That
+// answer is a refusal like a 4xx, so the lock this apply took is released and
+// the operator's next apply is not refused by their own lock.
+func TestApplyReleasesItsLockWhenTheServerCannotReachTheEngine(t *testing.T) {
+	t.Setenv("SCHEMABOT_TOKEN", "fictional-unsubmitted-lock-test")
+	body := `{"error":"SchemaBot could not reach the deployment that runs it.","error_code":"engine_unavailable"}`
+	server, releases := unsubmittedLockServer{acquireBody: acquireCreatedLock, applyStatus: http.StatusServiceUnavailable, applyBody: body, releaseStatus: http.StatusOK}.start(t)
+
+	out, err := runUnsubmittedApply(t.Context(), writeTestSchemaDir(t), server)
+
+	require.Error(t, err)
+	assert.Equal(t, int32(1), releases.Load(), out)
+	assert.Contains(t, out, "🔓 Lock released for testdb (mysql)")
+}
+
 // A server error leaves it unknown whether the apply was stored before the
 // failure, so the lock stays held: releasing it could let a second apply start
 // on a database the first one is changing.

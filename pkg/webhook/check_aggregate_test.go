@@ -808,7 +808,7 @@ func TestAggregateSummaryNamesAReplanForAChangedSchema(t *testing.T) {
 	replan := func(block checkBlockReason) *storage.Check {
 		return &storage.Check{DatabaseName: "orders", DatabaseType: "postgres", Environment: "staging",
 			Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, BlockingReason: block.blockingReason,
-			ChangeSummary: "schema for orders in staging changed (apply apply-1); re-run this check to re-plan"}
+			ChangeSummary: "schema for orders in staging changed (apply apply-1). Re-run this check to re-plan"}
 	}
 	pendingApply := &storage.Check{DatabaseName: "users", DatabaseType: "postgres", Environment: "staging",
 		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, HasChanges: true, ChangeSummary: "1 alter"}

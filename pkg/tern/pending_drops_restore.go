@@ -76,6 +76,12 @@ func restoreRefusalOf(err error) (ternv1.RestorePendingDropRefusal, *ternv1.Pend
 // target, so no apply runs while it restores. An engine with no quarantine
 // fails with ErrPendingDropsUnsupported.
 func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.RestorePendingDropRequest) (*ternv1.RestorePendingDropResponse, error) {
+	if namespaces := req.GetQuarantineNamespaces(); !req.GetCheckOnly() && len(namespaces) > 0 && len(namespaces) != len(req.GetTables()) {
+		// Each namespace names the copy of the table at its index, so lists of
+		// different lengths name no set of copies. A check ignores both lists.
+		return nil, fmt.Errorf("restore pending drop %s for database %s: %d quarantine namespaces cannot name %d tables",
+			req.GetDropId(), c.config.Database, len(namespaces), len(req.GetTables()))
+	}
 	quarantine, err := c.pendingDropQuarantine("restore pending drop")
 	if err != nil {
 		return nil, err
@@ -85,9 +91,11 @@ func (c *LocalClient) RestorePendingDrop(ctx context.Context, req *ternv1.Restor
 		Database:    c.config.Database,
 		Environment: req.GetEnvironment(),
 		DropID:      req.GetDropId(),
-		Schemas:     c.overriddenSchemas(),
+		Namespaces:  c.overriddenSchemas(),
 		CheckOnly:   req.GetCheckOnly(),
 		Tables:      req.GetTables(),
+
+		QuarantineNamespaces: req.GetQuarantineNamespaces(),
 	})
 	var serverIdentity string
 	if result != nil {
@@ -195,7 +203,7 @@ func (s *Server) RestorePendingDrop(ctx context.Context, req *ternv1.RestorePend
 		}
 		// The raw error can name the server's address, account, or driver
 		// internals, so the caller is told only where to look.
-		return nil, status.Error(codes.Internal, "restore pending drop failed; see data plane logs")
+		return nil, status.Error(codes.Internal, "restore pending drop failed. See data plane logs")
 	}
 	return resp, nil
 }

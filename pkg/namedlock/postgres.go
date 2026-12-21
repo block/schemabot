@@ -23,6 +23,11 @@ const lockNotAvailable = "55P03"
 // already suspect.
 const undoAcquireUnlockTimeout = 5 * time.Second
 
+// acquireStatementMargin is how far the statement_timeout of a bounded
+// acquire outlasts its lock_timeout, so the wait ends on lock_timeout, never
+// on a shorter statement_timeout the session carries.
+const acquireStatementMargin = 5 * time.Second
+
 // Postgres implements Locker with PostgreSQL session-level advisory locks
 // (pg_advisory_lock / pg_advisory_unlock). Like MySQL's GET_LOCK, the lock is
 // bound to the connection's session, so callers must pass the same *sql.Conn
@@ -56,8 +61,10 @@ var _ Locker = Postgres{}
 // Acquire takes the advisory lock for name, waiting up to wait for it. A zero
 // wait attempts the lock without waiting (pg_try_advisory_lock). A positive
 // wait is enforced server-side by a lock_timeout scoped to a transaction
-// around pg_advisory_lock: set_config(..., is_local => true) reverts the
-// timeout at transaction end — including the abort when the wait elapses — so
+// around pg_advisory_lock, with a statement_timeout scoped the same way that
+// outlasts it, so a session's own shorter statement_timeout cannot end the
+// wait early: set_config(..., is_local => true) reverts both timeouts at
+// transaction end — including the abort when the wait elapses — so
 // it can never leak into later statements on the connection, while the
 // session-level advisory lock itself survives the commit and is held until
 // Release or until the session ends. Sub-millisecond waits round up to the next
@@ -84,6 +91,10 @@ func (Postgres) Acquire(ctx context.Context, conn *sql.Conn, name string, wait t
 	waitMillis := int64((wait + time.Millisecond - 1) / time.Millisecond)
 	if _, err := tx.ExecContext(ctx, "SELECT set_config('lock_timeout', $1, true)", strconv.FormatInt(waitMillis, 10)); err != nil {
 		return false, rollbackAfter(tx, fmt.Errorf("acquire named lock %q: set lock_timeout: %w", name, err))
+	}
+	statementMillis := waitMillis + acquireStatementMargin.Milliseconds()
+	if _, err := tx.ExecContext(ctx, "SELECT set_config('statement_timeout', $1, true)", strconv.FormatInt(statementMillis, 10)); err != nil {
+		return false, rollbackAfter(tx, fmt.Errorf("acquire named lock %q: set statement_timeout: %w", name, err))
 	}
 	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_lock($1)", key); err != nil {
 		if isLockNotAvailable(err) {
@@ -124,6 +135,18 @@ func (Postgres) Release(ctx context.Context, conn *sql.Conn, name string) (bool,
 		return false, fmt.Errorf("release named lock %q: %w", name, err)
 	}
 	return released, nil
+}
+
+// HeldBySession reports whether conn's own session holds the lock for name.
+// A caller that holds the lock while other connections do the work it
+// protects confirms it with this, since nothing else tells it the session
+// ended and took the lock with it.
+func (Postgres) HeldBySession(ctx context.Context, conn *sql.Conn, name string) (bool, error) {
+	held, err := sessionHoldsAdvisoryLock(ctx, conn, advisoryLockKey(name))
+	if err != nil {
+		return false, fmt.Errorf("check whether this session holds named lock %q: %w", name, err)
+	}
+	return held, nil
 }
 
 // HeldByAnySession reads pg_locks for the advisory key name hashes to. Unlike
@@ -179,9 +202,9 @@ func undoAcquire(ctx context.Context, conn *sql.Conn, key int64, err error) erro
 	defer cancel()
 	if _, unlockErr := conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock($1)", key); unlockErr != nil {
 		if discardErr := discardConn(conn); discardErr != nil {
-			return fmt.Errorf("%w (unlock: %w; discard connection: %w)", err, unlockErr, discardErr)
+			return fmt.Errorf("%w (unlock: %w, discard connection: %w)", err, unlockErr, discardErr)
 		}
-		return fmt.Errorf("%w (unlock: %w; connection discarded)", err, unlockErr)
+		return fmt.Errorf("%w (unlock: %w, and the connection was discarded)", err, unlockErr)
 	}
 	return err
 }

@@ -50,7 +50,7 @@ func Quarantine(ctx context.Context, db *sql.DB, logger *slog.Logger, applyIdent
 			return nil, err
 		}
 	}
-	session, release, err := takeServerLock(ctx, db, logger, moveLockWait, "move tables into pending drops")
+	session, release, err := takeServerLock(ctx, db, logger, moveLockWait, "move tables into pending drops", moveAttrs(applyIdentifier, moved)...)
 	if err != nil {
 		return nil, err
 	}
@@ -94,8 +94,9 @@ func checkFences(ctx context.Context, q rowQuerier, moved []QuarantinedTable) er
 // takeServerLock takes the server lock on a connection of its own, waiting up
 // to wait, and returns the locked session with a release that frees the lock
 // and the connection. A lock another caller still holds after wait is refused
-// with ErrCleanupRunning.
-func takeServerLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation string) (*lockedSession, func(), error) {
+// with ErrCleanupRunning. attrs name the work the lock guards in the
+// release's log.
+func takeServerLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait time.Duration, operation string, attrs ...any) (*lockedSession, func(), error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("acquire connection to %s: %w", operation, err)
@@ -111,7 +112,7 @@ func takeServerLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait t
 		return nil, nil, fmt.Errorf("%s after waiting %s for the cleanup lock %s: %w", operation, wait, serverLockName, &RefusedError{Reason: ErrCleanupRunning})
 	}
 	release := func() {
-		releaseServerLock(ctx, logger, conn, locker, serverLockName, "operation", operation)
+		releaseServerLock(ctx, logger, conn, locker, append([]any{"operation", operation}, attrs...)...)
 		closeLockConn(logger, conn)
 	}
 	session, err := newLockedSession(ctx, db, conn, logger)
@@ -120,4 +121,14 @@ func takeServerLock(ctx context.Context, db *sql.DB, logger *slog.Logger, wait t
 		return nil, nil, fmt.Errorf("%s: %w", operation, err)
 	}
 	return session, release, nil
+}
+
+// moveAttrs are the log attributes that name a batch of moves: the apply
+// that asked for them and the copies they make.
+func moveAttrs(applyIdentifier string, moved []QuarantinedTable) []any {
+	tables := make([]string, 0, len(moved))
+	for _, table := range moved {
+		tables = append(tables, table.QuarantineTable)
+	}
+	return []any{"apply_id", applyIdentifier, "quarantine_tables", tables}
 }

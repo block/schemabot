@@ -8,12 +8,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -70,14 +68,7 @@ func seedConfirmationPlan(t *testing.T, svc *api.Service, dbName, planID, enviro
 // the comments the handler posts.
 func sendApplyConfirm(t *testing.T, svc *api.Service, dbName, comment string) *planFlowResult {
 	t.Helper()
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client := gh.NewClient(nil)
-	client.BaseURL = baseURL
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": confirmEnvironmentUsersSQL}, schemabotConfig, dbName)

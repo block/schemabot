@@ -28,6 +28,26 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
+// rowScan reads the row rows is on into a T.
+type rowScan[T any] func(scanner) (T, error)
+
+// scanRows reads every remaining row of rows with scan. The caller closes rows
+// and wraps the error with what it queried.
+func scanRows[T any](rows *sql.Rows, scan rowScan[T]) ([]T, error) {
+	var out []T
+	for rows.Next() {
+		v, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // nullString returns a sql.NullString for empty strings.
 func nullString(s string) sql.NullString {
 	if s == "" {

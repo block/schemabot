@@ -38,7 +38,7 @@ In gRPC mode, the control plane sends an opaque target to the data plane. The
 data plane's `pkg/tern/target_router.go` `TargetRouter.clientForTarget` asks the
 configured inventory to resolve that target, then caches a namespace-bound
 `LocalClient`. `TargetRouter.Health` pings SchemaBot storage only. Likewise,
-`pkg/tern/local_client.go` `LocalClient.Health` calls `storage.Ping`; neither
+`pkg/tern/local_client.go` `LocalClient.Health` calls `Storage.Ping`; neither
 health path connects to a target database.
 
 The cache key contains target, database type, environment, and namespace, but

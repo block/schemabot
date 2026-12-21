@@ -277,7 +277,8 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// the polled state now tells whether a cutover is underway. A later
 			// return to waiting is a new cutover for Enter to ask for.
 			m.cutoverTriggered = false
-		} else if m.cutoverTriggered && m.cutover != nil && msg.progress != nil {
+		}
+		if m.cutover != nil && msg.progress != nil {
 			m = m.followRequestedCutover(msg.progress)
 		}
 		if !state.IsState(m.state, state.Apply.Pending) {
@@ -417,23 +418,28 @@ func controlErrorText(err error) string {
 	return ui.TerminalSafeInline(err.Error())
 }
 
-// followRequestedCutover reads one poll of an apply still waiting for cutover
-// after this watcher asked for one. The watcher takes keys again once the
-// requested cutover has run, even when it ran between two polls, or once the
-// apply refused it, whose reason the footer then shows.
+// followRequestedCutover reads one poll after this watcher asked for a cutover,
+// whatever state the apply is in, so a poll that lands while the apply is
+// stored as cutting over still records the request. The watcher takes keys
+// again once the requested cutover has run, even when it ran between two polls,
+// or once the apply refused it, whose reason the footer then shows. Either
+// outcome ends the following.
 func (m WatchModel) followRequestedCutover(progress *apitypes.ProgressResponse) WatchModel {
 	m.cutover.observe(progress)
-	if req := m.cutover.refusal(progress); req != nil {
-		text := "✗ The cutover did not run"
-		if reason := strings.TrimRight(ui.TerminalSafeInline(req.ErrorMessage), ". "); reason != "" {
-			text += ": " + reason
+	// A failed request is a refusal only once the apply is back to waiting
+	// for cutover. The next turn can also be a deployment's review gate, so
+	// it is checked in every state.
+	if state.IsState(progress.State, state.Apply.WaitingForCutover) {
+		if req := m.cutover.refusal(progress); req != nil {
+			m.changeGateAnswer = []string{cutoverRequestFailed("✗ The cutover request failed", ui.TerminalSafeInline(req.ErrorMessage)) + ". Press Enter to try again."}
+			m.cutoverTriggered = false
+			m.cutover = nil
+			return m
 		}
-		m.changeGateAnswer = []string{text + ". Press Enter to try again."}
-		m.cutoverTriggered = false
-		return m
 	}
 	if m.cutover.nextTurnWaiting(progress) {
 		m.cutoverTriggered = false
+		m.cutover = nil
 	}
 	return m
 }

@@ -283,7 +283,7 @@ func TestReplanChangedShownPlan(t *testing.T) {
 				return &replanComparisonPlans{plans: []*storage.Plan{narrowed, replanTestPlan(30, "plan_replan", dropTable)}}
 			},
 			wantPost:  true,
-			wantCause: "This PR's plan at 2026-12-08 09:00 UTC covered only target `eu/orders-eu`; this plan covers every target",
+			wantCause: "This PR's plan at 2026-12-08 09:00 UTC covered only target `eu/orders-eu`. This plan covers every target",
 		},
 		{
 			name: "the shown plan is narrowed to some shards",
@@ -293,7 +293,7 @@ func TestReplanChangedShownPlan(t *testing.T) {
 				return &replanComparisonPlans{plans: []*storage.Plan{narrowed, replanTestPlan(30, "plan_replan", dropTable)}}
 			},
 			wantPost:  true,
-			wantCause: "This PR's plan at 2026-12-08 09:00 UTC covered only shard `-80`; this plan covers every shard",
+			wantCause: "This PR's plan at 2026-12-08 09:00 UTC covered only shard `-80`. This plan covers every shard",
 		},
 		{
 			name: "every target's plan is the one shown",

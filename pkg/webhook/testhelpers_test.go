@@ -8,13 +8,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/require"
 
 	ghclient "github.com/block/schemabot/pkg/github"
@@ -74,10 +73,7 @@ func setupGitHubServer(t *testing.T) (*gh.Client, *http.ServeMux) {
 	server := httptest.NewServer(defaultOpenPullRequest(mux))
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	var err error
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
 	return client, mux
 }
 

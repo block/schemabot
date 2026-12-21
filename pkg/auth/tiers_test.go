@@ -20,7 +20,16 @@ func TestTierForRequest(t *testing.T) {
 		{http.MethodPost, "/api/plan", TierWrite}, // planning stages a change
 		{http.MethodPost, "/api/rollback/plan", TierWrite},
 		{http.MethodPost, "/api/apply", TierWrite},
-		{http.MethodPost, "/api/cutover", TierWrite},
+		// The control tier acts on an apply that was already approved.
+		{http.MethodPost, "/api/stop", TierControl},
+		{http.MethodPost, "/api/start", TierControl},
+		{http.MethodPost, "/api/cutover", TierControl},
+		{http.MethodPost, "/api/cancel", TierControl},
+		{http.MethodGet, "/api/stop", TierRead},
+		{http.MethodDelete, "/api/stop", TierWrite},
+		{http.MethodPost, "/api/revert", TierControl},
+		{http.MethodPost, "/api/skip-revert", TierControl},
+		{http.MethodPost, "/api/release", TierControl},
 		{http.MethodPost, "/api/checks/scan", TierWrite},
 		{http.MethodPost, "/api/checks/synthesize", TierWrite},
 		{http.MethodPost, "/api/settings", TierWrite},
@@ -47,6 +56,14 @@ func TestUnclassifiedNonGetPathsAreWrites(t *testing.T) {
 	}
 	assert.Equal(t, TierRead, TierForRequest(http.MethodPost, "/api/pull"),
 		"the read-only endpoints are listed by exact path")
+}
+
+// Every authorizer asks Mutates rather than comparing against TierWrite, so
+// the control tier is a mutation wherever control groups are not configured.
+func TestOnlyReadDoesNotMutate(t *testing.T) {
+	assert.False(t, TierRead.Mutates())
+	assert.True(t, TierWrite.Mutates())
+	assert.True(t, TierControl.Mutates())
 }
 
 func TestMatchesAnyGroup(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 )
 
 func previewLintViolationsOutput() {
@@ -16,7 +17,7 @@ func previewLintViolationsOutput() {
 		{Message: "no_default: Column added without DEFAULT value", Table: "users", Linter: "no_default"},
 		{Message: `Primary key column "id" has type "varchar"`, Table: "customers", Linter: "primary_key"},
 	}
-	WriteLintViolations(warnings)
+	WriteLintViolations(warnings, presentation.NamespaceScope{})
 	WriteRelatedGuidance([]string{"has_float", "no_default", "primary_key"}, true)
 }
 

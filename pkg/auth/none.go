@@ -33,7 +33,7 @@ func (a NoneAuthorizer) Middleware(next http.Handler) http.Handler {
 		if !skipAuth(r.URL.Path) {
 			tier := TierForRequest(r.Method, r.URL.Path)
 			authDecision(r, tier, "allow", "auth_disabled")
-			if tier == TierWrite {
+			if tier.Mutates() {
 				logger.Warn("auth disabled: write operation allowed without authentication",
 					"method", r.Method, "path", r.URL.Path, "remote_addr", r.RemoteAddr)
 			}

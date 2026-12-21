@@ -820,6 +820,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 	if c.driveCancelled(ctx, apply, "before a progress tick") {
 		return true
 	}
+	c.retryUnstoredRevertSkip(ctx, logger, apply, ps)
 	// A run of failed reads ends only at the read after the progress sync,
 	// the one revert handling and settlement act on. Ending it here would
 	// let a tick whose later read fails every time keep the run from ever
@@ -900,7 +901,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		logger.Warn("engine was refused the target because another run of a schema change holds it; this driver hands the apply back without recording a failure",
 			append(apply.MutableLogAttrs(), "engine_error", result.ErrorMessage)...)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
-			"The target is held by another run of a schema change; the apply is handed back to start again once it lets go", "", "")
+			"The target is held by another run of a schema change. The apply is handed back to start again once it lets go", "", "")
 		return true
 	}
 	if engineGotPastTheRefusal(result) {
@@ -1046,7 +1047,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 			logger.Error("task progress could not be persisted; this driver halts the engine and exits, leaving the apply for a later drive",
 				append(apply.MutableLogAttrs(), "consecutive_write_failures", ps.progressWriteFailures, "value_rejected", errors.Is(syncErr, storage.ErrValueRejected), "error", syncErr)...)
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventInfo, storage.LogSourceSchemaBot,
-				"Task progress could not be recorded; the drive stopped the schema change and handed the apply back. See server logs.", "", "")
+				"Task progress could not be recorded. The drive stopped the schema change and handed the apply back. See server logs.", "", "")
 			return true
 		}
 		logger.Warn("failed to persist task progress; the drive retries the write at the next poll",
@@ -1180,8 +1181,11 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 				c.resolveOrRetryRevertPhaseRequest(ctx, logger, apply, storage.ControlOperationSkipRevert,
 					storage.LogEventSkipRevertTriggered, pending, engine.NewSettledOutcomeError("%s", refusal))
 			default:
-				c.markRevertSkipped(ctx, apply)
-				ps.revertSkipped = true
+				// The engine accepted the skip, so the request completes even when
+				// the apply's own record of it could not be written: that write
+				// is retried at every progress tick, and a request left pending
+				// would never be answered once the drive stops sending the skip.
+				c.acceptRevertSkip(ctx, logger, apply, ps)
 				if err := completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationSkipRevert); err != nil {
 					logger.Warn("failed to complete skip-revert control request", "error", err)
 				}
@@ -1670,7 +1674,7 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 		}
 		if !ps.cutoverNotReadyEscalated {
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
-				fmt.Sprintf("Cutover has not been accepted by the engine backend for %s; SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(notReadyFor.Round(time.Second))), "", "")
+				fmt.Sprintf("Cutover has not been accepted by the engine backend for %s. SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(notReadyFor.Round(time.Second))), "", "")
 			ps.cutoverNotReadyEscalated = true
 		}
 		logger.Error("auto-cutover has been rejected as not-ready beyond the staging window; the engine backend is not staging the cutover and the drive keeps retrying",
@@ -1706,14 +1710,62 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 	return false
 }
 
-// markRevertSkipped records skip-revert on the apply so progress consumers know
-// finalization is in progress.
-func (c *LocalClient) markRevertSkipped(ctx context.Context, apply *storage.Apply) {
-	// Keep skip-revert persistence warnings attributable to their apply.
-	logger := c.logger.With(apply.IdentityLogAttrs()...)
-	if err := c.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
-		logger.Warn("failed to record skip-revert on apply", append(apply.MutableLogAttrs(), "error", err)...)
+// markRevertSkipped records skip-revert on the apply at the given time so
+// progress consumers know finalization is in progress, and so a driver that
+// claims the apply later does not send the skip again.
+func (c *LocalClient) markRevertSkipped(ctx context.Context, apply *storage.Apply, at time.Time) error {
+	if err := c.storage.Applies().SetRevertSkipped(ctx, apply.ID, at); err != nil {
+		return fmt.Errorf("record skip-revert on apply %s: %w", apply.ApplyIdentifier, err)
 	}
+	return nil
+}
+
+// acceptRevertSkip takes the engine's acceptance of a skip-revert into the
+// drive: the drive does not send the skip again, and the apply shows
+// skipping_revert from here on. The acceptance is recorded on the apply too. When
+// that write fails the engine has still accepted the skip, so the drive keeps
+// going and retries the write at every progress tick (see
+// retryUnstoredRevertSkip) rather than leaving storage as the one place that
+// does not know.
+func (c *LocalClient) acceptRevertSkip(ctx context.Context, logger *slog.Logger, apply *storage.Apply, ps *atomicPollState) {
+	ps.revertSkipped = true
+	acceptedAt := time.Now()
+	if err := c.markRevertSkipped(ctx, apply, acceptedAt); err != nil {
+		ps.unstoredRevertSkipAt = acceptedAt
+		logger.Warn("the engine accepted skip-revert but recording it on the apply failed; the drive retries the write at every progress tick",
+			append(apply.MutableLogAttrs(), "error", err)...)
+	}
+}
+
+// retryUnstoredRevertSkip retries the revert_skipped_at write of a skip-revert
+// the engine accepted, with the time it accepted it. It does nothing once the
+// write has landed. It runs every progress tick whatever the engine reports,
+// because the skip is already accepted and storage is the record a later driver
+// claim reads. A failure stays at Warn while it is recent and escalates to Error
+// logging plus a one-time timeline event once it has outlived
+// autoSkipRevertEscalationAfter, as a failing automatic skip does.
+func (c *LocalClient) retryUnstoredRevertSkip(ctx context.Context, logger *slog.Logger, apply *storage.Apply, ps *atomicPollState) {
+	if ps.unstoredRevertSkipAt.IsZero() {
+		return
+	}
+	if err := c.markRevertSkipped(ctx, apply, ps.unstoredRevertSkipAt); err != nil {
+		unstoredFor := time.Since(ps.unstoredRevertSkipAt)
+		if unstoredFor < autoSkipRevertEscalationAfter {
+			logger.Warn("recording the accepted skip-revert on the apply failed again; the drive retries the write at the next progress tick",
+				append(apply.MutableLogAttrs(), "unstored_for", unstoredFor, "error", err)...)
+			return
+		}
+		if !ps.unstoredRevertSkipEscalated {
+			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
+				fmt.Sprintf("The engine accepted the skip-revert, but SchemaBot has not been able to record it for %s. SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(unstoredFor.Round(time.Second))), "", "")
+			ps.unstoredRevertSkipEscalated = true
+		}
+		logger.Error("recording the accepted skip-revert on the apply has been failing beyond the escalation window; a driver that claims this apply before the write lands does not know the skip was accepted, and this drive keeps retrying",
+			append(apply.MutableLogAttrs(), "unstored_for", unstoredFor, "error", err)...)
+		return
+	}
+	logger.Info("recorded the accepted skip-revert on the apply", apply.MutableLogAttrs()...)
+	ps.unstoredRevertSkipAt = time.Time{}
 }
 
 // revertAccepted reports whether the engine has accepted an operator revert for
@@ -1797,10 +1849,9 @@ func (c *LocalClient) autoSkipRevert(ctx context.Context, logger *slog.Logger, e
 		c.resolveOrRetryAutoSkipRevert(ctx, logger, apply, ps, now, trigger, engine.NewSettledOutcomeError("%s", refusal))
 	default:
 		logger.Info("skip-revert triggered", "reason", trigger.reason)
-		c.markRevertSkipped(ctx, apply)
+		c.acceptRevertSkip(ctx, logger, apply, ps)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventSkipRevertTriggered, storage.LogSourceSchemaBot,
 			trigger.skippedEvent, state.Apply.RevertWindow, state.Apply.SkippingRevert)
-		ps.revertSkipped = true
 	}
 }
 
@@ -1826,7 +1877,7 @@ func (c *LocalClient) resolveOrRetryAutoSkipRevert(ctx context.Context, logger *
 	// so the timeline promises no more than that: a drive that claims the
 	// apply later asks the engine again and records its answer.
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
-		fmt.Sprintf("The engine refused to close the revert window: %s. SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", refusal.Error()), "", "")
+		fmt.Sprintf("The engine refused to close the revert window (%s). SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", refusal.Error()), "", "")
 }
 
 // reportAutoSkipRevertFailure logs a failed automatic skip-revert that the
@@ -1844,7 +1895,7 @@ func (c *LocalClient) reportAutoSkipRevertFailure(ctx context.Context, logger *s
 	}
 	if !ps.autoSkipRevertEscalated {
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
-			fmt.Sprintf("The engine has not accepted the skip-revert for %s; the revert window stays open and SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(failingFor.Round(time.Second))), "", "")
+			fmt.Sprintf("The engine has not accepted the skip-revert for %s. The revert window stays open and SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(failingFor.Round(time.Second))), "", "")
 		ps.autoSkipRevertEscalated = true
 	}
 	logger.Error("auto-skip revert has been failing beyond the escalation window; the revert window stays open and the drive keeps retrying",
@@ -2024,7 +2075,7 @@ func (c *LocalClient) syncAtomicTaskProgress(ctx context.Context, logger *slog.L
 			c.unrecognizedStatuses.observeTaskStatus(ctx, logger, task, tp.State)
 		}
 		c.refreshTaskDisplayFromEngine(ctx, logger, task, tp, poll)
-		recordTaskMovedCopies(logger, task, result.MovedCopies, true)
+		c.recordTaskMovedCopies(logger, task, result.MovedCopies, true)
 		prevState := task.State
 		if err := c.advanceTaskFromEngineProgress(ctx, task, tp, poll); err != nil {
 			logger.Warn("failed to persist task progress", append(task.LogAttrs(), "error", err)...)
@@ -2194,34 +2245,10 @@ func (c *LocalClient) writeShardProgress(ctx context.Context, logger *slog.Logge
 	}
 	for _, sh := range tp.Shards {
 		c.unrecognizedStatuses.observeShardStatus(ctx, logger, table, sh.Shard, sh.State)
-		// The store assigns the shard row's identifier from its key.
-		shardTask := &storage.Task{
-			ApplyID:           table.ApplyID,
-			ApplyOperationID:  table.ApplyOperationID,
-			PlanID:            table.PlanID,
-			Database:          table.Database,
-			DatabaseType:      table.DatabaseType,
-			Engine:            table.Engine,
-			Repository:        table.Repository,
-			PullRequest:       table.PullRequest,
-			Environment:       table.Environment,
-			Namespace:         table.Namespace,
-			TableName:         table.TableName,
-			Shard:             sh.Shard,
-			DDL:               table.DDL,
-			DDLAction:         table.DDLAction,
-			PlanChangeOrdinal: table.PlanChangeOrdinal,
-			ExecutionMode:     table.ExecutionMode,
-			ModeReason:        table.ModeReason,
-			State:             state.NormalizeShardStatus(sh.State),
-			RowsCopied:        sh.RowsCopied,
-			RowsTotal:         sh.RowsTotal,
-			ProgressPercent:   sh.Progress,
-			ETASeconds:        int(sh.ETASeconds),
-			CutoverAttempts:   sh.CutoverAttempts,
-			CreatedAt:         now,
-			UpdatedAt:         now,
-		}
+		shardTask := table.ShardTask(sh.Shard, now)
+		shardTask.State, shardTask.ProgressPercent = state.NormalizeShardStatus(sh.State), sh.Progress
+		shardTask.RowsCopied, shardTask.RowsTotal = sh.RowsCopied, sh.RowsTotal
+		shardTask.ETASeconds, shardTask.CutoverAttempts = int(sh.ETASeconds), sh.CutoverAttempts
 		err := c.storage.Tasks().UpsertShardProgress(ctx, shardTask)
 		if err == nil {
 			continue
