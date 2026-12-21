@@ -11,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/block/schemabot/pkg/cmd/internal/termui"
+	"github.com/block/schemabot/pkg/githubmanifest"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -31,7 +32,7 @@ type awsCreateWizard struct {
 	// whoAmI checks the AWS sign-in, and prepare works out the plan once the
 	// account and database are known. Both run off the screen's loop.
 	whoAmI  func() (awsIdentity, error)
-	prepare func(awsIdentity, string) (awsCreatePlan, error)
+	prepare func(awsIdentity, string, awsGitHubChoice) (awsCreatePlan, error)
 	// findSignIn finds the AWS CLI command that signs in again, and fails
 	// when the AWS CLI cannot; signInCommand is the one it found.
 	findSignIn    func() ([]string, error)
@@ -55,9 +56,21 @@ type awsCreateWizard struct {
 	engineSource string
 	choice       int
 
+	// savedApp is a GitHub App saved on this computer that the wizard
+	// offers to run SchemaBot as, nil when there is none to offer;
+	// checkApp asks GitHub whether it, and its test repository, can.
+	// github is what the operator chose, once githubAsked.
+	savedApp    *githubmanifest.Saved
+	checkApp    func(githubmanifest.Saved, string) (awsAppCheck, error)
+	appCheck    awsAppCheck
+	github      awsGitHubChoice
+	githubAsked bool
+
 	identity awsIdentity
 	signIn   *awsSignInNeeded
 	plan     awsCreatePlan
+	// failing names the step a failure ends the wizard in.
+	failing string
 
 	outcome awsWizardOutcome
 	err     error
@@ -71,6 +84,10 @@ const (
 	awsWizardChoosingProfile
 	awsWizardSignInNeeded
 	awsWizardChoosingDatabase
+	awsWizardChoosingGitHubApp
+	awsWizardCheckingGitHubApp
+	awsWizardGitHubAppMissing
+	awsWizardChoosingTestRepo
 	awsWizardPreparing
 	awsWizardConfirming
 	awsWizardEnded
@@ -105,6 +122,10 @@ type (
 	awsWizardPreparedMsg struct {
 		plan awsCreatePlan
 		err  error
+	}
+	awsWizardAppCheckedMsg struct {
+		check awsAppCheck
+		err   error
 	}
 )
 
@@ -249,12 +270,59 @@ func (m *awsCreateWizard) checkSignIn() tea.Cmd {
 }
 
 func (m *awsCreateWizard) preparePlan() tea.Cmd {
-	m.stage = awsWizardPreparing
-	identity, engine := m.identity, m.engine
+	m.stage, m.failing = awsWizardPreparing, "Working out the plan"
+	identity, engine, github := m.identity, m.engine, m.github
 	return func() tea.Msg {
-		plan, err := m.prepare(identity, engine)
+		plan, err := m.prepare(identity, engine, github)
 		return awsWizardPreparedMsg{plan: plan, err: err}
 	}
+}
+
+// afterDatabase asks whether to run SchemaBot as the saved GitHub App,
+// when there is one to offer, before working out the plan.
+func (m *awsCreateWizard) afterDatabase() tea.Cmd {
+	if m.savedApp != nil && !m.githubAsked {
+		m.stage = awsWizardChoosingGitHubApp
+		return nil
+	}
+	return m.preparePlan()
+}
+
+// checkSavedApp asks GitHub, off the screen's loop, whether the saved App
+// and its test repository can run SchemaBot.
+func (m *awsCreateWizard) checkSavedApp() tea.Cmd {
+	m.stage, m.failing = awsWizardCheckingGitHubApp, "Checking "+m.savedApp.App.Slug+" on GitHub"
+	check, saved, engine := m.checkApp, *m.savedApp, m.engine
+	return func() tea.Msg {
+		result, err := check(saved, engine)
+		return awsWizardAppCheckedMsg{check: result, err: err}
+	}
+}
+
+// appChecked moves on from GitHub's answer: to what the App is missing, to
+// the test repository question, or, with no test repository to offer, to
+// the plan with a new one.
+func (m *awsCreateWizard) appChecked(msg awsWizardAppCheckedMsg) tea.Cmd {
+	if msg.err != nil {
+		return m.end(awsWizardFailed, msg.err)
+	}
+	m.appCheck = msg.check
+	switch {
+	case len(msg.check.Missing) > 0:
+		m.stage = awsWizardGitHubAppMissing
+		return nil
+	case msg.check.Repo == "":
+		return m.chooseGitHub(awsGitHubChoice{App: m.savedApp, NewRepo: true})
+	}
+	m.stage = awsWizardChoosingTestRepo
+	return nil
+}
+
+// chooseGitHub settles the App and test repository, then works out the
+// plan with them.
+func (m *awsCreateWizard) chooseGitHub(choice awsGitHubChoice) tea.Cmd {
+	m.github, m.githubAsked = choice, true
+	return m.preparePlan()
 }
 
 func (m *awsCreateWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -276,6 +344,8 @@ func (m *awsCreateWizard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.profilesFound(msg)
 	case awsWizardSignedInMsg:
 		return m, m.signedIn(msg)
+	case awsWizardAppCheckedMsg:
+		return m, m.appChecked(msg)
 	case awsWizardPreparedMsg:
 		if msg.err != nil {
 			return m, m.end(awsWizardFailed, msg.err)
@@ -309,7 +379,7 @@ func (m *awsCreateWizard) signedIn(msg awsWizardSignedInMsg) tea.Cmd {
 	}
 	m.identity = msg.identity
 	if m.engine != "" {
-		return m.preparePlan()
+		return m.afterDatabase()
 	}
 	m.stage = awsWizardChoosingDatabase
 	return nil
@@ -353,7 +423,31 @@ func (m *awsCreateWizard) key(key string) tea.Cmd {
 			m.choice = (m.choice + 1) % len(awsEngines)
 		case "enter":
 			m.engine = awsEngines[m.choice].name
-			return m.preparePlan()
+			return m.afterDatabase()
+		}
+	case awsWizardChoosingGitHubApp:
+		switch key {
+		case "enter", "y":
+			return m.checkSavedApp()
+		case "n":
+			return m.chooseGitHub(awsGitHubChoice{})
+		}
+	case awsWizardGitHubAppMissing:
+		switch key {
+		case "enter":
+			return m.checkSavedApp()
+		case "n":
+			return m.chooseGitHub(awsGitHubChoice{})
+		}
+	case awsWizardChoosingTestRepo:
+		switch key {
+		case "enter", "y":
+			if len(m.appCheck.RepoMissing) > 0 {
+				return m.checkSavedApp()
+			}
+			return m.chooseGitHub(awsGitHubChoice{App: m.savedApp, Repo: m.appCheck.Repo})
+		case "n":
+			return m.chooseGitHub(awsGitHubChoice{App: m.savedApp, NewRepo: true})
 		}
 	case awsWizardConfirming:
 		switch key {
@@ -363,7 +457,9 @@ func (m *awsCreateWizard) key(key string) tea.Cmd {
 			return m.end(awsWizardCancelled, nil)
 		case "shift+tab":
 			if m.engineSource == "" {
-				m.engine = ""
+				// The test repository follows the database, so the App
+				// question comes again after it.
+				m.engine, m.githubAsked, m.github = "", false, awsGitHubChoice{}
 				m.stage = awsWizardChoosingDatabase
 			}
 		}
@@ -447,9 +543,20 @@ func (m *awsCreateWizard) content() string {
 		}
 		b.WriteString(m.row(s.Success.Render(termui.GlyphDone), "Database", s.Violet.Bold(true).Render(engineTitle(m.engine))+source))
 	}
+	if m.githubAsked && m.github.App != nil {
+		b.WriteString(m.row(s.Success.Render(termui.GlyphDone), "GitHub", s.Accent.Bold(true).Render(m.github.App.App.Slug)+"  "+s.Muted.Render(m.github.repoNote())))
+	}
 	switch m.stage {
 	case awsWizardChoosingDatabase:
 		b.WriteString(m.databaseView())
+	case awsWizardChoosingGitHubApp:
+		b.WriteString(m.gitHubAppView())
+	case awsWizardCheckingGitHubApp:
+		b.WriteString(m.running("Checking " + m.savedApp.App.Slug + " on GitHub"))
+	case awsWizardGitHubAppMissing:
+		b.WriteString(m.gitHubAppMissingView())
+	case awsWizardChoosingTestRepo:
+		b.WriteString(m.testRepoView())
 	case awsWizardPreparing:
 		b.WriteString(m.running("Working out the plan"))
 	case awsWizardConfirming:
@@ -563,6 +670,57 @@ func (m *awsCreateWizard) databaseView() string {
 	return b.String()
 }
 
+// gitHubAppView asks whether SchemaBot runs as the App saved on this
+// computer, rather than a new one.
+func (m *awsCreateWizard) gitHubAppView() string {
+	s := m.styles
+	var b strings.Builder
+	b.WriteString("\n  " + s.Bold.Render("Use your GitHub App ") + s.Accent.Bold(true).Render(m.savedApp.App.Slug) + s.Bold.Render("?") + "\n")
+	b.WriteString("  " + s.Muted.Render("SchemaBot comments as it, and its webhooks move to this SchemaBot.") + "\n\n")
+	b.WriteString("  " + s.Hints(m.stageHints()...) + "\n")
+	return b.String()
+}
+
+// gitHubAppMissingView says what keeps the saved App from running
+// SchemaBot, and where on GitHub to fix it.
+func (m *awsCreateWizard) gitHubAppMissingView() string {
+	s := m.styles
+	var b strings.Builder
+	b.WriteString("\n  " + s.Warning.Render("!") + " " + s.Bold.Render(m.savedApp.App.Slug+" cannot run SchemaBot yet") + "\n")
+	b.WriteString(m.missingLines(m.appCheck.Missing, m.appCheck.FixURL))
+	b.WriteString("\n  " + s.Hints(m.stageHints()...) + "\n")
+	return b.String()
+}
+
+// testRepoView asks whether the demo pull request goes in the App's test
+// repository, rather than a new one, and says what keeps the App from
+// running there when something does.
+func (m *awsCreateWizard) testRepoView() string {
+	s := m.styles
+	var b strings.Builder
+	b.WriteString("\n  " + s.Bold.Render("Open the demo pull request in ") + s.Accent.Bold(true).Render(m.appCheck.Repo) + s.Bold.Render("?") + "\n")
+	b.WriteString("  " + s.Muted.Render("It still holds the shop sample.") + "\n")
+	if len(m.appCheck.RepoMissing) > 0 {
+		b.WriteString("\n  " + s.Warning.Render("!") + " " + s.Bold.Render(m.savedApp.App.Slug+" cannot run SchemaBot there yet") + "\n")
+		b.WriteString(m.missingLines(m.appCheck.RepoMissing, m.appCheck.RepoFixURL))
+	}
+	b.WriteString("\n  " + s.Hints(m.stageHints()...) + "\n")
+	return b.String()
+}
+
+// missingLines lists what GitHub says is missing, then where to fix it.
+func (m *awsCreateWizard) missingLines(missing []string, fixURL string) string {
+	s := m.styles
+	var b strings.Builder
+	for _, item := range missing {
+		b.WriteString("      " + item + "\n")
+	}
+	if fixURL != "" {
+		b.WriteString("    " + s.Muted.Render("Fix it at ") + s.Accent.Render(fixURL) + s.Muted.Render(", then check again.") + "\n")
+	}
+	return b.String()
+}
+
 func (m *awsCreateWizard) confirmView() string {
 	s := m.styles
 	var b strings.Builder
@@ -581,6 +739,15 @@ func (m *awsCreateWizard) stageHints() []string {
 		return []string{"enter sign in", "esc cancel"}
 	case awsWizardChoosingDatabase:
 		return []string{"↑/↓ choose", "enter continue", "esc cancel"}
+	case awsWizardChoosingGitHubApp:
+		return []string{"enter use it", "n create a new App", "esc cancel"}
+	case awsWizardGitHubAppMissing:
+		return []string{"enter check again", "n create a new App", "esc cancel"}
+	case awsWizardChoosingTestRepo:
+		if len(m.appCheck.RepoMissing) > 0 {
+			return []string{"enter check again", "n create a new test repository", "esc cancel"}
+		}
+		return []string{"enter use it", "n create a new test repository", "esc cancel"}
 	case awsWizardConfirming:
 		hints := []string{"enter " + string(m.plan.action())}
 		if m.engineSource == "" {
@@ -599,7 +766,7 @@ func (m *awsCreateWizard) endedView() string {
 	case awsWizardConfirmed:
 		return "\n" + renderAWSPlanBox(awsStylesFrom(s), m.plan)
 	case awsWizardFailed:
-		return "  " + s.Danger.Render(termui.GlyphFailed) + " Working out the plan\n"
+		return "  " + s.Danger.Render(termui.GlyphFailed) + " " + m.failing + "\n"
 	case awsWizardCancelled:
 		return "\n" + m.cancelledView()
 	}
@@ -621,9 +788,13 @@ func (m *awsCreateWizard) running(label string) string {
 // awsWizardInput is what the wizard needs from create.
 type awsWizardInput struct {
 	whoAmI       func() (awsIdentity, error)
-	prepare      func(awsIdentity, string) (awsCreatePlan, error)
+	prepare      func(awsIdentity, string, awsGitHubChoice) (awsCreatePlan, error)
 	engine       string
 	engineSource string
+	// savedApp is the saved GitHub App to offer, and checkApp asks GitHub
+	// about it; nil when create has no App to offer.
+	savedApp *githubmanifest.Saved
+	checkApp func(githubmanifest.Saved, string) (awsAppCheck, error)
 	// chooseProfile says to find the AWS profiles and ask which one to use;
 	// it is false when the profile is already settled.
 	chooseProfile bool
@@ -645,6 +816,8 @@ func runAWSCreateWizard(ctx context.Context, input awsWizardInput) (awsCreatePla
 			useProfile:   useAWSProfile,
 			engine:       input.engine,
 			engineSource: input.engineSource,
+			savedApp:     input.savedApp,
+			checkApp:     input.checkApp,
 		}
 		if input.chooseProfile {
 			model.stage = awsWizardFindingProfiles

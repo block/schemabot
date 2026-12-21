@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/awsdeploy"
+	"github.com/block/schemabot/pkg/githubmanifest"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -291,4 +292,21 @@ func TestPrintAWSWaysOn(t *testing.T) {
 		"  Guide            "+ui.AWSRunForRealDocURL+"\n",
 		out.String())
 	assert.Equal(t, "schemabot aws export --name demo", awsExportCommand(awsSetupFlags{Name: "demo"}))
+}
+
+// A saved App the operator reused lists where its demo pull request goes:
+// a new test repository create makes, or the one that still holds the shop
+// sample.
+func TestRenderAWSPlan_ListsTheTestRepositoryOfAReusedApp(t *testing.T) {
+	plan := testAWSPlan()
+	plan.GitHubApp = "schemabot-alex"
+	plan.NewTestRepo = &githubmanifest.Saved{App: githubmanifest.App{Slug: "schemabot-alex"}}
+	text, _ := renderPlainAWSPlan(plan)
+	assert.Regexp(t, `\+ Test repository +a new one with the shop sample +free`, text)
+
+	plan.NewTestRepo = nil
+	plan.Setup.Demo = &awsDemo{Repo: "alex/schemabot-test", AppSlug: "schemabot-alex"}
+	text, _ = renderPlainAWSPlan(plan)
+	assert.Regexp(t, `Test repository +alex/schemabot-test`, text)
+	assert.NotContains(t, text, "a new one")
 }
