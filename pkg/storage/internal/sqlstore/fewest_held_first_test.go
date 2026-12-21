@@ -92,6 +92,30 @@ func testFewestHeldFirst(t *testing.T, newStore func(*testing.T) *Storage) {
 		require.NoError(t, err)
 		assert.Nil(t, none, "the oldest apply is at the deployment's cap")
 	})
+
+	// The ceiling also shares that gate with the one-copy-per-host gate. The
+	// older apply copies a shard on host-a and has two more waiting, one on
+	// host-a and one on host-b. The newer apply holds none and goes first. The
+	// older apply then starts only its host-b shard, since host-a is busy.
+	t.Run("the ceiling holds alongside one copy per host", func(t *testing.T) {
+		ctx := t.Context()
+		store := newStore(t)
+		older := createQueueApply(t, store, "apply_held_placed", state.Apply.Running, false, 2*time.Minute)
+		copying := insertPlacedOperation(t, store, older.ID, "shard-1", "host-a")
+		_, err := store.db.ExecContext(ctx,
+			"UPDATE apply_operations SET state = ?, lease_owner = 'holder', lease_token = 'holder-token', lease_acquired_at = NOW(), updated_at = NOW() WHERE id = ?",
+			state.ApplyOperation.Running, copying)
+		require.NoError(t, err)
+		insertPlacedOperation(t, store, older.ID, "shard-2", "host-a")
+		onHostB := insertPlacedOperation(t, store, older.ID, "shard-3", "host-b")
+		newest := seedHeldApply(t, store, 0, time.Minute)
+
+		assert.Equal(t, newest.ID, claimOne(t, store, storage.ClaimFewestHeldFirst()).ApplyID)
+		assert.Equal(t, onHostB, claimOne(t, store, storage.ClaimFewestHeldFirst()).ID)
+		none, err := store.ApplyOperations().FindNextApplyOperation(ctx, "driver-a", storage.ClaimFewestHeldFirst())
+		require.NoError(t, err)
+		assert.Nil(t, none, "host-a still runs the older apply's copy")
+	})
 }
 
 // testFewestHeldFirstExemptions covers the claims that keep their oldest-first
