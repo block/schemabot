@@ -1,5 +1,10 @@
 package apitypes
 
+import (
+	"encoding/json"
+	"fmt"
+)
+
 // PendingDropsResponse is the response for GET /api/pending-drops/{database}:
 // the tables held in the pending drops quarantine of each server the
 // database's environment executes against.
@@ -48,10 +53,24 @@ const (
 	PendingDropsCleanupOff = "off"
 )
 
+// The values of PendingDropCopy.DropRefusal.
+const (
+	// PendingDropRefusalNamespaceHoldsOtherObjects means other objects share
+	// the copy's quarantine namespace, so dropping the namespace would drop
+	// them too.
+	PendingDropRefusalNamespaceHoldsOtherObjects = "namespace_holds_other_objects"
+	// PendingDropRefusalCopyHasDependents means another object depends on the
+	// copy.
+	PendingDropRefusalCopyHasDependents = "copy_has_dependents"
+)
+
 // PendingDropCopy is one quarantined table.
 type PendingDropCopy struct {
-	// Table is the copy's name in the _pending_drops database.
-	Table string `json:"table"`
+	// QuarantineNamespace is the namespace that holds the copy, and Table the
+	// copy's name in it. QuarantineNamespace is empty from a data plane that
+	// does not report it.
+	QuarantineNamespace string `json:"quarantine_namespace,omitempty"`
+	Table               string `json:"table"`
 	// DropID is the copy's drop identifier. It is empty for a copy the
 	// quarantine log has no record of, and for one recorded before drop
 	// identifiers existed.
@@ -62,13 +81,15 @@ type PendingDropCopy struct {
 	// the retention is unknown.
 	QuarantinedAt string `json:"quarantined_at,omitempty"`
 	ExpiresAt     string `json:"expires_at,omitempty"`
-	// SourceSchema and SourceTable name the table the copy was made from, and
+	// SourceNamespace and SourceTable name the table the copy was made from, and
 	// ApplyID the apply that made it. They are empty when the quarantine log
 	// has no record of the copy, as for the shadow table a cancelled schema
-	// change leaves.
-	SourceSchema string `json:"source_schema,omitempty"`
-	SourceTable  string `json:"source_table,omitempty"`
-	ApplyID      string `json:"apply_id,omitempty"`
+	// change leaves. For a copy the reporting deployment recorded, ApplyID is
+	// that deployment's apply, the one its status and logs commands find,
+	// even when a data plane ran the drop under an apply of its own.
+	SourceNamespace string `json:"source_namespace,omitempty"`
+	SourceTable     string `json:"source_table,omitempty"`
+	ApplyID         string `json:"apply_id,omitempty"`
 	// Rows is the server's estimate of the copy's row count, and Bytes the
 	// space its data and indexes take on disk.
 	Rows  int64 `json:"rows"`
@@ -77,6 +98,60 @@ type PendingDropCopy struct {
 	// expires itself, so the target's Expiry, not its Cleanup, says what
 	// happens to it.
 	Recorded bool `json:"recorded,omitempty"`
+	// DropRefusal is why the reporting deployment's last attempt to drop a
+	// recorded copy was refused, when only an operator can clear the cause:
+	// one of the PendingDropRefusal values. It is empty otherwise.
+	DropRefusal string `json:"drop_refusal,omitempty"`
+	// NextDropAttemptAt is when the reporting deployment next tries to drop
+	// the copy after a refusal, in RFC 3339 UTC. It is empty when the
+	// deployment has not been refused.
+	NextDropAttemptAt string `json:"next_drop_attempt_at,omitempty"`
+	// NamespaceObjects are the other objects in the copy's quarantine
+	// namespace, and Dependents the objects that depend on the copy, each as
+	// the target's engine describes it. Either keeps a drop of the copy from
+	// going ahead until an operator removes it.
+	NamespaceObjects []string `json:"namespace_objects,omitempty"`
+	Dependents       []string `json:"dependents,omitempty"`
+	// BlockersReported is true when the target read NamespaceObjects and
+	// Dependents, so empty lists mean nothing keeps the copy. It is false
+	// from a target that predates the field, whose empty lists say nothing.
+	BlockersReported bool `json:"blockers_reported,omitempty"`
+}
+
+// pendingDropCopyFields is PendingDropCopy without its JSON methods, so they
+// can encode its fields without calling themselves.
+type pendingDropCopyFields PendingDropCopy
+
+// pendingDropCopyJSON is a copy as it travels between server and CLI. Its
+// source namespace is also sent and read under source_schema, the key it had
+// before it was named a namespace, so a CLI and a server on either side of
+// that rename still agree on where a copy came from.
+type pendingDropCopyJSON struct {
+	pendingDropCopyFields
+	SourceSchema string `json:"source_schema,omitempty"`
+}
+
+// MarshalJSON encodes the copy with its source namespace under both keys.
+func (c PendingDropCopy) MarshalJSON() ([]byte, error) {
+	encoded, err := json.Marshal(pendingDropCopyJSON{pendingDropCopyFields: pendingDropCopyFields(c), SourceSchema: c.SourceNamespace})
+	if err != nil {
+		return nil, fmt.Errorf("encode pending drop copy %s: %w", c.Table, err)
+	}
+	return encoded, nil
+}
+
+// UnmarshalJSON decodes a copy, reading its source namespace from
+// source_schema when a server older than the rename sent only that key.
+func (c *PendingDropCopy) UnmarshalJSON(data []byte) error {
+	var decoded pendingDropCopyJSON
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return fmt.Errorf("decode pending drop copy: %w", err)
+	}
+	*c = PendingDropCopy(decoded.pendingDropCopyFields)
+	if c.SourceNamespace == "" {
+		c.SourceNamespace = decoded.SourceSchema
+	}
+	return nil
 }
 
 // PendingDropRestoreRequest asks to restore a drop on every target of the

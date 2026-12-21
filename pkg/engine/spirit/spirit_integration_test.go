@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/mysqlerr"
@@ -753,7 +754,7 @@ func TestEngine_Plan_DropByEmptiedFileInMultiNamespaceFails(t *testing.T) {
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
 	})
-	require.EqualError(t, err, `DROP TABLE "orders" cannot be placed: namespaces [billing testdb] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`)
+	require.EqualError(t, err, `DROP TABLE "orders" cannot be placed: namespaces [billing testdb] all diff against database "testdb". Keep this database's schema files in one namespace directory, or give the target a DSN with no database in it`)
 	assert.Nil(t, result)
 }
 
@@ -783,7 +784,7 @@ func TestEngine_Plan_DropByDeletedFileInSharedDatabaseRefuses(t *testing.T) {
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
 	})
-	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`)
+	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or give the target a DSN with no database in it`)
 	assert.Nil(t, result)
 }
 
@@ -813,7 +814,7 @@ func TestEngine_Plan_UnplaceableDropNamesTheTargetDatabase(t *testing.T) {
 		},
 		Credentials: &engine.Credentials{DSN: dsn},
 	})
-	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`)
+	require.EqualError(t, err, `DROP TABLE "invoices_old" cannot be placed: namespaces [app billing] all diff against database "testdb". Keep this database's schema files in one namespace directory, or give the target a DSN with no database in it`)
 	assert.Nil(t, result)
 }
 
@@ -2395,6 +2396,63 @@ func TestEngine_Stop_DuringAlterWithNothingAfterIt(t *testing.T) {
 		"stopping mid-ALTER must report Stopped, not %s", progress.State)
 }
 
+// A stopped copy reports how long it can wait and still resume, and a stop sent
+// again to the change it already stopped, as a redelivered request is, reports
+// the same window rather than none, so the caller that records the window last
+// still has one to show.
+func TestEngine_Stop_RepeatedStopReportsTheResumeWindow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping long-running integration test in short mode")
+	}
+
+	dsn, db := setupTestMySQL(t)
+	cleanupTables(t, db)
+
+	_, err := db.ExecContext(t.Context(), `CREATE TABLE stop_twice_alter (
+		id INT PRIMARY KEY AUTO_INCREMENT,
+		name VARCHAR(50) NOT NULL
+	)`)
+	require.NoError(t, err, "create alter target table")
+	seedTableRows(t, db, "stop_twice_alter")
+
+	eng := New(Config{
+		Logger:  slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		Threads: 1,
+	})
+	ctx := t.Context()
+
+	applyResult, err := eng.Apply(ctx, &engine.ApplyRequest{
+		Database: "testdb",
+		Changes: []engine.SchemaChange{{
+			Namespace: "testdb",
+			TableChanges: []engine.TableChange{
+				{Table: "stop_twice_alter", DDL: "ALTER TABLE `stop_twice_alter` MODIFY COLUMN `name` varchar(100) NOT NULL"},
+			},
+		}},
+		Credentials: &engine.Credentials{DSN: dsn},
+	})
+	require.NoError(t, err, "Apply()")
+	defer eng.Drain()
+	require.True(t, applyResult.Accepted, "Apply not accepted: %s", applyResult.Message)
+
+	waitForCopyProgress(t, eng, 1)
+
+	first, err := eng.Stop(ctx, &engine.ControlRequest{Database: "testdb"})
+	require.NoError(t, err, "first Stop()")
+	require.True(t, first.Accepted, "first Stop not accepted: %s", first.Message)
+	window, err := apitypes.ParseResumeWindow(first.Metadata)
+	require.NoError(t, err, "parse the first stop's window")
+	require.NotEmpty(t, window.State, "the first stop reports a window")
+	assert.NotEqual(t, apitypes.ResumeWindowClosed, window.State, "a checkpoint seconds old can still resume")
+
+	again, err := eng.Stop(ctx, &engine.ControlRequest{Database: "testdb"})
+	require.NoError(t, err, "repeated Stop()")
+	assert.Equal(t, "Already stopped", again.Message)
+	repeated, err := apitypes.ParseResumeWindow(again.Metadata)
+	require.NoError(t, err, "parse the repeated stop's window")
+	assert.Equal(t, window, repeated, "the repeated stop reports the same window")
+}
+
 // A stop that lands during the resumed ALTER, with nothing queued after it,
 // leaves the change Stopped and the stop accepted. The resumed run's ALTER is
 // the last phase, so a runner returning because of the stop is the only thing
@@ -2930,7 +2988,6 @@ func TestNewSpiritMigrationRunSettings(t *testing.T) {
 	assert.Equal(t, DefaultCheckpointMaxAge, m.CheckpointMaxAge)
 	assert.False(t, m.SkipAutoscaling, "autoscaling is Spirit's default and stays on")
 	assert.False(t, m.LegacyChecksum, "the copy is verified under Spirit's default lockless checksum")
-	assert.True(t, m.InterpolateParams)
 	assert.Equal(t, DefaultThreads, m.Threads, "copier threads carry the engine setting")
 	assert.Equal(t, DefaultLockWaitTimeout, m.LockWaitTimeout, "the cutover lock wait carries the engine setting")
 	assert.Equal(t, spiritflags.DefaultWriteThreads, m.WriteThreads,

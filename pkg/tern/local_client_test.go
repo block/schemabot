@@ -616,6 +616,10 @@ type snapshotApplyStore struct {
 	storage.ApplyStore
 	stored storage.Apply
 	err    error
+	// failRevertSkippedWrites is how many of the next SetRevertSkipped calls
+	// fail before the write lands, and revertSkippedWrites counts every call.
+	failRevertSkippedWrites int
+	revertSkippedWrites     int
 }
 
 func (s *snapshotApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
@@ -649,6 +653,11 @@ func (s *snapshotApplyStore) Update(_ context.Context, apply *storage.Apply) err
 }
 
 func (s *snapshotApplyStore) SetRevertSkipped(_ context.Context, _ int64, at time.Time) error {
+	s.revertSkippedWrites++
+	if s.failRevertSkippedWrites > 0 {
+		s.failRevertSkippedWrites--
+		return errors.New("storage unavailable")
+	}
 	if s.err != nil {
 		return s.err
 	}
@@ -2612,7 +2621,7 @@ func TestLocalClient_PendingControlStaysPendingWhileTheEngineHasNotSettled(t *te
 			eng := &unsettledControlEngine{
 				fakeControlEngine: fakeEngine,
 				unsettled:         1,
-				err:               &engine.NotSettledError{Err: fmt.Errorf("%s on database testdb tables [users]: the runner has not returned within the 2m0s settle ceiling; send the %s again once it has", name, name)},
+				err:               &engine.NotSettledError{Err: fmt.Errorf("%s on database testdb tables [users]: the runner has not returned within the 2m0s settle ceiling. Send the %s again once it has", name, name)},
 			}
 			logs := &mockApplyLogStore{}
 			client := &LocalClient{
@@ -2734,10 +2743,10 @@ func TestLocalClient_ProcessPendingCancelSettlesCompletedEngineChange(t *testing
 	require.NotNil(t, settled)
 	assert.Equal(t, storage.ControlRequestFailed, settled.Status,
 		"the change landed, so the cancel did not take effect and must resolve as a rejection the PR comment can surface")
-	assert.Equal(t, "the schema change completed before the cancel could take effect; the change is live on the target",
+	assert.Equal(t, "the schema change completed before the cancel could take effect. The change is live on the target",
 		settled.ErrorMessage)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel arrived after the schema change completed on the engine; apply recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
-	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel did not take effect: the schema change completed before the cancel could take effect; the change is live on the target (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel arrived after the schema change completed on the engine, so the apply is recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel did not take effect: the schema change completed before the cancel could take effect. The change is live on the target (caller: github:alice)"))
 }
 
 // The stop counterpart: a pending stop consumed after the engine's schema
@@ -2800,7 +2809,7 @@ func TestLocalClient_ProcessPendingStopSettlesCompletedEngineChange(t *testing.T
 	controlReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
 	require.NoError(t, err)
 	assert.Nil(t, controlReq, "the durable stop request must complete so the operator stops re-running the stop")
-	assert.True(t, hasLogMessageContaining(logs.logs, "Stop arrived after the schema change completed on the engine; apply recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Stop arrived after the schema change completed on the engine, so the apply is recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
 }
 
 // Settling a completed-on-engine control operation is only real once the
@@ -4166,10 +4175,10 @@ func TestLocalClient_CutOverBoundOperationDoesNotInheritASiblingsUnknownOutcome(
 	assert.False(t, stampedSince.IsZero(), "the stamped member keeps its own stamp")
 }
 
-// stampCutoverOutcomeUnknown writes only to the row it was sent from: a row
+// stampOutcomeUnknown writes only to the row it was sent from: a row
 // that has since been re-armed for a new command, settled, or replaced is
 // left alone, and an existing stamp for the operation is kept.
-func TestStampCutoverOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
+func TestStampOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
 	sent := &storage.ApplyControlRequest{
 		ID:        1,
 		ApplyID:   132,
@@ -4193,7 +4202,7 @@ func TestStampCutoverOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
 			tt.stored(&stored)
 			store := &exactProgressStorage{controlRequests: &testControlRequestStore{requests: []*storage.ApplyControlRequest{&stored}}}
 
-			require.NoError(t, stampCutoverOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
+			require.NoError(t, stampOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
 			assert.JSONEq(t, string(storage.CutoverRequestMetadata(77)), string(stored.Metadata), "a row the send did not come from is never stamped")
 		})
 	}
@@ -4206,7 +4215,7 @@ func TestStampCutoverOutcomeUnknownLeavesAChangedRowAlone(t *testing.T) {
 		stored.Metadata = metadata
 		store := &exactProgressStorage{controlRequests: &testControlRequestStore{requests: []*storage.ApplyControlRequest{&stored}}}
 
-		require.NoError(t, stampCutoverOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
+		require.NoError(t, stampOutcomeUnknown(t.Context(), store, apply, sent, 0, time.Now(), discardLogger()))
 		since, err := stored.CutoverOutcomeUnknownSince(0)
 		require.NoError(t, err)
 		assert.True(t, first.Equal(since), "the window is measured from the first lost answer")
@@ -5528,6 +5537,111 @@ func TestHandleAtomicProgressTickRetriesRejectedAutoSkipRevert(t *testing.T) {
 	}
 }
 
+// The engine accepts a skip-revert, and the write that records it on the apply
+// fails. The engine has still closed the window, so the drive does not send the
+// skip again and the apply shows skipping_revert. The write is retried at the
+// next progress tick with the time the engine accepted the skip, so a driver
+// that claims the apply later reads the skip from storage instead of asking
+// the engine for it again. The skip is announced on the timeline once.
+func TestHandleAtomicProgressTickRetriesFailedRevertSkippedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options storage.ApplyOptions
+		queued  bool
+	}{
+		{
+			name: "revert window expired",
+		},
+		{
+			name:    "skip-revert option",
+			options: storage.ApplyOptions{SkipRevert: true},
+		},
+		{
+			name:   "queued operator skip-revert",
+			queued: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRevertWindowTickFixture(tc.options)
+			if tc.queued {
+				f.ps.stateEnteredAt = time.Now() // the window is still open, so only the queued request skips
+				f.recordControlRequest(storage.ControlOperationSkipRevert, storage.ControlRequestPending)
+			}
+			f.applies.failRevertSkippedWrites = 1
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount)
+			assert.True(t, f.ps.revertSkipped, "the engine accepted the skip, so the drive treats it as done")
+			assert.Equal(t, state.Apply.SkippingRevert, f.apply.State)
+			assert.Nil(t, f.applies.stored.RevertSkippedAt, "the failed write left nothing stored")
+			acceptedAt := f.ps.unstoredRevertSkipAt
+			require.False(t, acceptedAt.IsZero(), "the drive remembers that the accepted skip is not stored")
+			if tc.queued {
+				assert.Equal(t, storage.ControlRequestCompleted, f.controlRequestStatus(t, storage.ControlOperationSkipRevert),
+					"the engine accepted the skip, so the request completes")
+			}
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount, "the drive does not send the accepted skip again")
+			assert.Equal(t, 2, f.applies.revertSkippedWrites, "the next tick retries the write")
+			require.NotNil(t, f.applies.stored.RevertSkippedAt, "the retried write lands")
+			assert.True(t, acceptedAt.Equal(*f.applies.stored.RevertSkippedAt), "the stored time is when the engine accepted the skip")
+			assert.True(t, f.ps.unstoredRevertSkipAt.IsZero(), "a stored skip is not retried")
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount)
+			assert.Equal(t, 2, f.applies.revertSkippedWrites, "a stored skip is not written again")
+			assert.Equal(t, 1, f.eventTypeCount(storage.LogEventSkipRevertTriggered), "the accepted skip is announced once")
+		})
+	}
+}
+
+// A write of the accepted skip that keeps failing is retried at every tick, and
+// the drive still never sends the skip to the engine again.
+func TestHandleAtomicProgressTickKeepsRetryingFailedRevertSkippedWrite(t *testing.T) {
+	f := newRevertWindowTickFixture(storage.ApplyOptions{})
+	f.applies.failRevertSkippedWrites = 3
+
+	for range 3 {
+		assert.False(t, f.tick(t))
+		assert.Nil(t, f.applies.stored.RevertSkippedAt)
+	}
+	assert.Equal(t, 3, f.applies.revertSkippedWrites, "one write at the skip and one retry per later tick")
+	assert.False(t, f.ps.unstoredRevertSkipAt.IsZero())
+
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 4, f.applies.revertSkippedWrites)
+	assert.NotNil(t, f.applies.stored.RevertSkippedAt)
+	assert.Equal(t, 1, f.eng.skipRevertCount, "the engine is asked for the skip once")
+}
+
+// A revert_skipped_at write that keeps failing stays at Warn while the failure
+// is recent. Once it has outlived the escalation window the apply timeline
+// records it once, the retries keep going, and a write that lands still
+// records the skip with the time the engine accepted it.
+func TestHandleAtomicProgressTickEscalatesPersistentRevertSkippedWriteFailure(t *testing.T) {
+	f := newRevertWindowTickFixture(storage.ApplyOptions{})
+	f.applies.failRevertSkippedWrites = 4
+
+	assert.False(t, f.tick(t))
+	require.False(t, f.ps.unstoredRevertSkipAt.IsZero())
+	assert.False(t, f.tick(t))
+	assert.Zero(t, f.eventTypeCount(storage.LogEventError), "a recent write failure is not escalated")
+
+	acceptedAt := time.Now().Add(-autoSkipRevertEscalationAfter)
+	f.ps.unstoredRevertSkipAt = acceptedAt
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 1, f.eventTypeCount(storage.LogEventError), "the persisting write failure lands on the timeline")
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 1, f.eventTypeCount(storage.LogEventError), "the timeline records the escalation once")
+
+	assert.False(t, f.tick(t))
+	require.NotNil(t, f.applies.stored.RevertSkippedAt)
+	assert.True(t, f.applies.stored.RevertSkippedAt.Equal(acceptedAt), "the landed write keeps the time the engine accepted the skip")
+	assert.True(t, f.ps.unstoredRevertSkipAt.IsZero())
+	assert.Equal(t, 1, f.eng.skipRevertCount, "the engine is asked for the skip once")
+}
+
 // While the engine keeps rejecting the automatic skip of an expired revert
 // window, the window is still open, so an operator's revert queued in the
 // meantime is carried out on the next tick instead of being stranded behind a
@@ -5578,7 +5692,7 @@ func revertWindowRefusals(operation string) []struct {
 // autoSkipRevertRefusedEvent is the apply timeline's record of an automatic
 // skip-revert the engine refused for the given reason.
 func autoSkipRevertRefusedEvent(reason string) string {
-	return fmt.Sprintf("The engine refused to close the revert window: %s. SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", reason)
+	return fmt.Sprintf("The engine refused to close the revert window (%s). SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", reason)
 }
 
 // A drive that holds an apply remembers that the engine refused the automatic
@@ -7126,8 +7240,8 @@ func (s *finishingTaskStore) GetByApplyID(context.Context, int64) ([]*storage.Ta
 // holds for an answer scoped to one operation, in Progress and BatchProgress.
 func TestLocalClient_ProgressServesFinalTasksUnderATerminalVerdict(t *testing.T) {
 	ordersCopy := engine.MovedCopy{
-		SourceSchema: "testdb", SourceTable: "orders",
-		QuarantineSchema: "_pending_drops", QuarantineTable: "_orders_20261212", DropID: "drop-orders",
+		SourceNamespace: "testdb", SourceTable: "orders",
+		QuarantineNamespace: "_pending_drops", QuarantineTable: "_orders_20261212", DropID: "drop-orders",
 	}
 	operationID := int64(3)
 	newTask := func(taskState string, copies []engine.MovedCopy) *storage.Task {

@@ -391,15 +391,15 @@ func (e *newObjectSetRefusal) Error() string {
 func (e *newObjectSetRefusal) createMessage() string {
 	list := backtickList(e.tables)
 	if errors.Is(e.err, executor.ErrDuplicateCreateName) {
-		return fmt.Sprintf("%s can't be created in one change: %v. Rename the object in one of the files.", list, e.err)
+		return fmt.Sprintf("%s can't be created in one change (%v). Rename the object in one of the files.", list, e.err)
 	}
 	if e.withTypes {
-		return fmt.Sprintf("%s can't be created in one change with the enum types they use: %v. Apply the types first, then these tables.", list, e.err)
+		return fmt.Sprintf("%s can't be created in one change with the enum types they use (%v). Apply the types first, then these tables.", list, e.err)
 	}
 	if len(e.tables) == 1 {
-		return fmt.Sprintf("%s can't be created in one change with the new tables it shares foreign keys with: %v. Apply the tables it references first, then this table.", list, e.err)
+		return fmt.Sprintf("%s can't be created in one change with the new tables it shares foreign keys with (%v). Apply the tables it references first, then this table.", list, e.err)
 	}
-	return fmt.Sprintf("%s can't be created in one change with the new tables they share foreign keys with: %v. Apply the tables they reference first, then these tables.", list, e.err)
+	return fmt.Sprintf("%s can't be created in one change with the new tables they share foreign keys with (%v). Apply the tables they reference first, then these tables.", list, e.err)
 }
 
 func (e *newObjectSetRefusal) Unwrap() error { return e.err }

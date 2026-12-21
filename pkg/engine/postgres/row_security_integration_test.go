@@ -22,7 +22,9 @@ import (
 )
 
 // Pull keeps settings, policies, and policy comments. The exported definition
-// converges without executable changes; altered policies form one atomic operation.
+// converges without executable changes; an altered policy forms one atomic
+// operation that replaces that policy alone and leaves the unchanged ENABLE and
+// FORCE settings out.
 func TestEngineRowSecurityRoundTrip(t *testing.T) {
 	dsn, db := testutil.StartSharedPostgres(t, "rls_roundtrip")
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -75,13 +77,11 @@ func TestEngineRowSecurityRoundTrip(t *testing.T) {
 		change := result.Changes[0].TableChanges[0]
 		assert.True(t, change.IsUnsafe)
 		assert.Equal(t, ddl.StatementAlterTable, change.Operation)
-		assert.Equal(t, "Row security changes alter who can access rows, so review the complete policy and settings replacement", change.UnsafeReason)
+		assert.Equal(t, "Row security changes alter who can access rows, so review each policy and setting the plan changes", change.UnsafeReason)
 		operation, err := statement.ParseRowSecurityChange(change.DDL)
 		require.NoError(t, err)
 		require.Equal(t, []string{
 			`DROP POLICY "readers" ON "public"."documents"`,
-			`ALTER TABLE "public"."documents" ENABLE ROW LEVEL SECURITY`,
-			`ALTER TABLE "public"."documents" FORCE ROW LEVEL SECURITY`,
 			`CREATE POLICY "readers" ON "public"."documents"
     AS PERMISSIVE FOR SELECT TO PUBLIC
     USING (true)`,

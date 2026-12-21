@@ -23,8 +23,8 @@ import (
 const pendingDropColumns = `id, drop_identifier, apply_id, database_name, database_type, environment, schema_name, table_name,
 	request, requested_by, requested_at, lease_owner, lease_token, lease_heartbeat, created_at, updated_at`
 
-const pendingDropTargetColumns = `id, pending_drop_id, deployment, target, operation_key, source_schema, quarantine_table,
-	quarantined_at, retention_seconds, state, outcome, outcome_at, record_pruned_at, created_at, updated_at`
+const pendingDropTargetColumns = `id, pending_drop_id, deployment, target, operation_key, source_schema, quarantine_namespace,
+	quarantine_table, quarantined_at, retention_seconds, state, outcome, outcome_at, record_pruned_at, created_at, updated_at`
 
 // pendingDropStore implements storage.PendingDropStore.
 type pendingDropStore struct {
@@ -149,15 +149,8 @@ func (s *pendingDropStore) ListByApply(ctx context.Context, applyID int64) ([]*s
 		return nil, fmt.Errorf("list pending drops of apply %d: %w", applyID, err)
 	}
 	defer utils.CloseAndLog(rows)
-	var drops []*storage.PendingDrop
-	for rows.Next() {
-		drop, err := scanPendingDrop(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan pending drop of apply %d: %w", applyID, err)
-		}
-		drops = append(drops, drop)
-	}
-	if err := rows.Err(); err != nil {
+	drops, err := scanRows(rows, scanPendingDrop)
+	if err != nil {
 		return nil, fmt.Errorf("read pending drops of apply %d: %w", applyID, err)
 	}
 	return drops, nil
@@ -171,15 +164,8 @@ func (s *pendingDropStore) ListTargets(ctx context.Context, pendingDropID int64)
 		return nil, fmt.Errorf("list copies of pending drop %d: %w", pendingDropID, err)
 	}
 	defer utils.CloseAndLog(rows)
-	var targets []*storage.PendingDropTarget
-	for rows.Next() {
-		target, err := scanPendingDropTarget(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan copy of pending drop %d: %w", pendingDropID, err)
-		}
-		targets = append(targets, target)
-	}
-	if err := rows.Err(); err != nil {
+	targets, err := scanRows(rows, scanPendingDropTarget)
+	if err != nil {
 		return nil, fmt.Errorf("read copies of pending drop %d: %w", pendingDropID, err)
 	}
 	return targets, nil
@@ -352,10 +338,10 @@ func (s *pendingDropStore) UpdateTarget(ctx context.Context, drop *storage.Pendi
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE pending_drop_targets
-			SET source_schema = ?, quarantine_table = ?, quarantined_at = ?, retention_seconds = ?, state = ?, outcome = ?, outcome_at = ?,
-				record_pruned_at = ?, updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
+			SET source_schema = ?, quarantine_namespace = ?, quarantine_table = ?, quarantined_at = ?, retention_seconds = ?, state = ?, outcome = ?,
+				outcome_at = ?, record_pruned_at = ?, updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
 			WHERE id = ? AND pending_drop_id = ?`,
-			target.SourceSchema, target.QuarantineTable, utcNullTime(target.QuarantinedAt), target.RetentionSeconds, target.State, target.Outcome,
+			target.SourceNamespace, target.QuarantineNamespace, target.QuarantineTable, utcNullTime(target.QuarantinedAt), target.RetentionSeconds, target.State, target.Outcome,
 			utcNullTime(target.OutcomeAt), utcNullTime(target.RecordPrunedAt), target.ID, drop.ID); err != nil {
 			return fmt.Errorf("update copy %d of pending drop %s on %s/%s: %w", target.ID, drop.DropIdentifier, target.Deployment, target.Target, err)
 		}
@@ -400,11 +386,7 @@ func (s *pendingDropStore) underLease(ctx context.Context, drop *storage.Pending
 	return nil
 }
 
-type pendingDropScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanPendingDrop(row pendingDropScanner) (*storage.PendingDrop, error) {
+func scanPendingDrop(row scanner) (*storage.PendingDrop, error) {
 	var drop storage.PendingDrop
 	var request string
 	var requestedAt, heartbeat sql.NullTime
@@ -419,12 +401,12 @@ func scanPendingDrop(row pendingDropScanner) (*storage.PendingDrop, error) {
 	return &drop, nil
 }
 
-func scanPendingDropTarget(row pendingDropScanner) (*storage.PendingDropTarget, error) {
+func scanPendingDropTarget(row scanner) (*storage.PendingDropTarget, error) {
 	var target storage.PendingDropTarget
 	var targetState string
 	var quarantinedAt, outcomeAt, prunedAt sql.NullTime
-	if err := row.Scan(&target.ID, &target.PendingDropID, &target.Deployment, &target.Target, &target.OperationKey, &target.SourceSchema,
-		&target.QuarantineTable, &quarantinedAt, &target.RetentionSeconds, &targetState, &target.Outcome, &outcomeAt, &prunedAt,
+	if err := row.Scan(&target.ID, &target.PendingDropID, &target.Deployment, &target.Target, &target.OperationKey, &target.SourceNamespace,
+		&target.QuarantineNamespace, &target.QuarantineTable, &quarantinedAt, &target.RetentionSeconds, &targetState, &target.Outcome, &outcomeAt, &prunedAt,
 		&target.CreatedAt, &target.UpdatedAt); err != nil {
 		return nil, err
 	}

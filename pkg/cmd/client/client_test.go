@@ -19,6 +19,27 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
+// The CLI's rollback plan request says the CLI shows the tables a rollback
+// restores from quarantine, so the server plans those restores for it.
+func TestCallRollbackPlanAPIDeclaresItShowsRestores(t *testing.T) {
+	var gotReq apitypes.ControlRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/api/rollback/plan", r.URL.Path)
+		assert.Equal(t, "true", r.URL.Query().Get(apitypes.RollbackPlanShowsRestoresParam))
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotReq))
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(apitypes.PlanResponse{PlanID: "plan-rollback"}))
+	}))
+	defer server.Close()
+
+	resp, err := CallRollbackPlanAPI(server.URL, "apply-8c2f4e1a", "staging")
+	require.NoError(t, err)
+	assert.Equal(t, "plan-rollback", resp.PlanID)
+	assert.Equal(t, "apply-8c2f4e1a", gotReq.ApplyID)
+	assert.Equal(t, "staging", gotReq.Environment)
+}
+
 func TestCallPullSchemaAPI(t *testing.T) {
 	var gotReq apitypes.PullSchemaRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -472,6 +493,26 @@ func TestReadSchemaFiles_IgnoreNamespaces(t *testing.T) {
 	assert.Equal(t, []string{"local_fixtures"}, removed)
 }
 
+// A server from before plans named their database and its type answers
+// without them. The plan takes the request's own, so the CLI still formats
+// the plan's statements in the database's dialect.
+func TestCallPlanAPI_NamesTheRequestedDatabaseWhenTheServerLeavesItOut(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "users.sql"), []byte("CREATE TABLE users (id INT)"), 0o644))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{"plan_id":"plan-orders","engine":"spirit"}`))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	plan, _, err := CallPlanAPI(server.URL, "orders", "postgres", "development", dir, "", 0, PlanExclusions{}, false)
+	require.NoError(t, err)
+
+	assert.Equal(t, "orders", plan.Database)
+	assert.Equal(t, "postgres", plan.DatabaseType)
+}
+
 // A flat-layout schema directory has exactly one namespace — the directory
 // name itself — so ignoring it removes every schema file. The plan call must
 // fail with an error naming the exclusion rather than planning an empty
@@ -744,9 +785,9 @@ func TestScopedLogReadRefusesAnUnscopedAnswer(t *testing.T) {
 	_, err = GetDeploymentLogs(server.URL, "apply-a", "region-a", LogScope{Target: "shop-002"}, 10)
 	require.ErrorContains(t, err, "does not support reading one target's logs")
 	_, err = GetLogs(server.URL, "", "", "apply-a", LogScope{Shard: "-80"}, 10)
-	require.ErrorContains(t, err, "does not support reading one shard's logs and returned the whole apply's; upgrade the server or omit --shard")
+	require.ErrorContains(t, err, "does not support reading one shard's logs and returned the whole apply's. Upgrade the server, or omit --shard")
 	_, err = GetDeploymentLogs(server.URL, "apply-a", "region-a", LogScope{Shard: "-80"}, 10)
-	require.ErrorContains(t, err, "does not support reading one shard's logs and returned the whole apply's; upgrade the server or omit --shard")
+	require.ErrorContains(t, err, "does not support reading one shard's logs and returned the whole apply's. Upgrade the server, or omit --shard")
 
 	_, err = GetLogs(server.URL, "", "", "apply-a", LogScope{}, 10)
 	require.NoError(t, err)

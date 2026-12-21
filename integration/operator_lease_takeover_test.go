@@ -319,7 +319,7 @@ func testLeaseTakeoverDoesNotOrphanTheEngineRun(t *testing.T, deferCutover bool)
 		// goes stale. That window is aged in storage too, once the original
 		// copy has let go.
 		if deferCutover && !originalAlive && !refusedClaimAged &&
-			applyLogMentions(t, shared, apply.ID, "the apply is handed back to start again once it lets go") {
+			applyLogMentions(t, shared, apply.ID, "The apply is handed back to start again once it lets go") {
 			_, err = storageDB.ExecContext(ctx, "UPDATE applies SET updated_at = NOW() - INTERVAL 2 MINUTE WHERE id = ?", apply.ID)
 			require.NoError(t, err)
 			_, err = storageDB.ExecContext(ctx, "UPDATE apply_operations SET updated_at = NOW() - INTERVAL 2 MINUTE WHERE apply_id = ?", apply.ID)

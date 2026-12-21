@@ -96,7 +96,7 @@ func (s *Service) handleSettingsSet(w http.ResponseWriter, r *http.Request) {
 		s.logger.Warn("refused settings write to a key longer than storage holds", "key_bytes", len(req.Key),
 			"max_key_bytes", storage.MaxSettingKeyBytes, "caller", cmp.Or(resolveCaller(r.Context(), ""), "unknown"))
 		s.writeError(w, http.StatusBadRequest,
-			fmt.Sprintf("setting key is %d bytes; the limit is %d bytes", len(req.Key), storage.MaxSettingKeyBytes))
+			fmt.Sprintf("setting key is %d bytes, but the limit is %d bytes", len(req.Key), storage.MaxSettingKeyBytes))
 		return
 	}
 
@@ -129,7 +129,7 @@ func (s *Service) handleSettingsSet(w http.ResponseWriter, r *http.Request) {
 			"value_bytes", len(req.Value), "max_value_bytes", storage.MaxSettingValueBytes,
 			"caller", cmp.Or(resolveCaller(r.Context(), ""), "unknown"))
 		s.writeError(w, http.StatusBadRequest,
-			fmt.Sprintf("setting value is %d bytes; the limit is %d bytes", len(req.Value), storage.MaxSettingValueBytes))
+			fmt.Sprintf("setting value is %d bytes, but the limit is %d bytes", len(req.Value), storage.MaxSettingValueBytes))
 		return
 	}
 

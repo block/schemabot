@@ -187,7 +187,7 @@ func ParseCreateSet(p StatementParser, script string) (CreateSet, error) {
 	}
 
 	if firstType != StatementCreateTable {
-		return CreateSet{}, fmt.Errorf("statement 1 is %s; a multi-statement DDL script must start with CREATE TABLE", firstType)
+		return CreateSet{}, fmt.Errorf("statement 1 is %s. A multi-statement DDL script must start with CREATE TABLE", firstType)
 	}
 	createTarget, err := createSetRelation(p, statements[0], table)
 	if err != nil {
@@ -199,14 +199,14 @@ func ParseCreateSet(p StatementParser, script string) (CreateSet, error) {
 			return CreateSet{}, fmt.Errorf("classify statement %d in multi-statement DDL script: %w", i+2, err)
 		}
 		if stmtType != StatementCreateIndex {
-			return CreateSet{}, fmt.Errorf("statement %d is %s; a multi-statement DDL script must be a CREATE TABLE followed only by CREATE INDEX statements on that table", i+2, stmtType)
+			return CreateSet{}, fmt.Errorf("statement %d is %s. A multi-statement DDL script must be a CREATE TABLE followed only by CREATE INDEX statements on that table", i+2, stmtType)
 		}
 		indexTarget, err := createSetRelation(p, stmt, indexTable)
 		if err != nil {
 			return CreateSet{}, fmt.Errorf("identify statement %d index target: %w", i+2, err)
 		}
 		if indexTarget.qualified() != createTarget.qualified() {
-			return CreateSet{}, fmt.Errorf("statement %d creates an index on %s while CREATE TABLE targets %s; a create set cannot resolve an unqualified name against a search_path, so both must name the schema the same way", i+2, indexTarget, createTarget)
+			return CreateSet{}, fmt.Errorf("statement %d creates an index on %s while CREATE TABLE targets %s. A create set cannot resolve an unqualified name against a search_path, so both must name the schema the same way", i+2, indexTarget, createTarget)
 		}
 		if indexTarget != createTarget {
 			return CreateSet{}, fmt.Errorf("statement %d creates an index on table %s, not CREATE TABLE target %s", i+2, indexTarget, createTarget)
@@ -335,7 +335,7 @@ func (tidbStatementParser) Classify(stmt string) (StatementType, string, error) 
 	}
 	if len(results) > 1 {
 		return StatementUnknown, "", fmt.Errorf(
-			"expected a single statement but %q parsed as %d statements; split with SplitStatements before classifying",
+			"expected a single statement but %q parsed as %d statements. Split with SplitStatements before classifying",
 			StatementPreview(stmt), len(results),
 		)
 	}
@@ -414,7 +414,7 @@ func (tidbStatementParser) CostScalesWithTableSize(stmt string) (bool, error) {
 	}
 	if len(stmtNodes) != 1 {
 		return false, fmt.Errorf(
-			"expected a single statement but %q parsed as %d statements; split with SplitStatements first",
+			"expected a single statement but %q parsed as %d statements. Split with SplitStatements first",
 			StatementPreview(stmt), len(stmtNodes),
 		)
 	}

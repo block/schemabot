@@ -215,7 +215,7 @@ func TestEtreResolverWithoutWriterProbeRefusesTwoMatches(t *testing.T) {
 
 	_, err := r.ResolveTarget(t.Context(), inventory.Request{Target: "orders-dsid"})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "expected exactly one")
+	assert.Contains(t, err.Error(), "but exactly one was expected")
 }
 
 // barrierWriterProbe answers only once every expected probe is in flight, so a

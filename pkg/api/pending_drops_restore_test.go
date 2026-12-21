@@ -86,8 +86,11 @@ type restoreTarget struct {
 	// not answer, and stopsAnswering fails only the calls after the search.
 	unreachable    bool
 	stopsAnswering bool
-	// outdated answers the search as a data plane that predates listing.
-	outdated bool
+	// outdated answers the search as a data plane that predates listing, and
+	// restoreOutdated answers the restore as one that lists but predates
+	// restoring.
+	outdated        bool
+	restoreOutdated bool
 	// noQuarantine answers the search as a target whose engine has no
 	// quarantine.
 	noQuarantine bool
@@ -95,6 +98,9 @@ type restoreTarget struct {
 	expires bool
 	// incomplete fails the rename of the last table.
 	incomplete bool
+	// restoredEarlier lists the target's copies but answers every restore as
+	// one an earlier restore already renamed back.
+	restoredEarlier bool
 }
 
 // restoreTernClient is a data plane holding one quarantine per target. It
@@ -139,11 +145,17 @@ func (c *restoreTernClient) RestorePendingDrop(_ context.Context, req *ternv1.Re
 	if target.unreachable || target.stopsAnswering {
 		return nil, grpcstatus.Error(grpccodes.Unavailable, "connection refused")
 	}
+	if target.restoreOutdated {
+		return nil, fmt.Errorf("restore pending drop on %s: %w", req.GetTarget(), tern.ErrPendingDropRestoreUnimplemented)
+	}
 	var copies []*ternv1.PendingDropCopy
 	for _, copied := range target.copies {
 		if copied.GetDropId() == req.GetDropId() {
 			copies = append(copies, copied)
 		}
+	}
+	if target.restoredEarlier && len(copies) > 0 {
+		return &ternv1.RestorePendingDropResponse{AlreadyRestored: copies, ServerIdentity: target.server}, nil
 	}
 	if len(copies) == 0 {
 		if len(target.landed) > 0 {
@@ -191,7 +203,7 @@ func (c *restoreTernClient) renames() []string {
 }
 
 func refundsCopy(table, schema, apply string) *ternv1.PendingDropCopy {
-	return &ternv1.PendingDropCopy{Table: table, DropId: restoreDropID, QuarantinedAt: "2026-12-08T14:30:22.123Z", SourceSchema: schema, SourceTable: "refunds", ApplyIdentifier: apply}
+	return &ternv1.PendingDropCopy{Table: table, DropId: restoreDropID, QuarantinedAt: "2026-12-08T14:30:22.123Z", SourceNamespace: schema, SourceTable: "refunds", ApplyIdentifier: apply}
 }
 
 func completedDropApply() *storage.Apply {
@@ -203,12 +215,24 @@ func completedDropApply() *storage.Apply {
 // plane's apply identifier to the control plane's apply that dispatched it.
 func newRestoreService(t *testing.T, applies *restoreApplyStore, remote map[string]string, client *restoreTernClient) *Service {
 	t.Helper()
-	svc := New(&mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies, operations: &restoreOperationStore{remote: remote}}, &ServerConfig{
+	return newRestoreServiceWithStorage(t, &mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies, operations: &restoreOperationStore{remote: remote}}, client, "shop-001", "shop-002")
+}
+
+// newRestoreServiceWithStorage is newRestoreService over a storage the test
+// builds, such as one that also stores the applies a rollback queues, with
+// shop on targets.
+func newRestoreServiceWithStorage(t *testing.T, store storage.Storage, client *restoreTernClient, targets ...string) *Service {
+	t.Helper()
+	entries := make([]TargetEntry, 0, len(targets))
+	for _, target := range targets {
+		entries = append(entries, TargetEntry{Target: target})
+	}
+	svc := New(store, &ServerConfig{
 		Databases: map[string]DatabaseConfig{
 			"shop": {
 				Type: storage.DatabaseTypeMySQL,
 				Environments: map[string]EnvironmentConfig{
-					"staging": {Deployment: "dataplane", Targets: []TargetEntry{{Target: "shop-001"}, {Target: "shop-002"}}},
+					"staging": {Deployment: "dataplane", Targets: entries},
 				},
 			},
 		},
@@ -273,6 +297,24 @@ func TestRestorePendingDropRenamesTheDropOnEveryTarget(t *testing.T) {
 	}
 	assert.Equal(t, []string{"shop-001:20261208143022123_refunds", "shop-002:20261208143022456_refunds"}, client.renames())
 	assert.Equal(t, []string{"shop/mysql/staging"}, applies.held)
+}
+
+// A freeze covers all of staging while an operator restores refunds. The
+// restore only puts back a table a drop set aside, so the freeze does not hold
+// it: both targets rename their copy, as they would with no freeze.
+func TestRestorePendingDropGoesThroughAFreeze(t *testing.T) {
+	applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+	client := &restoreTernClient{targets: map[string]*restoreTarget{
+		"shop-001": {server: "uuid-1", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "shop", "apply-drop")}},
+		"shop-002": {server: "uuid-2", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022456_refunds", "shop", "apply-drop")}},
+	}}
+	store := &mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies, operations: &restoreOperationStore{}, freezes: newGateFreezeStore(t, gateTestFreeze("freeze-incident"))}
+	svc := newRestoreServiceWithStorage(t, store, client, "shop-001", "shop-002")
+
+	resp := decodeRestore(t, postRestore(t, svc, restoreBody(restoreDropID)))
+
+	assert.True(t, resp.Complete)
+	assert.Equal(t, []string{"shop-001:20261208143022123_refunds", "shop-002:20261208143022456_refunds"}, client.renames())
 }
 
 // The environment also runs ledger, whose engine has no quarantine. Its
@@ -639,4 +681,90 @@ func TestRestorePendingDropRefusesBeforeRenamingAnything(t *testing.T) {
 			assert.Empty(t, client.renames(), "a refused restore must rename nothing")
 		})
 	}
+}
+
+// shop keeps refunds in two namespaces, and its engine keeps each dropped
+// copy under its source table's name in a quarantine namespace of its own, so
+// one target holds two copies named refunds. The restore tells them apart by
+// their quarantine namespaces: the rename names each table beside the
+// namespace that holds it, and the response reports the namespace of each
+// copy it restored.
+func TestRestorePendingDropTellsApartCopiesThatShareATableName(t *testing.T) {
+	applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+	eu := refundsCopy("refunds", "shop_eu", "apply-drop")
+	eu.QuarantineNamespace = "_pending_drops_20261208143022123_refunds"
+	us := refundsCopy("refunds", "shop_us", "apply-drop")
+	us.QuarantineNamespace = "_pending_drops_20261208143022124_refunds"
+	client := &restoreTernClient{targets: map[string]*restoreTarget{
+		"shop-001": {server: "uuid-1", copies: []*ternv1.PendingDropCopy{us, eu}},
+	}}
+	svc := newRestoreService(t, applies, nil, client)
+
+	resp := decodeRestore(t, postRestore(t, svc, restoreBody(restoreDropID)))
+
+	assert.True(t, resp.Complete)
+	require.Len(t, resp.Targets, 2)
+	assert.Equal(t, apitypes.PendingDropRestoreRestored, resp.Targets[0].Outcome)
+	assert.Equal(t, apitypes.PendingDropRestoreNoCopy, resp.Targets[1].Outcome)
+	require.Len(t, resp.Targets[0].Restored, 2)
+	var restored []string
+	for _, copied := range resp.Targets[0].Restored {
+		restored = append(restored, copied.QuarantineNamespace+"."+copied.Table)
+	}
+	assert.ElementsMatch(t, []string{"_pending_drops_20261208143022123_refunds.refunds", "_pending_drops_20261208143022124_refunds.refunds"}, restored)
+
+	var renamed []*ternv1.RestorePendingDropRequest
+	for _, req := range client.requests {
+		if !req.GetCheckOnly() {
+			renamed = append(renamed, req)
+		}
+	}
+	require.Len(t, renamed, 1)
+	assert.Equal(t, []string{"refunds", "refunds"}, renamed[0].GetTables())
+	assert.Equal(t, []string{"_pending_drops_20261208143022123_refunds", "_pending_drops_20261208143022124_refunds"}, renamed[0].GetQuarantineNamespaces())
+}
+
+// A copy is named by its quarantine namespace and table together, so two
+// copies of one table in different namespaces never cover each other, and a
+// copy from a data plane that does not report its namespace is named by its
+// table alone. A rename names namespaces only when a copy has one, in the
+// order of the tables.
+func TestCopyNamesAndRenameRequest(t *testing.T) {
+	inA := &ternv1.PendingDropCopy{QuarantineNamespace: "quarantine_b", Table: "refunds"}
+	inB := &ternv1.PendingDropCopy{QuarantineNamespace: "quarantine_a", Table: "refunds"}
+	bare := &ternv1.PendingDropCopy{Table: "20261208143022123_orders"}
+
+	assert.Equal(t, []string{"quarantine_a.refunds", "quarantine_b.refunds"}, copyNames([]*ternv1.PendingDropCopy{inA, inB}))
+	assert.Equal(t, []string{"20261208143022123_orders"}, copyNames([]*ternv1.PendingDropCopy{bare}))
+
+	req := renameRequest([]*ternv1.PendingDropCopy{inA, inB})
+	assert.Equal(t, []string{"refunds", "refunds"}, req.GetTables())
+	assert.Equal(t, []string{"quarantine_a", "quarantine_b"}, req.GetQuarantineNamespaces())
+
+	req = renameRequest([]*ternv1.PendingDropCopy{bare})
+	assert.Equal(t, []string{"20261208143022123_orders"}, req.GetTables())
+	assert.Empty(t, req.GetQuarantineNamespaces())
+
+	assert.Equal(t, []string{"refunds"}, stillHeld([]*ternv1.PendingDropCopy{inA, inB}, []*ternv1.PendingDropCopy{inB}),
+		"a renamed copy of the same table in another namespace does not cover this one")
+}
+
+// While data planes on two versions run, one MySQL copy can come back named
+// by its table alone from one and beside its namespace from the other. A
+// restore compares such sets by table, so a shared server restores the copy
+// once and a renamed copy is never reported as still held.
+func TestCopiesCompareAcrossDataPlaneVersions(t *testing.T) {
+	named := &ternv1.PendingDropCopy{QuarantineNamespace: "_pending_drops", Table: "20261208143022123_orders"}
+	bare := &ternv1.PendingDropCopy{Table: "20261208143022123_orders"}
+	other := &ternv1.PendingDropCopy{Table: "20261208143022124_refunds"}
+
+	assert.True(t, sameCopies([]*ternv1.PendingDropCopy{named}, []*ternv1.PendingDropCopy{bare}))
+	assert.False(t, sameCopies([]*ternv1.PendingDropCopy{named}, []*ternv1.PendingDropCopy{other}))
+	coveredNames, names := comparableNames([]*ternv1.PendingDropCopy{named}, []*ternv1.PendingDropCopy{bare, other})
+	assert.Equal(t, []string{"20261208143022123_orders"}, coveredNames)
+	assert.Equal(t, []string{"20261208143022123_orders", "20261208143022124_refunds"}, names)
+	assert.True(t, slicesOverlap(coveredNames, names))
+
+	assert.Empty(t, stillHeld([]*ternv1.PendingDropCopy{named}, []*ternv1.PendingDropCopy{bare}))
+	assert.Equal(t, []string{"20261208143022124_refunds"}, stillHeld([]*ternv1.PendingDropCopy{named, other}, []*ternv1.PendingDropCopy{bare}))
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/block/schemabot/pkg/state"
 )
@@ -337,6 +338,43 @@ func FormatRowCopyPercent(pct int, rowsCopied, rowsTotal int64) string {
 // NowFunc returns the current time. Override in previews for deterministic output.
 var NowFunc = time.Now
 
+// FormatUTCMinute formats t as UTC to the minute, such as
+// "2026-03-22 14:30 UTC", the form every surface uses for a wall-clock time.
+func FormatUTCMinute(t time.Time) string {
+	return t.UTC().Format("2006-01-02 15:04 UTC")
+}
+
+// FormatUTCDeadline formats a deadline days away as UTC to the minute with
+// its weekday, such as "Sun, Mar 22, 14:19 UTC", so a reader sees at a glance
+// which day it falls on. The year is left off: the deadline is never more than
+// days ahead of the moment it is shown.
+func FormatUTCDeadline(t time.Time) string {
+	return t.UTC().Format("Mon, Jan 2, 15:04 UTC")
+}
+
+// LocalZone is the reader's time zone, for a surface such as the CLI that runs
+// where its reader is. Override in previews and tests for deterministic output.
+var LocalZone = func() *time.Location { return time.Local }
+
+// FormatDeadline formats a deadline days away. In UTC it is FormatUTCDeadline
+// alone. In another zone it reads in that zone, such as "Fri, Jan 16, 06:30
+// local time", and utc carries the same moment in UTC for the reader to set
+// beside it: "22:30 UTC", or "Thu 22:30 UTC" when the UTC date differs.
+func FormatDeadline(t time.Time, local *time.Location) (deadline, utc string) {
+	if local == nil {
+		return FormatUTCDeadline(t), ""
+	}
+	in := t.In(local)
+	if _, offset := in.Zone(); offset == 0 {
+		return FormatUTCDeadline(t), ""
+	}
+	deadline = in.Format("Mon, Jan 2, 15:04") + " local time"
+	if in.YearDay() == t.UTC().YearDay() {
+		return deadline, t.UTC().Format("15:04 UTC")
+	}
+	return deadline, t.UTC().Format("Mon 15:04 UTC")
+}
+
 // FormatTimeAgo formats a time as a relative string like "5 minutes ago".
 func FormatTimeAgo(t time.Time) string {
 	d := NowFunc().Sub(t)
@@ -405,7 +443,8 @@ func CapitalizeFirst(s string) string {
 	if s == "" {
 		return s
 	}
-	return strings.ToUpper(s[:1]) + s[1:]
+	first, size := utf8.DecodeRuneInString(s)
+	return string(unicode.ToUpper(first)) + s[size:]
 }
 
 // JoinWithAnd joins items as English prose: "a", "a and b", "a, b and c".

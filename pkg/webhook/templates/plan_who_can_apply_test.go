@@ -151,7 +151,7 @@ func TestPlanCommentListsWhoCanApply(t *testing.T) {
 		data := *plan("staging")
 		data.ApplyAuthorization = &ApplyAuthorizationData{}
 		out := RenderPlanComment(data)
-		assert.Contains(t, out, "🔐 No team or user can run `schemabot apply` for `orders` yet. Ask a SchemaBot admin to configure its operators.\n", out)
+		assert.Contains(t, out, "🔐 No team or user can run `schemabot apply` for `orders` yet. Name its `operator_teams` or `operator_users` in the server config.\n", out)
 	})
 
 	t.Run("authorization off", func(t *testing.T) {

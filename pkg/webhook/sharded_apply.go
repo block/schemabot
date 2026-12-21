@@ -456,20 +456,11 @@ func shardStatusesByKeyspace(applyState string, groups []shardWorkGroup, release
 	for _, g := range groups {
 		sw := presentation.ShardWork{Keyspace: g.namespace, Shard: g.shard}
 		for _, op := range g.ops {
-			sw.Operations = append(sw.Operations, presentation.Operation{
-				Deployment:        op.Deployment,
-				Target:            op.Target,
-				OperationKey:      op.OperationKey,
-				EndedBy:           endedBy[op.ID],
-				State:             op.State,
-				Barrier:           op.CutoverPolicy == storage.CutoverPolicyBarrier,
-				Parallel:          op.CutoverPolicy == storage.CutoverPolicyParallel,
-				ContinueOnFailure: op.OnFailure == storage.OnFailureContinue,
-				PauseOnFailure:    op.OnFailure == storage.OnFailurePause,
-				Released:          released,
-				CopiesNoRows:      presentation.TasksCopyNoRows(tasksByOp[op.ID]),
-				Error:             op.FailureMessage(tasksByOp[op.ID]),
-			})
+			input := presentation.StoredOperation(op, released)
+			input.EndedBy = endedBy[op.ID]
+			input.CopiesNoRows = presentation.TasksCopyNoRows(tasksByOp[op.ID])
+			input.Error = op.FailureMessage(tasksByOp[op.ID])
+			sw.Operations = append(sw.Operations, input)
 		}
 		work = append(work, sw)
 	}
@@ -504,6 +495,7 @@ func shardedTableStatusesByKeyspace(ops []*storage.ApplyOperation, tasksByOp map
 	shardsByTable := make(map[keyspaceTable][]templates.ShardProgressData)
 	copiesByTable := make(map[keyspaceTable][]presentation.ShardCopy)
 	changesByTable := make(map[keyspaceTable][][]presentation.TableChange)
+	tasksByTable := make(map[keyspaceTable][]*storage.Task)
 	for _, op := range ops {
 		ns, shard, table, ok := state.ShardWorkKey(op.OperationKey)
 		if !ok {
@@ -515,6 +507,7 @@ func shardedTableStatusesByKeyspace(ops []*storage.ApplyOperation, tasksByOp map
 			order = append(order, key)
 		}
 		changesByTable[key] = append(changesByTable[key], presentation.TaskTableChanges(tasksByOp[op.ID]))
+		tasksByTable[key] = append(tasksByTable[key], tasksByOp[op.ID]...)
 		sp := shardOperationCopy(op, tasksByOp[op.ID])
 		sp.PlannedRows = view.shardCopyEstimate(ns, shard, table)
 		sp.CopiesNoRows = presentation.TasksCopyNoRows(tasksByOp[op.ID])
@@ -549,6 +542,7 @@ func shardedTableStatusesByKeyspace(ops []*storage.ApplyOperation, tasksByOp map
 			PlannedShards:    plannedShards,
 			CopiesNoRows:     presentation.ShardedTableCopiesNoRows(changesByTable[key], view.plannedChange(key.namespace, key.table)),
 			Shards:           shardsByTable[key],
+			Quarantine:       quarantinedCopyAcross(tasksByTable[key]),
 		})
 	}
 	return out

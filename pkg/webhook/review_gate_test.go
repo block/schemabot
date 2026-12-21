@@ -13,7 +13,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -22,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -75,10 +74,7 @@ func setupReviewGateHandler(t *testing.T, config *api.ServerConfig) (*Handler, *
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	var err error
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 
@@ -1334,7 +1330,7 @@ func registerReviewGateGitObjects(t *testing.T, mux *http.ServeMux, commits map[
 		}
 		encoded := base64.StdEncoding.EncodeToString([]byte(content))
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(&gh.Blob{Content: &encoded, Encoding: new("base64")})
+		_ = json.NewEncoder(w).Encode(&gh.Blob{Content: encoded, Encoding: new("base64")})
 	})
 	return blobReads
 }
@@ -2400,7 +2396,7 @@ func TestCheckReviewGate_UnmatchedCodeownersWithoutOtherReviewersErrors(t *testi
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), "no configured reviewers")
 	assert.Contains(t, err.Error(), `no CODEOWNERS rule on base branch "main" assigns owners to schema directory "schema/payments"`)
-	assert.Contains(t, err.Error(), "add a CODEOWNERS rule that owns that directory")
+	assert.Contains(t, err.Error(), "Add a CODEOWNERS rule that owns that directory")
 
 	var noOwnersLog map[string]any
 	for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
@@ -2453,7 +2449,7 @@ func TestCheckReviewGate_UnmatchableCodeownersRuleFailsClosed(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), `the CODEOWNERS file on base branch "main" holds a rule that cannot be matched`)
-	assert.Contains(t, err.Error(), "fix the rule on the base branch")
+	assert.Contains(t, err.Error(), "Fix the rule on the base branch")
 	assert.NotContains(t, err.Error(), "index out of range")
 	assert.NotContains(t, err.Error(), "panic")
 

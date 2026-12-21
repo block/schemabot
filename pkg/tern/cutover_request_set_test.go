@@ -95,7 +95,7 @@ func TestLocalClient_CutoverSetSettlesNamingHowFarItGot(t *testing.T) {
 	require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.firstTask}))
 	assert.Empty(t, fx.engine.cutoverContexts)
 	assert.Equal(t, storage.ControlRequestFailed, req.Status)
-	assert.Equal(t, "cutover reached 1 of the 2 operations it was sent for; cutover request was not applied because the operation it was sent for is failed", req.ErrorMessage)
+	assert.Equal(t, "cutover reached 1 of the 2 operations it was sent for (cutover request was not applied because the operation it was sent for is failed)", req.ErrorMessage)
 }
 
 // A stop lands on a deferred apply after payments-001 has cut over on the
@@ -108,7 +108,7 @@ func TestSettlePendingCutoverAfterStopSettlesACutoverSet(t *testing.T) {
 
 	require.NoError(t, SettlePendingCutoverAfterStop(t.Context(), fx.client.storage, slog.Default(), fx.apply))
 	assert.Equal(t, storage.ControlRequestFailed, req.Status)
-	assert.Equal(t, "cutover reached 1 of the 2 operations it was sent for; "+cutoverSupersededByStopMessage, req.ErrorMessage)
+	assert.Equal(t, "cutover reached 1 of the 2 operations it was sent for ("+cutoverSupersededByStopMessage+")", req.ErrorMessage)
 }
 
 // payments-001 cut over on the command, then the engine refuses payments-002's
@@ -123,7 +123,7 @@ func TestLocalClient_CutoverSetRefusedByTheEngineFailsNamingHowFarItGot(t *testi
 	require.Error(t, err)
 	assert.Equal(t, []string{"ctx-op-12"}, fx.engine.cutoverContexts)
 	assert.Equal(t, storage.ControlRequestFailed, req.Status)
-	assert.Equal(t, "cutover reached 1 of the 2 operations it was sent for; table is locked by another session", req.ErrorMessage)
+	assert.Equal(t, "cutover reached 1 of the 2 operations it was sent for (table is locked by another session)", req.ErrorMessage)
 }
 
 // A drive evaluates the pending cutover set, and before its settle lands the

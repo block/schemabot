@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -201,7 +201,7 @@ func (f failingTokenTransport) RoundTrip(*http.Request) (*http.Response, error) 
 // releases nothing and is charged like any other rejected read, not refunded
 // like a 404 for the PR.
 func TestDurablePRClosedChargesAMissingInstallation(t *testing.T) {
-	client := gh.NewClient(&http.Client{Transport: failingTokenTransport{status: http.StatusNotFound}})
+	client := newGitHubClient(t, gh.WithTransport(failingTokenTransport{status: http.StatusNotFound}))
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")}
 	store, lockStore, checkStore := driveDurableClose(t, time.Minute, 0, factory, io.Discard)
 
