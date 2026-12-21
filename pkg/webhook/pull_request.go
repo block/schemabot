@@ -496,7 +496,7 @@ type autoPlanDispatch struct {
 // base, state, or registration change leaves the delivery's head current.
 func autoPlanMovedDuringDiscovery(headMoved bool) autoPlanDispatch {
 	if headMoved {
-		return autoPlanDispatch{message: "auto-plan discarded because a new commit was pushed during discovery; the push's own delivery plans it", headMoved: true}
+		return autoPlanDispatch{message: "auto-plan discarded because a new commit was pushed during discovery. The push's own delivery plans it", headMoved: true}
 	}
 	return autoPlanDispatch{message: "auto-plan discarded because the PR or its database registrations moved during discovery"}
 }
@@ -588,7 +588,7 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 				// of its chain, which leaves the delivery retryable.
 				h.logger.Warn("auto-plan could not post the failing check for a discovery failure its author must fix; the delivery stays retryable until the check is posted",
 					"repo", repo, "pr", pr, "head_sha", headSHA, "source", source, "delivery_id", deliveryID, "error", err)
-				return autoPlanDispatch{message: "config discovery failed"}, fmt.Errorf("the failing check for %s#%d at %s was not posted, so the delivery stays retryable; discovery failed: %s", repo, pr, headSHA, err.Error())
+				return autoPlanDispatch{message: "config discovery failed"}, fmt.Errorf("the failing check for %s#%d at %s was not posted, so the delivery stays retryable (discovery failed: %s)", repo, pr, headSHA, err.Error())
 			}
 			return autoPlanDispatch{message: "config discovery failed"}, err
 		}
@@ -813,6 +813,16 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 		return autoPlanDispatch{message: "no schema files in PR"}, nil
 	}
 
+	// The guards above and the stale-check sweep run for every PR, so a fork
+	// PR's stored check state is as current as any other PR's before the
+	// skip leaves its plans pending.
+	if !autoPlanAuthorTrusted(fresh) {
+		if err := h.holdAutoPlanForUntrustedAuthor(ctx, client, repo, pr, installationID, headSHA, fresh, configs, shouldPostComment, source, deliveryID); err != nil {
+			return autoPlanDispatch{message: "skipped: PR author is not trusted to auto-plan"}, err
+		}
+		return autoPlanDispatch{message: "skipped: PR author is not trusted to auto-plan"}, nil
+	}
+
 	// Discovery is complete. Publish empty environments and pending placeholders
 	// before independent database planners can finish in a different order.
 	if len(h.service.Config().AllowedEnvironments) > 0 {
@@ -830,7 +840,7 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	for _, cfg := range planConfigs {
 		database := cfg.Config.Database
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleMultiEnvPlan(repo, pr, database, tenant, installationID, "", true, commandScopeDatabases, postPlanComment, 0, unmanagedPlanNote, admission)
+			h.handleMultiEnvPlan(repo, pr, database, tenant, installationID, "", "", true, commandScopeDatabases, postPlanComment, 0, unmanagedPlanNote, admission)
 		})
 	}
 
@@ -1383,7 +1393,7 @@ func (h *Handler) runPRCloseCleanup(ctx context.Context, repo string, pr int, in
 				"check_id", check.ID, "check_run_id", check.CheckRunID, "head_sha", check.HeadSHA,
 				"check_updated_at", check.UpdatedAt, "write_cutoff", cutoff.at)
 		}
-		return false, fmt.Errorf("%d stored check rows for closed PR %s#%d were written since close cleanup began; nothing is released or deleted", len(newer), repo, pr)
+		return false, fmt.Errorf("%d stored check rows for closed PR %s#%d were written since close cleanup began. Nothing is released or deleted", len(newer), repo, pr)
 	}
 
 	keptForApply, err := h.releaseLocksForClosedPR(ctx, repo, pr, inFlight, cutoff)
@@ -1632,7 +1642,7 @@ func (h *Handler) releaseLocksForClosedPR(ctx context.Context, repo string, pr i
 				"owner", lock.Owner, "pending_plan_id", lock.PendingPlanID,
 				"lock_updated_at", lock.UpdatedAt, "write_cutoff", cutoff.at)
 		}
-		return 0, fmt.Errorf("%d locks of closed PR %s#%d were written since close cleanup began; no lock is released", len(newer), repo, pr)
+		return 0, fmt.Errorf("%d locks of closed PR %s#%d were written since close cleanup began. No lock is released", len(newer), repo, pr)
 	}
 	var releaseErrs []error
 	for _, lock := range releasable {

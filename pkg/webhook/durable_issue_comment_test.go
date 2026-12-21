@@ -1233,7 +1233,7 @@ func TestDurableIssueCommentDriverAnswersAReDrivenReleaseWhileItIsPending(t *tes
 }
 
 // newDurableFreezeApproveHarness is a durable driver whose freeze approvers
-// are the acme/freeze-approvers team, with testuser, who comments every
+// are the octocat/freeze-approvers team, with testuser, who comments every
 // durable test delivery, as its one member.
 func newDurableFreezeApproveHarness(t *testing.T, events storage.WebhookEventStore, overrides storage.FreezeOverrideStore) (*Handler, chan string) {
 	t.Helper()
@@ -1247,9 +1247,9 @@ func newDurableFreezeApproveHarnessPosting(t *testing.T, events storage.WebhookE
 	st := &durableWebhookTestStorage{webhookEvents: events, overrides: overrides}
 	h, comments := newDurableDriverHarness(t, st, nil, func(mux *http.ServeMux, comments chan string) {
 		mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", postComment(t, comments))
-		handleTeamMembers(t, mux, "acme", "freeze-approvers", http.StatusOK, "testuser")
+		handleTeamMembers(t, mux, "octocat", "freeze-approvers", http.StatusOK, "testuser")
 	})
-	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
+	h.service.Config().Freeze.GitHubTeams = []string{"octocat/freeze-approvers"}
 	return h, comments
 }
 
@@ -1518,9 +1518,9 @@ func TestDurableFreezeApproveFinalAttemptNamesTheUnreadableApproverCheck(t *test
 	}
 	h, comments := newDurableDriverHarness(t, st, &api.ServerConfig{AllowedEnvironments: []string{"staging", "production"}}, func(mux *http.ServeMux, comments chan string) {
 		mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
-		handleTeamMembers(t, mux, "acme", "freeze-approvers", http.StatusForbidden)
+		handleTeamMembers(t, mux, "octocat", "freeze-approvers", http.StatusForbidden)
 	})
-	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
+	h.service.Config().Freeze.GitHubTeams = []string{"octocat/freeze-approvers"}
 
 	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
 

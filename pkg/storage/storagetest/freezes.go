@@ -1,6 +1,7 @@
 package storagetest
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -57,6 +58,26 @@ func TestFreezes(t *testing.T, h Harness) {
 
 		_, err = store.Freezes().Get(ctx, freeze.Identifier)
 		require.ErrorIs(t, err, storage.ErrFreezeNotFound, "an invalid freeze is never stored")
+	})
+
+	// Every refusal under a freeze quotes its reason, so storage refuses one
+	// longer than a refusal can carry, whatever its caller.
+	t.Run("Create_RejectsAReasonOverTheLimit", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		freeze := onDemandFreeze("production", time.Now().UTC())
+		freeze.Reason = strings.Repeat("x", storage.FreezeReasonMax+1)
+		_, err := store.Freezes().Create(ctx, freeze)
+		require.ErrorContains(t, err, "freeze reason is 501 characters. The limit is 500")
+
+		_, err = store.Freezes().Get(ctx, freeze.Identifier)
+		require.ErrorIs(t, err, storage.ErrFreezeNotFound, "a freeze with a reason over the limit is never stored")
+
+		freeze.Reason = strings.Repeat("x", storage.FreezeReasonMax)
+		created, err := store.Freezes().Create(ctx, freeze)
+		require.NoError(t, err)
+		assert.Equal(t, freeze.Reason, created.Reason, "a reason at the limit is stored whole")
 	})
 
 	t.Run("Create_DuplicateIdentifier", func(t *testing.T) {
@@ -189,6 +210,24 @@ func TestFreezes(t *testing.T, h Harness) {
 		lifted, err := store.Freezes().Lift(ctx, freeze.Identifier, "bob", "")
 		require.NoError(t, err, "the lift reason is optional")
 		assert.Empty(t, lifted.LiftReason)
+	})
+
+	// A lift reason sits on the freeze's record beside its reason, under the
+	// same cap, whatever the caller.
+	t.Run("Lift_RejectsAReasonOverTheLimit", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		freeze := createFreeze(t, store, onDemandFreeze("production", time.Now().UTC().Add(-time.Hour)))
+
+		_, err := store.Freezes().Lift(ctx, freeze.Identifier, "bob", strings.Repeat("x", storage.FreezeReasonMax+1))
+		require.ErrorContains(t, err, "lift reason is 501 characters. The limit is 500")
+		got, err := store.Freezes().Get(ctx, freeze.Identifier)
+		require.NoError(t, err)
+		assert.Nil(t, got.LiftedAt, "a refused lift leaves the freeze in effect")
+
+		lifted, err := store.Freezes().Lift(ctx, freeze.Identifier, "bob", strings.Repeat("x", storage.FreezeReasonMax))
+		require.NoError(t, err)
+		assert.Len(t, lifted.LiftReason, storage.FreezeReasonMax, "a lift reason at the limit is stored whole")
 	})
 
 	t.Run("NotFound", func(t *testing.T) {

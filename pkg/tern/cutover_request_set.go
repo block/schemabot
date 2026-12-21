@@ -200,7 +200,9 @@ func failCutoverSetIfCurrent(ctx context.Context, store storage.Storage, logger 
 }
 
 // cutoverSetNotAppliedMessage answers a cutover request set that not every
-// operation cut over on, with the reason of the first that did not.
+// operation cut over on, with the reason of the first that did not. The
+// reason is the engine's own text and may open with an identifier, so it is
+// quoted in parentheses as written rather than recased into a new sentence.
 func cutoverSetNotAppliedMessage(cutOver, total int, reason string) string {
-	return fmt.Sprintf("cutover reached %d of the %d operations it was sent for; %s", cutOver, total, reason)
+	return fmt.Sprintf("cutover reached %d of the %d operations it was sent for (%s)", cutOver, total, reason)
 }

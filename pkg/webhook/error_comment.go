@@ -97,31 +97,36 @@ func (h *Handler) commandErrorBody(commandName, environment, requestedBy, errorD
 }
 
 // postChangeGateRefusal posts a change gate's answer to a PR command, for an
-// err that isChangeGateError accepts. A freeze refusal gets its own comment,
-// which SchemaBot writes itself: what is frozen, until when and why, and what
-// the commenter can do next. A gate that could not decide posts its fixed
-// message as a command error. It reports whether that comment landed, for a
-// caller whose own message points at it.
+// err that isChangeGateError accepts, and reports whether that comment landed,
+// for a caller whose own message points at it.
 func (h *Handler) postChangeGateRefusal(
 	repo string, pr int, installationID int64,
 	commandName, environment, requestedBy string, err error,
 ) bool {
+	return h.postCommentBestEffortID(repo, pr, installationID, h.changeGateRefusalBody(repo, commandName, environment, requestedBy, err)) != 0
+}
+
+// changeGateRefusalBody renders a change gate's answer to a PR command. A
+// freeze refusal gets its own comment, which SchemaBot writes itself: what is
+// frozen, until when and why, and what the commenter can do next. A gate that
+// could not decide answers with its fixed message as a command error.
+func (h *Handler) changeGateRefusalBody(repo, commandName, environment, requestedBy string, err error) string {
 	if refused, ok := errors.AsType[*api.ChangeGateRefusedError](err); ok {
 		var approvers []string
 		onReason := true // the default policy
 		if config, ok := h.serverConfig(); ok {
-			approvers = config.Freeze.GitHubTeams
+			approvers = config.FreezeApproverTeams(repo)
 			onReason = config.Freeze.OverrideOnReason()
 		}
 		data := changeGateRefusalData(refused, commandName, h.deploymentTenant(), requestedBy, approvers)
 		data.OverrideOnReason = onReason
-		return h.postCommentBestEffortID(repo, pr, installationID, templates.RenderChangeGateRefusal(data)) != 0
+		return templates.RenderChangeGateRefusal(data)
 	}
 	message := "SchemaBot could not check for freezes, so this did not start. Try again."
 	if unavailable, ok := errors.AsType[*api.ChangeGateUnavailableError](err); ok {
 		message = unavailable.UserMessage()
 	}
-	return h.postCommandErrorLanded(repo, pr, installationID, commandName, environment, requestedBy, message)
+	return h.commandErrorBody(commandName, environment, requestedBy, message)
 }
 
 // deploymentEnvironmentScope returns the environments this deployment
@@ -150,7 +155,7 @@ const rerunAdvice = "Run the command again. If it fails again, the SchemaBot ser
 // cannot run because it has no storage configured. That is a setup problem
 // that running the command again cannot clear, so the line asks for the setup
 // instead.
-const storageNotConfiguredMessage = "This SchemaBot server has no storage configured, so it cannot run this command. Ask a SchemaBot operator to configure its storage."
+const storageNotConfiguredMessage = "This SchemaBot server has no storage configured, so it cannot run this command. Configure its `storage` in the server config, then run the command again."
 
 // dropTablesCheckFailedMessage is the PR comment line for a plan refused
 // because SchemaBot could not read whether an apply still needs a table the
@@ -229,14 +234,14 @@ func userFacingGitHubReadError(err error) (string, bool) {
 	// first.
 	case errors.Is(err, ghclient.ErrConfigDiscoveryTruncated):
 		return "GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. " +
-			"Ask whoever runs SchemaBot to give each of this repository's databases an `allowed_dirs` entry naming its schema directory.", true
+			"Give each of this repository's databases an `allowed_dirs` entry naming its schema directory in the SchemaBot server config.", true
 	case errors.Is(err, ghclient.ErrGitTreeTruncated):
 		return "GitHub returned a truncated file listing, so SchemaBot could not read every schema file for this database. Running the command again returns the same listing. " +
 			"Move the database's `schemabot.yaml` and `.sql` files into a directory that holds nothing else, then push a commit.", true
 	case errors.Is(err, ghclient.ErrDirListingCapped):
 		return "A schema directory for this database holds more entries than GitHub lists for one directory, so SchemaBot could not read every schema file. Running the command again returns the same listing. " +
 			"Keep `schemabot.yaml`, the `.sql` files, and their subdirectories there, move everything else out, then push a commit. " +
-			"If the schema files alone fill the listing, no commit can fix it. Ask whoever runs SchemaBot.", true
+			"If the schema files alone fill the listing, no commit can fix it.", true
 	case errors.Is(err, ghclient.ErrNoConfig):
 		return "No `schemabot.yaml` configuration file was found in this repository. " +
 			"Add one in the directory that holds the `.sql` files declaring your tables, or use `-d` to name a database that already has one.", true

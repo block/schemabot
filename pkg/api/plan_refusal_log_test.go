@@ -139,7 +139,7 @@ func TestPlanHandlerLogsARefusedRolloutMemberAtWarn(t *testing.T) {
 			assert.Equal(t, "eu/testapp-002", resp.Rollout.Attention[0].Member)
 			assert.Equal(t, apitypes.PlanMemberUnplanned, resp.Rollout.Attention[0].Reason, "the member blocks the rollout")
 
-			line := requireLogLine(t, decodeLogLines(t, logs.Bytes()), "plan deployment diff failed; deployment will block the review rollup")
+			line := requireLogLine(t, decodeLogLines(t, logs.Bytes()), "plan deployment diff failed. Deployment will block the review rollup")
 			assert.Equal(t, tt.wantLevel, line["level"])
 			assert.Equal(t, "testapp-002", line["target"])
 			assert.Contains(t, line["error"], status.Convert(tt.diffErr).Message())

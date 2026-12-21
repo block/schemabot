@@ -38,7 +38,7 @@ require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/block/mysql v1.11.1-block.1 // indirect
 	github.com/block/pg-sprite v0.5.11 // indirect
-	github.com/block/spirit v0.21.1-0.20261218004645-961df9432dc9 // indirect
+	github.com/block/spirit v0.21.1-0.20261221021955-6574945cd4f4 // indirect
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
@@ -129,4 +129,4 @@ replace github.com/block/schemabot => ../..
 
 // Mirror the parent module's replace directives; replaces do not propagate
 // across module boundaries.
-replace vitess.io/vitess => github.com/block/vitess v0.0.0-20261127151041-736af1367a3e
+replace vitess.io/vitess => github.com/block/vitess v0.24.6

@@ -623,6 +623,10 @@ func newerWriteOwnsStaleCheck(storedApplyID sql.NullInt64, storedHeadSHA string,
 // survives so stale-schema cleanup still knows that it changed the target.
 func (s *checkStore) MarkPlanPending(ctx context.Context, check *storage.Check) error {
 	canonicalizeCheck(check)
+	summary := check.ChangeSummary
+	if summary == "" {
+		summary = storage.PlanPendingSummary
+	}
 	passing := "checks.status = '" + checkStatusCompleted + "' AND checks.conclusion = '" + checkConclusionSuccess + "' AND COALESCE(checks.blocking_reason, '') = ''"
 	pending := func(column, value string) string {
 		return "CASE WHEN " + passing + " THEN " + value + " ELSE checks." + column + " END"
@@ -645,7 +649,7 @@ func (s *checkStore) MarkPlanPending(ctx context.Context, check *storage.Check) 
    has_changes, status, conclusion, change_summary
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`+upsert,
 		check.Repository, check.PullRequest, check.HeadSHA, check.Environment, check.DatabaseType, check.DatabaseName,
-		true, checkStatusCompleted, checkConclusionActionRequired, "Waiting for a fresh plan")
+		true, checkStatusCompleted, checkConclusionActionRequired, summary)
 	if err != nil {
 		return fmt.Errorf("mark plan pending for %s#%d %s/%s/%s: %w", check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, err)
 	}

@@ -299,6 +299,24 @@ func TestRestorePendingDropRenamesTheDropOnEveryTarget(t *testing.T) {
 	assert.Equal(t, []string{"shop/mysql/staging"}, applies.held)
 }
 
+// A freeze covers all of staging while an operator restores refunds. The
+// restore only puts back a table a drop set aside, so the freeze does not hold
+// it: both targets rename their copy, as they would with no freeze.
+func TestRestorePendingDropGoesThroughAFreeze(t *testing.T) {
+	applies := &restoreApplyStore{applies: []*storage.Apply{completedDropApply()}}
+	client := &restoreTernClient{targets: map[string]*restoreTarget{
+		"shop-001": {server: "uuid-1", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022123_refunds", "shop", "apply-drop")}},
+		"shop-002": {server: "uuid-2", copies: []*ternv1.PendingDropCopy{refundsCopy("20261208143022456_refunds", "shop", "apply-drop")}},
+	}}
+	store := &mockStorageWithApplyStores{plans: &staticPlanStore{}, applies: applies, operations: &restoreOperationStore{}, freezes: newGateFreezeStore(t, gateTestFreeze("freeze-incident"))}
+	svc := newRestoreServiceWithStorage(t, store, client, "shop-001", "shop-002")
+
+	resp := decodeRestore(t, postRestore(t, svc, restoreBody(restoreDropID)))
+
+	assert.True(t, resp.Complete)
+	assert.Equal(t, []string{"shop-001:20261208143022123_refunds", "shop-002:20261208143022456_refunds"}, client.renames())
+}
+
 // The environment also runs ledger, whose engine has no quarantine. Its
 // server cannot hold the drop, so the search leaves it out instead of failing,
 // and shop's drop is restored.

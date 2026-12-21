@@ -479,8 +479,9 @@ func TestAggregateScopeRejectsMovingPR(t *testing.T) {
 					}
 				}
 				require.NoError(t, json.NewEncoder(w).Encode(gh.PullRequest{
-					Head: &gh.PullRequestBranch{SHA: new(head)},
-					Base: &gh.PullRequestBranch{Ref: new(base), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+					AuthorAssociation: new("MEMBER"),
+					Head:              &gh.PullRequestBranch{SHA: new(head)},
+					Base:              &gh.PullRequestBranch{Ref: new(base), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
 				}))
 			})
 			serveAggregateScopeInputs(t, mux, []string{"README.md"}, "")

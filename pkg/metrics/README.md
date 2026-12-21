@@ -165,7 +165,7 @@ available, such as `repository`, `github_app`, and `installation_id`.
 
 **status** (PR command actor authorization): `allowed`, `denied`, `error`, `skipped`, `unknown`
 
-**reason** (PR command actor authorization): `disabled`, `allowed_admin_team`, `allowed_admin_user`, `allowed_repo_admin_team`, `allowed_repo_admin_user`, `allowed_operator_team`, `allowed_operator_user`, `allowed_command_app`, `missing_actor`, `missing_server_config`, `missing_database_config`, `no_configured_principal`, `not_authorized`, `github_error`, `unknown`
+**reason** (PR command actor authorization): `disabled`, `allowed_admin_team`, `allowed_admin_user`, `allowed_repo_admin_team`, `allowed_repo_admin_user`, `allowed_operator_team`, `allowed_operator_user`, `allowed_command_app`, `missing_actor`, `missing_server_config`, `missing_database_config`, `no_configured_principal`, `no_team_in_repo_org`, `not_authorized`, `github_error`, `unknown`
 
 **operation** (check ownership): `apply_finished`, `apply_cancelled_finished`, `rollback_finished`
 
@@ -321,6 +321,7 @@ Operation values:
 | `schema_config_discovery` | SchemaBot discovered managed schema configs for the PR before deciding what to plan or which aggregate checks to publish. `status="blocked"` means discovery could not run against a complete changed-file list — today that is a PR over GitHub's per-PR file cap — so the aggregate fails closed instead of planning from a partial diff. |
 | `schema_config_source_policy` | SchemaBot evaluated whether a discovered `schemabot.yaml` path is inside this repository's server-owned `allowed_dirs` boundary. `status="skipped"` means the config is outside the managed paths and was ignored; `status="error"` means the config is in a managed path but cannot be routed safely. |
 | `merge_group_check` | SchemaBot posted, or failed to post, an aggregate Check Run on a merge queue commit, decided from the queued PR's stored check state. `status="blocked"` means the check it posted fails because that PR's stored state no longer passes, which removes the PR from the queue; `status="error"` means the state could not be read or the check could not be posted, so the delivery is retried. `status="unidentified"` counts a delivery whose pull request neither the merge group's branch nor the merge queue names; its checks pass and are also counted as `success`. A rise in it means GitHub may have changed its merge group branch format. |
+| `auto_plan_author_gate` | SchemaBot did not plan a PR on its own because it comes from a fork whose author is not an owner, member, or collaborator of the repository. `status="blocked"` means SchemaBot stored pending rows and failed the aggregate check until a maintainer comments `schemabot plan`. |
 | `schema_config_environment_validation` | SchemaBot found schema changes but none of the database's server-configured environments are allowed for this deployment, so it failed the aggregate check closed. |
 
 A spike in `status="blocked"` for `operation="aggregate_check_sync"` or

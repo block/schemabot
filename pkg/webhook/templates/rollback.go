@@ -14,7 +14,7 @@ import (
 // RenderRollbackPlanComment renders the rollback plan comment markdown.
 // Reuses PlanCommentData since rollback plans have the same structure as regular plans.
 func RenderRollbackPlanComment(data PlanCommentData) string {
-	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes), 0, func(budget *ddlBlockBudget) string {
+	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes, data.IsMySQL), 0, func(budget *ddlBlockBudget) string {
 		return renderRollbackPlanComment(data, budget)
 	})
 }
@@ -124,7 +124,7 @@ func writeRollbackCancel(sb *strings.Builder, tenant string) {
 // Nothing ran and the lock still pins the rollback plan, so posting that
 // command confirms the plan this comment shows, and unlock cancels it.
 func RenderRollbackUnsafeChangesBlocked(data PlanCommentData) string {
-	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes), 0, func(budget *ddlBlockBudget) string {
+	return renderWithinCommentLimit(countPlanDDLBlocks(data.Changes, data.IsMySQL), 0, func(budget *ddlBlockBudget) string {
 		return renderRollbackUnsafeChangesBlocked(data, budget)
 	})
 }

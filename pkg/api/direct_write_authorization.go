@@ -498,7 +498,7 @@ func (s *Service) directWriteDenialMessage(operation, database, environment stri
 	}
 	switch result.Reason {
 	case DirectWriteReasonEnvironmentNotAllowed:
-		msg := fmt.Sprintf("%s on database %q is not allowed in environment %q for your operator grant (allowed: %s); deployment write groups (%s) may target any environment",
+		msg := fmt.Sprintf("%s on database %q is not allowed in environment %q for your operator grant (allowed: %s). Deployment write groups (%s) may target any environment",
 			operation, database, environment,
 			strings.Join(trimmedNonEmpty(s.config.Auth.ForwardAuth.OperatorEnvironments), ", "),
 			strings.Join(writeGroups, ", "))
@@ -507,14 +507,14 @@ func (s *Service) directWriteDenialMessage(operation, database, environment stri
 		}
 		return msg
 	case DirectWriteReasonNotAdmin:
-		return fmt.Sprintf("%s requires membership in a deployment write group (%s); database operator grants do not cover it",
+		return fmt.Sprintf("%s requires membership in a deployment write group (%s). Database operator grants do not cover it",
 			operation, strings.Join(writeGroups, ", "))
 	case DirectWriteReasonMissingIdentity:
 		return fmt.Sprintf("%s requires an authenticated caller identity", operation)
 	case DirectWriteReasonNotFreezeAdmin:
 		return s.freezeDenialMessage(operation)
 	case DirectWriteReasonControlUnverified:
-		return fmt.Sprintf("%s on database %q through a control group needs an identity verified by the authenticating proxy; this request's identity was not verified", operation, database)
+		return fmt.Sprintf("%s on database %q through a control group needs an identity verified by the authenticating proxy. This request's identity was not verified", operation, database)
 	default:
 		grantingGroups := writeGroups
 		if dbConfig, ok := s.config.DatabaseConfigs()[database]; ok {

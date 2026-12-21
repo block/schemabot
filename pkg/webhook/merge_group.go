@@ -322,7 +322,7 @@ func (h *Handler) processDurableMergeGroup(ctx context.Context, event *storage.W
 // Reasons this instance posts no merge-queue check for a repository.
 const (
 	mergeGroupSkipUnregistered = "skipped: repository is not registered"
-	mergeGroupSkipParticipant  = "skipped: aggregate participant; the leader posts the required checks"
+	mergeGroupSkipParticipant  = "skipped: this is an aggregate participant, so the leader posts the required checks"
 	mergeGroupSkipDisabled     = "skipped: Check Run publishing is disabled"
 )
 

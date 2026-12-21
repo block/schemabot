@@ -212,7 +212,10 @@ type LockStore interface {
 	// one intent can never overwrite an intent another command pinned since.
 	// A lock released since a non-empty observedPendingPlanID was observed
 	// also returns ErrLockIntentChanged and re-creates nothing: the pin the
-	// caller planned against is gone.
+	// caller planned against is gone. A non-zero lock.ID names the row the
+	// caller observed: only that row is re-pinned, and a lock released or
+	// replaced since returns ErrLockIntentChanged and is never re-created,
+	// whatever pin was observed.
 	AcquireIfPendingPlanID(ctx context.Context, lock *Lock, observedPendingPlanID string) error
 
 	// Release releases a lock. Only succeeds if caller is the owner.
@@ -383,6 +386,8 @@ type CheckStore interface {
 	// MarkPlanPending inserts a blocking placeholder or invalidates a successful
 	// result before retrying a failed plan. Existing blocking state and apply
 	// ownership are preserved; only a replacement result may restore success.
+	// The placeholder's summary is check.ChangeSummary when it is set, and
+	// PlanPendingSummary otherwise.
 	MarkPlanPending(ctx context.Context, check *Check) error
 
 	// ClearAggregateBlock clears the blocking reason on stored aggregate check
@@ -1036,8 +1041,13 @@ type WebhookEventStore interface {
 	// reopenTerminalWebhookEvent), so this sweep is the automatic complement: it
 	// terminalizes rows nobody redelivered, emitting each as a durable failure
 	// (for metrics/alerting) and draining the stuck-processing gauge without
-	// operator action. Returns the number of rows terminated.
-	TerminateStuckProcessing(ctx context.Context, reason string) (int64, error)
+	// operator action. Returns exactly the rows this call terminated, as they
+	// were read just before the update, so the caller can answer a command that
+	// would otherwise never hear back. A row that another caller terminated or a
+	// redelivery reopened first is not returned, so one row is handed to one
+	// caller. When it fails part-way, the rows already terminated are returned
+	// together with the error.
+	TerminateStuckProcessing(ctx context.Context, reason string) ([]*WebhookEvent, error)
 
 	// DeleteTerminalOlderThan deletes at most limit rows that are in a terminal
 	// state (WebhookEventStatesTerminal) and were received more than age ago,

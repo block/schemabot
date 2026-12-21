@@ -15,7 +15,7 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
-const closedApplyRefusal = "apply remote-payments for this idempotency key is terminal (cancelled); operation payments-002 cannot attach"
+const closedApplyRefusal = "apply remote-payments for this idempotency key is terminal (cancelled). Operation payments-002 cannot attach"
 
 // refusedMemberDrive is payments-002's drive against a data plane that
 // refused its dispatch, and the stores the drive wrote.

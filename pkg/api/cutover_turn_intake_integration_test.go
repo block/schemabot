@@ -375,7 +375,7 @@ func TestCutoverIntakeFollowsDeploymentOrder(t *testing.T) {
 		err := requestCutover(t, applyID)
 		require.Error(t, err)
 		assert.Equal(t, http.StatusConflict, controlOperationHTTPStatus(err))
-		assert.Equal(t, "cutover is not ready: commerce/-80/widgets has not reached cutover (1 of 2 wait for it); --defer-cutover cuts them all over together, so run cutover again once all 2 wait", err.Error())
+		assert.Equal(t, "cutover is not ready: commerce/-80/widgets has not reached cutover (1 of 2 wait for it). With --defer-cutover, all of them run their cutover together, so run cutover again once all 2 wait", err.Error())
 		requirePending(t, applyID, false)
 	})
 

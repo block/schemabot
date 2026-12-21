@@ -191,7 +191,7 @@ func TestClassifyStatement_MultiStatementErrorNamesLeadingText(t *testing.T) {
 	_, _, err := ClassifyStatement("ALTER TABLE t1 ADD COLUMN x INT; DROP TABLE t2")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "ALTER TABLE t1 ADD COLUMN x INT")
-	assert.Contains(t, err.Error(), "split with SplitStatements")
+	assert.Contains(t, err.Error(), "Split with SplitStatements")
 
 	long := "ALTER TABLE some_very_long_table_name ADD COLUMN a_very_long_column_name_here INT; DROP TABLE t2"
 	_, _, err = ClassifyStatement(long)

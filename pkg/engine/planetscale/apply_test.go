@@ -1789,7 +1789,7 @@ func TestResumeExistingDeployRequest_NotFoundWhileWaitingIsPermanent(t *testing.
 	require.Error(t, err)
 	assert.False(t, engine.IsRetryable(err), "a deploy request that vanished while pending fails the apply, as at the first read")
 	assert.NotErrorIs(t, err, engine.ErrReattachFailed)
-	assert.Contains(t, err.Error(), "Deploy request #13 was not found on resume.")
+	assert.Contains(t, err.Error(), "Deploy request #13 was not found on resume (")
 	assert.False(t, *freshApplyCalled)
 	assert.Equal(t, 0, client.deployCalls)
 }
@@ -1840,7 +1840,8 @@ func TestResumeExistingDeployRequest_NotFoundFailsWithoutStartingFresh(t *testin
 	assert.Nil(t, result)
 	assert.ErrorIs(t, err, notFound)
 	assert.False(t, engine.IsRetryable(err), "a retry of this drive cannot learn where the change stands")
-	assert.Contains(t, err.Error(), "Deploy request #13 was not found on resume. Check that the credentials can read it, then plan and apply again")
+	assert.Contains(t, err.Error(), "Deploy request #13 was not found on resume (")
+	assert.Contains(t, err.Error(), "). Check that the credentials can read it, then plan and apply again")
 	assert.False(t, *freshApplyCalled, "no second branch or deploy request is created")
 	assert.Equal(t, 0, client.deployCalls)
 	assert.Equal(t, 1, client.getCalls)
@@ -2338,7 +2339,7 @@ func TestResumeApply_RefusesToDeployAnAdoptedDeployRequestHoldingAutoCutover(t *
 			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it, and its auto-cutover is on"},
 		{name: "the auto-cutover setting cannot be read",
 			branch: "schemabot-testdb-crash", autoCutoverErr: errors.New("planetscale unavailable"),
-			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it and could not confirm that its auto-cutover is off."},
+			wantErr: "Deploy request #58 was not deployed. SchemaBot did not create it and could not confirm that its auto-cutover is off ("},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Check that "schema change" is unhyphenated in prose
+      - name: Check prose terminology and that messages name the fix
         run: make check-terminology
 
   # A rename or a move in code can leave a doc citing a path or name that no

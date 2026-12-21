@@ -60,7 +60,8 @@ func (s *lockStore) Acquire(ctx context.Context, lock *storage.Lock) error {
 // pinned since the caller looked, so the acquire returns ErrLockIntentChanged
 // and leaves that pin alone rather than overwriting it. A lock released since
 // a non-empty pin was observed is an intent change too: the pin the caller
-// planned against is gone, and the acquire re-creates nothing.
+// planned against is gone, and the acquire re-creates nothing. A non-zero
+// lock.ID names the row the caller observed, and only that row is re-pinned.
 func (s *lockStore) AcquireIfPendingPlanID(ctx context.Context, lock *storage.Lock, observedPendingPlanID string) error {
 	return s.acquire(ctx, lock, &observedPendingPlanID)
 }
@@ -88,6 +89,9 @@ func (s *lockStore) acquireOnce(ctx context.Context, lock *storage.Lock, acquire
 	existing, err := s.Get(ctx, lock.DatabaseName, lock.DatabaseType)
 	if err != nil {
 		return fmt.Errorf("read existing lock for %s/%s: %w", lock.DatabaseName, lock.DatabaseType, err)
+	}
+	if observedPendingPlanID != nil && lock.ID != 0 {
+		return s.repinObservedRow(ctx, lock, existing, observedPendingPlanID)
 	}
 
 	if existing != nil {
@@ -245,6 +249,27 @@ func samePendingConfirmation(lock, stored *storage.Lock) bool {
 		slices.EqualFunc(lock.DisclosedCopies, stored.DisclosedCopies, storage.DisclosedCopy.Equal)
 }
 
+// repinObservedRow re-pins the lock row the caller observed, named by
+// lock.ID, and nothing else. The caller holds that row, so a lock released
+// since, by an unlock or a merge, is an intent change and is never re-created:
+// re-creating it would undo the release.
+func (s *lockStore) repinObservedRow(ctx context.Context, lock, existing *storage.Lock, observedPendingPlanID *string) error {
+	if existing == nil {
+		return storage.ErrLockIntentChanged
+	}
+	if existing.Owner != lock.Owner {
+		return storage.ErrLockHeld
+	}
+	if existing.ID != lock.ID {
+		return storage.ErrLockIntentChanged
+	}
+	err := s.refreshPendingConfirmation(ctx, lock, existing, observedPendingPlanID)
+	if errors.Is(err, storage.ErrLockNotFound) {
+		return storage.ErrLockIntentChanged
+	}
+	return err
+}
+
 // refreshPendingConfirmation overwrites the stored confirmation plan reference,
 // and the disclosure record that describes it, when the caller supplied a new
 // plan (an apply re-run posts a new confirmation plan) or the same plan with
@@ -287,6 +312,11 @@ func (s *lockStore) refreshPendingConfirmation(ctx context.Context, lock, existi
 		query += ` AND pending_plan_id = ?`
 		args = append(args, *observedPendingPlanID)
 	}
+	rowID := observedRowID(lock, observedPendingPlanID)
+	if rowID != 0 {
+		query += ` AND id = ?`
+		args = append(args, rowID)
+	}
 	result, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("refresh pending confirmation for %s/%s owner=%s: %w",
@@ -300,25 +330,51 @@ func (s *lockStore) refreshPendingConfirmation(ctx context.Context, lock, existi
 	if rowsAffected > 0 {
 		return nil
 	}
+	return s.unrefreshedPendingConfirmation(ctx, lock, observedPendingPlanID, rowID)
+}
 
+// observedRowID is the lock row a conditional acquire re-pins, or zero when
+// the acquire is unconditional or names no row.
+func observedRowID(lock *storage.Lock, observedPendingPlanID *string) int64 {
+	if observedPendingPlanID == nil {
+		return 0
+	}
+	return lock.ID
+}
+
+// releasedSinceRead is the answer to a refresh that found the lock released
+// since it was read.
+func releasedSinceRead(observedPendingPlanID *string) error {
+	if observedPendingPlanID != nil && *observedPendingPlanID != "" {
+		// The caller observed a pin it still expected to hold, and the lock
+		// was released since: the same intent change acquireOnce reports
+		// when it finds the lock already gone.
+		return storage.ErrLockIntentChanged
+	}
+	// The lock was released since the read and the caller observed no pin;
+	// acquireOnce reads this as a free key to claim.
+	return storage.ErrLockNotFound
+}
+
+// unrefreshedPendingConfirmation tells why a pending confirmation refresh
+// affected no rows: the lock was released, another owner or another row holds
+// it, another intent was pinned since, or it already carries this
+// confirmation.
+func (s *lockStore) unrefreshedPendingConfirmation(ctx context.Context, lock *storage.Lock, observedPendingPlanID *string, rowID int64) error {
 	current, getErr := s.Get(ctx, lock.DatabaseName, lock.DatabaseType)
 	if getErr != nil {
 		return fmt.Errorf("read lock after pending confirmation refresh affected no rows for %s/%s owner=%s: %w",
 			lock.DatabaseName, lock.DatabaseType, lock.Owner, getErr)
 	}
 	if current == nil {
-		if observedPendingPlanID != nil && *observedPendingPlanID != "" {
-			// The caller observed a pin it still expected to hold, and the lock
-			// was released since: the same intent change acquireOnce reports
-			// when it finds the lock already gone.
-			return storage.ErrLockIntentChanged
-		}
-		// The lock was released since the read and the caller observed no pin;
-		// acquireOnce reads this as a free key to claim.
-		return storage.ErrLockNotFound
+		return releasedSinceRead(observedPendingPlanID)
 	}
 	if current.Owner != lock.Owner {
 		return storage.ErrLockHeld
+	}
+	if rowID != 0 && current.ID != rowID {
+		// The row the caller observed was released and the key claimed again.
+		return storage.ErrLockIntentChanged
 	}
 	if samePendingConfirmation(lock, current) {
 		// The caller still owns the lock; the UPDATE affected no rows only because

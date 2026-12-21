@@ -426,7 +426,7 @@ func (s *applyCommentStore) ClaimSummaryComment(ctx context.Context, applyID int
 // storage.ErrApplyLeaseLost.
 func (s *applyCommentStore) SettleSummaryForResume(ctx context.Context, applyID int64, githubCommentID int64) (storage.ResumeSummarySettlement, error) {
 	if githubCommentID == 0 {
-		return storage.ResumeSummaryLeftInPlace, fmt.Errorf("settle summary of apply %d for resume: no posted summary comment given; a claim sentinel is never the rotation's marker", applyID)
+		return storage.ResumeSummaryLeftInPlace, fmt.Errorf("settle summary of apply %d for resume: no posted summary comment given, and a claim sentinel is never the rotation's marker", applyID)
 	}
 	lease, hasLease, err := applyLeaseFromContext(ctx, applyID)
 	if err != nil {

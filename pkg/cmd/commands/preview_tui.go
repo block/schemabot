@@ -32,12 +32,13 @@ var tuiPreviewScenarios = map[string]tuiPreviewScenario{
 		ApplyID:     "preview-estimate-exceeded",
 		Progress: func(poll int64) apitypes.ProgressResponse {
 			return apitypes.ProgressResponse{
-				State:       state.Apply.Running,
-				Engine:      "Spirit",
-				ApplyID:     "preview-estimate-exceeded",
-				Database:    "testapp",
-				Environment: "staging",
-				StartedAt:   time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339),
+				State:        state.Apply.Running,
+				Engine:       "Spirit",
+				ApplyID:      "preview-estimate-exceeded",
+				Database:     "testapp",
+				DatabaseType: "mysql",
+				Environment:  "staging",
+				StartedAt:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339),
 				Tables: []*apitypes.TableProgressResponse{
 					{
 						TableName:       "users",
@@ -58,13 +59,14 @@ var tuiPreviewScenarios = map[string]tuiPreviewScenario{
 		ApplyID:     "apply-multi-a1b2c3d4",
 		Progress: func(poll int64) apitypes.ProgressResponse {
 			return apitypes.ProgressResponse{
-				State:       state.Apply.Running,
-				Engine:      "Spirit",
-				ApplyID:     "apply-multi-a1b2c3d4",
-				Database:    "orders",
-				Environment: "production",
-				Caller:      "octocat",
-				StartedAt:   time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339),
+				State:        state.Apply.Running,
+				Engine:       "Spirit",
+				ApplyID:      "apply-multi-a1b2c3d4",
+				Database:     "orders",
+				DatabaseType: "mysql",
+				Environment:  "production",
+				Caller:       "octocat",
+				StartedAt:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339),
 				Operations: []*apitypes.ProgressOperationResponse{
 					{Deployment: "us-east", ExternalID: "remote-apply-us-east-001", ExternalOperationID: "remote-op-us-east-001", Target: "orders-us-east", State: state.ApplyOperation.WaitingForCutover, CutoverPolicy: storage.CutoverPolicyBarrier, OnFailure: storage.OnFailureHalt},
 					{Deployment: "eu-west", ExternalID: "remote-apply-eu-west-001", ExternalOperationID: "remote-op-eu-west-001", Target: "orders-eu-west", State: state.ApplyOperation.Running, CutoverPolicy: storage.CutoverPolicyBarrier, OnFailure: storage.OnFailureHalt},

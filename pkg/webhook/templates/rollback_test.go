@@ -131,7 +131,7 @@ func TestRenderRollbackUnsafeChangesBlocked(t *testing.T) {
 		directData := data
 		directData.DirectChanges = []DirectChangeData{{Table: "users", Reason: "the table has ~1,240 rows"}}
 		rendered := RenderRollbackUnsafeChangesBlocked(directData)
-		disclosure := strings.Index(rendered, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit")
+		disclosure := strings.Index(rendered, "⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit")
 		require.GreaterOrEqual(t, disclosure, 0, "the refusal discloses the direct execution the re-issued command confirms")
 		assert.Contains(t, rendered, "`users`: the table has \\~1,240 rows")
 		assert.Less(t, disclosure, strings.Index(rendered, "schemabot rollback-confirm -e staging"), "the disclosure comes before the command that confirms it")

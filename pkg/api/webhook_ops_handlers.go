@@ -98,7 +98,7 @@ func requireNarrowableEnvironment(cfg *ServerConfig, environment string) error {
 		return nil
 	}
 	if len(cfg.AllowedEnvironments) == 0 {
-		return webhookOpsRequestErrorf("this instance publishes one check for every environment, so there is no environment to narrow to; omit the environment")
+		return webhookOpsRequestErrorf("this instance publishes one check for every environment, so there is no environment to narrow to. Omit the environment")
 	}
 	if !cfg.IsEnvironmentAllowed(environment) {
 		return webhookOpsRequestErrorf("environment %q is not one this instance handles", environment)
@@ -277,11 +277,11 @@ const mergeQueueHeadGoneOutcome = "skipped: no longer in the merge queue"
 // PR or head, and the response says only what failed. The CLI shows each
 // after "failed: " or in its sentence about the merge queue.
 const (
-	prBackfillFailedText         = "SchemaBot could not recreate this PR's Check Runs; see the server log for the cause"
-	mergeQueueBackfillFailedText = "SchemaBot could not post the merge queue check on this head; see the server log for the cause"
-	mergeQueueUnlistedText       = "SchemaBot could not list the merge queue to verify this head, so nothing was posted; see the server log for the cause"
-	openPRHeadUncheckedText      = "SchemaBot could not check whether this head is also an open PR's head, so nothing was posted; see the server log for the cause"
-	mergeQueueUnreadText         = "SchemaBot could not read it; see the server log for the cause"
+	prBackfillFailedText         = "SchemaBot could not recreate this PR's Check Runs. See the server log for the cause"
+	mergeQueueBackfillFailedText = "SchemaBot could not post the merge queue check on this head. See the server log for the cause"
+	mergeQueueUnlistedText       = "SchemaBot could not list the merge queue to verify this head, so nothing was posted. See the server log for the cause"
+	openPRHeadUncheckedText      = "SchemaBot could not check whether this head is also an open PR's head, so nothing was posted. See the server log for the cause"
+	mergeQueueUnreadText         = "SchemaBot could not read it. See the server log for the cause"
 )
 
 // checksDisabledSkipOutcome is the per-PR outcome when a synthesize request
@@ -338,7 +338,7 @@ func executeChecksSynthesize(ctx context.Context, cfg *ServerConfig, backfiller 
 		return nil, errCheckRunBackfillUnavailable
 	}
 	if req.RateLimitFloorPercent < 0 || req.RateLimitFloorPercent > 99 {
-		return nil, webhookOpsRequestErrorf("rate_limit_floor_percent must be between 0 and 99; got %d", req.RateLimitFloorPercent)
+		return nil, webhookOpsRequestErrorf("rate_limit_floor_percent must be between 0 and 99, got %d", req.RateLimitFloorPercent)
 	}
 	installationClient, installationID, err := resolveRepoInstallationClient(ctx, cfg, req.Repo, logger)
 	if err != nil {
@@ -365,7 +365,7 @@ func validateChecksSynthesizeRequest(cfg *ServerConfig, req *ChecksSynthesizeReq
 		return webhookOpsRequestErrorf("prs or merge_queue_heads is required")
 	}
 	if len(req.MergeQueueHeads) > checksSynthesizeMaxMergeQueueHeadsPerRequest {
-		return webhookOpsRequestErrorf("at most %d merge_queue_heads per request; send the rest in follow-up requests", checksSynthesizeMaxMergeQueueHeadsPerRequest)
+		return webhookOpsRequestErrorf("at most %d merge_queue_heads per request. Send the rest in follow-up requests", checksSynthesizeMaxMergeQueueHeadsPerRequest)
 	}
 	if slices.Contains(req.MergeQueueHeads, "") {
 		return webhookOpsRequestErrorf("merge_queue_heads must not contain an empty commit")
@@ -375,11 +375,11 @@ func validateChecksSynthesizeRequest(cfg *ServerConfig, req *ChecksSynthesizeReq
 		return err
 	}
 	if len(req.PRs) > checksSynthesizeMaxPRsPerRequest {
-		return webhookOpsRequestErrorf("at most %d prs per request; send the rest in follow-up requests", checksSynthesizeMaxPRsPerRequest)
+		return webhookOpsRequestErrorf("at most %d prs per request. Send the rest in follow-up requests", checksSynthesizeMaxPRsPerRequest)
 	}
 	for _, pr := range req.PRs {
 		if pr <= 0 {
-			return webhookOpsRequestErrorf("pr numbers must be positive; got %d", pr)
+			return webhookOpsRequestErrorf("pr numbers must be positive, got %d", pr)
 		}
 	}
 	return nil
@@ -763,7 +763,7 @@ func executeChecksRepos(cfg *ServerConfig) (*ChecksReposResponse, error) {
 		return nil, fmt.Errorf("server config is nil")
 	}
 	if len(cfg.Repos) == 0 {
-		return nil, webhookOpsRequestErrorf("this server declares no repos config; name a repository explicitly instead of scanning all repos")
+		return nil, webhookOpsRequestErrorf("this server declares no repos config. Name a repository explicitly instead of scanning all repos")
 	}
 	response := &ChecksReposResponse{Repos: make([]string, 0, len(cfg.Repos))}
 	for repo := range cfg.Repos {
@@ -978,7 +978,7 @@ func validateNamedScanPRs(req ChecksScanRequest) error {
 		return nil
 	}
 	if len(req.PRs) > checksScanMaxNamedPRs {
-		return webhookOpsRequestErrorf("at most %d prs per scan; send the rest in follow-up requests", checksScanMaxNamedPRs)
+		return webhookOpsRequestErrorf("at most %d prs per scan. Send the rest in follow-up requests", checksScanMaxNamedPRs)
 	}
 	if req.Page > 0 {
 		return webhookOpsRequestErrorf("page does not apply to a scan of named prs")
@@ -991,7 +991,7 @@ func validateNamedScanPRs(req ChecksScanRequest) error {
 	}
 	for _, pr := range req.PRs {
 		if pr <= 0 {
-			return webhookOpsRequestErrorf("pr numbers must be positive; got %d", pr)
+			return webhookOpsRequestErrorf("pr numbers must be positive, got %d", pr)
 		}
 	}
 	return nil

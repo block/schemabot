@@ -112,6 +112,8 @@ are schema-directory placeholders, so both are rejected in `--namespace` and
 concrete, unreserved name, or that repeats, answers `400` and says what to
 change. When the deployment that serves the database cannot be reached, pull
 answers `503` with `error_code` `engine_unavailable`; retry after a short wait.
+`POST /api/plan` and `POST /api/apply` answer the same way. An apply refused
+this way was not attempted and nothing was recorded.
 
 A `400` from `POST /api/pull` carries `error_code` `invalid_request` when the
 request itself is wrong: a missing or conflicting `database`, `app`, or
@@ -1149,7 +1151,7 @@ live view:
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
   ALTER TABLE `orders`
-      ADD INDEX `idx_status`(`status`);
+      ADD INDEX `idx_status` (`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 
@@ -1268,6 +1270,11 @@ engine reports them: PostgreSQL applies report their position through `phase`,
 `step`, `steps_total`, and `statement`; PlanetScale applies report deploy
 request fields such as `branch_name` and `deploy_request_url`. Spirit applies
 currently report progress on the table entries and do not report position fields.
+A stopped Spirit apply reports how long it can wait and still resume from where
+it stopped: `resume_window` is `open`, `open_at_most` (the database can close it
+sooner), or `closed`, and `resume_by` is the RFC 3339 deadline, absent when
+closed. Read them only while the apply is `stopped`: a later stop replaces them,
+and a resumed apply can still carry the last stop's values.
 The top-level `metadata` has one slot per key, so when an apply has more than
 one operation, each entry in `operations` also carries its own `metadata`: the
 display fields its driver last recorded for that operation, such as a
@@ -1705,7 +1712,7 @@ change shows its diff:
 
      ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 62.00% (1 of 4 shards)
        ALTER TABLE `orders`
-           ADD INDEX `idx_created_at`(`created_at`);
+           ADD INDEX `idx_created_at` (`created_at`);
        • Rows: 620 / 1,000 across 1 of 4 shards · ~23.4 GB across all 4 shards · ETA: ≥ 3m 15s
        • Shards: 4 (1 copying, 3 queued)
            ◉ -40: 62.00% · 620 / 1,000 rows · ETA: 3m 15s
@@ -1834,7 +1841,7 @@ Output excerpt:
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
   ALTER TABLE `orders`
-      ADD INDEX `idx_status`(`status`);
+      ADD INDEX `idx_status` (`status`);
   • Rows: 6,000,000 / 10,000,000 · ~3.2 GB · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 

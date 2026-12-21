@@ -134,9 +134,10 @@ func TestApplyOutcomePublishTokenClearsOnlyWhenTheCheckRunShowsIt(t *testing.T) 
 				head = "newsha"
 			}
 			require.NoError(t, json.NewEncoder(w).Encode(gh.PullRequest{
-				Head:  &gh.PullRequestBranch{SHA: new(head)},
-				Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-				State: new("open"),
+				AuthorAssociation: new("MEMBER"),
+				Head:              &gh.PullRequestBranch{SHA: new(head)},
+				Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+				State:             new("open"),
 			}))
 		})
 		serveAggregateScopeInputs(t, mux, []string{"README.md"}, "")
