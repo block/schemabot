@@ -112,6 +112,8 @@ are schema-directory placeholders, so both are rejected in `--namespace` and
 concrete, unreserved name, or that repeats, answers `400` and says what to
 change. When the deployment that serves the database cannot be reached, pull
 answers `503` with `error_code` `engine_unavailable`; retry after a short wait.
+`POST /api/plan` and `POST /api/apply` answer the same way. An apply refused
+this way was not attempted and nothing was recorded.
 
 A `400` from `POST /api/pull` carries `error_code` `invalid_request` when the
 request itself is wrong: a missing or conflicting `database`, `app`, or

@@ -4037,7 +4037,7 @@ The targets' plans are too large to show in one comment, so each target is liste
 #### Target `us/shop_001`
 
 ⚠️ **Issues**: 1 unsafe change detected
-1. `orders`: Index `idx_legacy_001` should be made invisible before dropping
+1. `orders`: Index `idx_legacy_001` on columns (`status`) should be made invisible before dropping
 
 #### Target `us/shop_007`
 
@@ -4224,7 +4224,7 @@ ALTER TABLE `estimates`
 1. `estimates`: Unsafe operation detected: `` DROP COLUMN `held_version` ``
 
 💡 **Lint Warnings**: 1 advisory finding
-1. `estimates` in schemas `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`, `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12` on targets `us/quotes-002`, `us/quotes-003`: Index `estimates_series` should be made invisible before dropping to ensure it is not in use
+1. `estimates` in schemas `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`, `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12` on targets `us/quotes-002`, `us/quotes-003`: Index `estimates_series` on columns (`quote_id`) should be made invisible before dropping to ensure it is not in use
 
 📋 **Plan**: **12** tables to alter · rolling out to all 3 targets
 
@@ -5082,6 +5082,17 @@ A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume
 *Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
 
 A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`. The PR progress comment shows where it is.
+</details>
+
+<details>
+<summary><a name="command-outcome-unknown"></a><strong>Command Outcome Unknown</strong></summary>
+
+
+## ⚠️ Unlock Outcome Unknown
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+SchemaBot stopped before it recorded whether this command finished. Check the latest SchemaBot comments on this PR for its result before you comment the command again.
 </details>
 
 <details>
