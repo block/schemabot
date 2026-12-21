@@ -332,7 +332,7 @@ func storageSchemaOperation(t ddl.StatementType) (string, error) {
 	case ddl.StatementDropTable:
 		return storageSchemaOpDropTable, nil
 	default:
-		return "", fmt.Errorf("unexpected statement type %q in a storage schema diff; the storage schema is converged with CREATE TABLE, ALTER TABLE and DROP TABLE only", t)
+		return "", fmt.Errorf("unexpected statement type %q in a storage schema diff. The storage schema is converged with CREATE TABLE, ALTER TABLE and DROP TABLE only", t)
 	}
 }
 

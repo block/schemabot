@@ -44,7 +44,7 @@ func TestGRPCClientListPendingDrops(t *testing.T) {
 			Cleanup:           ternv1.PendingDropsCleanup_PENDING_DROPS_CLEANUP_DROPS,
 			Copies: []*ternv1.PendingDropCopy{{
 				Table: "20261208143022123_users", QuarantinedAt: "2026-12-08T14:30:22.123Z",
-				SourceSchema: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", Rows: 12, Bytes: 16384,
+				SourceNamespace: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", Rows: 12, Bytes: 16384,
 			}},
 		}
 		client := newRetryTestClient(t, NewServer(&pendingDropsAnsweringClient{resp: want}, logger))
@@ -79,7 +79,7 @@ func TestGRPCClientListPendingDrops(t *testing.T) {
 	t.Run("a list that fails names no infrastructure", func(t *testing.T) {
 		client := newRetryTestClient(t, NewServer(&pendingDropsAnsweringClient{err: errors.New("ping target: dial tcp 10.0.4.17:3306: Access denied for user 'tern'@'10.0.9.2'")}, logger))
 		_, err := client.ListPendingDrops(t.Context(), req)
-		require.ErrorContains(t, err, "list pending drops failed; see data plane logs")
+		require.ErrorContains(t, err, "list pending drops failed. See data plane logs")
 		assert.NotContains(t, err.Error(), "10.0.4.17")
 		assert.NotContains(t, err.Error(), "Access denied")
 		assert.NotErrorIs(t, err, ErrPendingDropsUnsupported)
@@ -90,7 +90,7 @@ func TestGRPCClientListPendingDrops(t *testing.T) {
 // A local client whose engine has no quarantine refuses to list one rather
 // than open its target.
 func TestLocalClientListPendingDropsRefusesEnginesWithoutAQuarantine(t *testing.T) {
-	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
+	for _, databaseType := range []string{storage.DatabaseTypeVitess} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
 			_, err := client.ListPendingDrops(t.Context(), &ternv1.ListPendingDropsRequest{Database: "shop"})
@@ -144,7 +144,7 @@ func TestLocalClientPendingDropsCleanup(t *testing.T) {
 // without it, so the control plane never invents an expiry.
 func TestPendingDropCopyProto(t *testing.T) {
 	at := time.Date(2026, 12, 8, 14, 30, 22, 123_000_000, time.FixedZone("PHT", 8*3600))
-	got := pendingDropCopyProto(engine.PendingDrop{Table: "20261208063022123_users", QuarantinedAt: at, SourceSchema: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", DropID: "drop-3e9b0c7d21a4f586", Rows: 3, Bytes: 4096})
+	got := pendingDropCopyProto(engine.PendingDrop{Table: "20261208063022123_users", QuarantinedAt: at, SourceNamespace: "shop", SourceTable: "users", ApplyIdentifier: "apply_abc", DropID: "drop-3e9b0c7d21a4f586", Rows: 3, Bytes: 4096})
 	assert.Equal(t, "2026-12-08T06:30:22.123Z", got.GetQuarantinedAt())
 	assert.Equal(t, "drop-3e9b0c7d21a4f586", got.GetDropId())
 	assert.Equal(t, int64(4096), got.GetBytes())
@@ -175,7 +175,7 @@ func (e *quarantineEngine) ListPendingDrops(_ context.Context, creds *engine.Cre
 	if e.err != nil {
 		return nil, e.err
 	}
-	return []engine.PendingDrop{{Table: "20261203140509_shop_refunds", DropID: "drop-3e9b0c7d21a4f586", SourceSchema: "shop_eu", SourceTable: "refunds", ApplyIdentifier: "apply-abc"}}, nil
+	return []engine.PendingDrop{{Table: "20261203140509_shop_refunds", DropID: "drop-3e9b0c7d21a4f586", SourceNamespace: "shop_eu", SourceTable: "refunds", ApplyIdentifier: "apply-abc"}}, nil
 }
 
 func (e *quarantineEngine) RestorePendingDrop(_ context.Context, req *engine.RestorePendingDropRequest) (*engine.RestorePendingDropResult, error) {
@@ -183,7 +183,7 @@ func (e *quarantineEngine) RestorePendingDrop(_ context.Context, req *engine.Res
 	if e.err != nil {
 		return nil, e.err
 	}
-	about := engine.PendingDrop{Table: "20261203140509_shop_refunds", DropID: req.DropID, SourceSchema: "shop_eu", SourceTable: "refunds"}
+	about := engine.PendingDrop{Table: "20261203140509_shop_refunds", DropID: req.DropID, SourceNamespace: "shop_eu", SourceTable: "refunds"}
 	return &engine.RestorePendingDropResult{ServerIdentity: "server-1"},
 		&engine.PendingDropRefusedError{Reason: engine.ErrPendingDropSourceTableExists, Copy: about, Cause: errors.New("table shop_eu.refunds exists")}
 }
@@ -195,7 +195,7 @@ func (e *quarantineEngine) DropPendingDrop(_ context.Context, req *engine.DropPe
 	}
 	return &engine.DropPendingDropResult{
 		ServerIdentity: "server-1",
-		Copy:           engine.PendingDrop{Table: req.Table, DropID: req.DropID, SourceSchema: req.SourceSchema, SourceTable: "refunds"},
+		Copy:           engine.PendingDrop{Table: req.Table, DropID: req.DropID, SourceNamespace: req.SourceNamespace, SourceTable: "refunds"},
 	}, nil
 }
 
@@ -254,7 +254,7 @@ func TestLocalClientPendingDropsUseTheEnginesQuarantine(t *testing.T) {
 	assert.Equal(t, "shop", eng.restored.Database)
 	assert.Equal(t, "staging", eng.restored.Environment)
 	assert.Equal(t, "drop-3e9b0c7d21a4f586", eng.restored.DropID)
-	assert.Equal(t, []string{"shop_eu"}, eng.restored.Schemas)
+	assert.Equal(t, []string{"shop_eu"}, eng.restored.Namespaces)
 	assert.True(t, eng.restored.CheckOnly)
 	assert.Equal(t, "examplesql://shop", eng.restored.Credentials.DSN)
 }

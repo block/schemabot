@@ -255,9 +255,9 @@ data the column already holds before applying it.
 For MySQL and PostgreSQL databases, an applied `DROP TABLE` can additionally
 be quarantined instead of executed: the table is renamed into a
 `_pending_drops` database on MySQL, or moved into a quarantine schema of its
-own on PostgreSQL, and stays recoverable until a background cleaner drops it
-after the retention period. The quarantine is opt-in per deployment and off by
-default.
+own on PostgreSQL, and stays recoverable. The control plane drops the copy
+once the retention period ends. The quarantine is opt-in per deployment and
+off by default.
 See [Pending Drops](pending-drops.md).
 
 `HasErrors()` on the plan result checks if any lint warning has error severity. The CLI, webhook check runs, and PR comments all use this to gate applies and surface warnings to reviewers.
@@ -1278,6 +1278,8 @@ Used for: local development, self-hosted deployments, single-binary setups.
 ```
 
 Used for: distributed deployments where SchemaBot and the database engine run on different hosts.
+
+A service can also embed SchemaBot as a Go library and serve the data plane itself, with its own engine or target inventory. [Embedding SchemaBot](embedding.md) covers the entry points, the two routing layers, and which authorization checks stay on the control plane.
 
 **Identity resolution (`apply_identifier` vs `external_id`):**
 

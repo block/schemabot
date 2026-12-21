@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
@@ -17,8 +16,8 @@ import (
 )
 
 // LogTable is the table in the pending drops database that records which apply
-// quarantined each table. Its name carries no timestamp prefix, so the cleaner
-// never mistakes it for a quarantined table.
+// quarantined each table. Its name carries no timestamp prefix, so it is never
+// mistaken for a quarantined table.
 const LogTable = "schemabot_quarantine_log"
 
 // createLogTableSQL creates the quarantine log. Source names and the apply
@@ -60,15 +59,12 @@ const (
 )
 
 // The recorded mark says a control plane holds a pending drop row for the
-// copy and expires it itself. It is the server-wide handover from the
-// cleaners to the drop drivers: every cleaner that reads the mark, on every
-// deployment that reaches the server, skips a recorded copy and keeps its
-// record, so a copy one deployment records is never dropped by another
-// deployment's cleaner under a shorter retention. A cleaner from a release
-// before the mark ignores it, so no control plane may mark a copy until every
-// deployment that cleans the server reads the mark. A record written before
-// the mark existed reads as not recorded, which is right: no control plane
-// holds a row for it.
+// copy and expires it itself. A drop driver drops only a recorded copy, and
+// the cleaner of an older release that reaches the server skips one, so a
+// copy one deployment records is never dropped by another deployment's
+// cleaner under a shorter retention. A record written before the mark existed
+// reads as not recorded, which is right: no control plane holds a row for
+// it.
 const (
 	recordedColumn     = "recorded"
 	recordedColumnType = "tinyint(1) NOT NULL DEFAULT '0'"
@@ -104,10 +100,6 @@ const addStatusSQL = "ALTER TABLE `" + Database + "`.`" + LogTable + "` " +
 const addRecordedSQL = "ALTER TABLE `" + Database + "`.`" + LogTable + "` " +
 	"ADD COLUMN `" + recordedColumn + "` " + recordedColumnType
 
-// erBadFieldError is ER_BAD_FIELD_ERROR, what the server returns when a log
-// created before the recorded mark is asked for it.
-const erBadFieldError = 1054
-
 // erDupFieldName is ER_DUP_FIELDNAME, what the server returns when another
 // writer upgraded the log first.
 const erDupFieldName = 1060
@@ -132,8 +124,7 @@ type rowQuerier interface {
 // Quarantine, which records and renames under one hold. This records an
 // attempt whose rename SchemaBot does not issue itself, such as an earlier
 // attempt's rename a test replays. A record whose rename never landed names a
-// copy that does not exist, which every reader checks for, and the cleaner
-// removes it once the copy's retention has passed.
+// copy that does not exist, which every reader checks for.
 //
 // Recording the same destinations again is accepted when each existing record
 // names the same apply and source, so a caller that retries after an ambiguous
@@ -147,7 +138,7 @@ func RecordQuarantines(ctx context.Context, db *sql.DB, logger *slog.Logger, app
 	if len(moved) == 0 {
 		return nil, nil
 	}
-	session, release, err := takeServerLock(ctx, db, logger, moveLockWait, "record quarantines")
+	session, release, err := takeServerLock(ctx, db, logger, moveLockWait, "record quarantines", moveAttrs(applyIdentifier, moved)...)
 	if err != nil {
 		return nil, err
 	}
@@ -438,146 +429,4 @@ const erBadDB = 1049
 // database that holds it, does not exist.
 func isMissingTable(err error) bool {
 	return mysqlerr.Is(err, erBadDB, mysqlerr.NoSuchTable)
-}
-
-// expiredLogRecords returns the log records the cleaner may delete, given the
-// pending drops tables still present after the pass (see prunableLogRecords),
-// and whether the log has the status column. A recorded copy's record is
-// never among them: the drop driver that expires the copy prunes its record
-// too. Nor is a fence, which has no copy to age out: it is what keeps a move
-// its apply settled before from ever landing, so it stays.
-func expiredLogRecords(ctx context.Context, conn *sql.Conn, tables []string, recorded map[string]struct{}, cutoff time.Time) ([]string, bool, error) {
-	hasStatus := true
-	rows, err := conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"` WHERE "+statusColumn+" <> ?", statusFenced)
-	if mysqlerr.Is(err, erBadFieldError) {
-		// A log created before the status column existed holds no fence.
-		hasStatus = false
-		rows, err = conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"`")
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("read %s.%s: %w", Database, LogTable, err)
-	}
-	defer utils.CloseAndLog(rows)
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, false, fmt.Errorf("scan %s.%s record: %w", Database, LogTable, err)
-		}
-		names = append(names, name)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, fmt.Errorf("iterate %s.%s: %w", Database, LogTable, err)
-	}
-	return prunableLogRecords(unrecordedCopies(names, recorded), tables, cutoff, ParseTimestamp), hasStatus, nil
-}
-
-// recordedCopies returns the copies the quarantine log marks recorded, keyed
-// by their lower-cased names, since a server with lower_case_table_names set
-// lists a copy under a folded name, and whether the log has the mark at all.
-// A target with no log, and a log created before the mark existed, record
-// none. The log is read directly, so a log that exists but cannot be read is
-// an error rather than a log with nothing recorded.
-func recordedCopies(ctx context.Context, conn *sql.Conn, logger *slog.Logger) (map[string]struct{}, bool, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"` WHERE `"+recordedColumn+"` = 1")
-	if isMissingTable(err) {
-		logger.Debug("pending drops: the target has no quarantine log, so it records no copy for a control plane",
-			"quarantine_log", Database+"."+LogTable)
-		return map[string]struct{}{}, false, nil
-	}
-	if mysqlerr.Is(err, erBadFieldError) {
-		recorded, err := logBeforeTheRecordedMark(ctx, conn, logger, err)
-		return recorded, false, err
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("read the recorded copies in %s.%s: %w", Database, LogTable, err)
-	}
-	defer utils.CloseAndLog(rows)
-	recorded := map[string]struct{}{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, false, fmt.Errorf("scan a recorded copy in %s.%s: %w", Database, LogTable, err)
-		}
-		recorded[strings.ToLower(name)] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, fmt.Errorf("iterate the recorded copies in %s.%s: %w", Database, LogTable, err)
-	}
-	return recorded, true, nil
-}
-
-// logBeforeTheRecordedMark handles a read of the recorded mark that named an
-// unknown column. A log written before the mark existed lacks only the mark,
-// and records no copy. The same error also names a log missing its
-// quarantine_table column, which is damaged, so the name column is read on its
-// own first: a log that fails that read is an error, never one with nothing
-// recorded.
-func logBeforeTheRecordedMark(ctx context.Context, conn *sql.Conn, logger *slog.Logger, markErr error) (map[string]struct{}, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT quarantine_table FROM `"+Database+"`.`"+LogTable+"` LIMIT 0")
-	if err != nil {
-		return nil, fmt.Errorf("read the recorded copies in %s.%s: the log has no %s column and its quarantine_table column cannot be read: %w (reading the mark: %w)",
-			Database, LogTable, recordedColumn, err, markErr)
-	}
-	utils.CloseAndLog(rows)
-	logger.Debug("pending drops: the quarantine log predates the recorded mark, so it records no copy for a control plane",
-		"quarantine_log", Database+"."+LogTable)
-	return map[string]struct{}{}, nil
-}
-
-// isRecorded reports whether the copy named name is in recorded, the set
-// recordedCopies returns.
-func isRecorded(recorded map[string]struct{}, name string) bool {
-	_, ok := recorded[strings.ToLower(name)]
-	return ok
-}
-
-// unrecordedCopies returns the names in names that recorded does not hold.
-func unrecordedCopies(names []string, recorded map[string]struct{}) []string {
-	var unrecorded []string
-	for _, name := range names {
-		if !isRecorded(recorded, name) {
-			unrecorded = append(unrecorded, name)
-		}
-	}
-	return unrecorded
-}
-
-// prunableLogRecords returns the recorded copies whose log records may be
-// deleted: copies past retention that are no longer among remaining, either
-// because a pass dropped them or because their RENAME never landed. A record
-// of a copy that still exists stays until the copy is dropped.
-//
-// Retention is measured from the timestamp in the copy's name, which the
-// RENAME and its record share, so a record is pruned only once a RENAME still
-// waiting to land would produce a copy that is itself past retention and
-// dropped by the next pass. Such a copy is not recoverable through the record
-// either way, so nothing a record could still explain is pruned ahead of it.
-//
-// Names are matched case-insensitively, as Destinations chooses them: a server
-// with lower_case_table_names set lists a copy under a folded name while its
-// record keeps the casing the quarantine chose, and an exact match would read
-// that live copy as gone and delete the only record of which apply moved it.
-// PostgreSQL compares names exactly, so folding there can only keep a record
-// longer, never prune one early.
-//
-// quarantinedAt reads the time from a recorded name: ParseTimestamp for a
-// MySQL copy, ParseQuarantineSchemaTimestamp for a PostgreSQL schema.
-func prunableLogRecords(recorded, remaining []string, cutoff time.Time, quarantinedAt func(string) (time.Time, bool)) []string {
-	existing := make(map[string]struct{}, len(remaining))
-	for _, name := range remaining {
-		existing[strings.ToLower(name)] = struct{}{}
-	}
-	var prunable []string
-	for _, name := range recorded {
-		if _, ok := existing[strings.ToLower(name)]; ok {
-			continue
-		}
-		at, ok := quarantinedAt(name)
-		if !ok || !at.Before(cutoff) {
-			continue
-		}
-		prunable = append(prunable, name)
-	}
-	return prunable
 }

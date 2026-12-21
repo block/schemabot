@@ -33,6 +33,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
@@ -41,6 +42,10 @@ import (
 
 // Engine implements engine.Engine for PostgreSQL databases.
 type Engine struct {
+	// ServerQuarantine lists, restores and expires the copies in the
+	// quarantine of the database behind a target.
+	*pendingdrops.ServerQuarantine
+
 	mu              sync.Mutex
 	wg              sync.WaitGroup
 	pullDatabase    string
@@ -219,6 +224,7 @@ func NewWithOptions(tableSizeLimit int64, concurrentIndexMaxDuration time.Durati
 		concurrentIndexMaxDuration = MaxConcurrentIndexMaxDuration
 	}
 	return &Engine{
+		ServerQuarantine:           pendingdrops.NewPostgresServerQuarantine(postgresServer{}, slog.Default()),
 		tableSizeLimit:             tableSizeLimit,
 		optimisticApplyCeiling:     optimisticApplyCeiling,
 		concurrentIndexMaxDuration: concurrentIndexMaxDuration,
@@ -263,8 +269,8 @@ func (e *Engine) WithTableOwner(owner string) *Engine {
 
 // WithPendingDrops makes a planned DROP TABLE move the table into a
 // quarantine schema of its own, recorded in the target's quarantine log,
-// instead of dropping it, so it stays recoverable until the pending drops
-// cleaner removes it. Off, the table is dropped.
+// instead of dropping it, so it stays recoverable until the control plane
+// drops it after the retention period. Off, the table is dropped.
 func (e *Engine) WithPendingDrops(enabled bool) *Engine {
 	e.pendingDrops = enabled
 	return e
@@ -319,7 +325,24 @@ func (e *Engine) Plan(ctx context.Context, req *engine.PlanRequest) (*engine.Pla
 	if err != nil {
 		return nil, databaseCodeRefusal(req.Database, err)
 	}
+	if e.pendingDrops {
+		sayDropsKeepTheirRows(result)
+	}
 	return result, nil
+}
+
+// sayDropsKeepTheirRows rewrites the reason each planned DROP TABLE gives
+// for being unsafe, for an engine whose drops move the table into the
+// quarantine rather than dropping it: its rows are kept, not deleted.
+func sayDropsKeepTheirRows(result *engine.PlanResult) {
+	for i := range result.Changes {
+		for j := range result.Changes[i].TableChanges {
+			change := &result.Changes[i].TableChanges[j]
+			if change.Operation == ddl.StatementDropTable && change.IsUnsafe {
+				change.UnsafeReason = tableDropReason(change.Table, true)
+			}
+		}
+	}
 }
 
 // openTargetPool opens the pg-sprite pool one engine operation runs on.
@@ -1983,8 +2006,17 @@ func undeclaredTableDrop(namespace, table string, parser ddl.StatementParser) (e
 		Operation:    operation,
 		DDL:          sql,
 		IsUnsafe:     true,
-		UnsafeReason: sanitizeReasonText(fmt.Sprintf("statement drops table %s: every row in it is deleted, and reverting the schema file creates the table again empty", quoteName(table))),
+		UnsafeReason: tableDropReason(table, false),
 	}, nil
+}
+
+// tableDropReason says why dropping table is unsafe. A quarantined drop
+// keeps the rows for its retention, and a plain one deletes them.
+func tableDropReason(table string, quarantined bool) string {
+	if quarantined {
+		return sanitizeReasonText(fmt.Sprintf("statement drops table %s: the application loses the table at once, and its rows are kept in quarantine, where they can be restored until its retention ends", quoteName(table)))
+	}
+	return sanitizeReasonText(fmt.Sprintf("statement drops table %s: every row in it is deleted, and reverting the schema file creates the table again empty", quoteName(table)))
 }
 
 func hasExecutableChanges(changes []engine.TableChange) bool {
@@ -2204,7 +2236,7 @@ func executionVerdict(formatVersion int, serverVersion string, statement pgplan.
 			refusal.encoded = true
 			return refusal
 		}
-		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written. Ask whoever runs SchemaBot to check its server log for why", quoteName(table)))
+		refused := blocked(fmt.Sprintf("statement for table %s is refused: it cannot be executed safely as written. The SchemaBot server log says why", quoteName(table)))
 		// An absent cause is a refusal from outside the create path and an
 		// absent refused decision leaves nothing to name, so the generic
 		// sentence is the right one; only a cause, a refusal reason, or a
@@ -2554,11 +2586,11 @@ func droppedForeignKey(statement pgplan.Statement) string {
 
 // refusalFixUpgrade ends a refusal whose planner output this build does not
 // recognize: the planner is newer than the server, so the fix is an upgrade.
-const refusalFixUpgrade = ". Ask whoever runs SchemaBot to upgrade it"
+const refusalFixUpgrade = ". Upgrade SchemaBot, then plan again"
 
 // refusalFixNoPath ends a refusal for a change SchemaBot's PostgreSQL support
 // has no execution path for, where no rewrite of the statement is known to help.
-const refusalFixNoPath = ". Ask whoever runs SchemaBot how to make this change"
+const refusalFixNoPath = ". No rewrite of the statement lets SchemaBot make this change yet, so remove it from the schema files and plan again"
 
 // copyAndSwapRefusalReason refuses a statement only a full copy of the table
 // can run. Whether the planning library has that route open or not, SchemaBot

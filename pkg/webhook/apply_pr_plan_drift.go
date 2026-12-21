@@ -157,16 +157,10 @@ func publicationUnrecorded(plan *storage.Plan) bool {
 	return plan.ShownAt == nil
 }
 
-// showsTheSameChangeAs reports whether plan is an earlier plan of the change
-// current plans, whose comment began posting: made for the same head of the
+// showsTheSameChangeAtHead reports whether plan is an earlier plan of the
+// change current plans, whose comment began posting: made for headSHA on the
 // same PR, against the same database, environment and rollout member, and
 // covering the shards current runs (see showsTheShardsOf).
-func showsTheSameChangeAs(plan, current *storage.Plan) bool {
-	return showsTheSameChangeAtHead(plan, current, current.HeadSHA)
-}
-
-// showsTheSameChangeAtHead is showsTheSameChangeAs for a plan made for
-// headSHA rather than current's own head.
 func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool {
 	return plan.PlanIdentifier != current.PlanIdentifier &&
 		plan.PostingAt != nil &&
@@ -281,9 +275,9 @@ func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.Paused
 	// A plan of an earlier head can differ because the push changed the
 	// schema files as well as because the database changed, so its heading
 	// names neither.
-	heading := fmt.Sprintf("The database changed since this PR's plan at %s, so the apply plans different changes", shown.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"))
+	heading := fmt.Sprintf("The database changed since this PR's plan at %s, so the apply plans different changes", ui.FormatUTCMinute(shown.CreatedAt))
 	if shown.HeadSHA != current.HeadSHA {
-		heading = fmt.Sprintf("This apply plans different changes from the PR's plan at %s, made for an earlier commit", shown.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"))
+		heading = fmt.Sprintf("This apply plans different changes from the PR's plan at %s, made for an earlier commit", ui.FormatUTCMinute(shown.CreatedAt))
 	}
 	return &templates.PausedApplyCauseData{
 		Heading: heading,
@@ -535,8 +529,8 @@ func capPlanDriftEntries(entries []string) []string {
 // the lock already pins this plan, so the comment it posts is the one
 // apply-confirm acts on. The check record is stored before the comment, so the
 // pause is acknowledged only once the stored check state blocks the merge gate
-// on the pending changes. A storage failure releases the lock (keyed on this
-// plan's intent) and stays retryable: the re-drive plans from the top,
+// on the pending changes. A storage failure puts the lock back the way the
+// command found it (keyed on this plan's intent) and stays retryable: the re-drive plans from the top,
 // reacquires the lock, and reaches the same pause, so the pause is never
 // acknowledged over unknown check state. reason names the pause in logs.
 func (h *Handler) pauseAutomaticApply(
@@ -553,7 +547,8 @@ func (h *Handler) pauseAutomaticApply(
 		h.logger.Error("failed to store check state for a paused automatic apply; the merge gate does not reflect the pending changes, so the command stays retryable",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "plan_id", planResp.PlanID, "reason", reason, "error", checkErr)
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, reason+" check state store failure")
+		h.restoreApplyLock(ctx, applyLockPin{repo: repo, pr: pr, database: database, dbType: dbType, environment: environment,
+			planID: planResp.PlanID, found: result.LockFound}, reason+" check state store failure")
 		if !result.SuppressRetryComments {
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
 				"SchemaBot could not record the check state for this apply. Retry the command, and see server logs if it persists.")

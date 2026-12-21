@@ -104,7 +104,7 @@ func (e *Engine) executeDropDirectly(ctx context.Context, host, username, passwo
 				"database", target.schema,
 				"table", target.table,
 			)
-			e.emitTableLog(target.table, "table was already absent; nothing to drop")
+			e.emitTableLog(target.table, "table was already absent, so there is nothing to drop")
 			metrics.RecordDropTableAlreadyAbsent(ctx, target.schema)
 			continue
 		}

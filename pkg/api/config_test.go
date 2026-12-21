@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,12 +20,12 @@ import (
 	postgresengine "github.com/block/schemabot/pkg/engine/postgres"
 	"github.com/block/schemabot/pkg/engine/spirit"
 	"github.com/block/schemabot/pkg/inventory"
-	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/pendingdrops"
 	"github.com/block/schemabot/pkg/postgresconn"
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // TestServerConfig_OnFailure verifies the rollout-continuation resolver: it
@@ -409,7 +407,7 @@ databases:
         target: orders-staging
         table_owner: app_owner
 `)
-		require.ErrorContains(t, err, `database "orders" environment "staging" sets table_owner without a local dsn; set table_owner on the target instead`)
+		require.ErrorContains(t, err, `database "orders" environment "staging" sets table_owner without a local dsn. Set table_owner on the target instead`)
 	})
 }
 
@@ -3462,7 +3460,7 @@ func TestServerConfig_ValidateDatabaseDSNFromByType(t *testing.T) {
 			env: EnvironmentConfig{DSNFrom: dsnFrom(func(c *DSNFromConfig) {
 				c.ConfigPaths.Database = "connections.primary.database"
 			})},
-			wantErr: `database "orders" environment "staging" dsn_from config_paths.database is not supported for postgres databases; use config_paths.dbname`,
+			wantErr: `database "orders" environment "staging" dsn_from config_paths.database is not supported for postgres databases. Use config_paths.dbname`,
 		},
 		{
 			name:         "mysql with dsn_from validates",
@@ -3475,7 +3473,7 @@ func TestServerConfig_ValidateDatabaseDSNFromByType(t *testing.T) {
 			env: EnvironmentConfig{DSNFrom: dsnFrom(func(c *DSNFromConfig) {
 				c.ConfigPaths.DBName = "connections.primary.dbname"
 			})},
-			wantErr: `database "orders" environment "staging" dsn_from config_paths.dbname is only supported for postgres databases; use config_paths.database`,
+			wantErr: `database "orders" environment "staging" dsn_from config_paths.dbname is only supported for postgres databases. Use config_paths.database`,
 		},
 		{
 			name:         "postgres with dsn validates",
@@ -3520,7 +3518,7 @@ func TestDSNFromConfig_ValidateRejectsUnassembledDatabaseType(t *testing.T) {
 	}).Validate(`database "orders" environment "staging"`, "oracle")
 
 	require.Error(t, err)
-	assert.Equal(t, `database "orders" environment "staging" dsn_from is not supported with database type "oracle"; use dsn`, err.Error())
+	assert.Equal(t, `database "orders" environment "staging" dsn_from is not supported with database type "oracle". Use dsn`, err.Error())
 }
 
 // A PostgreSQL database's dsn_from assembles a libpq URL through the same
@@ -3766,7 +3764,7 @@ func TestServerConfig_StorageSchemaDSN(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				cfg := ServerConfig{Storage: StorageConfig{DSN: "rw:pw@tcp(storage:3306)/schemabot", SchemaDSN: schemaDSN}}
 				_, err := cfg.StorageSchemaDSN()
-				require.ErrorContains(t, err, "both must name the same storage database")
+				require.ErrorContains(t, err, "Both must name the same storage database")
 				assert.NotContains(t, err.Error(), "pw", "the refusal must not echo credentials")
 			})
 		}
@@ -3805,7 +3803,7 @@ func TestServerConfig_StorageSchemaDSN(t *testing.T) {
 
 		matchesRewrite := ServerConfig{Storage: StorageConfig{DSN: "file:" + dsnFile, SchemaDSN: "ddl:pw@tcp(storage:3306)/other"}}
 		_, err = matchesRewrite.StorageSchemaDSNFor(poolDSN)
-		require.EqualError(t, err, "storage.schema_dsn names storage:3306/other but storage.dsn names storage:3306/schemabot; both must name the same storage database")
+		require.EqualError(t, err, "storage.schema_dsn names storage:3306/other but storage.dsn names storage:3306/schemabot. Both must name the same storage database")
 	})
 
 	t.Run("is rejected with dsn_from", func(t *testing.T) {
@@ -3818,7 +3816,7 @@ func TestServerConfig_StorageSchemaDSN(t *testing.T) {
 			SchemaDSN: "ddl:pw@tcp(storage:3306)/schemabot",
 		}
 		require.EqualError(t, storageConfig.validateLocalDSNConfig("storage"),
-			"storage cannot configure schema_dsn with dsn_from; set dsn instead of dsn_from to use schema_dsn")
+			"storage cannot configure schema_dsn with dsn_from. Set dsn instead of dsn_from to use schema_dsn")
 	})
 
 	t.Run("is rejected for PostgreSQL storage", func(t *testing.T) {
@@ -5548,34 +5546,24 @@ func TestPendingDropsConfig(t *testing.T) {
 	t.Run("disabled by default", func(t *testing.T) {
 		cfg := ServerConfig{}
 		assert.False(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
+		assert.Equal(t, tern.PendingDropsCleanupOff, cfg.PendingDropsExpiry())
 	})
 
-	t.Run("explicit enable turns on the quarantine and its cleaner together", func(t *testing.T) {
+	t.Run("explicit enable turns on the quarantine and its expiry together", func(t *testing.T) {
 		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(true)}}
 		assert.True(t, cfg.PendingDropsEnabled())
-		assert.True(t, cfg.PendingDropsCleanupEnabled())
+		assert.Equal(t, tern.PendingDropsCleanupDrops, cfg.PendingDropsExpiry())
 	})
 
 	t.Run("explicit disable", func(t *testing.T) {
 		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(false)}}
 		assert.False(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
+		assert.Equal(t, tern.PendingDropsCleanupOff, cfg.PendingDropsExpiry())
 	})
 
-	t.Run("cleanup can be disabled without disabling quarantine", func(t *testing.T) {
-		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(true), CleanupEnabled: boolPtr(false)}}
-		assert.True(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
-	})
-
-	t.Run("cleanup stays off when only the cleaner is enabled", func(t *testing.T) {
-		// Enabling the cleaner without the quarantine would start a reaper for a
-		// deployment that writes no quarantined tables of its own, which is how
-		// one deployment ends up sweeping another's targets.
-		cfg := ServerConfig{PendingDrops: PendingDropsConfig{CleanupEnabled: boolPtr(true)}}
-		assert.False(t, cfg.PendingDropsEnabled())
-		assert.False(t, cfg.PendingDropsCleanupEnabled())
+	t.Run("dry run keeps expired copies", func(t *testing.T) {
+		cfg := ServerConfig{PendingDrops: PendingDropsConfig{Enabled: boolPtr(true), DryRun: true}}
+		assert.Equal(t, tern.PendingDropsCleanupDryRun, cfg.PendingDropsExpiry())
 	})
 
 	t.Run("default retention", func(t *testing.T) {
@@ -5757,8 +5745,8 @@ func TestStorageRetentionConfig(t *testing.T) {
 		}{
 			{"zero", "0s", "storage_retention.apply_logs must be positive"},
 			{"negative", "-1h", "storage_retention.apply_logs must be positive"},
-			{"below a microsecond", "999ns", "set storage_retention.apply_logs to at least 24h0m0s"},
-			{"just below the missing-summary lookback", "23h59m59s", "set storage_retention.apply_logs to at least 24h0m0s"},
+			{"below a microsecond", "999ns", "Set storage_retention.apply_logs to at least 24h0m0s"},
+			{"just below the missing-summary lookback", "23h59m59s", "Set storage_retention.apply_logs to at least 24h0m0s"},
 			{"unparseable", "ninety days", "storage_retention.apply_logs"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -6079,34 +6067,6 @@ func TestCLINameConfig(t *testing.T) {
 			assert.ErrorContains(t, cfg.Validate(), tc.error)
 		})
 	}
-}
-
-func TestPendingDropsTargetsResolveEachPass(t *testing.T) {
-	dsnPath := filepath.Join(t.TempDir(), "target.dsn")
-	cfg := &ServerConfig{
-		Databases: map[string]DatabaseConfig{
-			"mydb": {
-				Type: storage.DatabaseTypeMySQL,
-				Environments: map[string]EnvironmentConfig{
-					"staging": {DSN: "file:" + dsnPath},
-				},
-			},
-		},
-	}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := New(nil, cfg, nil, logger)
-
-	targets, unresolved := svc.pendingDropsTargets(t.Context())
-	assert.Empty(t, targets)
-	assert.Equal(t, 1, unresolved)
-
-	dsn := "root:testpassword@tcp(127.0.0.1:3306)/testdb?timeout=1s"
-	require.NoError(t, os.WriteFile(dsnPath, []byte(dsn), 0o600))
-
-	targets, unresolved = svc.pendingDropsTargets(t.Context())
-	require.Len(t, targets, 1)
-	assert.Equal(t, 0, unresolved)
-	assert.Equal(t, pendingdrops.Target{Database: "mydb", Environment: "staging", DSN: dsn, Locker: namedlock.MySQL{}}, targets[0])
 }
 
 func TestSchemaDirHintsForRepo(t *testing.T) {
@@ -7232,4 +7192,39 @@ func TestResolvePreviousWebhookSecretsRefuseAnEmptyConfiguredValue(t *testing.T)
 	secret, err = set.ResolvePreviousRepoWebhookSecret()
 	require.NoError(t, err)
 	assert.Equal(t, "old-repo", secret)
+}
+
+// The retired pending_drops.cleanup_enabled once kept a deployment from
+// dropping any copy. Set to false where expiry drops, startup refuses the
+// config rather than drop copies the operator chose to keep. Where nothing
+// would be dropped, or where it is true, the key is ignored.
+func TestRetiredCleanupEnabledFailsStartupOnlyWhereItKeptCopies(t *testing.T) {
+	config := func(pendingDrops PendingDropsConfig) ServerConfig {
+		return ServerConfig{
+			Databases: map[string]DatabaseConfig{
+				"orders": {
+					Type:         storage.DatabaseTypeMySQL,
+					Environments: map[string]EnvironmentConfig{"staging": {DSN: "root:pass@tcp(localhost:3306)/orders"}},
+				},
+			},
+			PendingDrops: pendingDrops,
+		}
+	}
+
+	refused := config(PendingDropsConfig{Enabled: new(true), CleanupEnabled: new(false)})
+	err := refused.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "pending_drops.cleanup_enabled is false")
+	assert.Contains(t, err.Error(), "set pending_drops.dry_run to true")
+	assert.Contains(t, err.Error(), "set pending_drops.enabled to false")
+
+	for name, pendingDrops := range map[string]PendingDropsConfig{
+		"dry run keeps every copy":  {Enabled: new(true), DryRun: true, CleanupEnabled: new(false)},
+		"the quarantine is off":     {Enabled: new(false), CleanupEnabled: new(false)},
+		"the quarantine is not set": {CleanupEnabled: new(false)},
+		"cleanup was on":            {Enabled: new(true), CleanupEnabled: new(true)},
+	} {
+		cfg := config(pendingDrops)
+		assert.NoError(t, cfg.Validate(), name)
+	}
 }

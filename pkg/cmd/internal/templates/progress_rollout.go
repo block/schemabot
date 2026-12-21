@@ -40,6 +40,9 @@ type RolloutView struct {
 	// live watcher does. The rollout footer then leaves out the stop command,
 	// so the view offers one way to stop rather than two.
 	StopByKey bool
+	// ResumeWindow is the window the rollout's start command is bound by
+	// (RolloutResumeWindow).
+	ResumeWindow apitypes.ResumeWindow
 }
 
 // RolloutCountsUnit is what the rollout's status counts count: targets once
@@ -215,7 +218,7 @@ func writeTargetTables(b *strings.Builder, v RolloutView, g presentation.Group) 
 			continue
 		}
 		reporting = append(reporting, i)
-		signatures[tableChangeSignature(tables)] = true
+		signatures[memberChangeSignature(tables)] = true
 	}
 	// A target that has not reported has started no table, and no table
 	// detail is no evidence of a different change, so a block that runs on
@@ -245,19 +248,9 @@ func writeTargetTables(b *strings.Builder, v RolloutView, g presentation.Group) 
 		}
 	}
 	sortRolledTables(rolled)
-	// Tables are grouped under their namespace whenever they carry one, so
-	// the same table changed in two schemas reads as two changes.
-	if hasTableNamespaces(rolled) {
-		b.WriteString(FormatNamespacedTables(rolled))
-	} else {
-		b.WriteString("\n")
-		for _, t := range rolled {
-			b.WriteString(FormatTableProgress(t))
-			b.WriteString("\n")
-		}
-	}
+	writeRolledTables(b, rolled)
 	if converged > 0 {
-		fmt.Fprintf(b, "  %s%d of %d targets already had this schema; nothing ran there.%s\n", ANSIDim(), converged, len(g.Members), ANSIReset())
+		fmt.Fprintf(b, "  %s%d of %d targets already had this schema, so nothing ran there.%s\n", ANSIDim(), converged, len(g.Members), ANSIReset())
 	}
 	// A target no block lists is counted here instead: one that has not
 	// reported when the reporting targets run different changes, or when no
@@ -269,19 +262,19 @@ func writeTargetTables(b *strings.Builder, v RolloutView, g presentation.Group) 
 
 // rolledTargetTables rolls each table and DDL the reporting members run up
 // across the members that run it, in plan order: the first member's tables,
-// then any table only a later member runs.
-func rolledTargetTables(v RolloutView, byMember map[rolloutMemberKey][]TableProgress, members []int) []TableProgress {
+// then any table only a later member runs. Members that keep the table in
+// schemas of different names share one roll (presentation.TableChangeKeys).
+func rolledTargetTables(v RolloutView, byMember map[rolloutMemberKey][]memberTable, members []int) []TableProgress {
 	var rolled []TableProgress
 	seen := make(map[string]bool)
 	for _, i := range members {
 		d := v.Model.Deployments[i]
-		for _, t := range byMember[rolloutMemberKey{d.Deployment, d.Target}] {
-			key := tableChangeKey(t)
-			if seen[key] {
+		for _, table := range byMember[rolloutMemberKey{d.Deployment, d.Target}] {
+			if seen[table.key] {
 				continue
 			}
-			seen[key] = true
-			rolled = append(rolled, tableAcrossTargets(v, byMember, members, t))
+			seen[table.key] = true
+			rolled = append(rolled, tableAcrossTargets(v, byMember, members, table))
 		}
 	}
 	return rolled
@@ -313,8 +306,11 @@ func targetSubsetLabel(targets []ShardProgress, total int) string {
 // Each table's rank is computed once, so a watch frame does not rebuild it on
 // every comparison.
 func sortRolledTables(tables []TableProgress) {
+	groups := presentation.TableGroupKeys(len(tables),
+		func(i int) string { return tables[i].Namespace },
+		func(i int) string { return tables[i].TableName })
 	order := presentation.TableChangeOrder(len(tables),
-		func(i int) string { return tables[i].Namespace + "\x00" + tables[i].TableName },
+		func(i int) string { return groups[i] },
 		func(i int) int { return rolledTableRank(tables[i]) })
 	sorted := make([]TableProgress, len(tables))
 	for i, j := range order {
@@ -338,50 +334,103 @@ type rolloutMemberKey struct {
 	deployment, target string
 }
 
+// memberTable is one table a rollout member changes, with the key that puts
+// it on the same rollup line as the matching change on the other members
+// (presentation.TableChangeKeys).
+type memberTable struct {
+	TableProgress
+	key string
+}
+
 // tablesByMember indexes the tables each rollout member copies, by both
-// halves of the routing pair, as activeTablesForMember selects them. The
+// halves of the routing pair, as activeTablesForMember selects them, each
+// keyed for the rollup among the member's own tables. The
 // rollup reads one member's tables once per table it rolls up, and the watch
 // view renders on every frame, so the tables are walked once per render
 // rather than once per lookup.
-func tablesByMember(tables []TableProgress) map[rolloutMemberKey][]TableProgress {
-	byMember := make(map[rolloutMemberKey][]TableProgress)
+func tablesByMember(tables []TableProgress) map[rolloutMemberKey][]memberTable {
+	byMember := make(map[rolloutMemberKey][]memberTable)
 	for _, table := range tables {
 		if table.TableName == "" {
 			continue
 		}
 		key := rolloutMemberKey{table.Deployment, table.Target}
-		byMember[key] = append(byMember[key], table)
+		byMember[key] = append(byMember[key], memberTable{TableProgress: table})
+	}
+	for _, member := range byMember {
+		keyMemberTables(member)
 	}
 	return byMember
 }
 
-// tableChangeKey keys one table change by its namespace, table and DDL.
-func tableChangeKey(t TableProgress) string {
-	return t.Namespace + "\x00" + t.TableName + "\x00" + t.DDL
+// keyMemberTables keys one member's tables for the rollup, which needs all of
+// them at once: the same change in two of the member's schemas is two tables.
+func keyMemberTables(member []memberTable) {
+	for i, key := range presentation.TableChangeKeys(rolloutTableChanges(member)) {
+		member[i].key = key
+	}
 }
 
-// tableChangeSignature keys the change a target runs by its tables and their
-// DDL, independent of the order its tasks were listed in.
-func tableChangeSignature(tables []TableProgress) string {
-	parts := make([]string, len(tables))
+// rolloutTableChanges is the table changes one member runs, for
+// presentation.TableChangeKeys.
+func rolloutTableChanges(tables []memberTable) []presentation.TargetTableChange {
+	changes := make([]presentation.TargetTableChange, len(tables))
 	for i, t := range tables {
-		parts[i] = tableChangeKey(t)
+		changes[i] = presentation.TargetTableChange{Namespace: t.Namespace, Table: t.TableName, DDL: t.DDL}
 	}
-	slices.Sort(parts)
-	return strings.Join(parts, "\x01")
+	return changes
+}
+
+// memberChangeSignature keys everything one member changes, so members that
+// run the same changes share it (presentation.TableChangeSignature).
+func memberChangeSignature(tables []memberTable) string {
+	keys := make([]string, len(tables))
+	for i, t := range tables {
+		keys[i] = t.key
+	}
+	return presentation.TableChangeSignature(keys)
+}
+
+// writeRolledTables writes a rollup's tables, each under the namespace it
+// names, so the same table changed in two schemas on a target reads as two
+// changes. A table whose targets keep it in schemas of different names names
+// none, and a heading of one schema would misplace it, so once any table does,
+// every table is listed in the order the PR comment lists them, with no
+// headings, and a table kept in one schema names it in front of the table.
+func writeRolledTables(b *strings.Builder, rolled []TableProgress) {
+	if !slices.ContainsFunc(rolled, spansSchemas) {
+		b.WriteString(FormatNamespacedTables(rolled))
+		return
+	}
+	b.WriteString("\n")
+	for _, t := range rolled {
+		if t.Namespace != "" {
+			t.TableName = t.Namespace + "." + t.TableName
+		}
+		b.WriteString(FormatTableProgress(t))
+		b.WriteString("\n")
+	}
+}
+
+// spansSchemas reports whether a rolled-up table's targets keep it in schemas
+// of different names, so it names no one schema (tableAcrossTargets).
+func spansSchemas(t TableProgress) bool {
+	return t.Namespace == ""
 }
 
 // tableAcrossTargets rolls table up across members: one entry per target,
 // in the rollout's order, and the rows and ETA the engines reported for the
 // targets that have started the change and not halted. A target's entry
-// matches on DDL as well as table, so a table changed by two statements rolls
-// up once per statement. The change reads as instant only when every target
-// that ran it reports it instant: an engine decides that per target, so one
-// target's instant ALTER says nothing about how another applied it. Once a
-// target has halted, its status speaks for the table even while another
-// target is still working on the change, and the table renders as that halt
-// (formatHaltedAcrossTargets) whenever no bar is drawn for it.
-func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProgress, members []int, table TableProgress) TableProgress {
+// matches on its key (presentation.TableChangeKeys), its table and DDL, so a
+// table changed by two statements rolls up once per statement, and the roll
+// names the table's schema only when every target keeps it in the same one.
+// The change reads as instant only when every target that ran it reports it
+// instant: an engine decides that per target, so one target's instant ALTER
+// says nothing about how another applied it. Once a target has halted, its
+// status speaks for the table even while another target is still working on
+// the change, and the table renders as that halt (formatHaltedAcrossTargets)
+// whenever no bar is drawn for it.
+func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]memberTable, members []int, table memberTable) TableProgress {
 	rolled := TableProgress{
 		TableName:     table.TableName,
 		Namespace:     table.Namespace,
@@ -414,8 +463,11 @@ func tableAcrossTargets(v RolloutView, byMember map[rolloutMemberKey][]TableProg
 			continue
 		}
 		for _, t := range tables {
-			if t.Namespace != table.Namespace || t.TableName != table.TableName || t.DDL != table.DDL {
+			if t.key != table.key {
 				continue
+			}
+			if t.Namespace != rolled.Namespace {
+				rolled.Namespace = ""
 			}
 			status := presentation.RolloutTableStatus(v.Model.State, state.NormalizeTaskStatus(t.Status))
 			statuses = append(statuses, status)
@@ -561,26 +613,6 @@ func formatIndexBuildAcrossTargets(t TableProgress) string {
 	return b.String()
 }
 
-// stoppedRowsAcrossTargets sums the rows a stopped table's targets copied, for
-// its "Stopped at" line. A target that completed the change counts in full,
-// and every other target counts the rows it copied, capped at its own total.
-// It cannot use presentation.SumTargetRows, which leaves stopped targets out
-// because their rows are not progressing: here the rows a stopped target
-// copied are the point. The caller has every target's own row total, so no
-// plan's estimate is in the sum.
-func stoppedRowsAcrossTargets(targets []ShardProgress) (copied, total int64) {
-	for _, target := range targets {
-		if state.IsState(target.Status, state.Task.Completed, state.Task.RevertWindow) {
-			total += target.RowsTotal
-			copied += target.RowsTotal
-			continue
-		}
-		total += target.RowsTotal
-		copied += ui.ClampRows(target.RowsCopied, target.RowsTotal)
-	}
-	return copied, total
-}
-
 // formatPartlyCompletedAcrossTargets renders a table completed on some targets
 // and queued on the rest (presentation.PartlyCompletedAcrossTargets): how many
 // completed, then how many are queued, or not started once the rollout has
@@ -647,7 +679,11 @@ func formatHaltedAcrossTargets(t TableProgress) string {
 		b.WriteString("\n")
 		return b.String()
 	}
-	stopped, ok := stoppedAcrossTargets(t.Shards)
+	parts := make([]presentation.Part, len(t.Shards))
+	for i, s := range t.Shards {
+		parts[i] = shardPart(s)
+	}
+	stopped, ok := presentation.StoppedAcrossTargets(parts)
 	if !ok || !state.IsState(t.Status, state.Task.Stopped) || !anyTargetStarted(t.Shards) {
 		writeTableLine(&b, t, "%s%s", presentation.HaltedAcrossTargetsLabel(t.Status, anyTargetStarted(t.Shards)), coverage)
 		if t.DDL != "" {
@@ -659,42 +695,13 @@ func formatHaltedAcrossTargets(t TableProgress) string {
 	}
 	// Laid out the way a stopped table of one target is: its bar, its DDL,
 	// and the rows its targets copied.
-	writeTableLine(&b, t, "%s ⏹️ Stopped at %s%s", ui.ProgressBarStopped(stopped.pct), stopped.text, coverage)
+	writeTableLine(&b, t, "%s ⏹️ Stopped at %s%s", ui.ProgressBarStopped(stopped.Percent), stopped.Text, coverage)
 	if t.DDL != "" {
 		b.WriteString(formatTableDDL(t))
 	}
-	fmt.Fprintf(&b, indentDetail+"Rows: %s / %s\n", ui.FormatNumber(stopped.copied), ui.FormatNumber(stopped.total))
+	fmt.Fprintf(&b, indentDetail+"Rows: %s / %s\n", ui.FormatNumber(stopped.Copied), ui.FormatNumber(stopped.Total))
 	b.WriteString(formatTableParts(t))
 	return b.String()
-}
-
-// stoppedAcrossTargets is how far a stopped table got across its targets: the
-// rows its targets copied of the rows they had to copy, where a target that
-// completed the change counts in full. ok is false when a target's rows are
-// not known, since a bar would then guess at how far that target got.
-func stoppedAcrossTargets(targets []ShardProgress) (stoppedProgress, bool) {
-	for _, target := range targets {
-		if target.RowsTotal <= 0 {
-			return stoppedProgress{}, false
-		}
-	}
-	var p stoppedProgress
-	p.copied, p.total = stoppedRowsAcrossTargets(targets)
-	if p.total == 0 {
-		return stoppedProgress{}, false
-	}
-	whole := min(int(p.copied*100/p.total), 99)
-	p.pct = ui.RowCopyDisplayPercent(whole, p.copied)
-	p.text = presentation.AcrossTargetsPercent(whole, true, p.copied, p.total)
-	return p, true
-}
-
-// stoppedProgress is where a stopped table's targets stopped, as rows, as the
-// percent its bar fills, and as the percent its line reads.
-type stoppedProgress struct {
-	copied, total int64
-	pct           int
-	text          string
 }
 
 // targetsCoverage counts a rolled-up table's targets for its line, as the PR
@@ -820,7 +827,7 @@ func FormatRolloutFooter(v RolloutView) string {
 	case presentation.NextActionCutover:
 		b.WriteString(FormatNextCutover(v))
 	case presentation.NextActionResume:
-		writeRolloutCommand(&b, ResumeLabel, applyCommand("start"))
+		b.WriteString(FormatStoppedStart(v.ResumeWindow, v.ApplyID, v.Environment))
 	case presentation.NextActionReviewFailure:
 		// A failed apply is recovered by a fresh apply, which resumes from
 		// where this one stopped. Progress is read by apply ID and does not

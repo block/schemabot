@@ -286,7 +286,13 @@ func TestFreezeCreateRejectsInvalidRequests(t *testing.T) {
 		"planned without end":  {`{"environment":"staging","kind":"planned","reason":"x"}`, "planned freeze needs an end time"},
 		"bad running policy":   {`{"environment":"staging","running":"pause","reason":"x"}`, "freeze running policy"},
 		"end in the past":      {`{"environment":"staging","ends_at":"2026-11-19T00:00:00Z","reason":"x"}`, "end time must be in the future"},
-		"unknown field":        {`{"environment":"staging","reason":"x","scope":"all"}`, "unknown field"},
+		"start in the past": {`{"environment":"staging","kind":"planned","starts_at":"2026-11-19T00:00:00Z","ends_at":"2026-11-25T00:00:00Z","reason":"x"}`,
+			"freeze start time 2026-11-19T00:00:00Z is in the past. Leave it out to start the freeze now"},
+		"reason over the limit": {fmt.Sprintf(`{"environment":"staging","reason":%q}`, strings.Repeat("x", storage.FreezeReasonMax+1)),
+			"freeze reason is 501 characters. The limit is 500"},
+		"unknown deployment": {`{"environment":"staging","deployments":["nosuch"],"reason":"x"}`,
+			`deployment "nosuch" is not configured in environment "staging". Its deployments are orders, payments`},
+		"unknown field": {`{"environment":"staging","reason":"x","scope":"all"}`, "unknown field"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -303,6 +309,117 @@ func TestFreezeCreateRejectsInvalidRequests(t *testing.T) {
 	var list apitypes.FreezeListResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &list))
 	assert.Empty(t, list.Recent)
+}
+
+// A freeze whose deployments and databases share no deployment would be
+// reported as set while it holds nothing. Here payments runs on cash and
+// square in staging, and orders only on square: a freeze of orders on cash, or
+// of a deployment staging does not have, is refused and stores nothing. A
+// scope that meets on some deployment is set, in any case.
+func TestFreezeCreateRefusesAScopeThatHoldsNothing(t *testing.T) {
+	config := freezeConfig()
+	config.Databases = map[string]DatabaseConfig{
+		"payments": {Type: "mysql", Environments: map[string]EnvironmentConfig{
+			"staging": {Deployments: map[string]DeploymentTarget{
+				"cash":   {Target: "payments-cash"},
+				"square": {Target: "payments-square"},
+			}},
+		}},
+		"orders": {Type: "mysql", Environments: map[string]EnvironmentConfig{
+			"staging":    {Deployments: map[string]DeploymentTarget{"square": {Target: "orders-square"}}},
+			"production": {Deployments: map[string]DeploymentTarget{"vault": {Target: "orders-vault"}}},
+		}},
+	}
+	_, mux := newFreezeTestService(t, config)
+
+	refused := map[string]struct{ body, want string }{
+		"deployment of another environment": {`{"environment":"staging","deployments":["vault"],"reason":"x"}`,
+			`deployment "vault" is not configured in environment "staging". Its deployments are cash, square`},
+		"deployment that runs none of the databases": {`{"environment":"staging","deployments":["cash"],"databases":["orders"],"reason":"x"}`,
+			`deployment "cash" runs none of the databases this freeze names, so the freeze would hold nothing there. In environment "staging" it runs payments`},
+		"one deployment of two holds nothing": {`{"environment":"staging","deployments":["square","cash"],"databases":["orders"],"reason":"x"}`,
+			`deployment "cash" runs none of the databases this freeze names`},
+		"database on none of the deployments": {`{"environment":"staging","deployments":["cash"],"databases":["payments","orders"],"reason":"x"}`,
+			`database "orders" runs on none of the deployments this freeze names, so the freeze would hold nothing there. In environment "staging" it runs on square`},
+	}
+	for name, tt := range refused {
+		t.Run(name, func(t *testing.T) {
+			w := doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes", tt.body)
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			var response apitypes.ErrorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+			assert.Contains(t, response.Error, tt.want)
+		})
+	}
+	w := doFreezeRequest(t, mux, freezeAdmin, http.MethodGet, "/api/freezes", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	var list apitypes.FreezeListResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &list))
+	assert.Empty(t, list.Recent, "a refused freeze stores nothing")
+
+	accepted := map[string]struct {
+		body                   string
+		deployments, databases []string
+	}{
+		"deployment alone":           {`{"environment":"staging","deployments":["Cash"],"reason":"x"}`, []string{"cash"}, nil},
+		"database on its deployment": {`{"environment":"staging","deployments":["SQUARE"],"databases":["orders"],"reason":"x"}`, []string{"square"}, []string{"orders"}},
+		"database on one of two":     {`{"environment":"staging","deployments":["cash","square"],"databases":["payments","orders"],"reason":"x"}`, []string{"cash", "square"}, []string{"payments", "orders"}},
+	}
+	for name, tt := range accepted {
+		t.Run(name, func(t *testing.T) {
+			w := doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes", tt.body)
+			require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+			freeze := decodeFreeze(t, w)
+			assert.Equal(t, tt.deployments, freeze.Deployments)
+			assert.Equal(t, tt.databases, freeze.Databases)
+		})
+	}
+}
+
+// A script that sends its own "now" as the start, from a clock a few seconds
+// behind the database's, sets a freeze that starts now. A start further back
+// is refused.
+func TestFreezeCreateAllowsAStartJustBehindTheDatabaseClock(t *testing.T) {
+	_, mux := newFreezeTestService(t, freezeConfig())
+
+	justBehind := freezeTestNow.Add(-freezeStartClockTolerance).Format(time.RFC3339)
+	w := doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes",
+		fmt.Sprintf(`{"environment":"staging","starts_at":%q,"reason":"incident"}`, justBehind))
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	freeze := decodeFreeze(t, w)
+	assert.True(t, freeze.StartsAt.Equal(freezeTestNow), "the freeze starts at the database's now, not before it was set")
+	assert.True(t, freeze.InEffect)
+
+	tooFar := freezeTestNow.Add(-freezeStartClockTolerance - time.Second).Format(time.RFC3339)
+	w = doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes",
+		fmt.Sprintf(`{"environment":"staging","starts_at":%q,"reason":"incident"}`, tooFar))
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "is in the past. Leave it out to start the freeze now")
+}
+
+// A database whose routing cannot be read does not block a freeze that does
+// not name it, so a routing fault elsewhere never stops an incident freeze. A
+// freeze that names it is refused, since its part of the scope cannot be
+// checked.
+func TestFreezeCreateLeavesOutAnUnreadableDatabaseItDoesNotName(t *testing.T) {
+	config := freezeConfig()
+	config.Databases = map[string]DatabaseConfig{
+		"payments": {Type: "mysql", Environments: map[string]EnvironmentConfig{
+			"staging": {Deployments: map[string]DeploymentTarget{"cash": {Target: "payments-cash"}}},
+		}},
+		"broken": {Type: "mysql", Environments: map[string]EnvironmentConfig{
+			"staging": {Deployments: map[string]DeploymentTarget{}},
+		}},
+	}
+	_, mux := newFreezeTestService(t, config)
+
+	w := doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes", `{"environment":"staging","deployments":["cash"],"reason":"incident"}`)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	assert.Equal(t, []string{"cash"}, decodeFreeze(t, w).Deployments)
+
+	w = doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes", `{"environment":"staging","deployments":["cash"],"databases":["broken"],"reason":"incident"}`)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `read the deployments of database \"broken\" in environment \"staging\"`)
 }
 
 // A freeze-group member may set and lift freezes. A database operator, whose
@@ -366,6 +483,17 @@ func TestFreezeLiftConflicts(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "already ended")
 
 	assert.Equal(t, http.StatusNotFound, doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes/freeze-missing/lift", `{}`).Code)
+
+	w = doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes", `{"environment":"staging","reason":"incident"}`)
+	require.Equal(t, http.StatusCreated, w.Code)
+	open := decodeFreeze(t, w)
+	w = doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes/"+open.ID+"/lift",
+		fmt.Sprintf(`{"reason":%q}`, strings.Repeat("x", storage.FreezeReasonMax+1)))
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "lift reason is 501 characters. The limit is 500")
+	got, err := service.storage.Freezes().Get(t.Context(), open.ID)
+	require.NoError(t, err)
+	assert.Nil(t, got.LiftedAt, "a refused lift leaves the freeze in effect")
 	assert.Equal(t, http.StatusNotFound, doFreezeRequest(t, mux, freezeAdmin, http.MethodGet, "/api/freezes/freeze-missing", "").Code)
 }
 
@@ -464,6 +592,34 @@ func TestFreezeListLabelsByTheSnapshotClock(t *testing.T) {
 	assert.Equal(t, planned.ID, list.InEffect[0].ID)
 	assert.True(t, list.InEffect[0].InEffect, "the freeze is labelled by the snapshot's clock")
 	assert.Empty(t, list.Recent, "a freeze in effect is not also listed as ended")
+}
+
+// A planned freeze whose window has passed reads as ended, by the same
+// database clock that says it is no longer in effect, both on its own and in
+// the list's recent group. Before its start it is neither.
+func TestFreezeEndedByTheDatabaseClock(t *testing.T) {
+	service, mux := newFreezeTestService(t, freezeConfig())
+	w := doFreezeRequest(t, mux, freezeAdmin, http.MethodPost, "/api/freezes",
+		`{"environment":"staging","kind":"planned","starts_at":"2026-11-20T12:30:00Z","ends_at":"2026-11-20T14:00:00Z","reason":"deploy window"}`)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	planned := decodeFreeze(t, w)
+	assert.False(t, planned.Ended, "a freeze before its start has not ended")
+
+	service.storage.Freezes().(*memoryFreezeStore).clock = clock.NewFake(freezeTestNow.Add(3 * time.Hour))
+
+	w = doFreezeRequest(t, mux, freezeOperator, http.MethodGet, "/api/freezes/"+planned.ID, "")
+	require.Equal(t, http.StatusOK, w.Code)
+	got := decodeFreeze(t, w)
+	assert.False(t, got.InEffect)
+	assert.True(t, got.Ended)
+
+	w = doFreezeRequest(t, mux, freezeOperator, http.MethodGet, "/api/freezes", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	var list apitypes.FreezeListResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &list))
+	require.Len(t, list.Recent, 1)
+	assert.Equal(t, planned.ID, list.Recent[0].ID)
+	assert.True(t, list.Recent[0].Ended)
 }
 
 func TestServerConfig_ValidateFreeze(t *testing.T) {

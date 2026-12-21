@@ -34,8 +34,7 @@ type QuarantinedTable struct {
 // _pending_drops database when missing. Returns the quarantine table name.
 //
 // RENAME TABLE is atomic and metadata-only, so the move is fast regardless of
-// table size and the data is preserved until the cleaner's retention period
-// expires.
+// table size and the data is preserved until the retention period expires.
 func MoveTable(ctx context.Context, db *sql.DB, logger *slog.Logger, schemaName, tableName string, now time.Time) (string, error) {
 	moved, err := MoveTables(ctx, db, logger, []TableMove{{SchemaName: schemaName, TableName: tableName}}, now)
 	if err != nil {
@@ -83,10 +82,10 @@ func moveTablesTo(ctx context.Context, s *lockedSession, moved []QuarantinedTabl
 	}
 	// Both statements can wait for a metadata lock. A cancel ends each on the
 	// server before returning, so neither takes effect after the caller gave
-	// up. The rename's wait is bounded too: it holds the server's cleanup
-	// lock while it waits, so a transaction that never ends on a source table
-	// would otherwise keep every settle, restore, drop, cleaner and other move
-	// on the server waiting with it.
+	// up. The rename's wait is bounded too: it holds the server lock while it
+	// waits, so a transaction that never ends on a source table would
+	// otherwise keep every settle, restore, drop and other move on the server
+	// waiting with it.
 	err = s.withLockWait(ctx, moveRenameLockWait, func() error {
 		return s.exec(ctx, "%r", sqlescape.RawSQL(renameSQL))
 	})
@@ -149,7 +148,7 @@ func destinations(tables []TableMove, now time.Time, candidate func(table TableM
 				break
 			}
 			if attempt >= maxAttempts {
-				return nil, fmt.Errorf("no unique quarantine name for %s.%s after %d candidates; last candidate %q",
+				return nil, fmt.Errorf("no unique quarantine name for %s.%s after %d candidates (last candidate %q)",
 					table.SchemaName, table.TableName, attempt, name)
 			}
 			name = candidate(table, attempt)

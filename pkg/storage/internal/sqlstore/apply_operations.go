@@ -85,7 +85,7 @@ func insertApplyOperation(ctx context.Context, exec queryExecer, identity identi
 	}
 
 	if ad.RolloutStep < 0 {
-		return 0, fmt.Errorf("insert apply_operations (apply=%d, deployment=%s, operation_key=%s): rollout step %d is negative; a row runs step 1 or later, or 0 for a member's whole change",
+		return 0, fmt.Errorf("insert apply_operations (apply=%d, deployment=%s, operation_key=%s): rollout step %d is negative. A row runs step 1 or later, or 0 for a member's whole change",
 			ad.ApplyID, ad.Deployment, ad.OperationKey, ad.RolloutStep)
 	}
 
@@ -851,10 +851,10 @@ func (s *applyOperationStore) SaveExternalID(ctx context.Context, applyID, opera
 		return fmt.Errorf("refusing to store remote apply id %q for apply_operation %d: %w: %w", externalID, operationID, err, storage.ErrRemoteApplyDeploymentIDConflict)
 	}
 	if sharedID != "" && sharedID != externalID {
-		return fmt.Errorf("deployment %q of apply %d already correlates to remote apply %q; refusing to store %q for apply_operation %d: %w", current.Deployment, applyID, sharedID, externalID, operationID, storage.ErrRemoteApplyDeploymentIDConflict)
+		return fmt.Errorf("deployment %q of apply %d already correlates to remote apply %q, so storing %q for apply_operation %d is refused: %w", current.Deployment, applyID, sharedID, externalID, operationID, storage.ErrRemoteApplyDeploymentIDConflict)
 	}
 	if externalOperationID != "" && current.ExternalOperationID != "" && current.ExternalOperationID != externalOperationID {
-		return fmt.Errorf("apply_operation %d already records remote apply_operation id %q; refusing to overwrite it with %q", operationID, current.ExternalOperationID, externalOperationID)
+		return fmt.Errorf("apply_operation %d already records remote apply_operation id %q, so overwriting it with %q is refused", operationID, current.ExternalOperationID, externalOperationID)
 	}
 
 	assignments := []JoinedUpdateAssignment{{Column: "external_id", Expr: "?"}}
@@ -2692,7 +2692,7 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 								)
 								-- Names no column of a, but belongs to this arm
 								-- alone: a deliberate redispatch starts work, so
-								-- it is capped; crash recovery below is not.
+								-- it is capped, and crash recovery below is not.
 								AND `+copyStartCap+startExclusions+deferredQueue+`
 							)
 							OR (

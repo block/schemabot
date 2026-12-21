@@ -184,11 +184,11 @@ func TestRollbackScopeRefusesTheSameStatementOnAnotherShard(t *testing.T) {
 		}}}
 	}
 
-	err := rollbackScopeKeptSourceChanges(onShard("-80"), onShard("80-"), source)
+	err := rollbackScopeKeptSourceChanges(onShard("-80"), onShard("80-"), source, nil)
 	require.Error(t, err)
 	assert.Equal(t, "the scoped plan changes table payments.users differently", err.Error())
 
-	require.NoError(t, rollbackScopeKeptSourceChanges(onShard("-80"), onShard("-80"), source),
+	require.NoError(t, rollbackScopeKeptSourceChanges(onShard("-80"), onShard("-80"), source, nil),
 		"the same statement on the same shard is the same plan")
 }
 

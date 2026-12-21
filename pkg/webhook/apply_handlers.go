@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -18,14 +19,6 @@ import (
 	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
-
-// handleApplyCommand handles the "schemabot apply -e <env>" PR comment command.
-// It is the synchronous goSafe entry point: it runs applyCommandCore and
-// discards the durability disposition, which only a durable issue_comment
-// driver consumes.
-func (h *Handler) handleApplyCommand(repo string, pr int, environment, databaseName string, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.applyCommandCore(context.Background(), repo, pr, environment, databaseName, installationID, requestedBy, result)
-}
 
 // applyCommandCore generates a plan, acquires a lock, and applies automatically
 // unless safety rechecks require a manual confirmation. It returns a durability
@@ -58,10 +51,10 @@ func (h *Handler) handleApplyCommand(repo string, pr int, environment, databaseN
 // single terminal answer if the retry budget is exhausted.
 //
 // The parent context scopes the command beyond its own timeout: the
-// synchronous wrapper passes context.Background(), while the durable driver
+// request path passes context.Background(), while the durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
 //
-// The core logs each failure at its site, so the synchronous wrapper can discard
+// The core logs each failure at its site, so the request path can discard
 // the result without losing observability.
 func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, environment, databaseName string, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel, client, err := h.commandBootstrap(parent, repo, installationID)
@@ -212,7 +205,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	lockOwner := fmt.Sprintf("%s#%d", repo, pr)
 
 	// Environment ordering enforcement: prior server-configured environments must be clean before applying.
-	if blocked, gateErr := h.checkPriorEnvironments(ctx, repo, pr, prInfo.HeadSHA, database, dbType, environment, schemaResult.Environments, installationID, result.SuppressRetryComments); gateErr != nil {
+	if blocked, gateErr := h.checkPriorEnvironments(ctx, repo, pr, prInfo.HeadSHA, database, dbType, environment, schemaResult.Environments, installationID, result.SuppressRetryComments,
+		templates.ApplyRetry(environment, result.Database, applyCommandOptionsOf(result))); gateErr != nil {
 		return true, fmt.Errorf("apply command prior environment gate %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		h.logger.Info("apply blocked by environment ordering", "repo", repo, "pr", pr, "database", database, "environment", environment)
@@ -250,29 +244,12 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		}
 
 		// Lock held by this PR — check for active applies
-		applies, err := h.service.Storage().Applies().GetByPR(ctx, repo, pr)
-		if err != nil {
-			h.logger.Error("failed to check active applies", "error", err)
-			return true, fmt.Errorf("apply command check active applies %s#%d: %w", repo, pr, err)
-		}
-		for _, a := range applies {
-			if a.Database == database && !state.IsTerminalApplyState(a.State) {
-				h.logger.Info("apply blocked by in-progress apply", "repo", repo, "pr", pr, "database", database, "apply_id", a.ApplyIdentifier, "state", a.State)
-				h.postComment(repo, pr, installationID, templates.RenderApplyInProgress(templates.ApplyLockConflictData{
-					Database:            database,
-					Environment:         environment,
-					RequestedBy:         requestedBy,
-					ApplyID:             a.ApplyIdentifier,
-					ApplyState:          a.State,
-					ApplyEnvironment:    a.Environment,
-					DeferCutover:        a.GetOptions().DeferCutover,
-					Tenant:              h.deploymentTenant(),
-					ApplyAgainCommand:   templates.ApplyCommand(environment, databaseName, applyCommandOptionsOf(result)),
-					ApplyAgainConsent:   templates.UnsafeReconsent(applyCommandOptionsOf(result)),
-					AppliesLatestCommit: h.activeApplyAppliesLatestCommit(ctx, environment, prInfo.HeadSHA, a),
-				}))
-				return false, nil
-			}
+		ask := applyCommandAsk{repo: repo, pr: pr, installationID: installationID, database: database, environment: environment,
+			databaseName: databaseName, requestedBy: requestedBy, headSHA: prInfo.HeadSHA}
+		if answered, err := h.answerActiveApply(ctx, ask, result); err != nil {
+			return true, err
+		} else if answered {
+			return false, nil
 		}
 
 		// A rollback this PR is still waiting to confirm holds the lock. Planning
@@ -298,36 +275,16 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 					pendingRollbackApplyRefusal(database, rollbackPlan))
 				return false, nil
 			}
-			h.logger.Info("rollback pinned by this PR's lock has already run; releasing the stale lock to re-plan",
+			h.logger.Info("rollback pinned by this PR's lock has already run; re-planning under the PR's lock",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", existingLock.PendingPlanID)
 		}
 
-		// Release only the intent inspected above. A concurrent command can
-		// replace the pin while this apply is deciding whether it is stale, and
-		// that newer intent must remain held, so the apply stops here rather
-		// than planning on and pinning its own plan over it.
-		released, relErr := h.service.Storage().Locks().ReleaseIfPendingPlanID(
-			ctx, database, dbType, lockOwner, existingLock.PendingPlanID,
-		)
-		if relErr != nil {
-			h.logger.Error("apply rejected: failed to release stale lock",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-				"observed_pending_plan_id", existingLock.PendingPlanID, "error", relErr)
-			if !result.SuppressRetryComments {
-				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-					"SchemaBot could not release this PR's stale lock. The apply was rejected. Retry the command, and see server logs if it persists.")
-			}
-			return true, fmt.Errorf("apply command release stale lock %s#%d: %w", repo, pr, relErr)
-		}
-		if !released {
-			h.logger.Info("apply rejected: stale lock intent changed before release; keeping the current lock",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-				"observed_pending_plan_id", existingLock.PendingPlanID)
-			h.postComment(repo, pr, installationID, templates.RenderApplyLockIntentChanged(
-				applyLockIntentChangedRefusal(action.Apply, database, environment, requestedBy, databaseName, applyCommandOptionsOf(result))))
-			return false, nil
-		}
+		// The PR keeps this lock whatever the command decides (OW-13). The
+		// apply pins its own plan on it only once every gate has passed, and a
+		// gate that refuses after that puts back the plan the lock carries now.
+		// A rollback that has already run leaves nothing to put back.
+		result.LockFound = lockToRestore(existingLock)
 	}
 
 	// Reject a stale snapshot before planning. A stale branch needs an update
@@ -335,7 +292,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// plan-derived response — in particular the unsafe-change prompt, which
 	// would otherwise coach the user toward `--allow-unsafe` for DDL that only
 	// looks destructive because the branch is missing newer base-branch schema
-	// changes. No lock is held here, so rejections need no release.
+	// changes. The apply has pinned nothing yet, so a rejection leaves this
+	// PR's lock as it found it.
 	//
 	// Use FetchPullRequestNoCache: the cached FetchPullRequest used by
 	// discovery would return the discovery-time HeadSHA, masking the race.
@@ -359,33 +317,18 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	}
 
 	// Generate plan
-	prNumber := int32(pr)
-	planReq := api.PlanRequest{
-		Database:          schemaResult.Database,
-		Environment:       environment,
-		Type:              schemaResult.Type,
-		SchemaFiles:       schemaResult.SchemaFiles,
-		Repository:        repo,
-		PullRequest:       &prNumber,
-		HeadSHA:           &schemaResult.HeadSHA,
-		SchemaPath:        schemaResult.SchemaPath,
-		IgnoredNamespaces: schemaResult.IgnoredNamespaces,
-		IgnoreNamespaces:  schemaResult.IgnoreNamespaces,
-		IgnoreTables:      schemaResult.IgnoreTables,
-		DropTables:        schemaResult.DropTables,
-		SourceTrusted:     true,
-		// The copy disclosure in the comment this plan becomes is what the
-		// operator confirms, and the apply re-checks its own re-plan against
-		// that consent, so both have to predict the same apply. The command
-		// carrying the decision is already parsed here.
-		GroupedExecution: storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover),
-		// A --target apply plans, and then applies, only the rollout member it
-		// names; the other targets are neither planned nor ordered against it.
-		Target: result.Target,
-		// A --shard apply plans every shard but applies only those it names;
-		// the plan records them, and apply creation reads them from there.
-		Shards: result.Shards,
-	}
+	planReq := prPlanRequest(repo, pr, environment, schemaResult)
+	// The copy disclosure in the comment this plan becomes is what the
+	// operator confirms, and the apply re-checks its own re-plan against
+	// that consent, so both have to predict the same apply. The command
+	// carrying the decision is already parsed here.
+	planReq.GroupedExecution = storage.GroupsEngineExecution(schemaResult.Type, result.DeferCutover)
+	// A --target apply plans, and then applies, only the rollout member it
+	// names; the other targets are neither planned nor ordered against it.
+	planReq.Target = result.Target
+	// A --shard apply plans every shard but applies only those it names;
+	// the plan records them, and apply creation reads them from there.
+	planReq.Shards = result.Shards
 
 	planProto, planResp, planOrder, err := h.executePlanProtoWithTransientRetry(ctx, planReq, repo, pr)
 	if isPRSchemaRefusal(err) {
@@ -446,7 +389,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		// this apply: the preflight, the plan's own gates, the lock acquire, and
 		// the fresh-HEAD gate below all have exits of their own, and the stored
 		// check state must not be left reading as a pass from an earlier plan on
-		// any of them (MG-12). No lock is held yet, so a failure needs no release.
+		// any of them (MG-12). The apply has pinned nothing yet, so a failure
+		// leaves the lock as it found it.
 		if recordErr := h.recordPendingRollout(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); recordErr != nil {
 			h.logger.Error("apply rejected: could not record the other targets' pending work on the check; published a failing aggregate from the rollout round instead",
 				"repo", repo, "pr", pr, "head_sha", schemaResult.HeadSHA, "database", database, "database_type", dbType, "environment", environment,
@@ -533,8 +477,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 
 	// Engine-blocked changes reject the apply before the unsafe gate: no flag
 	// lets a refused statement through, so the user must never be coached
-	// toward --allow-unsafe for a guaranteed failure. No lock is held yet, so
-	// the rejection needs no release.
+	// toward --allow-unsafe for a guaranteed failure. The apply has pinned
+	// nothing yet, so the rejection leaves the lock as it found it.
 	if planResp.HasBlockedChanges() {
 		commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 		commentData.ScopedDatabase = result.Database
@@ -547,8 +491,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 
 	// --defer-cutover only affects engine-driven statements; an apply whose
 	// every target runs only direct statements has no cutover to defer, so
-	// reject the flag instead of silently ignoring it. No lock is held yet, so
-	// a plan that cannot be read leaves the command retryable.
+	// reject the flag instead of silently ignoring it. The apply has pinned
+	// nothing yet, so a plan that cannot be read leaves the command retryable.
 	if result.DeferCutover {
 		nothingToDefer, deferErr := h.deferCutoverHasNothingToDefer(ctx, planResp, environment, runsMemberWork)
 		if deferErr != nil {
@@ -613,6 +557,19 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return false, nil
 	}
 
+	if refused, retry, gateErr := h.refuseApplyByChangeGate(ctx, client, gatedApply{
+		requester:      api.PullRequestRequester{Login: requestedBy, Repository: repo, PullRequest: pr, Author: prInfo.User},
+		installationID: installationID,
+		schema:         schemaResult,
+		plan:           planResp,
+		environment:    environment,
+		rollout:        rollout,
+		runsMemberWork: runsMemberWork,
+		result:         result,
+	}); refused {
+		return retry, gateErr
+	}
+
 	// Acquire lock. PendingPlanID pins the confirmation plan this lock was
 	// posted with so apply-confirm can load the exact plan the human reviewed
 	// (not whatever happens to be newest in the plans table at confirm time).
@@ -620,12 +577,21 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// operator are destroyed, so the apply can later tell a discard they agreed
 	// to from one that appeared after they were asked.
 	//
-	// The apply saw no lock of its own before planning: either none was held or
-	// it released this PR's stale one above. The acquire is conditional on that
-	// still being so, because a rollback or another apply on this PR can pin the
-	// lock while this one plans, and the pin it holds must not be replaced by a
-	// plan the operator never saw alongside it.
+	// The acquire is conditional on the lock still being as the apply found it
+	// before planning: free, or this PR's with the same pending plan. A rollback
+	// or another apply on this PR can pin the lock while this one plans, and the
+	// pin it holds must not be replaced by a plan the operator never saw
+	// alongside it. Re-pinning this PR's own lock keeps its row, and only that
+	// row: a lock an operator released while the apply planned is not
+	// re-created.
+	observedPendingPlanID := ""
+	var observedLockID int64
+	if existingLock != nil {
+		observedPendingPlanID = existingLock.PendingPlanID
+		observedLockID = existingLock.ID
+	}
 	lock := &storage.Lock{
+		ID:              observedLockID,
 		DatabaseName:    database,
 		DatabaseType:    dbType,
 		Owner:           lockOwner,
@@ -634,7 +600,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		PendingPlanID:   planResp.PlanID,
 		DisclosedCopies: rolloutDisclosedCopies(planResp, rollout, runsMemberWork),
 	}
-	if err := h.service.Storage().Locks().AcquireIfPendingPlanID(ctx, lock, ""); err != nil {
+	if err := h.service.Storage().Locks().AcquireIfPendingPlanID(ctx, lock, observedPendingPlanID); err != nil {
 		if errors.Is(err, storage.ErrLockHeld) {
 			// Another owner won the lock between the pre-check above and this
 			// acquire: the same answer the pre-check gives, so it is terminal.
@@ -660,6 +626,15 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, applyLockAcquireFailedMessage(database))
 		}
 		return true, fmt.Errorf("apply command acquire lock %s#%d: %w", repo, pr, err)
+	}
+	pin := applyLockPin{repo: repo, pr: pr, database: database, dbType: dbType, environment: environment,
+		planID: planResp.PlanID, found: result.LockFound}
+	ask := applyCommandAsk{repo: repo, pr: pr, installationID: installationID, database: database, environment: environment,
+		databaseName: databaseName, requestedBy: requestedBy, headSHA: prInfo.HeadSHA}
+	if answered, err := h.answerApplyStartedWhilePlanning(ctx, pin, ask, result); err != nil {
+		return true, err
+	} else if answered {
+		return false, nil
 	}
 
 	// Build plan comment data with lock info. Attributed changes are annotated
@@ -687,19 +662,19 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// the discovery-time HeadSHA. On the automatic apply path there is no
 	// second user action between plan and apply, so a required check that
 	// transitioned to failing on the same SHA (e.g. CI re-ran red, or a
-	// new required check was added) would otherwise sneak past. Release
-	// the lock on block so the user can re-run `schemabot apply -e <env>`
-	// once the checks recover, without a manual unlock. The release is keyed
-	// on the (owner, pending plan) intent acquired above, so a lock that has
-	// since changed hands or been re-pinned is preserved. A check-status read
-	// failure releases the same way — the retryable re-drive (or a user retry)
-	// re-plans from the top and reacquires the lock, so leaving it pinned
-	// would only force the stale-lock release path on the next attempt.
+	// new required check was added) would otherwise sneak past. A block puts
+	// the lock back the way the command found it, so the user can re-run
+	// `schemabot apply -e <env>` once the checks recover, without a manual
+	// unlock: a lock the command took is released, and a lock the PR already
+	// held keeps it (OW-13). Each write is keyed on the (owner, pending plan)
+	// intent pinned above, so a lock that has since changed hands or been
+	// re-pinned is preserved. A check-status read failure does the same, and
+	// the retryable re-drive (or a user retry) re-plans from the top.
 	if blocked, gateErr := h.enforcePassingChecks(ctx, client, repo, pr, installationID, prInfo.HeadSHA, environment, result.SuppressRetryComments); gateErr != nil {
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "fresh-HEAD checks gate read failure")
+		h.restoreApplyLock(ctx, pin, "fresh-HEAD checks gate read failure")
 		return true, fmt.Errorf("apply command fresh-HEAD checks gate %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "fresh-HEAD checks gate block")
+		h.restoreApplyLock(ctx, pin, "fresh-HEAD checks gate block")
 		return false, nil
 	}
 
@@ -823,8 +798,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 
 	// Store the check record before anything runs: the merge gate must block on
 	// the pending changes before the target starts changing. A storage failure
-	// releases the lock (keyed on this plan's intent) and stays retryable — the
-	// re-drive re-plans from the top, reacquires the lock, and stores again —
+	// puts the lock back the way the command found it (keyed on this plan's
+	// intent) and stays retryable — the re-drive re-plans from the top, pins
+	// the lock again, and stores again —
 	// so the apply never dispatches over unknown check state.
 	headSHA, checkErr := h.storeApplyCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout, runsMemberWork)
 	if errors.Is(checkErr, errPRClosed) {
@@ -834,7 +810,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.logger.Error("failed to store check state for automatic apply; the merge gate does not reflect the pending changes, so nothing was dispatched and the command stays retryable",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "plan_id", planResp.PlanID, "error", checkErr)
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "automatic apply check state store failure")
+		h.restoreApplyLock(ctx, pin, "automatic apply check state store failure")
 		if !result.SuppressRetryComments {
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
 				"SchemaBot could not record the check state for this apply. Nothing was applied. Retry the command, and see server logs if it persists.")
@@ -850,13 +826,13 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// stored is resumed as a pending confirmation of this plan rather than
 	// planned and run again; the check state stored above already blocks merge
 	// on it.
-	if err := h.recordAutomaticApplyPlan(ctx, repo, pr, database, dbType, environment, planResp.PlanID, result.Delivery); err != nil {
+	if err := h.recordAutomaticApplyPlan(ctx, pin, result.Delivery); err != nil {
 		return true, err
 	}
 
 	// This comment is what discloses the other targets' plans an automatic
 	// apply runs without a confirmation, so that work dispatches only once it
-	// lands. A failed post releases the lock and stays retryable, as a pending
+	// lands. A failed post withdraws the pin and stays retryable, as a pending
 	// confirmation whose comment never appeared does; the stored check keeps
 	// blocking merge on the pending changes meanwhile.
 	// The comment's ID and data ride into executeApply so a change gate that
@@ -875,9 +851,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 				append(shownAttrs, "error", markErr)...)
 			return true, fmt.Errorf("apply command automatic apply comment %s#%d: %w", repo, pr, markErr)
 		}
-		h.logger.Error("automatic apply not announced or run: could not record on the delivery that its comment was posting; releasing the lock",
+		h.logger.Error("automatic apply not announced or run: could not record on the delivery that its comment was posting; withdrawing the pin",
 			append(shownAttrs, "error", markErr)...)
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "automatic apply comment posting mark failure")
+		h.restoreApplyLock(ctx, pin, "automatic apply comment posting mark failure")
 		h.clearDeliveryCommandPlan(ctx, result.Delivery, shownAttrs)
 		return true, fmt.Errorf("apply command automatic apply comment %s#%d: %w", repo, pr, markErr)
 	}
@@ -897,10 +873,10 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	}
 	switch {
 	case postErr != nil && runsMemberWork:
-		h.logger.Error("failed to post the comment disclosing the other targets' plans, so nothing was dispatched; releasing the lock",
+		h.logger.Error("failed to post the comment disclosing the other targets' plans, so nothing was dispatched; withdrawing the pin",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "plan_id", planResp.PlanID, "error", postErr)
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, "automatic apply disclosure post failure")
+		h.restoreApplyLock(ctx, pin, "automatic apply disclosure post failure")
 		h.clearDeliveryCommandPlan(ctx, result.Delivery, shownAttrs)
 		return true, fmt.Errorf("apply command disclosure of the other targets' plans %s#%d: %w", repo, pr, postErr)
 	case postErr != nil:
@@ -917,9 +893,126 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return true, err
 	}
 
-	// Check 2 (DDL drift) happens inside executeApply after re-plan
-	h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, storedPlan, storedPlan, planResp.PlanID, lock.DisclosedCopies, autoComment)
+	// Check 2 (DDL drift) happens inside executeApply after re-plan. A run
+	// cancelled before the dispatch leaves the answer to the re-drive, which
+	// finds no apply stored against the pin and posts the pending
+	// confirmation.
+	if h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, storedPlan, storedPlan, planResp.PlanID, lock.DisclosedCopies, autoComment) {
+		return true, fmt.Errorf("apply command %s#%d database %s environment %s: run cancelled while the apply was dispatched: %w",
+			repo, pr, database, environment, context.Cause(parent))
+	}
 	return false, nil
+}
+
+// gatedApply is a planned PR apply on its way to the lock: who asked for it
+// and what it would run.
+type gatedApply struct {
+	requester      api.PullRequestRequester
+	installationID int64
+	schema         *ghclient.SchemaRequestResult
+	plan           *apitypes.PlanResponse
+	environment    string
+	rollout        reviewDriftOutcome
+	runsMemberWork bool
+	result         CommandResult
+}
+
+// logAttrs are the identifiers of the apply's change gate logs.
+func (a gatedApply) logAttrs() []any {
+	return []any{"repo", a.requester.Repository, "pr", a.requester.PullRequest, "database", a.schema.Database,
+		"database_type", a.schema.Type, "environment", a.environment, "plan_id", a.plan.PlanID}
+}
+
+// refuseApplyByChangeGate asks the change gates about an apply before it pins
+// its plan on the lock or posts its comment, so a freeze answers the command with its
+// refusal alone, as a held lock does, and the PR never reads that the apply is
+// running. A refusal is the command's answer, posted as one, so a post GitHub
+// may accept on a later attempt is retried. A gate that could not decide stops
+// the command too, before its plan is pinned, and leaves it retryable. A lock
+// the PR already held stays as it was (OW-13). Either way
+// the check state of the plan the apply found is stored first, as it is for an
+// apply that pauses, so the merge gate blocks on work the apply did not run
+// (MG-12). Any other failure of the check is logged and the apply goes on: the
+// gate in ExecuteApply still decides whether the apply is admitted (AZ-10), and
+// it refuses a freeze that starts after this check.
+func (h *Handler) refuseApplyByChangeGate(ctx context.Context, client *ghclient.InstallationClient, a gatedApply) (refused, retry bool, err error) {
+	repo, pr, requestedBy := a.requester.Repository, a.requester.PullRequest, a.requester.Login
+	gateErr := h.askApplyChangeGates(ctx, a)
+	if gateErr == nil {
+		return false, false, nil
+	}
+	attrs := append(a.logAttrs(), "error", gateErr)
+	if storeErr := h.storeGateRefusedApplyCheck(ctx, client, a); storeErr != nil {
+		h.logger.Error("apply stopped by a change gate before it pinned its plan on the lock, and its check state could not be stored; nothing ran and the command stays retryable",
+			append(a.logAttrs(), "gate_error", gateErr, "error", storeErr)...)
+		h.postGatedApplyRetryable(a, h.commandErrorBody(action.Apply, a.environment, requestedBy,
+			"SchemaBot could not record the check state for this apply. Nothing was applied. Retry the command, and see server logs if it persists."))
+		return true, true, fmt.Errorf("apply command %s#%d change gate refusal: %w", repo, pr, storeErr)
+	}
+	if _, isRefusal := errors.AsType[*api.ChangeGateRefusedError](gateErr); !isRefusal {
+		h.logger.Error("apply stopped before it pinned its plan on the lock: a change gate could not decide; the command stays retryable", attrs...)
+		h.postGatedApplyRetryable(a, h.changeGateRefusalBody(action.Apply, a.environment, requestedBy, gateErr))
+		return true, true, fmt.Errorf("apply command change gate check %s#%d: %w", repo, pr, gateErr)
+	}
+	h.logger.Info("apply refused by a change gate before it pinned its plan on the lock", attrs...)
+	retry, err = h.postTerminalAnswer(repo, pr, a.installationID, a.result,
+		h.changeGateRefusalBody(action.Apply, a.environment, requestedBy, gateErr))
+	return true, retry, err
+}
+
+// postGatedApplyRetryable posts the answer of an apply stopped before the lock
+// that stays retryable. A durable delivery posts nothing, since its re-drive
+// answers.
+func (h *Handler) postGatedApplyRetryable(a gatedApply, body string) {
+	if a.result.SuppressRetryComments {
+		h.logger.Debug("retryable apply answer not posted; the durable delivery re-drives the command", a.logAttrs()...)
+		return
+	}
+	h.postCommentBestEffortID(a.requester.Repository, a.requester.PullRequest, a.installationID, body)
+}
+
+// askApplyChangeGates returns the change gate answer that stops the apply: a
+// refusal, or a gate that could not decide. A failure of the check itself is
+// logged and returns nil, since the gate at the dispatch decides.
+func (h *Handler) askApplyChangeGates(ctx context.Context, a gatedApply) error {
+	repo, pr, requestedBy := a.requester.Repository, a.requester.PullRequest, a.requester.Login
+	req := api.ApplyRequest{
+		PlanID:      a.plan.PlanID,
+		Environment: a.environment,
+		Caller:      formatGitHubCaller(requestedBy, repo, pr),
+		Target:      a.result.Target,
+	}
+	if a.result.OverrideGiven {
+		req.Override = a.result.Override
+	}
+	// The requester executeApply records too, so an override request this
+	// check records names who asked for it on which PR.
+	gateErr := h.service.CheckApplyChangeGates(api.WithPullRequestOverrideRequester(ctx, a.requester), req)
+	if gateErr == nil || isChangeGateError(gateErr) {
+		return gateErr
+	}
+	h.logger.Warn("could not ask the change gates before taking the lock; the apply goes on, and its own change gate decides",
+		append(a.logAttrs(), "error", gateErr)...)
+	return nil
+}
+
+// storeGateRefusedApplyCheck stores the check state of the plan an apply a
+// change gate stopped found, the record an apply that pauses stores. A PR
+// closed by now leaves the aggregate check alone, as close cleanup has run.
+func (h *Handler) storeGateRefusedApplyCheck(ctx context.Context, client *ghclient.InstallationClient, a gatedApply) error {
+	repo, pr := a.requester.Repository, a.requester.PullRequest
+	headSHA, err := h.storeApplyCheckRecord(ctx, client, repo, pr, a.schema, a.plan, a.environment, a.rollout, a.runsMemberWork)
+	if errors.Is(err, errPRClosed) {
+		h.logger.Info("check state of the apply a change gate stopped not stored because the PR is closed; the aggregate check is left alone", a.logAttrs()...)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("store check state of plan %s: %w", a.plan.PlanID, err)
+	}
+	if headSHA != "" {
+		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
+	}
+	return nil
 }
 
 // stopApplyOnClosedPR answers an apply whose check state store found the PR
@@ -946,14 +1039,6 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 		return true, fmt.Errorf("apply command %s#%d: PR reopened after its check state store was refused", repo, pr)
 	}
 	return false, nil
-}
-
-// handleApplyConfirmCommand handles the "schemabot apply-confirm -e <env>" PR comment command.
-// It is the synchronous goSafe entry point: it runs applyConfirmCommandCore and
-// discards the durability disposition, which only a durable issue_comment
-// driver consumes.
-func (h *Handler) handleApplyConfirmCommand(repo string, pr int, environment, databaseName string, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.applyConfirmCommandCore(context.Background(), repo, pr, environment, databaseName, installationID, requestedBy, result)
 }
 
 // applyConfirmCommandCore verifies lock ownership, re-plans for drift detection,
@@ -993,10 +1078,15 @@ func (h *Handler) handleApplyConfirmCommand(repo string, pr int, environment, da
 // single terminal answer if the retry budget is exhausted.
 //
 // The parent context scopes the command beyond its own timeout: the
-// synchronous wrapper passes context.Background(), while the durable driver
+// request path passes context.Background(), while the durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
+// The hand-off to executeApply is terminal unless executeApply reports that
+// the run was cancelled before the apply was dispatched: then it posted no
+// failure comment and the core reports retry=true, because the re-drive gives
+// the command's answer. A cancel that lands after the apply was stored leaves
+// the outcome terminal, so the stored apply is not re-driven.
 //
-// The core logs each failure at its site, so the synchronous wrapper can discard
+// The core logs each failure at its site, so the request path can discard
 // the result without losing observability.
 func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, pr int, environment, databaseName string, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel, client, err := h.commandBootstrap(parent, repo, installationID)
@@ -1165,32 +1255,19 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	}
 
 	// Freshness rejections outrank the lock-conflict comment: a stale branch
-	// needs a rebase no matter who holds the lock. Release only when this PR
-	// owns the lock, keyed on the pending intent observed above, so another
-	// PR's lock — or this PR's lock re-pinned by a newer plan mid-check — is
-	// never removed.
-	releaseObservedApplyIntent := func(reason string) {
-		if existingLock.Owner != lockOwner {
-			h.logger.Info("left apply lock in place after pre-execution rejection because another PR holds it",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
-				"environment", environment, "reason", reason, "lock_owner", existingLock.Owner)
-			return
-		}
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, existingLock.PendingPlanID, reason)
-	}
+	// needs a rebase no matter who holds the lock. A rejection leaves the lock
+	// and its pending confirmation as they are (OW-13): confirming a stale
+	// plan again is rejected again, and the next apply pins a fresh plan.
 	if rejected := h.assertSchemaStillCurrent(ctx, repo, pr, installationID, schemaResult, confirmPRInfo.HeadSHA, environment, requestedBy, action.ApplyConfirm); rejected {
-		releaseObservedApplyIntent("stale-schema rejection")
 		return false, nil
 	}
 	// A verification failure keeps the pending confirmation pinned: the plan
 	// is not known stale, and confirming again (or a durable re-drive)
 	// requires the lock, so releasing it would turn a transient GitHub read
-	// failure into a lost confirmation. Only a verified-stale rejection
-	// releases the observed intent.
+	// failure into a lost confirmation.
 	if rejected, gateErr := h.assertBaseSchemaStillCurrent(ctx, client, repo, pr, installationID, schemaResult, sharedSchemaPeers, confirmPRInfo, environment, requestedBy, action.ApplyConfirm); gateErr != nil {
 		return true, fmt.Errorf("apply-confirm command base schema freshness gate %s#%d: %w", repo, pr, gateErr)
 	} else if rejected {
-		releaseObservedApplyIntent("base-schema freshness rejection")
 		return false, nil
 	}
 
@@ -1272,9 +1349,8 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 		return false, nil
 	}
 	// Environment mismatch wins over stale-plan rejection because this outcome
-	// preserves the reviewed intent; stale-plan rejection releases it.
+	// preserves the reviewed intent.
 	if rejected := h.assertPlanStillCurrent(ctx, repo, pr, installationID, storedPlan, confirmPRInfo.HeadSHA, environment, requestedBy); rejected {
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, existingLock.PendingPlanID, "stale-plan rejection")
 		return false, nil
 	}
 
@@ -1282,7 +1358,8 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	// gates are: a prior environment can stop being clean between the plan and
 	// its confirmation without the PR HEAD moving. A block keeps the pending
 	// confirmation pinned, since the plan itself is not known to be wrong.
-	if blocked, gateErr := h.checkPriorEnvironments(ctx, repo, pr, confirmPRInfo.HeadSHA, database, dbType, environment, schemaResult.Environments, installationID, result.SuppressRetryComments); gateErr != nil {
+	if blocked, gateErr := h.checkPriorEnvironments(ctx, repo, pr, confirmPRInfo.HeadSHA, database, dbType, environment, schemaResult.Environments, installationID, result.SuppressRetryComments,
+		templates.ApplyConfirmRetry(environment, result.Database, applyCommandOptionsOf(result))); gateErr != nil {
 		return true, fmt.Errorf("apply-confirm command prior environment gate %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		h.logger.Info("apply-confirm blocked by environment ordering", "repo", repo, "pr", pr, "database", database, "environment", environment)
@@ -1290,8 +1367,14 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	}
 
 	disclosedCopies := disclosureDescribesThisApply(existingLock, storedPlan, environment)
+	// A gate inside the apply that refuses keeps the lock pinned to the plan
+	// the operator confirmed, so confirming again runs it (OW-13).
+	result.LockFound = existingLock
 
-	h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, nil, storedPlan, existingLock.PendingPlanID, disclosedCopies, nil)
+	if h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, nil, storedPlan, existingLock.PendingPlanID, disclosedCopies, nil) {
+		return true, fmt.Errorf("apply-confirm command %s#%d database %s environment %s: run cancelled while the apply was dispatched: %w",
+			repo, pr, database, environment, context.Cause(parent))
+	}
 	return false, nil
 }
 
@@ -1391,15 +1474,8 @@ func applyCommandOptionsOf(result CommandResult) templates.ApplyCommandOptions {
 		AllowUnsafe:  result.AllowUnsafe,
 		DeferCutover: result.DeferCutover,
 		SkipRevert:   result.SkipRevert,
+		Override:     result.OverrideGiven,
 	}
-}
-
-// handleUnlockCommand handles the "schemabot unlock" PR comment command. It is
-// the synchronous goSafe entry point: it runs unlockCommandCore and discards
-// the durability disposition, which only a durable issue_comment driver
-// consumes.
-func (h *Handler) handleUnlockCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.unlockCommandCore(context.Background(), time.Now(), repo, pr, installationID, requestedBy, result)
 }
 
 // unlockRejectionError marks a deterministic unlock rejection: the message is
@@ -1479,8 +1555,8 @@ func isUnlockRejection(err error) bool {
 // redelivered command may release locks acquired after the original comment,
 // as long as they predate the redelivery. That is deliberate — Redeliver is
 // an operator action to re-run the command now, and the authorization and
-// active-apply gates re-evaluate against current state. The synchronous
-// wrapper passes time.Now().
+// active-apply gates re-evaluate against current state. The request
+// path passes time.Now().
 //
 // A terminal rejection is a per-delivery decision: it is deterministic for
 // the PR head this delivery read, and a later push can change the answer.
@@ -1498,12 +1574,12 @@ func isUnlockRejection(err error) bool {
 // single terminal answer if the retry budget is exhausted.
 //
 // The parent context scopes the command beyond its own timeout: the
-// synchronous wrapper passes context.Background(), while the durable driver
+// request path passes context.Background(), while the durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
 //
 // Every failure is logged where it is classified — by the core at its own
-// exits, and by the authorization gates for gate outcomes — so the synchronous
-// wrapper can discard the result without losing observability.
+// exits, and by the authorization gates for gate outcomes — so the request
+// path can discard the result without losing observability.
 func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel := h.commandContext(parent, 30*time.Second)
 	defer cancel()
@@ -2131,4 +2207,80 @@ func (h *Handler) activeApplyAppliesLatestCommit(ctx context.Context, environmen
 		return false
 	}
 	return plan.HeadSHA != "" && plan.HeadSHA == headSHA
+}
+
+// lockToRestore is the lock an apply command puts back when it applies
+// nothing: this PR's lock as found, except that a rollback pin whose rollback
+// has already run is not pinned again, since it has nothing left to confirm.
+func lockToRestore(found *storage.Lock) *storage.Lock {
+	if !strings.HasPrefix(found.PendingPlanID, storage.RollbackPendingPlanPrefix) {
+		return found
+	}
+	held := *found
+	held.PendingPlanID = ""
+	held.DisclosedCopies = nil
+	held.DisclosedCopyDiscard = false
+	return &held
+}
+
+// applyCommandAsk is an apply command as an answer to it needs it: the PR and
+// database it names, and who asked, on which commit.
+type applyCommandAsk struct {
+	repo           string
+	pr             int
+	installationID int64
+	database       string
+	environment    string
+	databaseName   string
+	requestedBy    string
+	headSHA        string
+}
+
+// answerApplyStartedWhilePlanning answers an apply command whose PR already
+// held the lock with an apply an apply-confirm on the PR started between the
+// command's check for one and the pin it just made. The apply is created only
+// while the lock still carries the plan it confirmed, and both writes hold the
+// lock row, so either the apply exists now or it can no longer start. On an
+// answer, or a failed check, the lock is put back the way the command found it.
+func (h *Handler) answerApplyStartedWhilePlanning(ctx context.Context, pin applyLockPin, ask applyCommandAsk, result CommandResult) (bool, error) {
+	if pin.found == nil {
+		return false, nil
+	}
+	answered, err := h.answerActiveApply(ctx, ask, result)
+	if err != nil || answered {
+		h.restoreApplyLock(ctx, pin, "an apply started on this PR while the command planned")
+	}
+	return answered, err
+}
+
+// answerActiveApply answers an apply command with the apply already running on
+// the database for this PR, when there is one. It reports whether it answered.
+func (h *Handler) answerActiveApply(ctx context.Context, ask applyCommandAsk, result CommandResult) (bool, error) {
+	repo, pr, database, environment := ask.repo, ask.pr, ask.database, ask.environment
+	applies, err := h.service.Storage().Applies().GetByPR(ctx, repo, pr)
+	if err != nil {
+		h.logger.Error("failed to check active applies", "repo", repo, "pr", pr, "database", database, "environment", environment, "error", err)
+		return false, fmt.Errorf("apply command check active applies %s#%d: %w", repo, pr, err)
+	}
+	for _, a := range applies {
+		if a.Database != database || state.IsTerminalApplyState(a.State) {
+			continue
+		}
+		h.logger.Info("apply blocked by in-progress apply", "repo", repo, "pr", pr, "database", database, "apply_id", a.ApplyIdentifier, "state", a.State)
+		h.postComment(repo, pr, ask.installationID, templates.RenderApplyInProgress(templates.ApplyLockConflictData{
+			Database:            database,
+			Environment:         environment,
+			RequestedBy:         ask.requestedBy,
+			ApplyID:             a.ApplyIdentifier,
+			ApplyState:          a.State,
+			ApplyEnvironment:    a.Environment,
+			DeferCutover:        a.GetOptions().DeferCutover,
+			Tenant:              h.deploymentTenant(),
+			ApplyAgainCommand:   templates.ApplyCommand(environment, ask.databaseName, applyCommandOptionsOf(result)),
+			ApplyAgainConsent:   templates.UnsafeReconsent(applyCommandOptionsOf(result)),
+			AppliesLatestCommit: h.activeApplyAppliesLatestCommit(ctx, environment, ask.headSHA, a),
+		}))
+		return true, nil
+	}
+	return false, nil
 }

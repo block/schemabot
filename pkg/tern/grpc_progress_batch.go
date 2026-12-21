@@ -34,7 +34,7 @@ const (
 
 // errProgressBatchFallback tells the caller to ask Progress for its operation
 // directly, because this round's batch could not answer it.
-var errProgressBatchFallback = errors.New("batch progress could not answer this operation; asking progress for it directly")
+var errProgressBatchFallback = errors.New("batch progress could not answer this operation, so progress is asked for it directly")
 
 // remoteProgressBatcher collects the progress polls this client's drives make
 // for operations that share one remote apply, and answers each round of them

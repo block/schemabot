@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
-
-	"github.com/block/schemabot/pkg/namedlock"
 )
 
 // The statuses an expiry moves a record through, after statusQuarantined.
@@ -74,8 +72,12 @@ type DropRequest struct {
 	Environment string
 	// SourceSchema is the schema the copy came from, as the move reported it.
 	SourceSchema string
-	// Table is the copy's name in the pending drops database.
-	Table string
+	// Table is the copy's name in the pending drops database. A PostgreSQL
+	// copy keeps its source table's name in a quarantine schema of its own,
+	// which QuarantineSchema names, and the schema is what tells the copies
+	// of one table apart.
+	Table            string
+	QuarantineSchema string
 	// DropID names the drop the caller expects the copy to belong to.
 	DropID string
 	// Retention is how long the deployment keeps a copy.
@@ -87,6 +89,17 @@ type DropRequest struct {
 	// expects the copy's server to have. The drop refuses on any other
 	// server, checked on the connection that holds the cleanup lock.
 	ExpectedServerIdentity string
+}
+
+// copyName names the copy the request is about, the way the logs and
+// refusals name it.
+func (r DropRequest) copyName() string {
+	return Copy{Schema: r.QuarantineSchema, Table: r.Table}.name()
+}
+
+// quarantined is the copy the request names, as the quarantine holds it.
+func (r DropRequest) quarantined() Copy {
+	return Copy{Schema: r.QuarantineSchema, Table: r.Table}
 }
 
 // DropResult reports what a drop did.
@@ -112,89 +125,90 @@ type dropRecord struct {
 // Drop drops one expired copy from the pending drops database. It marks the
 // copy's record dropping before the DROP TABLE and dropped after, so a record
 // whose copy is gone says whether a drop removed it. It holds the server's
-// cleanup lock throughout, the one every cleaner and restore on the server
-// takes, so no restore can rename the copy back between the checks and the
+// server lock throughout, the one every move, restore and settle on the
+// server takes, so no restore can rename the copy back between the checks and the
 // drop. It refuses, changing nothing, when the deployment's cleanup is not
 // drops, the quarantine holds no such copy, the log does not record it as
 // the caller's recorded copy of the drop, its name carries no quarantine time,
 // or it is younger than the retention by the server's clock. It also refuses
 // when the caller expects another server than the one the lock is held on.
 func Drop(ctx context.Context, db *sql.DB, logger *slog.Logger, req DropRequest) (*DropResult, error) {
-	if err := validateDropRequest(req); err != nil {
+	if req.QuarantineSchema != "" {
+		return nil, fmt.Errorf("drop pending drop %s: a MySQL copy has no quarantine schema of its own", req.copyName())
+	}
+	if err := checkDropRequest(req); err != nil {
 		return nil, err
 	}
-	// Cleanup is checked before retention, so a deployment that drops
-	// nothing is refused as such even when it reports no retention.
-	if err := checkCleanupDrops(req); err != nil {
-		return nil, err
-	}
-	if err := validateDropRetention(req); err != nil {
-		return nil, err
-	}
-	conn, err := db.Conn(ctx)
+	q, release, err := lockMySQLQuarantine(ctx, db, logger, restoreLockWait, "drop "+req.copyName(), req.ExpectedServerIdentity, dropAttrs(req)...)
 	if err != nil {
-		return nil, fmt.Errorf("acquire connection to drop %s.%s: %w", Database, req.Table, err)
+		return nil, err
 	}
-	defer closeLockConn(logger, conn)
+	defer release()
+	return dropUnderLock(ctx, logger, req, q)
+}
 
-	locker := namedlock.MySQL{}
-	lockName := serverLockName
-	acquired, err := locker.Acquire(ctx, conn, lockName, restoreLockWait)
-	if err != nil {
-		return nil, fmt.Errorf("acquire pending drops cleanup lock %s to drop %s.%s: %w", lockName, Database, req.Table, err)
-	}
-	if !acquired {
-		return nil, fmt.Errorf("drop %s.%s after waiting %s for the cleanup lock %s: %w", Database, req.Table, restoreLockWait, lockName, &RefusedError{Reason: ErrCleanupRunning})
-	}
-	defer releaseDropLock(ctx, logger, conn, locker, lockName, req)
-	if err := checkServer(ctx, conn, req.ExpectedServerIdentity, fmt.Sprintf("drop %s.%s", Database, req.Table)); err != nil {
-		return nil, err
-	}
-	session, err := newLockedSession(ctx, db, conn, logger)
-	if err != nil {
-		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, err)
-	}
-
-	record, err := readDropRecord(ctx, session, logger, req)
+// dropUnderLock drops the copy the request names on q, whose session holds
+// the cleanup lock. Both engines drop through it, so they refuse, retry and
+// drop the same copies for the same reasons.
+func dropUnderLock(ctx context.Context, logger *slog.Logger, req DropRequest, q lockedQuarantine) (*DropResult, error) {
+	record, err := q.dropRecord(ctx, logger, req)
 	if err != nil {
 		return nil, err
 	}
-	present, err := serverHasTable(ctx, session, Database, req.Table)
+	named := req.quarantined()
+	present, err := q.copyPresent(ctx, named)
 	if err != nil {
 		return nil, err
 	}
 	if !present {
-		return copyGone(ctx, session, logger, req, record)
+		return copyGone(ctx, logger, req, record, func(ctx context.Context) error {
+			return q.markDropped(ctx, req)
+		})
 	}
-	if err := checkDroppable(ctx, session, req, record); err != nil {
+	quarantinedAt, aged := q.quarantinedAt(named)
+	if err := checkDroppable(ctx, req, record, quarantinedAt, aged, q.clock); err != nil {
 		return nil, err
 	}
-
-	result := &DropResult{Copy: record.copied}
-	if err := markDropState(ctx, session, req, statusDropping); err != nil {
-		return nil, fmt.Errorf("mark the record of %s.%s dropping: %w", Database, req.Table, err)
+	logRecordKept, err := q.dropCopy(ctx, logger, req, record.copied)
+	if err != nil {
+		return nil, err
 	}
-	// A plain DROP TABLE, not IF EXISTS: the copy was found under the lock,
-	// so a copy gone by now is an error to surface, not a drop to report.
-	if err := session.exec(ctx, "DROP TABLE %n.%n", Database, req.Table); err != nil {
-		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, err)
-	}
-	logger.Info("pending drops: dropped an expired quarantined table",
-		"database", req.Database,
-		"environment", req.Environment,
-		"drop_id", req.DropID,
-		"quarantine_table", req.Table,
+	logger.Info("pending drops: dropped an expired quarantined table", append(dropAttrs(req),
 		"source_schema", record.copied.SourceSchema,
 		"source_table", record.copied.SourceTable,
 		"apply_id", record.copied.ApplyIdentifier,
 		"retention", req.Retention,
-	)
-	if err := markDropState(ctx, session, req, statusDropped); err != nil {
-		logger.Warn("pending drops: dropped a table but could not mark its quarantine log record dropped; it still says dropping, which a later drop reads the same",
-			"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table, "error", err)
-		result.LogRecordKept = true
+	)...)
+	return &DropResult{Copy: record.copied, LogRecordKept: logRecordKept}, nil
+}
+
+// checkDropRequest refuses a request that does not name one copy, that the
+// deployment's cleanup does not allow, or that reports no retention.
+// Cleanup is checked before retention, so a deployment that drops nothing is
+// refused as such even when it reports no retention.
+func checkDropRequest(req DropRequest) error {
+	if err := validateDropRequest(req); err != nil {
+		return err
 	}
-	return result, nil
+	if err := checkCleanupDrops(req); err != nil {
+		return err
+	}
+	return validateDropRetention(req)
+}
+
+// dropAttrs are the log attributes that name the drop and its copy.
+func dropAttrs(req DropRequest) []any {
+	return append([]any{"database", req.Database, "environment", req.Environment, "drop_id", req.DropID}, copyAttrs(req.quarantined())...)
+}
+
+// copyAttrs are the log attributes that name a copy: its table, and on
+// PostgreSQL the quarantine schema of its own that holds it.
+func copyAttrs(copied Copy) []any {
+	attrs := []any{"quarantine_table", copied.Table}
+	if copied.Schema != "" {
+		attrs = append(attrs, "quarantine_schema", copied.Schema)
+	}
+	return attrs
 }
 
 // validateDropRequest rejects a request that does not name one copy.
@@ -203,9 +217,9 @@ func validateDropRequest(req DropRequest) error {
 	case req.Table == "":
 		return errors.New("drop pending drop: quarantine table is required")
 	case req.DropID == "":
-		return fmt.Errorf("drop pending drop %s.%s: drop identifier is required", Database, req.Table)
+		return fmt.Errorf("drop pending drop %s: drop identifier is required", req.copyName())
 	case req.SourceSchema == "":
-		return fmt.Errorf("drop pending drop %s.%s: source schema is required", Database, req.Table)
+		return fmt.Errorf("drop pending drop %s: source schema is required", req.copyName())
 	}
 	return nil
 }
@@ -214,7 +228,7 @@ func validateDropRequest(req DropRequest) error {
 // the copy's age against.
 func validateDropRetention(req DropRequest) error {
 	if req.Retention <= 0 {
-		return fmt.Errorf("drop pending drop %s.%s: a positive retention is required, got %s", Database, req.Table, req.Retention)
+		return fmt.Errorf("drop pending drop %s: a positive retention is required, got %s", req.copyName(), req.Retention)
 	}
 	return nil
 }
@@ -243,11 +257,11 @@ func checkCleanupDrops(req DropRequest) error {
 	case CleanupDrops:
 		return nil
 	case CleanupDryRun:
-		return fmt.Errorf("drop %s.%s: %w", Database, req.Table, &RefusedError{Reason: ErrCleanupDryRun})
+		return fmt.Errorf("drop %s: %w", req.copyName(), &RefusedError{Reason: ErrCleanupDryRun})
 	case CleanupOff:
-		return fmt.Errorf("drop %s.%s: %w", Database, req.Table, &RefusedError{Reason: ErrCleanupOff})
+		return fmt.Errorf("drop %s: %w", req.copyName(), &RefusedError{Reason: ErrCleanupOff})
 	default:
-		return fmt.Errorf("drop %s.%s: the deployment reports no cleanup: %w", Database, req.Table, &RefusedError{Reason: ErrCleanupOff})
+		return fmt.Errorf("drop %s: the deployment reports no cleanup: %w", req.copyName(), &RefusedError{Reason: ErrCleanupOff})
 	}
 }
 
@@ -304,25 +318,26 @@ func readDropRecord(ctx context.Context, q rowQuerier, logger *slog.Logger, req 
 // copyGone answers a drop whose copy is no longer in the pending drops
 // database: a retry of a drop that landed when the record says so, a refusal
 // that names the restore when one renamed the copy back, and a refusal
-// otherwise.
-func copyGone(ctx context.Context, session *lockedSession, logger *slog.Logger, req DropRequest, record *dropRecord) (*DropResult, error) {
+// otherwise. markDropped marks the record of a drop that landed before its
+// mark.
+func copyGone(ctx context.Context, logger *slog.Logger, req DropRequest, record *dropRecord, markDropped func(context.Context) error) (*DropResult, error) {
 	if restoreLanded(req, record) {
-		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, &RefusedError{Reason: ErrCopyRestored})
+		return nil, fmt.Errorf("drop %s: %w", req.copyName(), &RefusedError{Reason: ErrCopyRestored})
 	}
 	if !dropLanded(req, record) {
-		return nil, fmt.Errorf("drop %s.%s: %w", Database, req.Table, &RefusedError{Reason: ErrCopyNotFound})
+		return nil, fmt.Errorf("drop %s: %w", req.copyName(), &RefusedError{Reason: ErrCopyNotFound})
 	}
+	attrs := dropAttrs(req)
 	result := &DropResult{Copy: record.copied, AlreadyDropped: true}
 	if record.status == statusDropping {
 		// The drop landed and the mark after it did not, so it is made now.
-		if err := markDropState(ctx, session, req, statusDropped); err != nil {
+		if err := markDropped(ctx); err != nil {
 			logger.Warn("pending drops: could not mark a quarantine log record dropped after its drop landed; a later drop reads it the same",
-				"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table, "error", err)
+				append(attrs, "error", err)...)
 			result.LogRecordKept = true
 		}
 	}
-	logger.Info("pending drops: an earlier drop already removed the copy",
-		"database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table)
+	logger.Info("pending drops: an earlier drop already removed the copy", attrs...)
 	return result, nil
 }
 
@@ -345,31 +360,43 @@ func restoreLanded(req DropRequest, record *dropRecord) bool {
 	return record.status == statusRestoring || record.status == statusRestored
 }
 
-// recordMatches reports whether the record names the caller's drop and the
-// source schema the move reported.
+// recordMatches reports whether the record names the caller's drop, the
+// source schema the move reported and the table the request names.
 func recordMatches(req DropRequest, record *dropRecord) bool {
-	return record.copied.DropID == req.DropID && record.copied.SourceSchema == req.SourceSchema
+	return record.copied.DropID == req.DropID && record.copied.SourceSchema == req.SourceSchema && recordNamesTable(req, record)
+}
+
+// recordNamesTable reports whether the record is of the table the request
+// names. A MySQL record is read by its copy's name, so it always is. A
+// PostgreSQL record is read by its quarantine schema, and only the table
+// that keeps the source's name is its copy: any other table in the schema
+// is not one the log recorded.
+func recordNamesTable(req DropRequest, record *dropRecord) bool {
+	if req.QuarantineSchema == "" {
+		return true
+	}
+	return record.copied.Table == req.Table
 }
 
 // checkDroppable refuses a copy that is present but that the log does not
 // record as the caller's recorded copy, or that has not expired by the
-// server's clock.
-func checkDroppable(ctx context.Context, q rowQuerier, req DropRequest, record *dropRecord) error {
+// server's clock. quarantinedAt is the time the copy's name carries, and aged
+// is false for a name that carries none.
+func checkDroppable(ctx context.Context, req DropRequest, record *dropRecord, quarantinedAt time.Time, aged bool, clock func(context.Context) (time.Time, error)) error {
 	if err := checkRecordForDrop(req, record); err != nil {
 		return err
 	}
-	quarantinedAt, ok := ParseTimestamp(req.Table)
-	if !ok {
-		return fmt.Errorf("drop %s.%s: %w", Database, req.Table, &RefusedError{Copy: record.copied, Reason: ErrCopyAgeUnknown})
+	if !aged {
+		return fmt.Errorf("drop %s: %w", req.copyName(), &RefusedError{Copy: record.copied, Reason: ErrCopyAgeUnknown})
 	}
-	now, err := serverClock(ctx, q)
+	now, err := clock(ctx)
 	if err != nil {
-		return fmt.Errorf("drop %s.%s: %w", Database, req.Table, err)
+		return fmt.Errorf("drop %s: %w", req.copyName(), err)
 	}
 	expiresAt := quarantinedAt.Add(req.Retention)
 	if !expiresAt.Before(now) {
-		return fmt.Errorf("drop %s.%s: expires at %s, the server's clock reads %s: %w",
-			Database, req.Table, expiresAt.Format(time.RFC3339), now.Format(time.RFC3339),
+		return fmt.Errorf("drop %s: expires at %s, the server's clock reads %s: %w",
+			req.copyName(), expiresAt.Format(time.RFC3339), now.Format(time.RFC3339),
 			&RefusedError{Copy: record.copied, Reason: ErrCopyNotExpired})
 	}
 	return nil
@@ -381,18 +408,22 @@ func checkDroppable(ctx context.Context, q rowQuerier, req DropRequest, record *
 // ran, which a retry carries out.
 func checkRecordForDrop(req DropRequest, record *dropRecord) error {
 	if record == nil {
-		return fmt.Errorf("drop %s.%s: the quarantine log has no record of it: %w", Database, req.Table, &RefusedError{Reason: ErrRecordChanged})
+		return fmt.Errorf("drop %s: the quarantine log has no record of it: %w", req.copyName(), &RefusedError{Reason: ErrRecordChanged})
+	}
+	if !recordNamesTable(req, record) {
+		return fmt.Errorf("drop %s: the log records schema %s as the copy of table %s: %w",
+			req.copyName(), req.QuarantineSchema, record.copied.Table, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
 	}
 	if !recordMatches(req, record) {
-		return fmt.Errorf("drop %s.%s: the log records drop %s from schema %s, the request names drop %s from schema %s: %w",
-			Database, req.Table, record.copied.DropID, record.copied.SourceSchema, req.DropID, req.SourceSchema,
+		return fmt.Errorf("drop %s: the log records drop %s from schema %s, the request names drop %s from schema %s: %w",
+			req.copyName(), record.copied.DropID, record.copied.SourceSchema, req.DropID, req.SourceSchema,
 			&RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
 	}
 	if !record.recorded {
-		return fmt.Errorf("drop %s.%s: no control plane recorded the copy: %w", Database, req.Table, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
+		return fmt.Errorf("drop %s: no control plane recorded the copy: %w", req.copyName(), &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
 	}
 	if record.status != statusQuarantined && record.status != statusDropping {
-		return fmt.Errorf("drop %s.%s: the log records it %s: %w", Database, req.Table, record.status, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
+		return fmt.Errorf("drop %s: the log records it %s: %w", req.copyName(), record.status, &RefusedError{Copy: record.copied, Reason: ErrRecordChanged})
 	}
 	return nil
 }
@@ -435,9 +466,4 @@ func markDropState(ctx context.Context, session *lockedSession, req DropRequest,
 			Database, LogTable, req.Table, state, current, &RefusedError{Reason: ErrRecordChanged})
 	}
 	return nil
-}
-
-func releaseDropLock(ctx context.Context, logger *slog.Logger, conn *sql.Conn, locker namedlock.Locker, lockName string, req DropRequest) {
-	releaseServerLock(ctx, logger, conn, locker, lockName,
-		"operation", "drop", "database", req.Database, "environment", req.Environment, "drop_id", req.DropID, "quarantine_table", req.Table)
 }

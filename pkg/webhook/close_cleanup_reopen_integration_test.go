@@ -102,10 +102,10 @@ func TestE2EPRCloseCleanupKeepsLockWhenPRReopensMidCleanup(t *testing.T) {
 			}
 
 			wantCheckRunID := int64(77)
-			wantErr := "stored check rows for closed PR octocat/hello-world#1 were written since close cleanup began; nothing is released or deleted"
+			wantErr := "stored check rows for closed PR octocat/hello-world#1 were written since close cleanup began. Nothing is released or deleted"
 			if tc.lockOnly {
 				wantCheckRunID = 42
-				wantErr = "locks of closed PR octocat/hello-world#1 were written since close cleanup began; no lock is released"
+				wantErr = "locks of closed PR octocat/hello-world#1 were written since close cleanup began. No lock is released"
 			}
 			wrapper.reopen = func(ctx context.Context) {
 				if !tc.lockOnly {

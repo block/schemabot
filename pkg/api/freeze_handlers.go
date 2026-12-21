@@ -21,6 +21,10 @@ const (
 	// GET /api/freezes.
 	freezeRecentDefault = 20
 	freezeRecentMax     = 200
+
+	// freezeStartClockTolerance is how far before the database clock a
+	// freeze's start may be and still count as now.
+	freezeStartClockTolerance = 10 * time.Second
 )
 
 // handleFreezeCreate sets an environment freeze. While it is in effect,
@@ -101,6 +105,16 @@ func (s *Service) freezeFromRequest(ctx context.Context, req *apitypes.CreateFre
 	startsAt := now
 	if req.StartsAt != nil {
 		startsAt = req.StartsAt.UTC()
+		// A start already passed would record the freeze as holding changes
+		// that ran before anyone set it. A start a few seconds past is "now"
+		// from a client whose clock runs slightly behind the database's.
+		if startsAt.Before(now.Add(-freezeStartClockTolerance)) {
+			return nil, fmt.Errorf("freeze start time %s is in the past. Leave it out to start the freeze now",
+				startsAt.Format(time.RFC3339))
+		}
+		if startsAt.Before(now) {
+			startsAt = now
+		}
 	}
 	if req.EndsAt != nil && !req.EndsAt.After(now) {
 		return nil, errors.New("freeze end time must be in the future")
@@ -120,6 +134,9 @@ func (s *Service) freezeFromRequest(ctx context.Context, req *apitypes.CreateFre
 		Source:      storage.FreezeSourceManual,
 	}
 	if err := freeze.Validate(); err != nil {
+		return nil, err
+	}
+	if err := checkFreezeScopeHoldsSomething(config, freeze, s.logger); err != nil {
 		return nil, err
 	}
 	return freeze, nil
@@ -220,7 +237,12 @@ func (s *Service) handleFreezeLift(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	lifted, err := s.storage.Freezes().Lift(r.Context(), id, freezeCaller(r.Context()), strings.TrimSpace(req.Reason))
+	liftReason := strings.TrimSpace(req.Reason)
+	if err := storage.ValidateFreezeLiftReason(liftReason); err != nil {
+		s.writeErrorCode(w, http.StatusBadRequest, apitypes.ErrCodeInvalidRequest, err.Error())
+		return
+	}
+	lifted, err := s.storage.Freezes().Lift(r.Context(), id, freezeCaller(r.Context()), liftReason)
 	switch {
 	case errors.Is(err, storage.ErrFreezeNotFound):
 		s.writeErrorCode(w, http.StatusNotFound, apitypes.ErrCodeNotFound, freezeNotFoundMessage(id))
@@ -334,6 +356,7 @@ func freezeResponse(freeze *storage.EnvironmentFreeze, now time.Time) apitypes.F
 		LiftedAt:    freeze.LiftedAt,
 		CreatedAt:   freeze.CreatedAt,
 		InEffect:    freeze.InEffectAt(now),
+		Ended:       freeze.EndedAt(now),
 	}
 }
 
@@ -358,9 +381,30 @@ func (s *Service) overrideReasonFromRequest(w http.ResponseWriter, r *http.Reque
 	return reason, true
 }
 
+// ErrOverrideReasonEmpty and ErrOverrideReasonPlaceholder are the reasons
+// ValidateOverrideReason refuses a reason with no text of its own, so a pull
+// request command can say which one it hit.
+var (
+	ErrOverrideReasonEmpty       = errors.New("override reason is empty")
+	ErrOverrideReasonPlaceholder = errors.New("override reason is still the placeholder. Replace it with why this change can't wait")
+)
+
+// OverrideReasonTooLongError is ValidateOverrideReason's refusal of a reason
+// longer than storage keeps. Length and Limit count characters.
+type OverrideReasonTooLongError struct {
+	Length int
+	Limit  int
+}
+
+func (e *OverrideReasonTooLongError) Error() string {
+	return fmt.Sprintf("override reason is %d characters, but the limit is %d", e.Length, e.Limit)
+}
+
 // ValidateOverrideReason trims the reason a caller gave for a freeze override
-// and refuses one that is blank, still a placeholder, or longer than storage
-// keeps. The pull request commands share it, so the rule lives here.
+// and refuses one that is blank (ErrOverrideReasonEmpty), still a placeholder
+// (ErrOverrideReasonPlaceholder), or longer than storage keeps
+// (*OverrideReasonTooLongError). The pull request commands share it, so the
+// rule lives here.
 //
 // A placeholder is a reason wholly in angle brackets, as the commands that
 // SchemaBot offers write it (`--override "<why it can't wait>"`). Pasting such
@@ -369,13 +413,13 @@ func (s *Service) overrideReasonFromRequest(w http.ResponseWriter, r *http.Reque
 func ValidateOverrideReason(raw string) (string, error) {
 	reason := strings.TrimSpace(raw)
 	if reason == "" {
-		return "", errors.New("override reason is empty")
+		return "", ErrOverrideReasonEmpty
 	}
 	if strings.HasPrefix(reason, "<") && strings.HasSuffix(reason, ">") {
-		return "", errors.New("override reason is still the placeholder; replace it with why this change can't wait")
+		return "", ErrOverrideReasonPlaceholder
 	}
 	if n := len([]rune(reason)); n > storage.FreezeOverrideReasonMax {
-		return "", fmt.Errorf("override reason is %d characters; the limit is %d", n, storage.FreezeOverrideReasonMax)
+		return "", &OverrideReasonTooLongError{Length: n, Limit: storage.FreezeOverrideReasonMax}
 	}
 	return reason, nil
 }
@@ -429,12 +473,12 @@ func (s *Service) handleFreezeOverrideApprove(w http.ResponseWriter, r *http.Req
 		s.writeErrorCode(w, http.StatusInternalServerError, apitypes.ErrCodeStorageError, "approve override request failed")
 		return
 	case request.FromPullRequest() && request.PullRequest > 0:
-		s.writeError(w, http.StatusConflict, fmt.Sprintf("override request %s was asked for on pull request %s#%d; approve it there with \"schemabot freeze approve %s\"", id, request.Repository, request.PullRequest, id))
+		s.writeError(w, http.StatusConflict, fmt.Sprintf("override request %s was asked for on pull request %s#%d. Approve it there with \"schemabot freeze approve %s\"", id, request.Repository, request.PullRequest, id))
 		return
 	case request.FromPullRequest():
 		// A GitHub requester with no pull request to approve it on, such as a
 		// row recorded before the prefix was reserved: nowhere can approve it.
-		s.writeError(w, http.StatusConflict, fmt.Sprintf("override request %s has a GitHub requester but no pull request, so nothing can approve it; ask for a new override", id))
+		s.writeError(w, http.StatusConflict, fmt.Sprintf("override request %s has a GitHub requester but no pull request, so nothing can approve it. Ask for a new override", id))
 		return
 	}
 	approved, err := s.storage.FreezeOverrides().Approve(r.Context(), id, approver)

@@ -15,7 +15,7 @@ import (
 // RollbackCmd rollbacks a database to its schema state before a specific apply.
 type RollbackCmd struct {
 	ApplyID      string        `arg:"" required:"" help:"Apply ID to rollback"`
-	Environment  string        `short:"e" help:"Environment the apply ran in (required; the refusal names it)"`
+	Environment  string        `short:"e" help:"Environment the apply ran in (required). If it is wrong, the refusal names the right one"`
 	AutoApprove  bool          `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
 	Watch        bool          `short:"w" help:"Watch progress until completion" default:"true" negatable:""`
 	DeferCutover bool          `help:"Defer cutover until manual trigger" name:"defer-cutover"`
@@ -24,8 +24,13 @@ type RollbackCmd struct {
 	LogHeartbeat time.Duration `help:"Interval between progress heartbeats in log mode" default:"10s" name:"log-heartbeat"`
 }
 
-// Run executes the rollback command.
+// Run executes the rollback command. Under -o json, stdout carries only the
+// JSON answer, as for apply.
 func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
+	return writeToTerminal(cmd.Output == OutputFormatJSON, func() error { return cmd.run(ctx, g) })
+}
+
+func (cmd *RollbackCmd) run(ctx context.Context, g *Globals) error {
 	// Read from the format the operator chose, before the watch resolves it
 	// for the terminal, so redirecting output never changes the deploy.
 	deferDeploy := reviewsDeploy(false, cmd.Watch, cmd.Output)
@@ -67,11 +72,20 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	if !planResult.HasChanges() {
 		if len(planResult.RollbackKeeps) == 0 && len(planResult.RollbackLeavesAlone) == 0 {
 			fmt.Println("No changes. Schema is already at the original state.")
-			return nil
+		} else {
+			templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
+			templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
+			fmt.Printf("\n%s\n", presentation.RollbackNothingElse)
 		}
-		templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
-		templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
-		fmt.Printf("\n%s\n", presentation.RollbackNothingElse)
+		if cmd.Output == OutputFormatJSON {
+			return writeNoChangeJSON(noChangeAnswer{
+				Database:            database,
+				Environment:         environment,
+				RollbackKeeps:       planResult.RollbackKeeps,
+				RollbackKeepsPlanID: planResult.RollbackKeepsPlanID,
+				RollbackLeavesAlone: planResult.RollbackLeavesAlone,
+			})
+		}
 		return nil
 	}
 	// JSON output refuses a blocked or unsafe rollback before printing the
@@ -91,6 +105,8 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	// A rollback the engine refuses does not run, so what it would leave in
 	// place is not listed; the refusal below names what no PR can undo.
 	if !planResult.HasBlockedChanges() {
+		templates.WriteRollbackRestores(planResult, cmd.ApplyID)
+		templates.WriteRollbackEmptyTables(planResult)
 		templates.WriteRollbackKeeps(planResult, cmd.ApplyID)
 		templates.WriteRollbackLeavesAlone(planResult, cmd.ApplyID)
 	}
@@ -194,9 +210,36 @@ func (cmd *RollbackCmd) Run(ctx context.Context, g *Globals) error {
 	// a rollout-wide rollback where members are planned on their own, since
 	// none of them has a rollback plan. So showing this plan shows what runs
 	// on every member, though not which members those are.
-	_, err = applyAndWatch(ctx, ep, planResult, true, database, environment, owner, "", "rollback", lockID, cmd.DeferCutover, deferDeploy, false, cmd.AllowUnsafe, "", cmd.Watch, cmd.Output, cmd.LogHeartbeat)
+	applyID, err := applyAndWatch(ctx, ep, planResult, true, database, environment, owner, "", "rollback", lockID, cmd.DeferCutover, deferDeploy, false, cmd.AllowUnsafe, "", cmd.Watch, cmd.Output, cmd.LogHeartbeat)
 	if err != nil && lockCreated && neverSubmitted(err) {
 		return releaseUnsubmittedLock(ep, database, dbType, owner, lockID, err)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	// A rollback that only restores tables is stored already completed, so no
+	// drive releases the lock when it finishes, and the lock this command took
+	// is released here. applyAndWatch returns no apply ID for it.
+	if applyID == "" && lockCreated {
+		return releaseRestoreOnlyRollbackLock(ep, database, dbType, owner, lockID)
+	}
+	return nil
+}
+
+// releaseRestoreOnlyRollbackLock releases the lock this command took for a
+// rollback that only restored tables. A lock already gone needs no release.
+func releaseRestoreOnlyRollbackLock(ep, database, dbType, owner string, lockID int64) error {
+	if lockID == 0 {
+		templates.WriteLockKeptWithoutID(database, dbType)
+		return nil
+	}
+	err := client.ReleaseLockIfUnused(ep, database, dbType, owner, lockID)
+	if errors.Is(err, client.ErrLockNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("the rollback restored its tables, but releasing the lock on %s failed: %w", database, err)
+	}
+	templates.WriteLockReleased(database, dbType)
+	return nil
 }
