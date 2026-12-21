@@ -300,6 +300,8 @@ func TestOperatorStopsCountingItsDriversWhenItStopsClaiming(t *testing.T) {
 	require.NoError(t, svc.SetOperatorPollInterval(time.Hour))
 	pools := &svc.storage.(*mockStorageWithApplyStores).driverPools
 
+	svc.operatorHeartbeatEvery = 10 * time.Millisecond
+
 	svc.StartOperator(t.Context())
 	t.Cleanup(svc.StopOperator)
 	live, err := pools.ListLive(t.Context())
@@ -312,6 +314,14 @@ func TestOperatorStopsCountingItsDriversWhenItStopsClaiming(t *testing.T) {
 		live, err := pools.ListLive(t.Context())
 		return err == nil && len(live) == 1 && live[0].Drivers == 0
 	}, drivePassesDeadline, 5*time.Millisecond, "a server that stopped claiming still counts its drivers")
+	pools.mu.Lock()
+	beatsAtZero := pools.beats
+	pools.mu.Unlock()
+	require.Eventually(t, func() bool {
+		pools.mu.Lock()
+		defer pools.mu.Unlock()
+		return pools.beats >= beatsAtZero+3
+	}, drivePassesDeadline, 5*time.Millisecond, "the row stops being heartbeated during the drain, so it leaves the live window before the drives finish")
 	live, err = pools.ListLive(t.Context())
 	require.NoError(t, err)
 	require.Len(t, live, 1)
@@ -340,6 +350,38 @@ func TestHeartbeatLoopStopsCountingDriversOnEitherSignal(t *testing.T) {
 	svc.operatorHeartbeatLoop(ctx, stop, time.Hour, server)
 
 	live, err := pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, 0, live[0].Drivers)
+	assert.True(t, live[0].MovesHonorPendingDropFence)
+}
+
+// Storage stops answering just as the server stops claiming, so the write
+// that stops counting its drivers times out. The server keeps counting until
+// storage answers again, and the next heartbeat then records it with no
+// drivers.
+func TestStoppingCountingDriversIsRetriedByTheNextHeartbeat(t *testing.T) {
+	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})
+	svc.operatorHeartbeatDeadline = 10 * time.Millisecond
+	pools := &svc.storage.(*mockStorageWithApplyStores).driverPools
+	server := &storage.DriverPool{ServerID: "host-a/1/operator", Drivers: 4, MovesHonorPendingDropFence: true}
+	svc.heartbeatDriverPool(t.Context(), server)
+
+	pools.mu.Lock()
+	pools.hang = true
+	pools.mu.Unlock()
+	draining := svc.stopCountingDrivers(t.Context(), server)
+	assert.Equal(t, 0, draining.Drivers)
+	live, err := pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, 4, live[0].Drivers, "a write that timed out leaves the old count")
+
+	pools.mu.Lock()
+	pools.hang = false
+	pools.mu.Unlock()
+	svc.heartbeatDriverPool(t.Context(), draining)
+	live, err = pools.ListLive(t.Context())
 	require.NoError(t, err)
 	require.Len(t, live, 1)
 	assert.Equal(t, 0, live[0].Drivers)
