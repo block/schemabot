@@ -363,7 +363,7 @@ func TestE2ERollbackConfirmExecutesAndPostsComments(t *testing.T) {
 	assert.Contains(t, refusal, "**⛔ Rollback rejected**: 1 unsafe change detected")
 	assert.Contains(t, refusal, "`idx_name`")
 	assert.Contains(t, refusal, "DROP INDEX")
-	assertPasteableCommand(t, refusal, "schemabot rollback-confirm -e staging")
+	assertPasteableCommand(t, refusal, "schemabot rollback-confirm -e staging --allow-unsafe")
 	applies, err := svc.Storage().Applies().GetByDatabase(ctx, dbName, "mysql", "staging")
 	require.NoError(t, err)
 	for _, a := range applies {
@@ -822,12 +822,9 @@ func createRollbackTestUsersTable(t *testing.T, dbName string) {
 type rollbackPinMoment int
 
 const (
-	// pinDuringStaleRelease pins the rollback as the apply releases the stale
-	// lock it inspected.
-	pinDuringStaleRelease rollbackPinMoment = iota
 	// pinDuringPlanning pins the rollback while the apply plans, before it
 	// acquires the lock for its own plan.
-	pinDuringPlanning
+	pinDuringPlanning rollbackPinMoment = iota
 	// pinDuringConfirmRepin pins the rollback after a stopped apply-confirm
 	// read the lock and before it moves the pending confirmation onto the plan
 	// it just disclosed, whichever acquire it moves it with.
@@ -870,13 +867,6 @@ func (l *concurrentRollbackLocks) Acquire(ctx context.Context, lock *storage.Loc
 	return l.LockStore.Acquire(ctx, lock)
 }
 
-func (l *concurrentRollbackLocks) ReleaseIfPendingPlanID(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error) {
-	if l.moment == pinDuringStaleRelease {
-		l.pinRollback(ctx)
-	}
-	return l.LockStore.ReleaseIfPendingPlanID(ctx, database, dbType, owner, pendingPlanID)
-}
-
 func (l *concurrentRollbackLocks) AcquireIfPendingPlanID(ctx context.Context, lock *storage.Lock, observedPendingPlanID string) error {
 	if l.moment == pinDuringPlanning || l.moment == pinDuringConfirmRepin {
 		l.pinRollback(ctx)
@@ -885,48 +875,41 @@ func (l *concurrentRollbackLocks) AcquireIfPendingPlanID(ctx context.Context, lo
 }
 
 // A same-PR `schemabot rollback` pins its plan on the lock while a same-PR
-// `schemabot apply -e staging` is running, at either point the apply touches
-// the lock: as it releases a stale apply lock it inspected, or as it acquires
-// the lock for the plan it just built. In both the apply is refused with a
-// reply saying the lock changed under it, and the rollback's pin stays in
-// place so rollback-confirm still has it to execute. The apply the reply asks
+// `schemabot apply -e staging` is planning, whether the lock was free or the
+// PR already held it for an earlier apply. The apply pins its plan only while
+// the lock still carries what it found, so it is refused with a reply saying
+// the lock changed under it, and the rollback's pin stays in place so
+// rollback-confirm still has it to execute. The apply the reply asks
 // the operator to re-run repeats the database and option flags they typed, so
 // pasting it re-runs the apply they asked for rather than one with defaults
 // they did not choose.
 func TestE2EApplyKeepsConcurrentRollbackPin(t *testing.T) {
 	tests := []struct {
-		name      string
-		dbName    string
-		moment    rollbackPinMoment
-		staleLock bool
+		name     string
+		dbName   string
+		moment   rollbackPinMoment
+		heldLock bool
 		// flags are the database and option flags the operator types after
 		// `schemabot apply -e staging`; the refusal's command repeats them.
 		flags string
-		// wantPlans is how many plans the apply builds before it is refused:
-		// none when the refusal comes at the stale release, one when it comes
-		// at the acquire after planning.
-		wantPlans int
 	}{
 		{
-			name:      "rollback pins during the stale release",
-			dbName:    "webhook_apply_rb_race_release",
-			moment:    pinDuringStaleRelease,
-			staleLock: true,
-			wantPlans: 0,
+			name:   "rollback pins while an apply plans on a free lock",
+			dbName: "webhook_apply_rb_race_plan",
+			moment: pinDuringPlanning,
 		},
 		{
-			name:      "rollback pins during planning",
-			dbName:    "webhook_apply_rb_race_plan",
-			moment:    pinDuringPlanning,
-			wantPlans: 1,
+			name:     "rollback pins while an apply plans under the PR's earlier apply lock",
+			dbName:   "webhook_apply_rb_race_held",
+			moment:   pinDuringPlanning,
+			heldLock: true,
 		},
 		{
-			name:      "rollback pins during the stale release of a scoped apply with options",
-			dbName:    "webhook_apply_rb_race_opts",
-			moment:    pinDuringStaleRelease,
-			staleLock: true,
-			flags:     " -d webhook_apply_rb_race_opts --skip-revert",
-			wantPlans: 0,
+			name:     "rollback pins while a scoped apply with options plans under the PR's lock",
+			dbName:   "webhook_apply_rb_race_opts",
+			moment:   pinDuringPlanning,
+			heldLock: true,
+			flags:    " -d webhook_apply_rb_race_opts --skip-revert",
 		},
 	}
 	for _, tt := range tests {
@@ -947,8 +930,8 @@ func TestE2EApplyKeepsConcurrentRollbackPin(t *testing.T) {
 			ctx := t.Context()
 			createRollbackTestUsersTable(t, tt.dbName)
 
-			if tt.staleLock {
-				// An apply lock this PR left behind, pinned to a plan that has run.
+			if tt.heldLock {
+				// The lock this PR holds from an earlier apply, pinned to a plan that has run.
 				require.NoError(t, svc.Storage().Locks().Acquire(ctx, &storage.Lock{
 					DatabaseName: tt.dbName, DatabaseType: "mysql", Owner: "octocat/hello-world#1",
 					Repository: "octocat/hello-world", PullRequest: 1, PendingPlanID: "plan_stale",
@@ -982,7 +965,7 @@ func TestE2EApplyKeepsConcurrentRollbackPin(t *testing.T) {
 			plans, err := svc.Storage().Plans().GetByPR(ctx, "octocat/hello-world", 1)
 			require.NoError(t, err)
 			plans = slices.DeleteFunc(plans, func(p *storage.Plan) bool { return p.Database != tt.dbName })
-			assert.Len(t, plans, tt.wantPlans, "the apply should be refused at the step the rollback pinned during")
+			assert.Len(t, plans, 1, "the apply is refused as it pins the plan it built")
 		})
 	}
 }

@@ -38,7 +38,7 @@ func TestE2EAutoPlanOnListenOnlyRepositoryReadsPlanInputsForUnregisteredDatabase
 
 	// The base branch changed the schema after the PR branched. A plan warns
 	// that its comment says so and that apply is blocked.
-	stale := findLogEntry(t, logs, "plan is of a branch missing newer schema changes from its base branch; the plan comment says so and apply is blocked until the branch has them")
+	stale := findLogEntry(t, logs, "plan is of a branch missing newer schema changes from its base branch. The plan comment says so and apply is blocked until the branch has them")
 	assert.Equal(t, "DEBUG", stale["level"])
 	assert.Equal(t, true, stale["listen_only"])
 }

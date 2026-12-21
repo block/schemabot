@@ -406,7 +406,7 @@ func TestRollupDeploymentDiffs_MixedDialectBlocks(t *testing.T) {
 	assert.Equal(t, DeploymentMatch, rollup.Entries[0].Class)
 	assert.Equal(t, DeploymentErrored, rollup.Entries[1].Class)
 	require.Error(t, rollup.Entries[1].Err)
-	assert.Contains(t, rollup.Entries[1].Err.Error(), "cannot compare change sets across dialects")
+	assert.Contains(t, rollup.Entries[1].Err.Error(), "change sets cannot be compared across dialects")
 }
 
 // The rollup enforces the producer contract positionally: a result whose

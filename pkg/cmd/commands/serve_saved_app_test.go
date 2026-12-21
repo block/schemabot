@@ -121,7 +121,7 @@ func TestServeRefusesToChooseBetweenSavedGitHubApps(t *testing.T) {
 
 	err := useSavedGitHubApp(cfg, dirFunc(root), quietLogger())
 
-	require.EqualError(t, err, "2 GitHub Apps are saved in "+root+" (schemabot-acme-corp, schemabot-ada) and the server config names none; set app-id, private-key and webhook-secret in its github: section to name the one to use, or app-id: \"0\" to run without GitHub")
+	require.EqualError(t, err, "2 GitHub Apps are saved in "+root+" (schemabot-acme-corp, schemabot-ada) and the server config names none. Set app-id, private-key and webhook-secret in its github: section to name the one to use, or app-id: \"0\" to run without GitHub")
 	assert.Equal(t, api.GitHubConfig{}, cfg.GitHub)
 }
 

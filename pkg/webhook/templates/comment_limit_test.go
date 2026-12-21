@@ -356,8 +356,8 @@ func TestMultiDeploymentApplyCommentCutDDLNamesEachDeploymentsStoredPlan(t *test
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.LessOrEqual(t, len(body), limit)
-			assert.Contains(t, body, "the full plan is available from the CLI with `acme schemabot list-plans -e production plan_us`.")
-			assert.Contains(t, body, "the full plan is available from the CLI with `acme schemabot list-plans -e production plan_eu`.")
+			assert.Contains(t, body, "The full plan is available from the CLI with `acme schemabot list-plans -e production plan_us`.")
+			assert.Contains(t, body, "The full plan is available from the CLI with `acme schemabot list-plans -e production plan_eu`.")
 			assert.Contains(t, body, ddlTruncatedMarker, "the deployment with no named plan points at the schema files")
 		})
 	}
@@ -552,9 +552,9 @@ func TestMultiEnvPlanCommentSharedSectionSaysWhosePlanItNames(t *testing.T) {
 
 	require.Contains(t, body, "### Staging & Production")
 	assert.LessOrEqual(t, len(body), commentBodyLimit)
-	assert.Contains(t, body, "the full staging plan is available from the CLI with `schemabot list-plans -e staging plan_staging1` (production runs the same DDL).")
-	assert.Equal(t, 1, strings.Count(body, "_DDL truncated to fit GitHub's comment size limit; the full staging plan is available from the CLI with `schemabot list-plans -e staging plan_staging1` (production runs the same DDL)._\n"))
-	assert.NotContains(t, body, "the full plan is available")
+	assert.Contains(t, body, "The full staging plan is available from the CLI with `schemabot list-plans -e staging plan_staging1` (production runs the same DDL).")
+	assert.Equal(t, 1, strings.Count(body, "_DDL truncated to fit GitHub's comment size limit. The full staging plan is available from the CLI with `schemabot list-plans -e staging plan_staging1` (production runs the same DDL)._\n"))
+	assert.NotContains(t, body, "The full plan is available")
 	assert.NotContains(t, body, ddlTruncatedMarker)
 
 	// The environments the section also stands for read as prose however
@@ -570,7 +570,7 @@ func TestMultiEnvPlanCommentSharedSectionSaysWhosePlanItNames(t *testing.T) {
 			budget := newDDLBlockBudget(1, commentBodyLimit)
 			defer budget.shareAcross(tc.environments)()
 			assert.Equal(t,
-				"_DDL truncated to fit GitHub's comment size limit; the full staging plan is available from the CLI with `schemabot list-plans -e staging plan_staging1` ("+tc.note+")._\n",
+				"_DDL truncated to fit GitHub's comment size limit. The full staging plan is available from the CLI with `schemabot list-plans -e staging plan_staging1` ("+tc.note+")._\n",
 				budget.pointerMarker(storedPlanRef{environment: "staging", id: "plan_staging1"}))
 		})
 	}
@@ -617,9 +617,9 @@ func TestMultiEnvPlanCommentSharedTargetGroupNamesItsTargetsPlan(t *testing.T) {
 	group, primary, found := strings.Cut(body, "#### Target `primary/orders_1`")
 	require.True(t, found, body)
 	assert.Contains(t, group, "#### 2 of 3 targets\n\n- `primary/orders_2`\n- `primary/orders_3`", "the larger group leads")
-	assert.Contains(t, primary, "the full staging plan for this target is available from the CLI with `schemabot list-plans -e staging plan_staging1` (production runs the same DDL).")
-	assert.Contains(t, group, "the full staging plan for `primary/orders_2` is available from the CLI with `schemabot list-plans -e staging plan_staging_member_2` (every target in this group runs the same DDL; production runs the same DDL).")
-	assert.NotContains(t, body, "the full staging plan is available")
+	assert.Contains(t, primary, "The full staging plan for this target is available from the CLI with `schemabot list-plans -e staging plan_staging1` (production runs the same DDL).")
+	assert.Contains(t, group, "The full staging plan for `primary/orders_2` is available from the CLI with `schemabot list-plans -e staging plan_staging_member_2` (every target in this group runs the same DDL; production runs the same DDL).")
+	assert.NotContains(t, body, "The full staging plan is available")
 }
 
 // DDL cut to fit the comment comes from a stored plan, so the marker under it
@@ -632,8 +632,8 @@ func TestPlanCommentCutDDLNamesTheStoredPlan(t *testing.T) {
 	body := RenderPlanComment(data)
 
 	assert.LessOrEqual(t, len(body), commentBodyLimit)
-	assert.Equal(t, 1, strings.Count(body, "the full plan is available from the CLI with"))
-	assert.Contains(t, body, "the full plan is available from the CLI with `schemabot list-plans -e production plan_7c41f9`.")
+	assert.Equal(t, 1, strings.Count(body, "The full plan is available from the CLI with"))
+	assert.Contains(t, body, "The full plan is available from the CLI with `schemabot list-plans -e production plan_7c41f9`.")
 	assert.NotContains(t, body, ddlTruncatedMarker)
 }
 
@@ -651,7 +651,7 @@ func TestPlanCommentCutDDLStartsTheStoredPlanCommandWithTheCLIName(t *testing.T)
 	body := RenderPlanComment(data)
 
 	assert.LessOrEqual(t, len(body), commentBodyLimit)
-	assert.Contains(t, body, "the full plan is available from the CLI with `acme schemabot list-plans -e staging plan_7c41f9`.")
+	assert.Contains(t, body, "The full plan is available from the CLI with `acme schemabot list-plans -e staging plan_7c41f9`.")
 	assert.Contains(t, body, "schemabot apply -e staging", "the PR-comment command keeps the bot's trigger word")
 	assert.NotContains(t, body, "acme schemabot apply", "a PR-comment command never takes the cli name")
 
@@ -662,7 +662,7 @@ func TestPlanCommentCutDDLStartsTheStoredPlanCommandWithTheCLIName(t *testing.T)
 		body := RenderPlanComment(long)
 
 		assert.LessOrEqual(t, len(body), commentBodyLimit)
-		assert.Equal(t, 1, strings.Count(body, "the full plan is available from the CLI with `"+long.CLIName+" list-plans -e "+long.Environment+" "+long.PlanID+"`._\n"))
+		assert.Equal(t, 1, strings.Count(body, "The full plan is available from the CLI with `"+long.CLIName+" list-plans -e "+long.Environment+" "+long.PlanID+"`._\n"))
 	})
 }
 
@@ -708,9 +708,9 @@ func TestPlanCommentCutTargetPlansNameEachGroupsStoredPlan(t *testing.T) {
 	middle, last, found := strings.Cut(rest, "### Target `primary/orders_3`")
 	require.True(t, found, body)
 
-	assert.Contains(t, first, "the full plan for this target is available from the CLI with `schemabot list-plans -e production plan_reviewed`.")
+	assert.Contains(t, first, "The full plan for this target is available from the CLI with `schemabot list-plans -e production plan_reviewed`.")
 	assert.NotContains(t, first, "plan_member_2")
-	assert.Contains(t, middle, "the full plan for this target is available from the CLI with `schemabot list-plans -e production plan_member_2`.")
+	assert.Contains(t, middle, "The full plan for this target is available from the CLI with `schemabot list-plans -e production plan_member_2`.")
 	assert.NotContains(t, middle, "plan_reviewed")
 	assert.Contains(t, last, ddlTruncatedMarker)
 	assert.NotContains(t, last, "list-plans")
@@ -742,8 +742,8 @@ func TestPlanCommentCutTargetGroupNamesWhosePlanItPointsAt(t *testing.T) {
 
 	first, rest, found := strings.Cut(body, "- `primary/orders_3`\n- `primary/orders_4`")
 	require.True(t, found, body)
-	assert.Contains(t, first, "_DDL truncated to fit GitHub's comment size limit; the full plan for `primary/orders_1` is available from the CLI with `schemabot list-plans -e production plan_reviewed` (every target in this group runs the same DDL)._\n")
-	assert.Contains(t, rest, "_DDL truncated to fit GitHub's comment size limit; the full plan for `primary/orders_3` is available from the CLI with `schemabot list-plans -e production plan_member_3` (every target in this group runs the same DDL)._\n")
+	assert.Contains(t, first, "_DDL truncated to fit GitHub's comment size limit. The full plan for `primary/orders_1` is available from the CLI with `schemabot list-plans -e production plan_reviewed` (every target in this group runs the same DDL)._\n")
+	assert.Contains(t, rest, "_DDL truncated to fit GitHub's comment size limit. The full plan for `primary/orders_3` is available from the CLI with `schemabot list-plans -e production plan_member_3` (every target in this group runs the same DDL)._\n")
 	assert.NotContains(t, body, "for these targets")
 	assert.NotContains(t, body, ddlTruncatedMarker)
 }
@@ -770,7 +770,7 @@ func TestPlanCommentCutSoleTargetPlanNamesWhosePlanItPointsAt(t *testing.T) {
 		assert.LessOrEqual(t, len(body), commentBodyLimit)
 
 		assert.NotContains(t, body, "### Target", "one plan renders with no target heading")
-		assert.Contains(t, body, "_DDL truncated to fit GitHub's comment size limit; the full plan for `primary/orders_1` is available from the CLI with `schemabot list-plans -e production plan_reviewed` (every target runs the same DDL)._\n")
+		assert.Contains(t, body, "_DDL truncated to fit GitHub's comment size limit. The full plan for `primary/orders_1` is available from the CLI with `schemabot list-plans -e production plan_reviewed` (every target runs the same DDL)._\n")
 		assert.NotContains(t, body, "for this target")
 	})
 
@@ -794,7 +794,7 @@ func TestPlanCommentCutSoleTargetPlanNamesWhosePlanItPointsAt(t *testing.T) {
 		assert.LessOrEqual(t, len(body), commentBodyLimit)
 
 		assert.NotContains(t, body, "### Target", "one plan renders with no target heading")
-		assert.Contains(t, body, "_DDL truncated to fit GitHub's comment size limit; the full plan for `primary/orders_2` is available from the CLI with `schemabot list-plans -e production plan_member_2`._\n")
+		assert.Contains(t, body, "_DDL truncated to fit GitHub's comment size limit. The full plan for `primary/orders_2` is available from the CLI with `schemabot list-plans -e production plan_member_2`._\n")
 		assert.NotContains(t, body, "for this target")
 	})
 }

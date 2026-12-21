@@ -16,7 +16,6 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
-	"github.com/block/schemabot/pkg/cmd/internal/templates"
 	"github.com/block/schemabot/pkg/state"
 )
 
@@ -161,7 +160,7 @@ func TestApplyExplainsAnUnavailableChangeGate(t *testing.T) {
 
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrSilent)
-	assert.ErrorContains(t, err, "SchemaBot could not check the freezes, so nothing started; try again in a moment")
+	assert.ErrorContains(t, err, "SchemaBot could not check the freezes, so nothing started. Try again in a moment")
 	assert.Equal(t, int32(1), releases.Load(), "nothing started, so the lock is released")
 }
 
@@ -232,7 +231,7 @@ func TestStartAndCutoverFreezeRefusal(t *testing.T) {
 
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, ErrSilent)
-			assert.ErrorContains(t, err, "SchemaBot could not check the freezes, so nothing started; try again in a moment")
+			assert.ErrorContains(t, err, "SchemaBot could not check the freezes, so nothing started. Try again in a moment")
 		})
 	}
 }
@@ -250,12 +249,22 @@ func TestQuietChangeGateRefusalPrintsOnlyTheTemplate(t *testing.T) {
 
 	err := reportChangeGate(apiErr, "production", "apply", true, true)
 
-	assert.Equal(t, strings.Join(templates.ChangeGateRefusedText(templates.ChangeGateRefusedData{
-		Environment: "production", Operation: "apply", Blockers: apiErr.Blockers,
-		OverrideRequest: apiErr.OverrideRequest, OverrideAsked: true, Message: apiErr.Message,
-	}), " "), err.Error())
+	assert.Equal(t, "❄️ production is frozen. This change did not start. freeze-abc  SEV-1234  (until lifted) Override requested: ovr-123. A freeze approver other than you must run 'schemabot freeze approve ovr-123', then run this command again.", err.Error())
 	assert.NotContains(t, err.Error(), "INJECTED")
 	assert.ErrorIs(t, err, apiErr, "the API error stays reachable for lock cleanup")
+}
+
+// A refusal written on one line keeps each suggested command exactly as the
+// terminal shows it: only the layout's indentation goes, so a profile name with
+// a non-breaking space or a doubled space still names the same profile.
+func TestOneLineKeepsTheInsideOfEachLine(t *testing.T) {
+	lines := []string{
+		"If this change can't wait, override the freeze with a reason:",
+		"  schemabot --profile 'prod\u00a0east' apply -e production --override \"<reason>\"",
+		"\t--profile 'two  spaces'  ",
+	}
+
+	assert.Equal(t, "If this change can't wait, override the freeze with a reason: schemabot --profile 'prod\u00a0east' apply -e production --override \"<reason>\" --profile 'two  spaces'", oneLine(lines))
 }
 
 // An apply the server lets through a freeze on an override names the override
@@ -272,7 +281,7 @@ func TestApplyNamesTheOverrideThatLetItThroughAFreeze(t *testing.T) {
 			runErr = cmd.Run(t.Context(), &Globals{Endpoint: server.URL})
 		}))
 		require.NoError(t, runErr)
-		assert.Contains(t, out, "Apply started: apply-1\n❄️ production is frozen; override ovr-123 let this change through. See it with 'schemabot freeze override ovr-123'.\n")
+		assert.Contains(t, out, "Apply started: apply-1\n❄️ production is frozen, but override ovr-123 let this change through. See it with 'schemabot freeze override ovr-123'.\n")
 	})
 
 	t.Run("json", func(t *testing.T) {

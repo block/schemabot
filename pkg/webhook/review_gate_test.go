@@ -2396,7 +2396,7 @@ func TestCheckReviewGate_UnmatchedCodeownersWithoutOtherReviewersErrors(t *testi
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), "no configured reviewers")
 	assert.Contains(t, err.Error(), `no CODEOWNERS rule on base branch "main" assigns owners to schema directory "schema/payments"`)
-	assert.Contains(t, err.Error(), "add a CODEOWNERS rule that owns that directory")
+	assert.Contains(t, err.Error(), "Add a CODEOWNERS rule that owns that directory")
 
 	var noOwnersLog map[string]any
 	for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
@@ -2449,7 +2449,7 @@ func TestCheckReviewGate_UnmatchableCodeownersRuleFailsClosed(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), `the CODEOWNERS file on base branch "main" holds a rule that cannot be matched`)
-	assert.Contains(t, err.Error(), "fix the rule on the base branch")
+	assert.Contains(t, err.Error(), "Fix the rule on the base branch")
 	assert.NotContains(t, err.Error(), "index out of range")
 	assert.NotContains(t, err.Error(), "panic")
 

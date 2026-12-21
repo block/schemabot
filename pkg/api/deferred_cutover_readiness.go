@@ -88,7 +88,7 @@ func deferredCutoverNotReadyMessage(waiting int, notReached []*storage.ApplyOper
 	if len(notReached) > 1 {
 		verb = "have"
 	}
-	return fmt.Sprintf("cutover is not ready: %s %s not reached cutover (%d of %d wait for it); --defer-cutover cuts them all over together, so run cutover again once all %d wait",
+	return fmt.Sprintf("cutover is not ready: %s %s not reached cutover (%d of %d wait for it). With --defer-cutover, all of them run their cutover together, so run cutover again once all %d wait",
 		list, verb, waiting, total, total)
 }
 

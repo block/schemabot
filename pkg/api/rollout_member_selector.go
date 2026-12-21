@@ -30,10 +30,10 @@ type RolloutMemberSelectionError struct {
 
 func (e *RolloutMemberSelectionError) Error() string {
 	if len(e.Matches) > 1 {
-		return fmt.Sprintf("target %q is ambiguous for database %q environment %q: it names %s; select one as deployment/target",
+		return fmt.Sprintf("target %q is ambiguous for database %q environment %q: it names %s. Select one as deployment/target",
 			e.Selector, e.Database, e.Environment, strings.Join(e.Matches, ", "))
 	}
-	return fmt.Sprintf("target %q is not a rollout member of database %q environment %q; valid targets: %s",
+	return fmt.Sprintf("target %q is not a rollout member of database %q environment %q. Valid targets: %s",
 		e.Selector, e.Database, e.Environment, listSelectors(e.Valid))
 }
 

@@ -131,7 +131,7 @@ func TestExecuteApplyRejectsStoredVSchemaChangeWithoutMetadata(t *testing.T) {
 	assert.Nil(t, resp)
 	assert.Zero(t, applyID)
 	assert.Contains(t, err.Error(), "unsafe VSchema change")
-	assert.Contains(t, err.Error(), "re-plan")
+	assert.Contains(t, err.Error(), "Re-plan")
 	assert.Nil(t, applies.apply)
 	assert.Empty(t, tasks.tasks)
 }

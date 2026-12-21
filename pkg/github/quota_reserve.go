@@ -36,7 +36,7 @@ type QuotaReservedError struct {
 }
 
 func (e *QuotaReservedError) Error() string {
-	return fmt.Sprintf("%s: %s was not sent because %d requests remain against a reserve of %d; the quota resets at %s",
+	return fmt.Sprintf("%s: %s was not sent because %d requests remain against a reserve of %d. The quota resets at %s",
 		ErrGitHubQuotaReserved, e.Operation, e.Remaining, e.Reserve, e.ResetAt.UTC().Format(time.RFC3339))
 }
 
