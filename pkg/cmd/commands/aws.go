@@ -109,7 +109,7 @@ func (s awsSetup) refuseMove(account, region string) error {
 		return fmt.Errorf("%s is in %s, not %s. Pass --region %s, or use another --name", s.Name, s.Region, region, s.Region)
 	}
 	if s.Bucket != awsdeploy.StateBucketName(account, region) {
-		return fmt.Errorf("%s keeps its state in %s, in another AWS account than %s; %s, or use another --name", s.Name, s.Bucket, account, s.signInHint())
+		return fmt.Errorf("%s keeps its state in %s, in another AWS account than %s. %s, or use another --name", s.Name, s.Bucket, account, s.signInHint())
 	}
 	return nil
 }
@@ -120,16 +120,16 @@ func (s awsSetup) refuseOtherAccount(account string) error {
 	if s.Bucket == awsdeploy.StateBucketName(account, s.Region) {
 		return nil
 	}
-	return fmt.Errorf("%s is in another AWS account than %s, the one you are signed in to; %s", s.Name, formatAWSAccount(account), s.signInHint())
+	return fmt.Errorf("%s is in another AWS account than %s, the one you are signed in to. %s", s.Name, formatAWSAccount(account), s.signInHint())
 }
 
 // signInHint says how to sign in to the setup's account: with the profile
 // create used, when it recorded one.
 func (s awsSetup) signInHint() string {
 	if s.AWSProfile != "" {
-		return "pass --aws-profile " + s.AWSProfile
+		return "Pass --aws-profile " + s.AWSProfile
 	}
-	return "sign in to the account that created it"
+	return "Sign in to the account that created it"
 }
 
 func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {

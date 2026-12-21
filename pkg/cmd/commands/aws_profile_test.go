@@ -193,7 +193,7 @@ func TestAWSCreateSettlesTheProfile(t *testing.T) {
 func TestAWSSetupRefusesAnotherAccount(t *testing.T) {
 	setup := awsSetup{Settings: awsdeploy.Settings{Name: "trial", Region: "us-west-2", Bucket: awsdeploy.StateBucketName("123456789012", "us-west-2")}}
 	require.NoError(t, setup.refuseOtherAccount("123456789012"))
-	require.EqualError(t, setup.refuseOtherAccount("444455556666"), "trial is in another AWS account than 4444-5555-6666, the one you are signed in to; sign in to the account that created it")
+	require.EqualError(t, setup.refuseOtherAccount("444455556666"), "trial is in another AWS account than 4444-5555-6666, the one you are signed in to. Sign in to the account that created it")
 	setup.AWSProfile = "sandbox"
-	require.EqualError(t, setup.refuseOtherAccount("444455556666"), "trial is in another AWS account than 4444-5555-6666, the one you are signed in to; pass --aws-profile sandbox")
+	require.EqualError(t, setup.refuseOtherAccount("444455556666"), "trial is in another AWS account than 4444-5555-6666, the one you are signed in to. Pass --aws-profile sandbox")
 }
