@@ -28,11 +28,13 @@ func TestJudgePRChecks(t *testing.T) {
 				{Name: "optional", Status: "completed", Conclusion: "skipped"},
 				{Name: "unit", Status: "completed", Conclusion: "failure"},
 				{Name: "scan", Status: "completed", Conclusion: "cancelled"},
+				{Name: "slow", Status: "completed", Conclusion: "timed_out"},
 				{Name: "build", Status: "completed", Conclusion: "some_future_conclusion"},
 			},
 			want: PRChecksVerdict{Failing: []PRCheck{
 				{Name: "unit", Status: "completed", Conclusion: "failure"},
 				{Name: "scan", Status: "completed", Conclusion: "cancelled"},
+				{Name: "slow", Status: "completed", Conclusion: "timed_out"},
 				{Name: "build", Status: "completed", Conclusion: "some_future_conclusion"},
 			}},
 		},
@@ -74,6 +76,16 @@ func TestJudgePRChecks(t *testing.T) {
 				Unfinished:  []PRCheck{{Name: "review", Status: "queued"}},
 				NotReported: []string{"scan"},
 			},
+		},
+		{
+			name:     "required checks that all passed let the apply start",
+			required: []string{"review", "scan"},
+			checks: []PRCheck{
+				{Name: "review", Status: "completed", Conclusion: "success"},
+				{Name: "scan", Status: "completed", Conclusion: "success"},
+				{Name: "unit", Status: "in_progress"},
+			},
+			want: PRChecksVerdict{},
 		},
 		{
 			name:     "with no required check reported, every check gates",
