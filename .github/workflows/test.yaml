@@ -164,11 +164,27 @@ jobs:
           key: go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'e2e/consumermodule/go.sum', '.github/go-cache-epoch') }}
 
   unit:
-    name: "Unit Tests"
+    name: "Unit Tests (${{ matrix.shard }})"
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Shard names name the packages they select.
+          # scripts/ci/unit-shard-packages.sh maps each name to its packages,
+          # and other-packages is the exact inverse of the dedicated shards,
+          # so every package runs in exactly one shard.
+          #
+          # pkg/tern, pkg/webhook and pkg/webhook/templates run the longest
+          # tests, and on one runner they finish after everything else has
+          # compiled and run. Peeled onto runners of their own, they no longer
+          # set the wall time for the rest of the packages.
+          - shard: tern
+          - shard: webhook
+          - shard: other-packages
     steps:
       - uses: actions/checkout@v6.0.0
         with:
@@ -201,8 +217,22 @@ jobs:
           mkdir -p "$gocache"
           date +%s > "$gocache/trim.txt"
       - name: "Test"
-        run: make test-unit
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          pkgs=$(scripts/ci/unit-shard-packages.sh "$SHARD")
+          # Print the selection so a reader can confirm which shard owns a
+          # given test from the log itself.
+          echo "::group::shard '$SHARD' runs $(printf '%s\n' "$pkgs" | wc -l | tr -d ' ') packages"
+          printf '%s\n' "$pkgs" | sed 's|^github.com/block/schemabot|.|'
+          echo "::endgroup::"
+          make test-unit-go UNIT_PKGS="$(printf '%s\n' "$pkgs" | tr '\n' ' ')"
+      - name: "Script tests"
+        if: matrix.shard == 'other-packages'
+        run: make test-unit-scripts
       - name: "Consumer-module startup test"
+        if: matrix.shard == 'other-packages'
         run: make test-consumer-module
 
   integration:
@@ -1432,6 +1462,36 @@ jobs:
           fi
           if [ "$LOCALSCALE_RESULT" != "success" ]; then
             echo "::error::localscale result=$LOCALSCALE_RESULT"
+            exit 1
+          fi
+
+  # Stable rollup for the unit test shards, so branch protection gates on one
+  # check name however the shards are split.
+  unit-rollup:
+    name: "Unit Tests"
+    needs: [changes, unit]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHANGES_CODE: ${{ needs.changes.outputs.code }}
+          UNIT_RESULT: ${{ needs.unit.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::changes job failed"
+            exit 1
+          fi
+          if [ "$CHANGES_CODE" != "true" ]; then
+            echo "Docs-only PR; unit tests intentionally skipped."
+            exit 0
+          fi
+          # A matrix result is success only when every shard succeeded, so this
+          # cannot pass on a partial run.
+          if [ "$UNIT_RESULT" != "success" ]; then
+            echo "::error::unit result=$UNIT_RESULT"
             exit 1
           fi
 
