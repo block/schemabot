@@ -61,7 +61,7 @@ func TestInitStartChoiceCancelKeyExitsInterrupted(t *testing.T) {
 			stderr := captureStderr(t, func() { status = initStopped(err) })
 			require.ErrorIs(t, status, ErrSilent)
 			require.Equal(t, ExitInterrupted, ExitCodeFor(status))
-			require.Equal(t, "Setup cancelled; nothing was changed.\n", stderr)
+			require.Equal(t, "Setup cancelled. Nothing was changed.\n", stderr)
 		})
 	}
 }

@@ -94,6 +94,6 @@ func errLockReplacedSinceChecked(ep, database, dbType, notDone string, showLoadi
 // is whatever the caller that took the lock named itself, so its control runes
 // are removed. notDone says what the command left undone.
 func errLockTakeoverNeedsApproval(database, dbType string, lock *client.LockInfo, notDone, instead string) error {
-	return fmt.Errorf("the lock on %s (%s) is held by %s and there is no terminal to ask you on, so %s; add -y to %s without asking",
+	return fmt.Errorf("the lock on %s (%s) is held by %s and there is no terminal to ask you on, so %s. Add -y to %s without asking",
 		database, dbType, ui.TerminalSafeLine(lock.Owner), notDone, instead)
 }

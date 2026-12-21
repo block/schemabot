@@ -198,7 +198,7 @@ func (h *Handler) checkReviewGate(ctx context.Context, client *ghclient.Installa
 			// CODEOWNERS was the only possible source of reviewers and it
 			// contributed none, so name it and the fix: the generic error
 			// would leave the operator to guess which source was empty.
-			return nil, fmt.Errorf("review policy has no configured reviewers for database %q: no reviewers besides CODEOWNERS are configured, and no CODEOWNERS rule on base branch %q assigns owners to schema directory %q; add a CODEOWNERS rule that owns that directory, or configure admins or database operators in the review policy", database, prInfo.BaseRef, schemaPath)
+			return nil, fmt.Errorf("review policy has no configured reviewers for database %q: no reviewers besides CODEOWNERS are configured, and no CODEOWNERS rule on base branch %q assigns owners to schema directory %q. Add a CODEOWNERS rule that owns that directory, or configure admins or database operators in the review policy", database, prInfo.BaseRef, schemaPath)
 		}
 		return nil, fmt.Errorf("review policy has no configured reviewers for database %q", database)
 	}
@@ -858,7 +858,7 @@ func (h *Handler) matchReviewGateCodeowners(ctx context.Context, client *ghclien
 		h.logger.Error("review gate: CODEOWNERS holds a rule the parser cannot match; the gate fails closed until the rule is fixed",
 			"repo", repo, "pr", pr, "head_sha", headSHA, "database", database, "base_ref", baseRef, "schema_path", schemaPath,
 			"panic", unmatchable.Panic.Value, "stack", string(unmatchable.Panic.Stack))
-		return nil, fmt.Errorf("match CODEOWNERS for %s: the CODEOWNERS file on base branch %q holds a rule that cannot be matched; fix the rule on the base branch", schemaPath, baseRef)
+		return nil, fmt.Errorf("match CODEOWNERS for %s: the CODEOWNERS file on base branch %q holds a rule that cannot be matched. Fix the rule on the base branch", schemaPath, baseRef)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("match CODEOWNERS for %s: %w", schemaPath, err)

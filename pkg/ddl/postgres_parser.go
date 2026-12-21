@@ -81,7 +81,7 @@ func (postgresStatementParser) Classify(stmt string) (StatementType, string, err
 	}
 	if len(stmts) > 1 {
 		return StatementUnknown, "", fmt.Errorf(
-			"expected a single statement but %q parsed as %d statements; split with the parser's Split before classifying",
+			"expected a single statement but %q parsed as %d statements. Split with the parser's Split before classifying",
 			StatementPreview(stmt), len(stmts),
 		)
 	}
@@ -160,7 +160,7 @@ func enumTypeIdentity(items []*pgproto.Node) (relationIdentity, error) {
 	case 2:
 		return relationIdentity{Schema: items[0].GetString_().GetSval(), Name: items[1].GetString_().GetSval()}, nil
 	default:
-		return relationIdentity{}, fmt.Errorf("enum type name has %d components; expected a name or schema.name", len(items))
+		return relationIdentity{}, fmt.Errorf("enum type name has %d components, but a name or schema.name is expected", len(items))
 	}
 }
 
@@ -284,7 +284,7 @@ func PostgresAddColumnManualReason(createTableDDL, columnName string) (string, e
 	}
 	column := columnNode.GetColumnDef()
 	if postgresSerialType(column.GetTypeName()) {
-		return "definition is serial, which fills every existing row from a sequence and rewrites the whole table under an exclusive lock; add it manually", nil
+		return "definition is serial, which fills every existing row from a sequence and rewrites the whole table under an exclusive lock. Add it manually", nil
 	}
 
 	var notNull, hasDefault, constantDefault, foreignKey bool
@@ -297,25 +297,25 @@ func PostgresAddColumnManualReason(createTableDDL, columnName string) (string, e
 			hasDefault = true
 			constantDefault = postgresNonVolatileDefault(constraint.GetRawExpr(), column.GetTypeName())
 		case pgproto.ConstrType_CONSTR_GENERATED, pgproto.ConstrType_CONSTR_IDENTITY:
-			return "definition is generated or identity, which rewrites the whole table under an exclusive lock; add it manually", nil
+			return "definition is generated or identity, which rewrites the whole table under an exclusive lock. Add it manually", nil
 		case pgproto.ConstrType_CONSTR_UNIQUE:
-			return "definition is UNIQUE, which builds a unique index over the whole table under an exclusive lock; add it manually or ship the index as a standalone CREATE INDEX, which builds the same index under a SHARE lock that keeps reads flowing and within the startup timeout", nil
+			return "definition is UNIQUE, which builds a unique index over the whole table under an exclusive lock. Add it manually or ship the index as a standalone CREATE INDEX, which builds the same index under a SHARE lock that keeps reads flowing and within the startup timeout", nil
 		case pgproto.ConstrType_CONSTR_FOREIGN:
 			foreignKey = true
 		case pgproto.ConstrType_CONSTR_NULL:
 			// Explicit NULL is the default nullability; nothing to do.
 		default:
-			return fmt.Sprintf("definition has constraint %s, which is not safe for automatic convergence; add it manually", constraint.GetContype().String()), nil
+			return fmt.Sprintf("definition has constraint %s, which is not safe for automatic convergence. Add it manually", constraint.GetContype().String()), nil
 		}
 	}
 	if hasDefault && !constantDefault {
-		return "definition has a DEFAULT expression whose volatility cannot be proven from the statement alone, and a volatile default rewrites the whole table under an exclusive lock; add it manually or ship the column with a constant DEFAULT or a schema-qualified one such as pg_catalog.now()", nil
+		return "definition has a DEFAULT expression whose volatility cannot be proven from the statement alone, and a volatile default rewrites the whole table under an exclusive lock. Add it manually or ship the column with a constant DEFAULT or a schema-qualified one such as pg_catalog.now()", nil
 	}
 	if foreignKey && hasDefault {
-		return "definition is a FOREIGN KEY with a DEFAULT, which validates every existing row against the referenced table under an exclusive lock; add it manually or ship the column nullable with no DEFAULT (the reference alone is metadata-only)", nil
+		return "definition is a FOREIGN KEY with a DEFAULT, which validates every existing row against the referenced table under an exclusive lock. Add it manually or ship the column nullable with no DEFAULT (the reference alone is metadata-only)", nil
 	}
 	if notNull && !hasDefault {
-		return "definition is NOT NULL without a DEFAULT; add it manually or ship the column with a DEFAULT", nil
+		return "definition is NOT NULL without a DEFAULT. Add it manually or ship the column with a DEFAULT", nil
 	}
 	return "", nil
 }
@@ -502,7 +502,7 @@ func (postgresStatementParser) CostScalesWithTableSize(stmt string) (bool, error
 	stmts := result.GetStmts()
 	if len(stmts) != 1 {
 		return false, fmt.Errorf(
-			"expected a single statement but %q parsed as %d statements; split with the parser's Split first",
+			"expected a single statement but %q parsed as %d statements. Split with the parser's Split first",
 			StatementPreview(stmt), len(stmts),
 		)
 	}

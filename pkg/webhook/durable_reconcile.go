@@ -63,17 +63,28 @@ import (
 )
 
 const (
+	// defaultWebhookReconcileInterval is the time between reconciler passes.
+	//
+	// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 	defaultWebhookReconcileInterval = 30 * time.Minute
 
 	// defaultWebhookReconcileLookback bounds how far back the updated-descending
 	// PR listing is walked. It also suppresses a permanent false-positive class:
 	// open PRs whose last activity predates the inbox feature never have rows.
+	//
+	// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 	defaultWebhookReconcileLookback = 48 * time.Hour
 
 	// defaultWebhookReconcileGrace skips PRs updated moments ago, whose webhook
 	// delivery may legitimately still be in flight to the inbox.
+	//
+	// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 	defaultWebhookReconcileGrace = 15 * time.Minute
 
+	// defaultWebhookReconcileMaxPages is the page budget per repository per
+	// pass, and webhookReconcilePageSize is the pull requests in one page.
+	//
+	// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 	defaultWebhookReconcileMaxPages = 5
 	webhookReconcilePageSize        = 100
 
@@ -82,12 +93,16 @@ const (
 	// resumed scan's reserve, and each needs a page of its own: with one page
 	// the reserve takes it and the newest page, where new activity lands,
 	// would go unexamined until the cycle completes.
+	//
+	// Documented in docs/webhook-recovery.md (Page budget and the cursor); update it in the same change.
 	MinWebhookReconcileMaxPages = 2
 
 	// defaultWebhookReconcileScanClaim is how long one pass's claim on a
 	// repository's scan excludes other replicas. It outlasts any single pass
 	// yet expires before the claimant's own next tick, so a replica that dies
 	// mid-pass costs the repository at most one interval of coverage.
+	//
+	// Documented in docs/webhook-recovery.md (Page budget and the cursor); update it in the same change.
 	defaultWebhookReconcileScanClaim = defaultWebhookReconcileInterval / 2
 )
 

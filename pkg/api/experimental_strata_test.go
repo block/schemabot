@@ -98,5 +98,5 @@ func TestExperimentalStrataResolverErrorLocation(t *testing.T) {
 	cfg := &ServerConfig{TargetResolver: TargetResolverConfig{Etre: []EtreConfig{
 		{DatabaseType: "mysql"}, {DatabaseType: "strata"},
 	}}}
-	require.EqualError(t, cfg.ValidateExperimentalStrata(), "target_resolver.etre[1]: Strata is experimental; set experimental-strata-enabled: true in the server configuration to enable it")
+	require.EqualError(t, cfg.ValidateExperimentalStrata(), "target_resolver.etre[1]: Strata is experimental. Set experimental-strata-enabled: true in the server configuration to enable it")
 }

@@ -650,7 +650,7 @@ func TestUnverifiedMemberWorkMessage(t *testing.T) {
 		"SchemaBot could not verify the other targets' plans, so nothing was applied. Run apply again, and see server logs if it persists.",
 		unverifiedMemberWorkMessage("the other targets' plans", "staging", true))
 	assert.Equal(t,
-		"SchemaBot could not verify the other targets' plans, so nothing was applied. The pending confirmation is preserved; re-run `schemabot apply-confirm -e staging` with the same flags, and see server logs if it persists.",
+		"SchemaBot could not verify the other targets' plans, so nothing was applied. The pending confirmation is preserved. Re-run `schemabot apply-confirm -e staging` with the same flags, and see server logs if it persists.",
 		unverifiedMemberWorkMessage("the other targets' plans", "staging", false))
 }
 

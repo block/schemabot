@@ -28,7 +28,7 @@ func TestValidateSchemaOverrides(t *testing.T) {
 		{name: "PostgreSQL interior space accepted", databaseType: "postgres", overrides: map[string]string{"svc": "svc qa"}},
 		{name: "PostgreSQL NUL", databaseType: "postgres", overrides: map[string]string{"svc": "svc\x00qa"}, wantError: "must not contain NUL"},
 		{name: "PostgreSQL canonical key held to the same rules", databaseType: "postgres", overrides: map[string]string{`svc"`: "svc-qa"}, wantError: `key "svc\"": schema name must not contain a double quote`},
-		{name: "MySQL rule unchanged", databaseType: "mysql", overrides: map[string]string{"svc": "svc-qa"}, wantError: "only [a-zA-Z0-9_$] is allowed"},
+		{name: "MySQL rule unchanged", databaseType: "mysql", overrides: map[string]string{"svc": "svc-qa"}, wantError: "Only [a-zA-Z0-9_$] is allowed"},
 	}
 
 	for _, tt := range tests {

@@ -138,7 +138,7 @@ func TestUnlockRefusedWhenActiveApplyLookupFails(t *testing.T) {
 	st := &unlockTestStorage{locks: lockStore, applies: &failingApplyLookupStore{}}
 	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-	h.handleUnlockCommand("octocat/hello-world", 1, 12345, "testuser", CommandResult{Action: action.Unlock})
+	_, _ = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "testuser", CommandResult{Action: action.Unlock})
 
 	assert.Equal(t, 0, lockStore.releaseCalls, "unlock must not release any lock when apply state is unknown")
 
@@ -172,7 +172,7 @@ func TestUnlockReleasesLockWhenNoActiveApplies(t *testing.T) {
 	st := &unlockTestStorage{locks: lockStore, applies: &noActiveAppliesStore{}}
 	h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
-	h.handleUnlockCommand("octocat/hello-world", 1, 12345, "testuser", CommandResult{Action: action.Unlock})
+	_, _ = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "testuser", CommandResult{Action: action.Unlock})
 
 	assert.Equal(t, 1, lockStore.releaseCalls, "exactly one owned-lock release expected")
 

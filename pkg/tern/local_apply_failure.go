@@ -51,9 +51,9 @@ func retryPauseMessage(left int, errMsg string) string {
 // apply that has used every attempt.
 func retryPauseLogLine(left int) string {
 	if left <= 0 {
-		return "apply paused with no recovery attempts left; recovery will fail it"
+		return "apply paused with no recovery attempts left, so recovery will fail it"
 	}
-	return "apply paused; recovery retries it automatically"
+	return "apply paused. Recovery retries it automatically"
 }
 
 // postTerminalReconcileError is a failure in the work an apply owes after its
@@ -102,7 +102,7 @@ func (c *LocalClient) driveCancelled(ctx context.Context, apply *storage.Apply, 
 		return false
 	}
 	c.logger.With(apply.IdentityLogAttrs()...).Info(
-		"drive cancelled "+during+"; handing the apply back for another driver to claim",
+		"drive cancelled "+during+", so the apply is handed back for another driver to claim",
 		append(apply.MutableLogAttrs(), "error", ctx.Err())...)
 	return true
 }

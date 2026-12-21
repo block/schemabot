@@ -196,16 +196,17 @@ It refuses for the same reasons the restore command does, and starts nothing
 unless every table is back on every target. Tables restored before a refusal
 stay restored, with their rows. Run `schemabot rollback` again after you fix
 the cause: the new plan finds them in place and restores the rest. A rollback
-whose only work is restoring tables stores no apply and reports the rollback
-complete.
+whose only work is restoring tables reports the rollback complete. It is
+recorded as a completed rollback apply with nothing to run, so the pull
+request's check is blocked and other pull requests against the database are
+planned again, as after any rollback.
 
 A dropped table comes back empty when no copy is left to restore: the copy
 expired and was dropped, or the table was dropped while pending drops was off. The plan then shows the `CREATE TABLE`.
 
-A rollback from a PR comment still plans every dropped table as a
-`CREATE TABLE`. To keep the rows, restore the copy with
-`schemabot pending-drops restore` before you roll back. The rollback then finds
-the table in place and leaves it alone.
+A rollback from a PR comment restores the same way. Before it restores
+anything, it blocks the pull request's check, and the confirm comment names
+the tables it restored.
 
 ### Renaming a copy back by hand
 
@@ -244,7 +245,7 @@ are sure.
 Two records pair each copy with its source, since a quarantined name does not
 record which schema the table came from. The apply log writes a line of the
 form
-``table `app`.`users` quarantined as `_pending_drops`.`20260610143022123_users` (drop-3e9b0c7d21a4f586); recoverable until the pending drops retention period expires``
+``table `app`.`users` quarantined as `_pending_drops`.`20260610143022123_users` (drop-3e9b0c7d21a4f586). It is recoverable until the pending drops retention period expires``
 for every table it quarantines. The quarantine log,
 `_pending_drops`.`schemabot_quarantine_log`, records the same pairing on the
 target itself, one row per copy with the apply that moved it and the copy's

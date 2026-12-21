@@ -453,12 +453,7 @@ func (s *taskStore) UpsertShardProgress(ctx context.Context, task *storage.Task)
 		// twice, and its existing row is updated instead.
 		task.TaskIdentifier = shardTaskIdentifier(*task.ApplyOperationID, task.Namespace, task.TableName, task.Shard)
 		// Insert gated on the held lease so a displaced operator fails closed.
-		var insertErr error
-		if hasOpLease {
-			insertErr = s.insertShardTaskGuarded(ctx, task, opLease)
-		} else {
-			insertErr = s.insertShardTaskGuardedByApply(ctx, task, applyLease)
-		}
+		insertErr := s.insertShardTaskGuarded(ctx, task, s.newShardTaskFence(ctx, opLease, hasOpLease, applyLease))
 		if insertErr == nil || !s.classifier.IsDuplicateKey(insertErr) {
 			return insertErr
 		}
@@ -586,56 +581,50 @@ func shardTaskInsertStatement(d Dialect, values, leaseTable, leaseAlias string) 
 		" WHERE " + leaseAlias + ".id = ? AND " + d.LeaseSourceFence(leaseTable, leaseAlias, "id", "lease_token")
 }
 
-// insertShardTaskGuarded inserts a new per-shard task row only while the
-// operation lease is still current. The INSERT ... SELECT ... WHERE the
-// operation's lease_token matches means a displaced operator inserts zero rows
-// and fails closed rather than writing a stale shard row.
-func (s *taskStore) insertShardTaskGuarded(ctx context.Context, task *storage.Task, opLease storage.OperationLease) error {
-	values, args := shardTaskInsertValues(ctx, task)
-	args = append(args, opLease.OperationID, opLease.Token)
-	id, inserted, err := s.identity.InsertGuardedID(ctx, s.db,
-		shardTaskInsertStatement(s.dialect, values, "apply_operations", "ao"), args...)
-	if err != nil {
-		return fmt.Errorf("insert shard task for operation %d %s.%s shard %q: %w",
-			opLease.OperationID, task.Namespace, task.TableName, task.Shard, err)
-	}
-	if !inserted {
-		// Zero rows inserted means the operation lease is no longer current. A
-		// miss while the lease still reads as current wrote nothing, so it is an
-		// error rather than a success with no row behind it.
-		if err := ensureOperationLeaseStillOwned(ctx, s.db, opLease); err != nil {
-			return err
-		}
-		return fmt.Errorf("insert shard task for operation %d %s.%s shard %q matched no rows despite current lease",
-			opLease.OperationID, task.Namespace, task.TableName, task.Shard)
-	}
-	task.ID = id
-	return nil
+// shardTaskFence is the lease a shard task insert is gated on: the row in
+// table whose id and lease_token must still match.
+type shardTaskFence struct {
+	table, alias, holder string
+	id                   int64
+	token                string
+	stillOwned           func() error
 }
 
-// insertShardTaskGuardedByApply is the whole-apply (single-operation drive)
-// companion to insertShardTaskGuarded: that drive holds the apply lease rather
-// than an operation lease, and that lease is the single-writer guarantee. The
-// INSERT ... SELECT ... WHERE the apply's lease_token matches means a displaced
-// operator inserts zero rows and fails closed rather than writing a stale row.
-func (s *taskStore) insertShardTaskGuardedByApply(ctx context.Context, task *storage.Task, lease storage.ApplyLease) error {
+// newShardTaskFence picks the lease a shard task insert is gated on. An
+// operation lease takes precedence over the apply lease. A single-operation
+// drive holds the apply lease rather than an operation lease, and that lease is
+// its single-writer guarantee.
+func (s *taskStore) newShardTaskFence(ctx context.Context, opLease storage.OperationLease, hasOpLease bool, applyLease storage.ApplyLease) shardTaskFence {
+	if hasOpLease {
+		return shardTaskFence{table: "apply_operations", alias: "ao", holder: fmt.Sprintf("operation %d", opLease.OperationID), id: opLease.OperationID, token: opLease.Token,
+			stillOwned: func() error { return ensureOperationLeaseStillOwned(ctx, s.db, opLease) }}
+	}
+	return shardTaskFence{table: "applies", alias: "a", holder: fmt.Sprintf("apply %d", applyLease.ApplyID), id: applyLease.ApplyID, token: applyLease.Token,
+		stillOwned: func() error { return ensureApplyLeaseStillOwned(ctx, s.db, applyLease) }}
+}
+
+// insertShardTaskGuarded inserts a new per-shard task row only while the
+// fence's lease is still current. The INSERT ... SELECT ... WHERE the lease's
+// lease_token matches means a displaced operator inserts zero rows and fails
+// closed rather than writing a stale shard row.
+func (s *taskStore) insertShardTaskGuarded(ctx context.Context, task *storage.Task, fence shardTaskFence) error {
 	values, args := shardTaskInsertValues(ctx, task)
-	args = append(args, lease.ApplyID, lease.Token)
+	args = append(args, fence.id, fence.token)
 	id, inserted, err := s.identity.InsertGuardedID(ctx, s.db,
-		shardTaskInsertStatement(s.dialect, values, "applies", "a"), args...)
+		shardTaskInsertStatement(s.dialect, values, fence.table, fence.alias), args...)
 	if err != nil {
-		return fmt.Errorf("insert shard task for apply %d %s.%s shard %q: %w",
-			lease.ApplyID, task.Namespace, task.TableName, task.Shard, err)
+		return fmt.Errorf("insert shard task for %s %s.%s shard %q: %w",
+			fence.holder, task.Namespace, task.TableName, task.Shard, err)
 	}
 	if !inserted {
-		// Zero rows inserted means the apply lease is no longer current. A miss
+		// Zero rows inserted means the lease is no longer current. A miss
 		// while the lease still reads as current wrote nothing, so it is an
 		// error rather than a success with no row behind it.
-		if err := ensureApplyLeaseStillOwned(ctx, s.db, lease); err != nil {
+		if err := fence.stillOwned(); err != nil {
 			return err
 		}
-		return fmt.Errorf("insert shard task for apply %d %s.%s shard %q matched no rows despite current lease",
-			lease.ApplyID, task.Namespace, task.TableName, task.Shard)
+		return fmt.Errorf("insert shard task for %s %s.%s shard %q matched no rows despite current lease",
+			fence.holder, task.Namespace, task.TableName, task.Shard)
 	}
 	task.ID = id
 	return nil

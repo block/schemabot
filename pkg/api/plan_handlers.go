@@ -119,6 +119,11 @@ type PlanRequest struct {
 	// Restores are the tables a rollback plan restores from quarantine,
 	// recorded on its stored plan. Only the rollback planner sets them.
 	Restores rollbackRestores `json:"-"`
+
+	// EmptyTables are the dropped tables a rollback plan creates again
+	// without their rows, recorded on its stored plan so the plan keeps
+	// saying so. Only the rollback planner sets them.
+	EmptyTables map[string][]storage.PlanEmptyTable `json:"-"`
 }
 
 type unsupportedPullSchemaError struct {
@@ -653,7 +658,7 @@ func mergePullSchemaResponse(merged, resp *ternv1.PullSchemaResponse, requestedN
 	}
 	if requestedNamespace != "" {
 		if len(resp.Namespaces) != 1 {
-			return fmt.Errorf("pull namespace %q returned %d namespaces; expected 1", requestedNamespace, len(resp.Namespaces))
+			return fmt.Errorf("pull namespace %q returned %d namespaces, but 1 was expected", requestedNamespace, len(resp.Namespaces))
 		}
 		for responseNamespace, pulled := range resp.Namespaces {
 			if responseNamespace != requestedNamespace {
@@ -1276,6 +1281,11 @@ func (s *Service) ExecutePlanProto(ctx context.Context, req PlanRequest) (*ternv
 	}
 
 	planResp := planResponseFromProto(resp)
+	// The plan names its database and that database's type: a client renders
+	// the plan's statements under the type's dialect, and without one it has
+	// no parser to format them with (UX-14).
+	planResp.Database = req.Database
+	planResp.DatabaseType = resolvedTarget.DatabaseType
 	// Record the rollout member this plan was created against (the primary, or
 	// for a narrowed plan the member it names) so the review-time drift rollup
 	// can verify the baseline still maps to that member at rollup time. Both halves are needed: one deployment can address several
@@ -1378,7 +1388,7 @@ func (s *Service) normalizeExecutionVerdict(tc *ternv1.TableChange, database, de
 	)
 	// The quoted verdict is planner output, so the reason is neutralized like
 	// any other cause an engine composes from text it did not write.
-	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize. The change is blocked because SchemaBot cannot tell how the statement would run. Ask whoever runs SchemaBot to upgrade it", tc.ExecutionMode))
+	tc.ModeReason = engine.SanitizeBlockedCause(fmt.Sprintf("planner returned execution-mode verdict %q, which this SchemaBot build does not recognize. The change is blocked because SchemaBot cannot tell how the statement would run. Upgrade SchemaBot, then plan again", tc.ExecutionMode))
 	tc.ExecutionMode = engine.ExecutionModeBlocked
 }
 
@@ -1671,6 +1681,7 @@ func planRow(req PlanRequest, planIdentifier string, changes []*ternv1.SchemaCha
 		CreatedAt:             time.Now(),
 	}
 	storedPlan.RecordRestores(req.Restores)
+	storedPlan.RecordEmptyTables(req.EmptyTables)
 	storedPlan.RecordIgnoreTables(req.IgnoreTables)
 	storedPlan.RecordDropTables(req.DropTables)
 	return storedPlan, nil
@@ -1711,7 +1722,7 @@ func (s *Service) keepStoredPlanOnRoute(ctx context.Context, plan *storage.Plan)
 		s.logger.Error("plan refused: the row already stored under its identifier records a different narrowing, so it is not this plan",
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment,
 			"narrowed_to", plan.NarrowedTo, "stored_narrowed_to", existing.NarrowedTo)
-		return fmt.Errorf("plan %s narrowed to %q collides with a stored plan narrowed to %q; plan again", plan.PlanIdentifier, plan.NarrowedTo, existing.NarrowedTo)
+		return fmt.Errorf("plan %s narrowed to %q collides with a stored plan narrowed to %q. Plan again", plan.PlanIdentifier, plan.NarrowedTo, existing.NarrowedTo)
 	}
 	// The data plane records the shard narrowing on the row it stores, so a row
 	// recording another is a different plan under the same identifier, and is
@@ -1720,7 +1731,7 @@ func (s *Service) keepStoredPlanOnRoute(ctx context.Context, plan *storage.Plan)
 		s.logger.Error("plan refused: the row already stored under its identifier records a different shard narrowing, so it is not this plan",
 			"plan_id", plan.PlanIdentifier, "database", plan.Database, "environment", plan.Environment,
 			"narrowed_to_shards", plan.NarrowedToShards, "stored_narrowed_to_shards", existing.NarrowedToShards)
-		return fmt.Errorf("plan %s narrowed to shards %v collides with a stored plan narrowed to shards %v; plan again", plan.PlanIdentifier, plan.NarrowedToShards, existing.NarrowedToShards)
+		return fmt.Errorf("plan %s narrowed to shards %v collides with a stored plan narrowed to shards %v. Plan again", plan.PlanIdentifier, plan.NarrowedToShards, existing.NarrowedToShards)
 	}
 	if existing.Deployment == plan.Deployment && existing.Target == plan.Target && existing.NarrowedTo == plan.NarrowedTo {
 		return nil
@@ -1816,7 +1827,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, storage.ErrActiveApplyExists) {
 			s.logger.Warn("apply blocked by active apply", "plan_id", req.PlanID, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, withRestoredTables(activeApplyConflictMessage(err), err))
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeActiveApplyExists, WithRestoredTables(activeApplyConflictMessage(err), err))
 			return
 		}
 		if _, ok := errors.AsType[*DropTablesInUseError](err); ok {
@@ -1826,7 +1837,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		if released, ok := errors.AsType[*applyLockReleasedError](err); ok {
 			s.logger.Warn("apply rejected: the database lock it would record was released or acquired again while it was being queued; no apply was created",
 				"plan_id", req.PlanID, "database", released.Database, "environment", req.Environment, "error", released.Err)
-			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockChanged, withRestoredTables(rejectionMessage("apply", apitypes.ErrCodeLockChanged, err), err))
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeLockChanged, WithRestoredTables(rejectionMessage("apply", apitypes.ErrCodeLockChanged, err), err))
 			return
 		}
 		if _, ok := errors.AsType[*SourcePolicyError](err); ok {
@@ -1892,7 +1903,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		}
 		if refusal, ok := errors.AsType[*pendingDropRestoreRefusal](err); ok {
 			s.logger.Warn("apply rejected: a rollback could not restore its tables from quarantine", "plan_id", req.PlanID, "environment", req.Environment, "error", err)
-			s.writeErrorCode(w, refusal.status, refusal.code, refusal.message)
+			s.writeErrorCode(w, refusal.status, refusal.code, WithRestoredTables(refusal.message, err))
 			return
 		}
 		if refused, ok := errors.AsType[*DeferredCutoverCapacityError](err); ok {
@@ -1902,7 +1913,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		if storageErr, ok := errors.AsType[*applyStorageError](err); ok {
 			s.logger.Error("apply failed: storage failure while queueing the apply",
 				append(storageErr.LogAttrs(), "environment", req.Environment, "error", err)...)
-			s.writeErrorCode(w, http.StatusInternalServerError, apitypes.ErrCodeStorageError, withRestoredTables(applyStorageFailedMessage(req.PlanID), err))
+			s.writeErrorCode(w, http.StatusInternalServerError, apitypes.ErrCodeStorageError, WithRestoredTables(applyStorageFailedMessage(req.PlanID), err))
 			return
 		}
 		attrs := []any{"plan_id", req.PlanID}
@@ -1910,7 +1921,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 			attrs = planErr.LogAttrs()
 		}
 		s.logger.Error("apply failed", append(attrs, "environment", req.Environment, "error", err)...)
-		s.writeError(w, http.StatusInternalServerError, withRestoredTables(applyFailureMessage(req.PlanID, err), err))
+		s.writeError(w, http.StatusInternalServerError, WithRestoredTables(applyFailureMessage(req.PlanID, err), err))
 		return
 	}
 
@@ -2183,10 +2194,10 @@ func schemaRefusalText(err error) (string, bool) {
 }
 
 // The closing sentences of the fixed 500 messages. The cause is in the server
-// log, which only whoever runs SchemaBot can read.
+// log, never in the response.
 const (
-	internalFailureTail = "Whoever runs SchemaBot can find the cause in the server log."
-	retryFailureTail    = "If it keeps failing, whoever runs SchemaBot can find the cause in the server log."
+	internalFailureTail = "The cause is in the SchemaBot server log."
+	retryFailureTail    = "If it keeps failing, the cause is in the SchemaBot server log."
 )
 
 // pullFailureMessage is the 500 body of a failed pull. The cause can be a
@@ -2295,7 +2306,7 @@ func (s *Service) writePlanBudgetExceeded(w http.ResponseWriter, req PlanRequest
 // within the plan budget.
 func planBudgetExceededMessage(operation, database, environment string, budget time.Duration) string {
 	return fmt.Sprintf("%s for database %q in environment %q did not finish within %s, the longest a plan may take. "+
-		"Retry it, and if it runs out again, contact whoever runs SchemaBot.", operation, database, environment, budget)
+		"Retry it. If it runs out again, the cause is in the SchemaBot server log.", operation, database, environment, budget)
 }
 
 // pullUnavailableMessage is the 503 body of a pull whose remote deployment
@@ -2587,6 +2598,12 @@ func (e *applyPlanError) LogAttrs() []any {
 // invariants still apply: the plan must exist, match the requested
 // environment, and carry stored routing metadata, and storage still enforces
 // one active apply per target.
+//
+// Keep in sync with AZ-14 in docs/invariants.md: no HTTP or webhook handler
+// may call this, and TestEnqueueAuthorizedApplyHasNoInRepositoryCaller fails
+// on any caller in this repository that is not listed with its reason.
+//
+// Documented in docs/embedding.md (The authorization boundary); update it in the same change.
 func (s *Service) EnqueueAuthorizedApply(ctx context.Context, req ApplyRequest) (*apitypes.ApplyResponse, int64, error) {
 	ctx, span := otel.Tracer("schemabot").Start(ctx, "EnqueueAuthorizedApply",
 		trace.WithAttributes(
@@ -2809,18 +2826,7 @@ func (s *Service) queueValidatedApply(ctx context.Context, span trace.Span, plan
 		// A rollback undoes a change, so the change gates never hold it. Only
 		// the webhook's pinned rollback is known to be one: the rollback
 		// option is the caller's to set.
-		gatedCtx, override, err := s.checkChangeGates(ctx, changeGateInput{
-			Checkpoint:  changeGateCheckpointStart,
-			Environment: req.Environment,
-			Deployments: s.changeGateDeployments(plan.Database, req.Environment, plan.Deployment, req.Target != ""),
-			Database:    plan.Database,
-			Repository:  plan.Repository,
-			Action:      storage.FreezeOverrideActionApply,
-			ResolveTargetID: func(ctx context.Context) (string, error) {
-				return s.applyOverrideTargetFor(ctx, plan, req)
-			},
-			Override: strings.TrimSpace(req.Override),
-		}, resolveCaller(ctx, req.Caller))
+		gatedCtx, override, err := s.checkChangeGates(ctx, s.applyChangeGateInput(plan, req), resolveCaller(ctx, req.Caller))
 		if err != nil {
 			recordApplyError("change gate", err)
 			return nil, 0, err
@@ -2830,12 +2836,12 @@ func (s *Service) queueValidatedApply(ctx context.Context, span trace.Span, plan
 			req.freezeOverride = override
 		}
 	}
-	// A rollback whose only work is restoring tables from quarantine stores no
-	// apply: there is nothing left for one to run.
+	// A rollback whose only work is restoring tables from quarantine has
+	// nothing for a drive to run, so its apply is stored already completed.
 	if isRestoreOnlyRollback(plan, req) {
-		resp, err := s.restoreOnlyRollback(admitCtx, plan, req)
+		resp, storedApplyID, err := s.restoreOnlyRollback(admitCtx, plan, req, options)
 		recordApplyOutcome("restore from quarantine", err)
-		return resp, 0, err
+		return resp, storedApplyID, err
 	}
 	applyIdentifier, storedApplyID, err := s.enqueueApply(admitCtx, plan, req, options, attachObserver)
 	if err != nil {
@@ -2863,6 +2869,56 @@ func (s *Service) queueValidatedApply(ctx context.Context, span trace.Span, plan
 		resp.FreezeOverride = req.freezeOverride.Identifier
 	}
 	return resp, storedApplyID, nil
+}
+
+// applyChangeGateInput is what the change gates decide on for an apply of
+// plan, before the apply is created.
+func (s *Service) applyChangeGateInput(plan *storage.Plan, req ApplyRequest) changeGateInput {
+	return changeGateInput{
+		Checkpoint:  changeGateCheckpointStart,
+		Environment: req.Environment,
+		Deployments: s.changeGateDeployments(plan.Database, req.Environment, plan.Deployment, req.Target != ""),
+		Database:    plan.Database,
+		Repository:  plan.Repository,
+		Action:      storage.FreezeOverrideActionApply,
+		ResolveTargetID: func(ctx context.Context) (string, error) {
+			return s.applyOverrideTargetFor(ctx, plan, req)
+		},
+		Override: strings.TrimSpace(req.Override),
+	}
+}
+
+// CheckApplyChangeGates asks the change gates about an apply of req before
+// the caller commits to it, so that a refusal can be the caller's whole
+// answer: a PR command refused by a freeze takes no lock and announces no
+// apply. It returns what ExecuteApply's gate would return now: nil when
+// nothing blocks the apply or an override would admit it,
+// *ChangeGateRefusedError when a gate refuses it, and
+// *ChangeGateUnavailableError when one could not decide. A refusal is the
+// apply's answer, so an override request the approval policy asks for is
+// recorded here. An admission is not: nothing is recorded, and ExecuteApply
+// runs the gates again and is the one that admits the apply (AZ-10), so a
+// freeze that starts in between still refuses it.
+func (s *Service) CheckApplyChangeGates(ctx context.Context, req ApplyRequest) error {
+	ctx, span := otel.Tracer("schemabot").Start(ctx, "CheckApplyChangeGates",
+		trace.WithAttributes(
+			attribute.String("plan_id", req.PlanID),
+			attribute.String("environment", req.Environment),
+		),
+	)
+	defer span.End()
+
+	plan, err := s.loadPlanForApply(ctx, span, req)
+	if err != nil {
+		return err
+	}
+	if isPinnedRollback(plan, req) {
+		return nil
+	}
+	in := s.applyChangeGateInput(plan, req)
+	in.Precheck = true
+	_, _, err = s.checkChangeGates(ctx, in, resolveCaller(ctx, req.Caller))
+	return err
 }
 
 // isPinnedRollback reports whether req is the webhook's pinned PR rollback of
@@ -3148,7 +3204,7 @@ func (s *Service) createStoredApply(
 	apply.RecordsPendingDrops = true
 	storedApplyID, err := s.storage.Applies().CreateWithGroupedOperations(ctx, apply, groups)
 	if err != nil {
-		return nil, 0, s.keepRestoresNamed(plan, req, applyCreationError(plan, req.LockID, apply, err))
+		return nil, 0, s.keepRestoresNamed(plan, req, rollbackRestoreLabels(plan, req), applyCreationError(plan, req.LockID, apply, err))
 	}
 	apply.ID = storedApplyID
 
@@ -3534,7 +3590,7 @@ func rejectUnconfirmedMemberDirectExecution(member applyMember, applyPlan *stora
 		return nil
 	}
 	if table := firstDirectExecutionTable(member.Plan); table != "" {
-		return &MemberWorkRefusedError{Err: fmt.Errorf("rollout member %s: plan %s runs table %q as direct-execution DDL, and an apply of the whole rollout from plan %s runs another target's direct-execution DDL only from a pull request apply-confirm on the comment that discloses it under that target; plan and apply the member with its target to run its own plan",
+		return &MemberWorkRefusedError{Err: fmt.Errorf("rollout member %s: plan %s runs table %q as direct-execution DDL, and an apply of the whole rollout from plan %s runs another target's direct-execution DDL only from a pull request apply-confirm on the comment that discloses it under that target. Plan and apply the member with its target to run its own plan",
 			member.MemberID(), member.Plan.PlanIdentifier, table, applyPlan.PlanIdentifier)}
 	}
 	return nil
@@ -4296,37 +4352,12 @@ func buildApplyTasks(
 	return tasks
 }
 
-func buildApplyTask(
-	plan *storage.Plan,
-	ddlChange storage.TableChange,
-	environment string,
-	applyOpts storage.ApplyOptions,
-	shard string,
-	now time.Time,
-) *storage.Task {
-	return &storage.Task{
-		TaskIdentifier: engine.NewTaskID(),
-		PlanID:         plan.ID,
-		Database:       plan.Database,
-		DatabaseType:   plan.DatabaseType,
-		Engine:         storage.EngineForType(plan.DatabaseType),
-		Repository:     plan.Repository,
-		PullRequest:    plan.PullRequest,
-		Environment:    environment,
-		State:          state.Task.Pending,
-		Options:        storage.MarshalApplyOptions(applyOpts),
-		Namespace:      ddlChange.Namespace,
-		TableName:      ddlChange.Table,
-		Shard:          shard,
-		DDL:            ddlChange.DDL,
-		DDLAction:      ddlChange.Operation,
-		ExecutionMode:  ddlChange.ExecutionMode,
-		ModeReason:     ddlChange.ModeReason,
-		EstimatedBytes: ddlChange.TaskEstimatedBytes(shard),
-		EstimatedRows:  ddlChange.TaskEstimatedRows(shard),
-		CreatedAt:      now,
-		UpdatedAt:      now,
-	}
+// buildApplyTask is the pending task row for one of plan's changes, with the
+// engine the plan's database type runs on and the apply's options.
+func buildApplyTask(plan *storage.Plan, ddlChange storage.TableChange, environment string, applyOpts storage.ApplyOptions, shard string, now time.Time) *storage.Task {
+	task := storage.NewPlanTask(plan, ddlChange, shard, now)
+	task.Environment, task.Engine, task.Options = environment, storage.EngineForType(plan.DatabaseType), storage.MarshalApplyOptions(applyOpts)
+	return task
 }
 
 // rollbackDrops says what a rollback plan does with a table the apply dropped.
@@ -4343,8 +4374,8 @@ const (
 )
 
 // ExecuteRollbackPlanForApply generates a rollback plan for a specific apply,
-// planning every table the apply dropped as a CREATE. The PR comment flow
-// plans this way, since its comment and confirm do not show restores.
+// planning every table the apply dropped as a CREATE. A rollback for a client
+// that does not show restores plans this way.
 func (s *Service) ExecuteRollbackPlanForApply(ctx context.Context, apply *storage.Apply) (*apitypes.PlanResponse, error) {
 	return s.executeRollbackPlan(ctx, apply, rollbackCreatesDrops)
 }
@@ -4356,7 +4387,7 @@ func (s *Service) ExecuteRollbackPlanRestoringDrops(ctx context.Context, apply *
 	return s.executeRollbackPlan(ctx, apply, rollbackRestoresDrops)
 }
 
-func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply, drops rollbackDrops) (*apitypes.PlanResponse, error) {
+func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply, dropsMode rollbackDrops) (*apitypes.PlanResponse, error) {
 	// Every caller resolves the apply through the rollback source guardrails
 	// first, so a nil apply is a programmer invariant violation: an internal
 	// failure that retrying the same request cannot repair.
@@ -4461,10 +4492,11 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	// A table the apply dropped comes back from its quarantined copy, rows
 	// included, while every copy is still there. The rollback withholds it
 	// like a table it leaves alone, so the plan does not create it empty.
-	restores, err := s.rollbackRestoresFor(ctx, drops, apply, plan, full)
+	drops, err := s.rollbackRestoresFor(ctx, dropsMode, apply, plan, full)
 	if err != nil {
 		return nil, err
 	}
+	restores := drops.restores
 	checked := full
 	leftAlone := rollbackTablesOutsideSource(full, plan)
 	if withheld := rollbackWithheldTableNames(leftAlone, restores); len(withheld) > 0 {
@@ -4525,6 +4557,7 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	if err != nil {
 		return nil, fmt.Errorf("list the changes a rollback of apply %s keeps: %w", apply.ApplyIdentifier, err)
 	}
+	req.EmptyTables = drops.empty.stored()
 	if err := s.storePlanResponse(ctx, req, resp, route); err != nil {
 		return nil, err
 	}
@@ -4536,6 +4569,7 @@ func (s *Service) executeRollbackPlan(ctx context.Context, apply *storage.Apply,
 	}
 	out.RollbackLeavesAlone = leftAlone
 	out.RollbackRestores = restores.response()
+	out.RollbackEmptyTables = drops.empty
 	return out, nil
 }
 

@@ -111,5 +111,5 @@ func RecordGitHubSecondaryCooldownReport(ctx context.Context, sample GitHubClien
 	})
 	attrs := append(sample.attributes(), attribute.String("disposition", disposition))
 	addCounter(ctx, "schemabot.github.secondary_rate_limit_cooldown_reports_total",
-		"Secondary rate limit cooldown decisions; not caller waits or final failures", "{report}", attrs...)
+		"Secondary rate limit cooldown decisions, not caller waits or final failures", "{report}", attrs...)
 }

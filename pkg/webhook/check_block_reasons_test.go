@@ -14,6 +14,37 @@ import (
 	"github.com/block/schemabot/pkg/checkstate"
 )
 
+// allCheckBlockReasons is every blocking reason a check row can carry: the
+// durable ones SchemaBot writes to storage, plus the marker a synthesized
+// participant row carries in memory. A reader reaches both and has to know
+// what each one means for the operator, and the reason column is a plain
+// string, so the set is enumerated here rather than left to be rediscovered:
+// the completeness test walks it and fails when a reason ships without a
+// classification in `pkg/checkstate`.
+var allCheckBlockReasons = []checkBlockReason{
+	schemaRemovedAfterApplyBlock,
+	rollbackCompletedBlock,
+	applyCancelledBlock,
+	applyCancelledAfterTaskCompletedBlock,
+	githubConfigDiscoveryUnavailableBlock,
+	configDiscoveryTimedOutBlock,
+	configDiscoveryFailedBlock,
+	githubQuotaReservedBlock,
+	planPublishVerificationFailedBlock,
+	prFileCapExceededBlock,
+	prSchemaCapBlock,
+	managedDirMissingConfigBlock,
+	reviewTimeDeploymentDriftBlock,
+	namespacePlacementRefusedBlock,
+	noAllowedConfiguredEnvironmentsBlock,
+	narrowedApplyBlock,
+	planFailedUnrecordedBlock,
+	sourcePolicyRefusedBlock,
+	schemaChangedReplanFailedBlock,
+	schemaChangedReplanDeferredBlock,
+	{blockingReason: participantUnresolvedBlockingReason},
+}
+
 // Every durable block a writer records has to mean something to the reader
 // that explains it. An unclassified reason falls back to the generic guard
 // remedy, which is safe but wrong for a block that actually owes a
