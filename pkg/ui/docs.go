@@ -50,6 +50,11 @@ const (
 	// refuses statements in PostgreSQL schema files.
 	PostgresSchemaFileDocURL = DocsBaseURL + "postgresql.md#what-a-schema-file-holds"
 
+	// AWSRunForRealDocURL is how to run SchemaBot on AWS for real once
+	// someone has tried it: their own network, storage, databases and GitHub
+	// App. Rendered at the end of aws create, next to export and destroy.
+	AWSRunForRealDocURL = DocsBaseURL + "aws.md#run-it-for-real"
+
 	// ResumeWindowDocURL explains a stopped MySQL schema change's checkpoint:
 	// what sets the deadline to resume it and how to keep it longer. Linked
 	// from the checkpoint named in a stopped change's deadline to resume.
@@ -66,6 +71,7 @@ var DocLinks = []string{
 	PrimaryKeyDocURL,
 	RenameDocURL,
 	PostgresSchemaFileDocURL,
+	AWSRunForRealDocURL,
 	ResumeWindowDocURL,
 }
 

@@ -126,6 +126,29 @@ func TestApplyJSON_ReportsEachEventAndLogsTheMessage(t *testing.T) {
 	assert.Equal(t, "apply -input=false -auto-approve -json\n", string(args))
 }
 
+// The destroy reports each resource it deletes, as the apply reports each
+// it creates, and counts them from the plan it runs.
+func TestDestroyJSON_ReportsEachDeletion(t *testing.T) {
+	binary := fakeTerraform(t, `{"type":"change_summary","@message":"Plan: 0 to add, 0 to change, 2 to destroy.","changes":{"remove":2,"operation":"plan"}}
+{"type":"apply_start","@message":"x: Destroying...","hook":{"resource":{"addr":"x","resource_type":"aws_db_instance"},"action":"delete"}}
+{"type":"apply_complete","@message":"x: Destruction complete","hook":{"resource":{"addr":"x","resource_type":"aws_db_instance"},"action":"delete"}}
+`, 0)
+	var log bytes.Buffer
+	var events []ApplyEvent
+	err := Terraform{Binary: binary, Dir: t.TempDir(), Stdout: &log, Stderr: io.Discard}.DestroyJSON(t.Context(), func(e ApplyEvent) {
+		events = append(events, e)
+	})
+	require.NoError(t, err)
+	require.Len(t, events, 3)
+	assert.Equal(t, 2, events[0].Planned)
+	assert.Equal(t, "delete", events[1].Action)
+	assert.True(t, events[1].Changes())
+	assert.Equal(t, "Plan: 0 to add, 0 to change, 2 to destroy.\nx: Destroying...\nx: Destruction complete\n", log.String())
+	args, err := os.ReadFile(filepath.Join(filepath.Dir(binary), "args"))
+	require.NoError(t, err)
+	assert.Equal(t, "destroy -input=false -auto-approve -json\n", string(args))
+}
+
 // A failed apply names Terraform's errors, so the person sees what failed
 // without opening the log, and the log keeps each error's detail, which says
 // why.
@@ -180,4 +203,26 @@ func TestUnprotectDatabaseSkipsAStateWithoutADatabase(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, applied)
 	assert.Equal(t, []string{"state list " + databaseAddress}, calls())
+}
+
+// What a setup already has is read from its state by resource type,
+// whichever module holds each resource.
+func TestResourceTypesReadsTheState(t *testing.T) {
+	tf, calls := stateTerraform(t, databaseAddress+"\nmodule.schemabot.aws_iam_role.task\nmodule.schemabot.data.aws_vpc.selected\naws_s3_object.marker\n")
+	require.NoError(t, os.Mkdir(filepath.Join(tf.Dir, ".terraform"), 0o700))
+	types, err := tf.ResourceTypes(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"aws_db_instance": true, "aws_iam_role": true, "data.aws_vpc": true, "aws_s3_object": true}, types)
+	assert.Equal(t, []string{"state list"}, calls())
+}
+
+// A root folder Terraform never set up has nothing yet, and Terraform does
+// not run.
+func TestResourceTypesOfARootNeverSetUp(t *testing.T) {
+	tf, _ := stateTerraform(t, databaseAddress+"\n")
+	types, err := tf.ResourceTypes(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, types)
+	_, err = os.Stat(filepath.Join(tf.Dir, "calls"))
+	assert.ErrorIs(t, err, os.ErrNotExist, "terraform ran")
 }

@@ -51,7 +51,8 @@ func TestWriteRoot(t *testing.T) {
 	}
 }
 
-// Destroy first applies the root folder with deletion protection off.
+// Destroy first applies the root folder with deletion protection and the
+// final snapshot off.
 func TestWriteRootWithoutDeletionProtection(t *testing.T) {
 	settings := testSettings("postgres")
 	settings.DeletionProtection = false
@@ -61,6 +62,7 @@ func TestWriteRootWithoutDeletionProtection(t *testing.T) {
 	main, err := os.ReadFile(filepath.Join(dir, "main.tf"))
 	require.NoError(t, err)
 	assert.Contains(t, string(main), "deletion_protection = false")
+	assert.Contains(t, string(main), "final_snapshot      = false", "a destroyed setup leaves no snapshot to bill")
 }
 
 func TestSettingsValidate(t *testing.T) {

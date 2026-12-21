@@ -65,7 +65,8 @@ type Settings struct {
 	// Image is the SchemaBot container image.
 	Image string
 	// DeletionProtection keeps RDS from deleting the server. Only destroy
-	// turns it off.
+	// turns it off, and with it the final snapshot, so deleting a setup
+	// leaves nothing behind that bills.
 	DeletionProtection bool
 	// GitHub is the App SchemaBot runs as, once create has connected one.
 	GitHub *GitHubApp `json:",omitempty"`

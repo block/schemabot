@@ -2,7 +2,6 @@ package commands
 
 import (
 	"errors"
-	"slices"
 	"testing"
 
 	"github.com/aws/smithy-go"
@@ -20,22 +19,6 @@ func TestAWSCheckout_ModuleSource(t *testing.T) {
 	assert.Equal(t, "../../../../../../src/schemabot/terraform/aws", source)
 }
 
-// Building from a checkout needs Docker and the AWS CLI, and create says
-// which is missing before it shows the plan.
-func TestCheckBuildTools(t *testing.T) {
-	have := func(tools ...string) func(string) (string, error) {
-		return func(name string) (string, error) {
-			if slices.Contains(tools, name) {
-				return "/usr/bin/" + name, nil
-			}
-			return "", errors.New("not found")
-		}
-	}
-	require.NoError(t, checkBuildTools(have("docker", "aws")))
-	require.EqualError(t, checkBuildTools(have("aws")), "building SchemaBot from this checkout needs docker: install it, or pass --image")
-	require.EqualError(t, checkBuildTools(have()), "building SchemaBot from this checkout needs docker and aws: install it, or pass --image")
-}
-
 // A sign-in prompt says which of the cases it is.
 func TestAWSSignInNeeded_Reason(t *testing.T) {
 	expired := &awsSignInNeeded{err: &smithy.GenericAPIError{Code: "ExpiredToken"}}
@@ -49,44 +32,54 @@ func TestAWSSignInNeeded_Reason(t *testing.T) {
 	assert.False(t, rejectedCredentialCodes["AccessDenied"], "a denied call is a permission to fix, not a sign-in")
 }
 
-// Inside a checkout, --image and --module-source each replace only their
-// own default: the image flag keeps the checkout's module, and the module
-// flag still builds the server from the checkout.
+// Inside a checkout, a build that is not a release uses the checkout's
+// module and the newest image of main, pinned by the digest sources looked
+// up: create never builds an image.
+// --image and --module-source each replace only their own default, and a
+// release uses its own tag for both.
 func TestAWSCreatePicksEachSourceOnItsOwn(t *testing.T) {
 	const dir = "/home/alex/.config/schemabot/aws/schemabot"
-	checkout := &awsCheckout{Root: "/src/schemabot", Commit: "abc1234"}
-	defaults := func() *awsSetup {
+	checkout := &awsCheckout{Root: "/src/schemabot"}
+	const newest = "ghcr.io/block/schemabot@sha256:dd3f507048e5cb9f08ecdc0bbc3dcd54c5128f23d32cc59b1f76e9171379b8c5"
+	defaults := func(version string) (*awsSetup, bool) {
 		setup := &awsSetup{}
-		setup.ModuleSource, setup.Image, _ = awsdeploy.ReleaseSources("dev")
-		return setup
+		var release bool
+		setup.ModuleSource, setup.Image, release = awsdeploy.ReleaseSources(version)
+		if !release {
+			setup.Image = newest
+		}
+		return setup, release
 	}
 
-	setup := defaults()
-	build, note, err := (&AWSCreateCmd{}).pickSources(setup, false, checkout, dir)
+	setup, release := defaults("v0.1.91-166-g89044b2b6")
+	note, err := (&AWSCreateCmd{}).pickSources(setup, release, checkout, dir)
 	require.NoError(t, err)
-	assert.Equal(t, checkout, build)
-	assert.Equal(t, "built from this checkout at abc1234", note)
+	assert.Equal(t, "ghcr.io/block/schemabot:latest (main, sha256:dd3f507048e5)", note)
+	assert.Equal(t, newest, setup.Image)
 	assert.Equal(t, "../../../../../../src/schemabot/terraform/aws", setup.ModuleSource)
 
-	setup = defaults()
-	build, note, err = (&AWSCreateCmd{Image: "ghcr.io/acme/schemabot:test"}).pickSources(setup, false, checkout, dir)
+	setup, release = defaults("v0.1.91-166-g89044b2b6")
+	note, err = (&AWSCreateCmd{Image: "ghcr.io/acme/schemabot:test"}).pickSources(setup, release, checkout, dir)
 	require.NoError(t, err)
-	assert.Nil(t, build, "an image flag builds nothing")
 	assert.Equal(t, "ghcr.io/acme/schemabot:test", note)
 	assert.Equal(t, "ghcr.io/acme/schemabot:test", setup.Image)
 	assert.Equal(t, "../../../../../../src/schemabot/terraform/aws", setup.ModuleSource, "the module still comes from the checkout")
 
-	setup = defaults()
-	build, note, err = (&AWSCreateCmd{ModuleSource: "github.com/acme/schemabot//terraform/aws?ref=test"}).pickSources(setup, false, checkout, dir)
+	setup, release = defaults("v0.1.91-166-g89044b2b6")
+	_, err = (&AWSCreateCmd{ModuleSource: "github.com/acme/schemabot//terraform/aws?ref=test"}).pickSources(setup, release, checkout, dir)
 	require.NoError(t, err)
-	assert.Equal(t, checkout, build, "the server is still built from the checkout")
-	assert.Equal(t, "built from this checkout at abc1234", note)
 	assert.Equal(t, "github.com/acme/schemabot//terraform/aws?ref=test", setup.ModuleSource)
 
-	setup = defaults()
-	build, note, err = (&AWSCreateCmd{}).pickSources(setup, false, nil, dir)
+	setup, release = defaults("v0.1.91-166-g89044b2b6")
+	note, err = (&AWSCreateCmd{}).pickSources(setup, release, nil, dir)
 	require.NoError(t, err)
-	assert.Nil(t, build)
-	assert.Equal(t, "ghcr.io/block/schemabot:latest (newest build of main)", note)
+	assert.Equal(t, "ghcr.io/block/schemabot:latest (main, sha256:dd3f507048e5)", note)
+	assert.Equal(t, newest, setup.Image)
 	assert.Equal(t, "github.com/block/schemabot//terraform/aws?ref=main", setup.ModuleSource)
+
+	setup, release = defaults("v0.1.92")
+	note, err = (&AWSCreateCmd{}).pickSources(setup, release, nil, dir)
+	require.NoError(t, err)
+	assert.Equal(t, "ghcr.io/block/schemabot:v0.1.92", note)
+	assert.Equal(t, "github.com/block/schemabot//terraform/aws?ref=v0.1.92", setup.ModuleSource)
 }

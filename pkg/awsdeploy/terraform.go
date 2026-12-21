@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -77,10 +78,52 @@ func (t Terraform) Apply(ctx context.Context) error {
 	return t.run(ctx, "apply", "-input=false", "-auto-approve")
 }
 
-// Destroy deletes everything in the root folder. The caller has already asked
-// the user to confirm.
-func (t Terraform) Destroy(ctx context.Context) error {
-	return t.run(ctx, "destroy", "-input=false", "-auto-approve")
+// ResourceTypes are the types of the resources in the root folder's state,
+// such as aws_db_instance, so a person can see what a setup already has. A
+// root folder Terraform never set up has nothing in its state yet.
+func (t Terraform) ResourceTypes(ctx context.Context) (map[string]bool, error) {
+	types := map[string]bool{}
+	if _, err := os.Stat(filepath.Join(t.Dir, ".terraform")); errors.Is(err, os.ErrNotExist) {
+		return types, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("check whether Terraform is set up in %s: %w", t.Dir, err)
+	}
+	addresses, err := t.stateList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, address := range addresses {
+		types[resourceType(address)] = true
+	}
+	return types, nil
+}
+
+// stateList is the address of every resource in the root folder's state,
+// or of those addresses names.
+func (t Terraform) stateList(ctx context.Context, addresses ...string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, t.Binary, append([]string{"state", "list"}, addresses...)...)
+	cmd.Dir = t.Dir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("terraform state list in %s: %w: %s", t.Dir, err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.Fields(string(out)), nil
+}
+
+// resourceType is the type in a state address such as
+// module.schemabot.aws_db_instance.database[0]: what follows the modules
+// that hold it.
+func resourceType(address string) string {
+	parts := strings.Split(address, ".")
+	for len(parts) > 2 && parts[0] == "module" {
+		parts = parts[2:]
+	}
+	if len(parts) > 1 && parts[0] == "data" {
+		return "data." + parts[1]
+	}
+	return parts[0]
 }
 
 // databaseAddress is the database server in the root folder's state.
@@ -93,15 +136,11 @@ const databaseAddress = "module.schemabot.aws_db_instance.database[0]"
 // would instead build back whatever a failed create or a stopped destroy
 // left missing.
 func (t Terraform) UnprotectDatabase(ctx context.Context) (bool, error) {
-	cmd := exec.CommandContext(ctx, t.Binary, "state", "list", databaseAddress)
-	cmd.Dir = t.Dir
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	found, err := t.stateList(ctx, databaseAddress)
 	if err != nil {
-		return false, fmt.Errorf("terraform state list in %s: %w: %s", t.Dir, err, strings.TrimSpace(stderr.String()))
+		return false, err
 	}
-	if strings.TrimSpace(string(out)) == "" {
+	if len(found) == 0 {
 		return false, nil
 	}
 	if err := t.run(ctx, "apply", "-input=false", "-auto-approve", "-target="+databaseAddress); err != nil {
@@ -226,13 +265,27 @@ func (e ApplyEvent) Changes() bool {
 // each event to on as it happens. The caller has already asked the user to
 // confirm.
 func (t Terraform) ApplyJSON(ctx context.Context, on func(ApplyEvent)) error {
-	cmd := t.command(ctx, "apply", "-input=false", "-auto-approve", "-json")
+	return t.streamJSON(ctx, "apply", on)
+}
+
+// DestroyJSON deletes everything in the root folder like Destroy, and
+// reports each event as ApplyJSON does. The caller has already asked the
+// user to confirm.
+func (t Terraform) DestroyJSON(ctx context.Context, on func(ApplyEvent)) error {
+	return t.streamJSON(ctx, "destroy", on)
+}
+
+// streamJSON runs terraform apply or destroy with its machine-readable
+// output, writing the line Terraform would print for each event to Stdout
+// and handing each event to on.
+func (t Terraform) streamJSON(ctx context.Context, verb string, on func(ApplyEvent)) error {
+	cmd := t.command(ctx, verb, "-input=false", "-auto-approve", "-json")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("terraform apply in %s: %w", t.Dir, err)
+		return fmt.Errorf("terraform %s in %s: %w", verb, t.Dir, err)
 	}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("terraform apply in %s: %w", t.Dir, err)
+		return fmt.Errorf("terraform %s in %s: %w", verb, t.Dir, err)
 	}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -261,12 +314,12 @@ func (t Terraform) ApplyJSON(ctx context.Context, on func(ApplyEvent)) error {
 	waitErr := cmd.Wait()
 	if waitErr != nil {
 		if len(errored) > 0 {
-			return fmt.Errorf("terraform apply in %s: %s: %w", t.Dir, strings.Join(errored, "; "), waitErr)
+			return fmt.Errorf("terraform %s in %s: %s: %w", verb, t.Dir, strings.Join(errored, "; "), waitErr)
 		}
-		return fmt.Errorf("terraform apply in %s: %w", t.Dir, waitErr)
+		return fmt.Errorf("terraform %s in %s: %w", verb, t.Dir, waitErr)
 	}
 	if scanErr != nil {
-		return fmt.Errorf("read terraform apply output in %s: %w", t.Dir, scanErr)
+		return fmt.Errorf("read terraform %s output in %s: %w", verb, t.Dir, scanErr)
 	}
 	return nil
 }

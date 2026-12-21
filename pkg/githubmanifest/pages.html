@@ -76,6 +76,7 @@ details[open] summary { margin-bottom: 14px; }
 .fine { font-size: 12px; color: var(--faint); text-align: center; margin: 12px 0 0; }
 .status { display: flex; align-items: center; gap: 10px; }
 .check { width: 22px; height: 22px; border-radius: 50%; background: var(--ok); display: grid; place-items: center; flex: none; }
+.logo-mark { width: 22px; height: 22px; border-radius: 6px; flex: none; }
 .check svg { width: 12px; height: 12px; stroke: #fff; fill: none; stroke-width: 3; }
 .status b { font-weight: 500; }
 .status span { color: var(--muted); font-size: 13px; display: block; }
@@ -205,6 +206,13 @@ footer code { background: transparent; padding: 0; }
       <div class="status">
         <div class="check">{{check}}</div>
         <div><b>Test repository ready</b><span><a href="{{.URL}}">{{.FullName}}</a> holds your schema files.</span></div>
+      </div>
+    </div>
+    {{end}}
+    {{if .Logo}}<div class="section">
+      <div class="status">
+        <img class="logo-mark" alt="" src="data:image/svg+xml,{{logoURL}}">
+        <div><b>Give it SchemaBot's logo</b><span>GitHub takes an App's logo only in its settings. Upload <code>{{.Logo}}</code> under Display information in <a href="{{.Settings}}">{{.Slug}}'s settings</a>.</span></div>
       </div>
     </div>
     {{end}}
