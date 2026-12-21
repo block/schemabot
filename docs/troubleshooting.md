@@ -27,6 +27,7 @@
 | The plan reports `schema_refused` or lists lint issues | [Plan refusals](apply-lifecycle.md#refused-at-plan-time) · [Lint severity levels](lint-and-safety-levels.md#lint-severity-levels) |
 | You need to pause, resume or cancel a running change | [Intervene in a running apply](#intervene-in-a-running-apply) |
 | Progress has stopped and commands have no effect | [An apply is stuck](#an-apply-is-stuck) |
+| A MySQL copy stopped or its checkpoint expired | [Check the deadline to resume](#stop-and-resume-a-mysql-copy) |
 | `Cancel requested` appears but the change keeps running | [Check a pending cancel](#cancel-requested) |
 | An apply ended `failed`, `cancelled` or `reverted` | [Recover from a failed apply](apply-lifecycle.md#recovering-from-a-failed-apply) |
 | You need to undo a completed change | [Roll back a schema change](rollback.md) |
@@ -181,12 +182,25 @@ saves the copy's progress so you can resume it.
 | What you need | Command |
 |---|---|
 | Pause a MySQL copy and keep its checkpoint | `schemabot stop <apply-id> -e <environment>` |
-| Resume the stopped copy | `schemabot start <apply-id> -e <environment>` |
+| [Resume the stopped copy before its checkpoint expires](#stop-and-resume-a-mysql-copy) | `schemabot start <apply-id> -e <environment>` |
 | Finish a deferred cutover on MySQL or Vitess when the owner is ready | `schemabot cutover <apply-id> -e <environment>` |
 | End the apply permanently and discard unfinished work | `schemabot cancel <apply-id> -e <environment>` |
 | Undo a change inside the Vitess revert window | `schemabot revert <apply-id> -e <environment>` |
 | Roll back the latest eligible change on an open PR | `schemabot rollback <apply-id> -e <environment>` on the PR. [Review the rollback plan](rollback.md#roll-back-from-the-pull-request) before confirming. |
 | Undo a merged change | [Open a PR with the inverse change](rollback.md#once-the-pull-request-has-merged) |
+
+**Vitess and PostgreSQL can't pause a running change.** If you see
+`This schema change can't be paused.`, follow the command in the refusal.
+Cancel only if you intend to end the apply. A cancel leaves completed changes in place.
+See the [engine capabilities](engines.md#capability-matrix).
+
+You can also post a control command such as
+`schemabot stop <apply-id> -e <environment>` on the PR that started the
+apply. Run `schemabot status <apply-id> -e <environment>` to confirm the
+result. If the change keeps running after a stop, check
+[why progress stopped](#an-apply-is-stuck).
+
+### Stop and resume a MySQL copy
 
 **Stop first on MySQL** if you may want to resume. A stop can print this
 before the worker has finished pausing the copy.
@@ -204,15 +218,44 @@ To resume from where it stopped:
   schemabot start apply-example-81 -e staging
 ```
 
-**Vitess and PostgreSQL can't pause a running change.** If you see
-`This schema change can't be paused.`, follow the command in the refusal.
-Cancel only if you intend to end the apply. A cancel leaves completed changes in place. See the [engine capabilities](engines.md#capability-matrix).
+**Check how long you have to resume.** Run
+`schemabot status <apply-id> -e <environment>` and wait for `Stopped`.
+When the engine reports a deadline, the last lines show the time left
+to use the checkpoint.
 
-You can also post a control command such as
-`schemabot stop <apply-id> -e <environment>` on the PR that started the
-apply. Run `schemabot status <apply-id> -e <environment>` to confirm the
-result. For a stop, wait for `Stopped`. If the change keeps running, check
-[why progress stopped](#an-apply-is-stuck).
+```console
+$ schemabot status apply-example-81 -e staging
+...
+  Resume by Fri, Jan 16, 11:30 local time at the latest (16:30 UTC, 1d 2h left) to pick up where it stopped. After that, its checkpoint expires and the row copy starts over.
+  📖 Docs: https://github.com/block/schemabot/blob/main/docs/mysql.md#checkpointing-and-resuming-a-change
+  schemabot start apply-example-81 -e staging
+```
+
+Here, `1d 2h left` is the most time you have to resume. The words
+`at the latest` mean MySQL could purge the binary logs the copy needs
+sooner. [Check what sets the deadline](mysql.md#checkpointing-and-resuming-a-change).
+
+**Resume before the deadline.** When the database can take the load,
+run the command from the stopped apply's status. The CLI prints the
+following lines, then follows the running copy.
+
+```console
+$ schemabot start apply-example-81 -e staging
+▶️  Schema change resumed
+
+Database:    shipments
+Environment: staging
+Resumed:     1 table
+
+Resuming from checkpoint...
+```
+
+**If the checkpoint expired**, SchemaBot refuses to resume. If you see
+`It can no longer resume. Its checkpoint expired. Start a new apply.`,
+confirm that you still want the change. Comment
+`schemabot apply -e <environment>`
+on the PR to copy the rows from the beginning. Add `-d <database>` if the
+PR changes several databases.
 
 ## An apply is stuck
 

@@ -43,6 +43,7 @@ func TestTroubleshootingDocMatchesCode(t *testing.T) {
 		assert.Contains(t, pullUnavailableMessage("shipments", "staging"), unreachable)
 		for _, want := range []string{
 			unknown, unscoped.Error(), unreachable, apitypes.ErrCodeSchemaRefused,
+			(&CheckpointExpiredError{}).Error(),
 			state.Label(state.Apply.WaitingForCutover), state.Label(state.Apply.Stopped),
 			state.Label(state.Apply.FailedRetryable), state.Apply.FailedRetryable,
 			strings.TrimSpace(ui.ThrottledSuffix(true)), "throttled=true",
