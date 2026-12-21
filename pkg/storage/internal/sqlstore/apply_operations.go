@@ -2242,11 +2242,138 @@ func releasedFailureExemptionArgs() []any {
 // Oldest-first is fair only between applies of comparable width. On its own it
 // lets one wide fan-out hold every driver on the plane for as long as its
 // slowest operation runs, so the pending arm is additionally capped at
-// maxDriversPerApply fresh leases per apply (see freshLeaseCountSQL).
+// maxDriversPerApply fresh leases per apply (see freshLeaseCountSQL). With
+// FewestHeldFirst set, a claim that starts an operation goes further and
+// prefers the apply holding the fewest drivers (see claimFewestHeldFirst).
 func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner string, opts ...storage.OperationClaimOption) (*storage.ApplyOperation, error) {
 	if owner == "" {
 		return nil, fmt.Errorf("operator owner is required to claim apply_operation: %w", storage.ErrApplyLeaseLost)
 	}
+	claimFilter := storage.BuildOperationClaimFilter(opts...)
+	if claimFilter.FewestHeldFirst {
+		return s.claimFewestHeldFirst(ctx, owner, claimFilter)
+	}
+	return s.claimNextApplyOperation(ctx, owner, claimFilter, 0)
+}
+
+// claimFewestHeldFirst gives a driver that frees up to start an operation to
+// the apply holding the fewest drivers among those with an operation it can
+// start. It claims under a lower ceiling on the drivers an apply may already
+// hold, one ceiling per number of drivers some apply holds, lowest first, and
+// then under the server's own cap. The first claim that takes a row wins.
+//
+// The ceilings decide only which apply a start goes to. The claim query still
+// decides what can start, and the arms that recover a crashed drive or deliver
+// a stop or cancel take no ceiling, so they match on every claim in the same
+// oldest-first order as without this. An apply that waits on a person to cut it
+// over takes no ceiling either: deferred applies take drivers in turn instead
+// (deferredCutoverQueueClause), and holding one back would keep the apply at
+// the front of that queue from reaching its cutover.
+//
+// When no apply holds a driver, every apply holds the same number, so the
+// claim runs once, under the server's cap.
+func (s *applyOperationStore) claimFewestHeldFirst(ctx context.Context, owner string, claimFilter storage.OperationClaimFilter) (*storage.ApplyOperation, error) {
+	levels, err := s.heldDriverLevels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, ceiling := range heldDriverCeilings(levels, s.maxDriversPerApply) {
+		op, err := s.claimNextApplyOperation(ctx, owner, claimFilter, ceiling)
+		if err != nil || op != nil {
+			return op, err
+		}
+	}
+	return s.claimNextApplyOperation(ctx, owner, claimFilter, 0)
+}
+
+// heldDriverCeilings returns the ceilings claimFewestHeldFirst tries before the
+// server's cap, lowest first: one above each number of drivers an apply holds,
+// including none, and each below maxDriversPerApply. levels lists the numbers
+// of drivers that applies holding any hold, ascending. It returns none when no
+// apply holds a driver.
+func heldDriverCeilings(levels []int, maxDriversPerApply int) []int {
+	if len(levels) == 0 {
+		return nil
+	}
+	ceilings := []int{1}
+	for _, held := range levels {
+		ceiling := held + 1
+		if ceiling >= maxDriversPerApply {
+			break
+		}
+		if ceiling > ceilings[len(ceilings)-1] {
+			ceilings = append(ceilings, ceiling)
+		}
+	}
+	if ceilings[0] >= maxDriversPerApply {
+		return nil
+	}
+	return ceilings
+}
+
+// heldDriverLevelsSQL lists, ascending and without repeats, how many fresh
+// operation leases each apply holding any holds, counted as freshLeaseCountSQL
+// counts them. Applies that defer their cutover are left out, since their
+// claims take no ceiling. It takes two format arguments, the occupying-state
+// placeholder list and the staleness cutoff, then the deferred-apply
+// predicate, and one positional argument per occupying state.
+const heldDriverLevelsSQL = `
+	SELECT DISTINCT levels.held
+	FROM (
+		SELECT apply_operations.apply_id, COUNT(*) AS held
+		FROM apply_operations
+		WHERE apply_operations.lease_owner <> ''
+			AND apply_operations.state IN (%s)
+			AND apply_operations.updated_at >= %s
+			AND NOT %s
+		GROUP BY apply_operations.apply_id
+	) AS levels
+	ORDER BY levels.held`
+
+// heldDriverLevels reads the numbers of drivers that applies holding any
+// hold, ascending (see heldDriverLevelsSQL).
+func (s *applyOperationStore) heldDriverLevels(ctx context.Context) ([]int, error) {
+	occupyingStates := driverOccupyingOperationStates()
+	staleClaimCutoff := s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(uint64(storage.ApplyLeaseStaleAfter.Microseconds())), IntervalMicrosecond)
+	query := fmt.Sprintf(heldDriverLevelsSQL, placeholders(len(occupyingStates)), staleClaimCutoff, s.deferredCutoverApplySQL())
+	rows, err := s.db.QueryContext(ctx, query, stringArgs(occupyingStates)...)
+	if err != nil {
+		return nil, fmt.Errorf("read how many drivers each apply holds to order the claim: %w", err)
+	}
+	defer utils.CloseAndLog(rows)
+	var levels []int
+	for rows.Next() {
+		var held int
+		if err := rows.Scan(&held); err != nil {
+			return nil, fmt.Errorf("scan how many drivers an apply holds: %w", err)
+		}
+		levels = append(levels, held)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read how many drivers each apply holds to order the claim: %w", err)
+	}
+	return levels, nil
+}
+
+// heldDriverCeilingClause bounds the arms that start an operation to applies
+// holding fewer than ceiling fresh operation leases, leaving out applies that
+// defer their cutover (see claimFewestHeldFirst). It is empty when ceiling is
+// zero. The fragment begins with AND and binds the arguments it returns.
+func (s *applyOperationStore) heldDriverCeilingClause(staleClaimCutoff string, ceiling int) (string, []any) {
+	if ceiling <= 0 {
+		return "", nil
+	}
+	occupyingStates := driverOccupyingOperationStates()
+	clause := `
+				AND (` + s.deferredCutoverApplySQL() + ` OR ` +
+		fmt.Sprintf(freshLeaseCountSQL, placeholders(len(occupyingStates)), staleClaimCutoff) + ` < ?)`
+	return clause, append(stringArgs(occupyingStates), ceiling)
+}
+
+// claimNextApplyOperation is FindNextApplyOperation's claim. A positive
+// ceiling also holds the arms that start an operation to applies holding
+// fewer than that many fresh operation leases (heldDriverCeilingClause).
+func (s *applyOperationStore) claimNextApplyOperation(ctx context.Context, owner string, claimFilter storage.OperationClaimFilter, ceiling int) (*storage.ApplyOperation, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin claim apply_operation transaction: %w", err)
@@ -2262,7 +2389,6 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 	// position unchanged. notDeferredRecovery, its crash-recovery form, binds
 	// arguments that follow that arm's own; the stale-active arm and the
 	// failed_retryable arm's crash-recovery branch take it.
-	claimFilter := storage.BuildOperationClaimFilter(opts...)
 	driverCap, driverCapArgs := s.driverCapClause(staleClaimCutoff, claimFilter.DeploymentDriverCaps)
 	// copyStartCap gates the arms that start or restart a copy: the pending
 	// arm, a stopped operation's resume, and a deliberate redispatch. Each is
@@ -2270,8 +2396,9 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 	// placementGateClause). The deferred-deploy arm starts no copy and takes
 	// driverCap alone; crash recovery takes neither.
 	placementGate, placementGateArgs := placementGateClause(staleClaimCutoff)
-	copyStartCap := driverCap + placementGate
-	copyStartCapArgs := append(append([]any{}, driverCapArgs...), placementGateArgs...)
+	ceilingGate, ceilingGateArgs := s.heldDriverCeilingClause(staleClaimCutoff, ceiling)
+	copyStartCap := driverCap + ceilingGate + placementGate
+	copyStartCapArgs := append(append(append([]any{}, driverCapArgs...), ceilingGateArgs...), placementGateArgs...)
 	notDeferred := s.deferredCutoverWorkExclusion(claimFilter)
 	// startExclusions gates every arm that starts or resumes work: the
 	// deferred-cutover exclusion and the operations the driver holds back

@@ -91,6 +91,13 @@ type OperationClaimFilter struct {
 	// apply already holds that many fresh operation leases there. The
 	// server's own cap still bounds the apply across all its deployments.
 	DeploymentDriverCaps []DeploymentDriverCap
+	// FewestHeldFirst makes a claim that starts an operation go to the apply
+	// holding the fewest drivers among those with an operation it can start,
+	// rather than to the oldest such apply. Applies holding the same number of
+	// drivers are still taken oldest first. Claims that recover a crashed
+	// drive or deliver a stop or cancel are unaffected, and so are applies
+	// that defer their cutover, which take drivers in turn instead.
+	FewestHeldFirst bool
 }
 
 // DeploymentDriverCap is how many operations of one apply a deployment runs at
@@ -131,6 +138,13 @@ func ReportClaimContention() OperationClaimOption {
 func CapDeploymentDrivers(caps ...DeploymentDriverCap) OperationClaimOption {
 	return func(f *OperationClaimFilter) {
 		f.DeploymentDriverCaps = append(f.DeploymentDriverCaps, caps...)
+	}
+}
+
+// ClaimFewestHeldFirst sets OperationClaimFilter.FewestHeldFirst.
+func ClaimFewestHeldFirst() OperationClaimOption {
+	return func(f *OperationClaimFilter) {
+		f.FewestHeldFirst = true
 	}
 }
 
