@@ -3,7 +3,6 @@ package webhook
 import (
 	"context"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
@@ -55,13 +54,8 @@ func (h *Handler) checkPriorEnvironments(
 ) (blocked bool, err error) {
 	config := h.service.Config()
 
-	// On a scoped instance the database's effective promotion order is the only
-	// authoritative source for which environments precede the target. If the
-	// target is absent from that order we cannot identify its prior
-	// environments, so staging-first ordering cannot be enforced. Fail closed:
-	// block the apply with a config error rather than fall back to a local-only
-	// ordering that omits prior environments owned by other instances.
-	if scopedTargetMissingFromPromotionOrder(config, database, environment) {
+	prior, unlisted := config.PriorEnvironments(database, environment, environments)
+	if unlisted {
 		order := config.PromotionOrderForDatabase(database)
 		h.logger.Warn("target environment is absent from the configured promotion order, blocking apply",
 			"repo", repo, "pr", pr,
@@ -74,26 +68,7 @@ func (h *Handler) checkPriorEnvironments(
 		return true, nil
 	}
 
-	environments = promotionGateEnvironments(config, database, environment, environments)
-
-	// Find the index of the current environment
-	currentIdx := -1
-	for i, env := range environments {
-		if env == environment {
-			currentIdx = i
-			break
-		}
-	}
-
-	// First environment or not in list — no prior environments to check
-	if currentIdx <= 0 {
-		return false, nil
-	}
-
-	// Check all prior environments
-	for i := 0; i < currentIdx; i++ {
-		priorEnv := environments[i]
-
+	for _, priorEnv := range prior {
 		if config.IsEnvironmentAllowed(priorEnv) {
 			// This instance owns the prior environment — check local database
 			blocked, err := h.checkPriorEnvViaLocal(ctx, repo, pr, headSHA, database, dbType, environment, priorEnv, installationID, suppressRetryComments, retry)
@@ -116,31 +91,6 @@ func (h *Handler) checkPriorEnvironments(
 	}
 
 	return false, nil
-}
-
-// scopedTargetMissingFromPromotionOrder reports whether this instance is scoped
-// to a subset of environments (allowed_environments is configured) while the
-// target environment is absent from the database's effective promotion order.
-// In that state the prior environments cannot be derived from the order, and
-// the staging-first gate cannot be enforced — the caller must fail closed.
-func scopedTargetMissingFromPromotionOrder(config *api.ServerConfig, database, environment string) bool {
-	if config == nil || len(config.AllowedEnvironments) == 0 {
-		return false
-	}
-	return !slices.Contains(config.PromotionOrderForDatabase(database), environment)
-}
-
-func promotionGateEnvironments(config *api.ServerConfig, database, environment string, environments []string) []string {
-	if config == nil {
-		return environments
-	}
-	if len(config.AllowedEnvironments) > 0 {
-		order := config.PromotionOrderForDatabase(database)
-		if slices.Contains(order, environment) {
-			return order
-		}
-	}
-	return config.OrderedEnvironmentsForDatabase(database, environments)
 }
 
 // promotionCheckNameForRepo returns the aggregate Check Run base name the
@@ -197,68 +147,44 @@ func (h *Handler) checkPriorEnvViaLocal(
 		return false, fmt.Errorf("prior environment gate read stored check for %s: %w", priorEnv, err)
 	}
 
-	if check == nil {
-		h.logger.Warn("prior environment check is missing, blocking apply",
-			"repo", repo, "pr", pr, "head_sha", headSHA,
-			"database", database, "database_type", dbType,
-			"environment", environment, "prior_environment", priorEnv,
-			"attempts", h.priorEnvCheckMaxAttemptCount())
+	verdict := api.JudgeStoredPriorEnvCheck(check, headSHA)
+	attrs := []any{"repo", repo, "pr", pr, "head_sha", headSHA,
+		"database", database, "database_type", dbType,
+		"environment", environment, "prior_environment", priorEnv,
+		"verdict", string(verdict), "attempts", h.priorEnvCheckMaxAttemptCount()}
+	if check != nil {
+		attrs = append(attrs, "check_id", check.ID, "check_head_sha", check.HeadSHA,
+			"check_status", check.Status, "check_conclusion", check.Conclusion)
+	}
+	switch {
+	case verdict == api.PriorEnvClean:
+		h.logger.Debug("prior environment check passed on the PR head commit, allowing apply", attrs...)
+		return false, nil
+	case verdict == api.PriorEnvMissing:
+		h.logger.Warn("prior environment check is missing, blocking apply", attrs...)
 		h.postComment(repo, pr, installationID,
 			templates.RenderApplyBlockedByMissingPriorEnvCheck(priorEnv))
-		return true, nil
-	}
-
-	// Every branch below except the first blocks; the order decides the
-	// guidance. A running check is reported as running whichever commit it
-	// names, since its row is about to change anyway and the operator's next
-	// step is to wait. A completed row is then held to the head: one recorded
-	// on another commit asks for a re-check on the head, whatever it concluded,
-	// because its outcome says nothing about the commit being applied. Only a
-	// completed non-success row on the head reports that outcome as the reason.
-	switch {
-	case check.Conclusion == checkConclusionSuccess && storedPriorEnvCheckIsForHead(check, headSHA):
-		h.logger.Debug("prior environment check passed on the PR head commit, allowing apply",
-			"repo", repo, "pr", pr, "head_sha", headSHA,
-			"database", database, "database_type", dbType,
-			"environment", environment, "prior_environment", priorEnv,
-			"check_id", check.ID, "check_status", check.Status, "check_conclusion", check.Conclusion)
-		return false, nil
-	case check.Status == checkStatusInProgress:
-		h.logger.Warn("prior environment check is still in progress after retries, blocking apply",
-			"repo", repo, "pr", pr, "head_sha", headSHA,
-			"database", database, "database_type", dbType,
-			"environment", environment, "prior_environment", priorEnv,
-			"check_id", check.ID, "check_head_sha", check.HeadSHA,
-			"check_status", check.Status, "check_conclusion", check.Conclusion,
-			"attempts", h.priorEnvCheckMaxAttemptCount())
+	case verdict == api.PriorEnvRunning:
+		h.logger.Warn("prior environment check is still in progress after retries, blocking apply", attrs...)
 		h.postComment(repo, pr, installationID,
 			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv, retry))
-		return true, nil
-	case !storedPriorEnvCheckIsForHead(check, headSHA):
-		h.logger.Warn("prior environment check was recorded on a commit other than the PR head, blocking apply",
-			"repo", repo, "pr", pr, "head_sha", headSHA,
-			"database", database, "database_type", dbType,
-			"environment", environment, "prior_environment", priorEnv,
-			"check_id", check.ID, "check_head_sha", check.HeadSHA,
-			"check_status", check.Status, "check_conclusion", check.Conclusion,
-			"attempts", h.priorEnvCheckMaxAttemptCount())
+	case verdict == api.PriorEnvOnAnotherCommit:
+		h.logger.Warn("prior environment check was recorded on a commit other than the PR head, blocking apply", attrs...)
 		h.postComment(repo, pr, installationID,
 			templates.RenderApplyBlockedByStalePriorEnvCheck(priorEnv, check.HeadSHA, headSHA))
-		return true, nil
-	case isPendingDatabase(check) && validCommandArg.MatchString(database):
+	case verdict == api.PriorEnvPendingDatabase && validCommandArg.MatchString(database):
 		h.postComment(repo, pr, installationID, templates.RenderPendingPriorDatabases(database, environment, priorEnv, h.deploymentTenant(), []string{database}))
-		return true, nil
 	default:
 		status := "has pending changes"
 		action := fmt.Sprintf("Apply %s first", priorEnv)
-		if check.Conclusion == checkConclusionFailure {
+		if verdict == api.PriorEnvFailed {
 			status = "failed"
 			action = fmt.Sprintf("Fix the issue and re-apply %s", priorEnv)
 		}
 		h.postComment(repo, pr, installationID,
 			templates.RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, action))
-		return true, nil
 	}
+	return true, nil
 }
 
 func (h *Handler) waitForLocalPriorEnvCheck(
@@ -277,7 +203,7 @@ func (h *Handler) waitForLocalPriorEnvCheck(
 		if err != nil {
 			return nil, err
 		}
-		if !shouldRetryStoredPriorEnvCheck(check, headSHA) || attempt == attempts {
+		if !api.StoredPriorEnvCheckMayChange(check, headSHA) || attempt == attempts {
 			return check, nil
 		}
 
@@ -285,8 +211,7 @@ func (h *Handler) waitForLocalPriorEnvCheck(
 			"repo", repo, "pr", pr, "head_sha", headSHA,
 			"database", database, "database_type", dbType,
 			"environment", environment, "prior_environment", priorEnv,
-			"check_status", storedPriorEnvCheckStatus(check),
-			"check_head_sha", storedPriorEnvCheckHeadSHA(check),
+			"verdict", string(api.JudgeStoredPriorEnvCheck(check, headSHA)),
 			"attempt", attempt, "max_attempts", attempts)
 		if err := h.waitBeforePriorEnvCheckRetry(ctx); err != nil {
 			return nil, err
@@ -294,40 +219,6 @@ func (h *Handler) waitForLocalPriorEnvCheck(
 	}
 
 	return nil, nil
-}
-
-// shouldRetryStoredPriorEnvCheck reports whether the stored check state may
-// still be about to change into an answer for headSHA: it is missing, still
-// running, or names a commit other than the PR head.
-func shouldRetryStoredPriorEnvCheck(check *storage.Check, headSHA string) bool {
-	if check == nil {
-		return true
-	}
-	if check.Status == checkStatusInProgress {
-		return true
-	}
-	return !storedPriorEnvCheckIsForHead(check, headSHA)
-}
-
-// storedPriorEnvCheckIsForHead reports whether the stored check state was
-// recorded on headSHA. A result for any other commit says nothing about what
-// the PR would apply now.
-func storedPriorEnvCheckIsForHead(check *storage.Check, headSHA string) bool {
-	return headSHA != "" && check.HeadSHA == headSHA
-}
-
-func storedPriorEnvCheckStatus(check *storage.Check) string {
-	if check == nil {
-		return "missing"
-	}
-	return check.Status
-}
-
-func storedPriorEnvCheckHeadSHA(check *storage.Check) string {
-	if check == nil {
-		return ""
-	}
-	return check.HeadSHA
 }
 
 // checkPriorEnvViaGitHub checks the prior environment status by querying the

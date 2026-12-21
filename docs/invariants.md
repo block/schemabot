@@ -746,7 +746,8 @@ configuration names for the repository, since no config there is one this server
 the narrowing to what a PR proposes keeping every vacated schema or config path the default branch
 still holds (`PRFilesProposedAgainstDefaultBranch` in `pkg/github/client.go`);
 required-check and environment-ordering gates (`JudgePRChecks` in `pkg/api/pr_checks.go`,
-called from `pkg/webhook/apply_gating.go`, and `pkg/webhook/check_prior_env.go`); an environment
+called from `pkg/webhook/apply_gating.go`, and `PriorEnvironments` and `JudgeStoredPriorEnvCheck` in
+`pkg/api/prior_environments.go`, called from `pkg/webhook/check_prior_env.go`); an environment
 that could not plan, whether planned alone,
 alongside environments that also failed, or while another of the same plan did, stored as a
 failing check that replaces its earlier passing one, or, when that row cannot be stored, a
@@ -778,7 +779,8 @@ no longer the head (`pkg/webhook/check_records.go`); stale-webhook and mid-apply
 (`executePlanProtoWithTransientRetry` in `pkg/webhook/plan_retry.go`), which storage uses to
 refuse a plan result older than the one it holds (`writePlanResultUnlessApplyOwned` in
 `pkg/storage/internal/sqlstore/checks.go`); the promotion gate, which accepts a prior environment's result only when
-it was recorded on the PR head (`pkg/webhook/check_prior_env.go`). MG-11 is the other direction: making sure a real outcome does reach the
+it was recorded on the PR head (`JudgeStoredPriorEnvCheck` in `pkg/api/prior_environments.go`, and
+`checkPriorEnvViaGitHub` in `pkg/webhook/check_prior_env.go`). MG-11 is the other direction: making sure a real outcome does reach the
 gating commit.
 
 ### MG-5: Apply-owned check rows are released only by their owner
