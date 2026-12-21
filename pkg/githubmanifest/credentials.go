@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -50,6 +51,19 @@ type App struct {
 // InstallURL is where the user installs the App on repositories.
 func (a App) InstallURL() string {
 	return a.HTMLURL + "/installations/new"
+}
+
+// GitHubURL is the GitHub the App lives on, such as https://github.com,
+// read from the App's own page.
+func (a App) GitHubURL() (string, error) {
+	page, err := url.Parse(a.HTMLURL)
+	if err != nil {
+		return "", fmt.Errorf("read the GitHub of app %s from %q: %w", a.Slug, a.HTMLURL, err)
+	}
+	if page.Scheme == "" || page.Host == "" {
+		return "", fmt.Errorf("read the GitHub of app %s: %q is not a web address", a.Slug, a.HTMLURL)
+	}
+	return page.Scheme + "://" + page.Host, nil
 }
 
 // SettingsURL is the App's settings page on GitHub, where the user sets the
