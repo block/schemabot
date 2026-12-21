@@ -31,6 +31,10 @@ import (
 // and posts the single terminal answer instead; merit blocks always comment
 // because they are the command's answer.
 //
+// It returns the PR it fetched, so a caller with more gates to run, such as
+// enforcePRMayApply's trust check, judges the same fresh read instead of
+// fetching again.
+//
 // This is a safety re-check, so it bypasses the request-scoped PR-info cache:
 // discovery earlier in the same delivery may have cached the PR as open, and a
 // close, or a conversion to draft, landing between discovery and this gate

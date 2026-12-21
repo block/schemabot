@@ -887,51 +887,59 @@ func TestEnforcePRReadyToApply(t *testing.T) {
 		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"state":  state,
-				"merged": merged,
-				"draft":  draft,
-				"head":   map[string]any{"ref": "feature-branch", "sha": "abc123"},
-				"base":   map[string]any{"ref": "main", "sha": "def456", "repo": map[string]any{"default_branch": "main"}},
-				"user":   map[string]any{"login": "alice"},
+				"state":              state,
+				"merged":             merged,
+				"draft":              draft,
+				"author_association": "NONE",
+				"head":               map[string]any{"ref": "feature-branch", "sha": "abc123", "repo": map[string]any{"full_name": "stranger/hello-world"}},
+				"base":               map[string]any{"ref": "main", "sha": "def456", "repo": map[string]any{"full_name": "octocat/hello-world", "default_branch": "main"}},
+				"user":               map[string]any{"login": "alice"},
 			})
 		})
 	}
 
-	t.Run("PR fetch failure returns error without blocking and posts retry guidance", func(t *testing.T) {
-		h, installClient, mux, comments := newReadyGateHandler(t)
-		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
+	// On an open PR from an outside fork, a commenter who may not run the
+	// command hears that refusal, not the fork's: the actor gate runs before
+	// the trust gate. A commenter who may run it hears the fork refusal.
+	for actor, heading := range map[string]string{"renovate[bot]": "SchemaBot Command Not Authorized", "alice": "Apply Blocked: PR Is From a Fork"} {
+		t.Run("open fork PR, commenter "+actor, func(t *testing.T) {
+			h, installClient, mux, comments := newReadyGateHandler(t)
+			registerPRStateEndpoint(mux, "open", false, false)
+
+			blocked, err := h.enforcePRMayApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "orders", "mysql", actor, false)
+			require.NoError(t, err)
+			assert.True(t, blocked)
+			require.Len(t, comments, 1, "one refusal answers the command")
+			assert.Contains(t, <-comments, heading)
 		})
+	}
 
-		_, blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", false)
-		require.Error(t, err)
-		assert.False(t, blocked, "evaluation failure must not report a merit block")
+	// A PR that cannot be read stops the command without a block. The commenter
+	// is told to retry, except on a durable attempt, where the driver retries
+	// and posts the single terminal answer instead.
+	for _, durable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("PR fetch failure durable=%v", durable), func(t *testing.T) {
+			h, installClient, mux, comments := newReadyGateHandler(t)
+			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
+			})
 
-		select {
-		case body := <-comments:
+			_, blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", durable)
+			require.Error(t, err)
+			assert.False(t, blocked, "evaluation failure must not report a merit block")
+			if durable {
+				assert.Empty(t, comments, "a durable attempt must not post per-retry evaluation-failure comments")
+				return
+			}
+			require.Len(t, comments, 1)
+			body := <-comments
 			assert.Contains(t, body, "Could not verify the pull request state")
 			assert.Contains(t, body, "Retry")
 			assert.NotContains(t, body, "Resource not accessible", "raw GitHub error text must never render in PR markdown")
-		case <-time.After(2 * time.Second):
-			require.FailNow(t, "timed out waiting for evaluation-failure comment")
-		}
-	})
-
-	t.Run("durable attempt suppresses the fetch-failure retry comment", func(t *testing.T) {
-		h, installClient, mux, comments := newReadyGateHandler(t)
-		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
 		})
-
-		_, blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", true)
-		require.Error(t, err)
-		assert.False(t, blocked, "evaluation failure must not report a merit block")
-		assert.Empty(t, comments, "a durable attempt must not post per-retry evaluation-failure comments")
-	})
+	}
 
 	// Each PR state gets the answer the PR can act on, on a durable attempt
 	// too. A closed draft is told it is closed, since marking it ready for

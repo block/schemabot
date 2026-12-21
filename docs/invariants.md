@@ -3006,8 +3006,8 @@ re-plans a head that moved during an apply; and by the merge gate's sibling re-p
 `enforceTrustedForkPlan` (`pkg/webhook/auto_plan_author_gate.go`), which refuses the plan command
 from an untrusted commenter; and `enforcePRMayApply` (`pkg/webhook/apply_gating.go`), which
 refuses the apply and apply-confirm commands;
-`TestPRFromTrustedSource` and `TestReplanAfterTerminalApplySkipsAnUntrustedForkHead`
-(`pkg/webhook/auto_plan_author_gate_test.go`),
+`TestFromTrustedSource` (`pkg/api/pr_admission_test.go`), `TestPullRequestFactsAuthorTrusted` and
+`TestReplanAfterTerminalApplySkipsAnUntrustedForkHead` (`pkg/webhook/auto_plan_author_gate_test.go`),
 `TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor`,
 `TestE2EAutoPlanPlansAForkPRFromAMember`, `TestE2EApplyRefusesAForkPRFromAnOutsideAuthor`,
 `TestE2EPlanCommandOnAForkPRRequiresATrustedCommenter`,
