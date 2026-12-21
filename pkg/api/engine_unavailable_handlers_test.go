@@ -65,6 +65,18 @@ func TestHandlePlanAnswersFixedMessageWhenDeploymentIsUnavailable(t *testing.T) 
 			wantStatus: http.StatusInternalServerError,
 			wantLog:    "plan failed",
 		},
+		{
+			name:       "deployment is missing from the server configuration",
+			buildErr:   fmt.Errorf("%w: %s", errTernDeploymentNotConfigured, sensitivePlanFailure),
+			wantStatus: http.StatusInternalServerError,
+			wantLog:    "plan failed",
+		},
+		{
+			name:       "client resolution panicked",
+			buildErr:   fmt.Errorf("%s: %w", sensitivePlanFailure, errTernClientPanicked),
+			wantStatus: http.StatusInternalServerError,
+			wantLog:    "plan failed",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -131,19 +143,29 @@ func TestHandleApplyAnswersNotAttemptedWhenClientCannotBeBuilt(t *testing.T) {
 	assert.Contains(t, line["error"], "10.0.0.5")
 }
 
-// A configuration that can never produce a client is not retryable, so an apply
-// against it keeps the internal error answer.
-func TestHandleApplyKeepsInternalErrorWhenClientConfigurationIsInvalid(t *testing.T) {
-	applies := &capturingApplyStore{}
-	svc, _ := newQueueApplyTestService(executeApplyTestPlan(), &mockTernClient{}, applies)
-	failTernClient(svc, DefaultDeployment+"/staging", fmt.Errorf("%w: %s", errTernClientConfig, sensitivePlanFailure))
+// A client build failure that repeats on every attempt is not retryable, so an
+// apply against it keeps the internal error answer: a configuration that can
+// never produce a client, a deployment missing from the server configuration,
+// and a resolution that panicked.
+func TestHandleApplyKeepsInternalErrorWhenClientBuildFailureIsPermanent(t *testing.T) {
+	for name, buildErr := range map[string]error{
+		"client configuration cannot build a client":          fmt.Errorf("%w: %s", errTernClientConfig, sensitivePlanFailure),
+		"deployment is missing from the server configuration": fmt.Errorf("%w: %s", errTernDeploymentNotConfigured, sensitivePlanFailure),
+		"client resolution panicked":                          fmt.Errorf("%s: %w", sensitivePlanFailure, errTernClientPanicked),
+	} {
+		t.Run(name, func(t *testing.T) {
+			applies := &capturingApplyStore{}
+			svc, _ := newQueueApplyTestService(executeApplyTestPlan(), &mockTernClient{}, applies)
+			failTernClient(svc, DefaultDeployment+"/staging", buildErr)
 
-	rec := postJSON(t, svc.handleApply, "/api/apply", ApplyRequest{PlanID: "plan-1", Environment: "staging"})
+			rec := postJSON(t, svc.handleApply, "/api/apply", ApplyRequest{PlanID: "plan-1", Environment: "staging"})
 
-	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
-	resp := decodeErrorResponse(t, rec)
-	assert.Equal(t, wantApplyFailedMessage, resp.Error)
-	assert.NotEqual(t, apitypes.ErrCodeEngineUnavailable, resp.ErrorCode)
+			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			resp := decodeErrorResponse(t, rec)
+			assert.Equal(t, wantApplyFailedMessage, resp.Error)
+			assert.NotEqual(t, apitypes.ErrCodeEngineUnavailable, resp.ErrorCode)
+		})
+	}
 }
 
 // The unavailable answers carry no cause and end in the next action.

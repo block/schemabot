@@ -225,8 +225,11 @@ func (e *RemoteDeploymentUnavailableError) Unwrap() error {
 
 // ternClientUnavailableError is a failure to build the client for a deployment
 // that a later attempt can clear, such as a secrets backend call that failed.
-// A deployment missing from the server configuration, and a configuration entry
-// that can never produce a client, are not this error: no retry changes them.
+// A deployment missing from the server configuration, a configuration entry
+// that can never produce a client, and a resolution that panicked are not this
+// error: no retry changes them. Every other build failure is treated as one a
+// later attempt can clear, so a permanent failure is answered as retryable
+// until it is given a marker of its own.
 type ternClientUnavailableError struct {
 	Deployment string
 	Err        error
@@ -245,10 +248,19 @@ func (e *ternClientUnavailableError) Unwrap() error {
 // plan and apply handlers answer it with a retryable 503. The other failures
 // keep their own handling.
 func ternClientFailure(deployment string, err error) error {
-	if errors.Is(err, errTernDeploymentNotConfigured) || errors.Is(err, errTernClientConfig) {
+	if ternClientFailureIsPermanent(err) {
 		return err
 	}
 	return &ternClientUnavailableError{Deployment: deployment, Err: err}
+}
+
+// ternClientFailureIsPermanent reports whether a client build failure repeats
+// on every attempt: the deployment is missing from the server configuration,
+// its configuration can never produce a client, or the resolution panicked.
+func ternClientFailureIsPermanent(err error) bool {
+	return errors.Is(err, errTernDeploymentNotConfigured) ||
+		errors.Is(err, errTernClientConfig) ||
+		errors.Is(err, errTernClientPanicked)
 }
 
 // engineUnavailableTarget reports whether err means the schema change engine
@@ -1799,7 +1811,10 @@ func storedNarrowingConflicts(stored, planned string) bool {
 // before createStoredApply stores the apply, or is the store itself refusing
 // and rolling back. The CLI relies on that to release the lock it took for a
 // refused apply, so a refusal added after the apply is stored must answer 5xx,
-// which the CLI reads as an unknown outcome and keeps its lock for.
+// which the CLI reads as an unknown outcome and keeps its lock for. Two 5xx
+// answers also mean nothing was stored, and the CLI releases its lock for them
+// too: change_gate_unavailable and engine_unavailable. Both are decided before
+// the store, so neither may be sent after it.
 func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 	var req ApplyRequest
 	if err := decodeStrictJSONBody(r, &req); err != nil {
