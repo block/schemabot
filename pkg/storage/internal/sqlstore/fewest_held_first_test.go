@@ -15,19 +15,23 @@ import (
 )
 
 func TestMySQLFewestHeldFirst(t *testing.T) {
-	testFewestHeldFirst(t, func(t *testing.T) *Storage {
+	newStore := func(t *testing.T) *Storage {
 		clearTables(t)
 		return NewMySQL(testDB, storage.WithMaxDriversPerApply(4))
-	})
+	}
+	testFewestHeldFirst(t, newStore)
+	testFewestHeldFirstExemptions(t, newStore)
 }
 
 func TestPostgresFewestHeldFirst(t *testing.T) {
 	db, _, _ := startStoragePostgres(t, "fewest_held_first")
 	applyPostgresTestSchema(t, db)
-	testFewestHeldFirst(t, func(t *testing.T) *Storage {
+	newStore := func(t *testing.T) *Storage {
 		clearPostgresTables(t, db)
 		return NewPostgres(db, storage.WithMaxDriversPerApply(4))
-	})
+	}
+	testFewestHeldFirst(t, newStore)
+	testFewestHeldFirstExemptions(t, newStore)
 }
 
 // testFewestHeldFirst covers which apply a freed driver goes to when several
@@ -68,6 +72,31 @@ func testFewestHeldFirst(t *testing.T, newStore func(*testing.T) *Storage) {
 		assert.Equal(t, older.ID, claimed.ApplyID)
 	})
 
+	// The ceiling shares the start arms' gate with a deployment's own cap, so
+	// both bind together. The deployment runs two operations of one apply at
+	// once. The oldest apply already runs two there and never starts its
+	// waiting shard, while the other two take their turns fewest first.
+	t.Run("the ceiling holds alongside a deployment's own cap", func(t *testing.T) {
+		store := newStore(t)
+		seedHeldApply(t, store, 2, 3*time.Minute)
+		middle := seedHeldApply(t, store, 1, 2*time.Minute)
+		newest := seedHeldApply(t, store, 0, time.Minute)
+		deploymentCap := storage.CapDeploymentDrivers(storage.DeploymentDriverCap{Deployment: "region-a", Environment: "production", MaxDriversPerApply: 2})
+
+		claimed := []int64{
+			claimOne(t, store, deploymentCap, storage.ClaimFewestHeldFirst()).ApplyID,
+			claimOne(t, store, deploymentCap, storage.ClaimFewestHeldFirst()).ApplyID,
+		}
+		assert.Equal(t, []int64{newest.ID, middle.ID}, claimed)
+		none, err := store.ApplyOperations().FindNextApplyOperation(t.Context(), "driver-a", deploymentCap, storage.ClaimFewestHeldFirst())
+		require.NoError(t, err)
+		assert.Nil(t, none, "the oldest apply is at the deployment's cap")
+	})
+}
+
+// testFewestHeldFirstExemptions covers the claims that keep their oldest-first
+// place whatever the apply holds, on both dialects, with the same cap.
+func testFewestHeldFirstExemptions(t *testing.T, newStore func(*testing.T) *Storage) {
 	// An operator cancels the oldest apply, which holds three drivers. The
 	// cancel reaches it before the newer apply's shard starts, as it would
 	// oldest first: delivering a stop or cancel takes no ceiling.
@@ -117,10 +146,11 @@ func testFewestHeldFirst(t *testing.T, newStore func(*testing.T) *Storage) {
 		assert.Equal(t, []int64{newest.ID, retrying.ID}, claimApplyOrder(t, store, 2))
 	})
 
-	// The driver of one of an apply's shards died. Recovering that drive is not
-	// a new start, so it keeps its place oldest first even though the apply
-	// holds three drivers and a newer apply holds none.
-	t.Run("a crashed drive is recovered whatever the apply holds", func(t *testing.T) {
+	// The driver of one of an apply's shards died. Recovering that operation is
+	// not a new start, so it keeps its place oldest first even though the apply
+	// holds three drivers, ahead of a newer apply holding none and the newest
+	// apply holding one.
+	t.Run("an operation whose driver crashed is recovered whatever the apply holds", func(t *testing.T) {
 		ctx := t.Context()
 		store := newStore(t)
 		crashed := createQueueApply(t, store, "apply_held_crashed", state.Apply.Running, false, 2*time.Minute)
@@ -130,15 +160,34 @@ func testFewestHeldFirst(t *testing.T, newStore func(*testing.T) *Storage) {
 			insertQueueOperation(t, store, crashed, shard, state.ApplyOperation.Running, true)
 		}
 		seedHeldApply(t, store, 0, time.Minute)
+		seedHeldApply(t, store, 1, 30*time.Second)
 
 		claimed := claimOne(t, store, storage.ClaimFewestHeldFirst())
 		assert.Equal(t, crashedID, claimed.ID)
 	})
 
+	// An operator started the deferred deploy of an apply whose shards still
+	// hold three drivers. Running that deploy carries out a person's command,
+	// so it is not held behind the newer apply, which holds one driver and has
+	// a shard waiting.
+	t.Run("a deploy an operator started is not held back", func(t *testing.T) {
+		store := newStore(t)
+		deploying := createQueueApply(t, store, "apply_held_deploying", state.Apply.WaitingForDeploy, false, 2*time.Minute)
+		for _, shard := range []string{"shard-1", "shard-2", "shard-3"} {
+			insertQueueOperation(t, store, deploying, shard, state.ApplyOperation.Running, true)
+		}
+		insertQueueOperation(t, store, deploying, "shard-4", state.ApplyOperation.Running, false)
+		requestPendingControlOperation(t, store, deploying.ID, storage.ControlOperationStart)
+		seedHeldApply(t, store, 1, time.Minute)
+
+		assert.Equal(t, deploying.ID, claimOne(t, store, storage.ClaimFewestHeldFirst()).ApplyID)
+	})
+
 	// The older apply defers its cutover, so its shards keep their drivers
 	// until a person cuts it over, and it needs every shard running to get
 	// there. It holds two drivers and has a shard waiting, and still gets the
-	// freed driver ahead of a newer apply holding none.
+	// freed driver ahead of a newer apply holding none and the newest apply
+	// holding one.
 	t.Run("an apply that defers its cutover is not held back", func(t *testing.T) {
 		store := newStore(t)
 		deferred := createQueueApply(t, store, "apply_held_deferred", state.Apply.Running, true, 2*time.Minute)
@@ -146,6 +195,7 @@ func testFewestHeldFirst(t *testing.T, newStore func(*testing.T) *Storage) {
 		insertQueueOperation(t, store, deferred, "shard-2", state.ApplyOperation.WaitingForCutover, true)
 		waitingID := insertQueueOperation(t, store, deferred, "shard-3", state.ApplyOperation.Pending, false)
 		seedHeldApply(t, store, 0, time.Minute)
+		seedHeldApply(t, store, 1, 30*time.Second)
 
 		claimed := claimOne(t, store, storage.ClaimFewestHeldFirst())
 		assert.Equal(t, waitingID, claimed.ID)

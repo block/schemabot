@@ -2263,15 +2263,19 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 // then under the server's own cap. The first claim that takes a row wins.
 //
 // The ceilings decide only which apply a start goes to. The claim query still
-// decides what can start, and the arms that recover a crashed drive or deliver
-// a stop or cancel take no ceiling, so they match on every claim in the same
-// oldest-first order as without this. An apply that waits on a person to cut it
+// decides what can start. The arms that recover an operation whose driver
+// crashed, deliver a stop or cancel, or run a deploy an operator started take
+// no ceiling, so they match on every claim in the same oldest-first order as
+// without this: each acts on work already running or on a person's command,
+// and the order shares drivers among new starts only. An apply that waits on a person to cut it
 // over takes no ceiling either: deferred applies take drivers in turn instead
 // (deferredCutoverQueueClause), and holding one back would keep the apply at
 // the front of that queue from reaching its cutover.
 //
-// When no apply holds a driver, every apply holds the same number, so the
-// claim runs once, under the server's cap.
+// Only applies with an operation waiting to start set the ceilings. When none
+// of them holds a driver, every apply that could take one holds the same
+// number, so the claim runs once, under the server's cap. That includes the
+// idle poll, which finds no operation waiting.
 func (s *applyOperationStore) claimFewestHeldFirst(ctx context.Context, owner string, claimFilter storage.OperationClaimFilter) (*storage.ApplyOperation, error) {
 	levels, err := s.heldDriverLevels(ctx)
 	if err != nil {
@@ -2288,9 +2292,9 @@ func (s *applyOperationStore) claimFewestHeldFirst(ctx context.Context, owner st
 
 // heldDriverCeilings returns the ceilings claimFewestHeldFirst tries before the
 // server's cap, lowest first: one above each number of drivers an apply holds,
-// including none, and each below maxDriversPerApply. levels lists the numbers
-// of drivers that applies holding any hold, ascending. It returns none when no
-// apply holds a driver.
+// including none, and each below maxDriversPerApply. levels lists, ascending,
+// how many drivers each apply holds, counting only applies that hold at least
+// one. It returns none when levels is empty.
 func heldDriverCeilings(levels []int, maxDriversPerApply int) []int {
 	if len(levels) == 0 {
 		return nil
@@ -2312,11 +2316,14 @@ func heldDriverCeilings(levels []int, maxDriversPerApply int) []int {
 }
 
 // heldDriverLevelsSQL lists, ascending and without repeats, how many fresh
-// operation leases each apply holding any holds, counted as freshLeaseCountSQL
-// counts them. Applies that defer their cutover are left out, since their
-// claims take no ceiling. It takes two format arguments, the occupying-state
-// placeholder list and the staleness cutoff, then the deferred-apply
-// predicate, and one positional argument per occupying state.
+// operation leases each apply holds, counted as freshLeaseCountSQL counts
+// them. It counts only applies that hold at least one lease and have an
+// operation waiting to start, since only those can take a start a ceiling
+// holds back. Applies that defer their cutover are left out, since their
+// claims take no ceiling. It takes four format arguments, the occupying-state
+// placeholder list, the staleness cutoff, the waiting-state placeholder list
+// and the deferred-apply predicate, then one positional argument per
+// occupying state and one per waiting state.
 const heldDriverLevelsSQL = `
 	SELECT DISTINCT levels.held
 	FROM (
@@ -2325,18 +2332,26 @@ const heldDriverLevelsSQL = `
 		WHERE apply_operations.lease_owner <> ''
 			AND apply_operations.state IN (%s)
 			AND apply_operations.updated_at >= %s
+			AND EXISTS (
+				SELECT 1
+				FROM apply_operations waiting
+				WHERE waiting.apply_id = apply_operations.apply_id
+					AND waiting.state IN (%s)
+			)
 			AND NOT %s
 		GROUP BY apply_operations.apply_id
 	) AS levels
 	ORDER BY levels.held`
 
-// heldDriverLevels reads the numbers of drivers that applies holding any
-// hold, ascending (see heldDriverLevelsSQL).
+// heldDriverLevels reads, ascending, how many drivers each apply with an
+// operation waiting to start holds (see heldDriverLevelsSQL).
 func (s *applyOperationStore) heldDriverLevels(ctx context.Context) ([]int, error) {
 	occupyingStates := driverOccupyingOperationStates()
 	staleClaimCutoff := s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(uint64(storage.ApplyLeaseStaleAfter.Microseconds())), IntervalMicrosecond)
-	query := fmt.Sprintf(heldDriverLevelsSQL, placeholders(len(occupyingStates)), staleClaimCutoff, s.deferredCutoverApplySQL())
-	rows, err := s.db.QueryContext(ctx, query, stringArgs(occupyingStates)...)
+	waitingStates := waitingToStartOperationStates()
+	query := fmt.Sprintf(heldDriverLevelsSQL, placeholders(len(occupyingStates)), staleClaimCutoff, placeholders(len(waitingStates)), s.deferredCutoverApplySQL())
+	args := append(stringArgs(occupyingStates), stringArgs(waitingStates)...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("read how many drivers each apply holds to order the claim: %w", err)
 	}
@@ -2353,6 +2368,15 @@ func (s *applyOperationStore) heldDriverLevels(ctx context.Context) ([]int, erro
 		return nil, fmt.Errorf("read how many drivers each apply holds to order the claim: %w", err)
 	}
 	return levels, nil
+}
+
+// waitingToStartOperationStates are the operation states a claim that starts
+// work takes a row from: a first start, a resume after a stop, and a retry.
+// The claim's own gates still decide whether the row can start; this list only
+// decides which applies set the ceilings, so naming a state the gates then
+// refuse costs one claim pass and never a wrong order.
+func waitingToStartOperationStates() []string {
+	return []string{state.ApplyOperation.Pending, state.ApplyOperation.Stopped, state.ApplyOperation.FailedRetryable}
 }
 
 // heldDriverCeilingClause bounds the arms that start an operation to applies

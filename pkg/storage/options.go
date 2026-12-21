@@ -94,9 +94,10 @@ type OperationClaimFilter struct {
 	// FewestHeldFirst makes a claim that starts an operation go to the apply
 	// holding the fewest drivers among those with an operation it can start,
 	// rather than to the oldest such apply. Applies holding the same number of
-	// drivers are still taken oldest first. Claims that recover a crashed
-	// drive or deliver a stop or cancel are unaffected, and so are applies
-	// that defer their cutover, which take drivers in turn instead.
+	// drivers are still taken oldest first. Claims that recover an operation
+	// whose driver crashed, deliver a stop or cancel, or run a deploy an
+	// operator started are unaffected, and so are applies that defer their
+	// cutover, which take drivers in turn instead.
 	FewestHeldFirst bool
 }
 
