@@ -1,5 +1,5 @@
-// Package complexity keeps SchemaBot's functions from growing past a size a
-// reader can hold in their head.
+// Package complexity keeps SchemaBot's functions from growing past a
+// cyclomatic complexity a reader can hold in their head.
 package complexity
 
 import (
@@ -22,23 +22,17 @@ import (
 )
 
 const (
-	maxComplexity = 30
-	maxLines      = 300
+	maxComplexity = 15
 	baselineFile  = "baseline.txt"
 )
 
 var update = flag.Bool("update", false, "rewrite baseline.txt from the current code")
 
-// funcSize is a function's cyclomatic complexity and its length in lines.
-type funcSize struct {
-	complexity, lines int
-}
-
-// TestFunctionsStayUnderTheLimits fails when a function crosses the complexity
-// or length limit, or when a function that is already over one grows. The
-// functions over a limit today are listed in baseline.txt with their current
-// size, so the list can only get shorter and its entries smaller.
-func TestFunctionsStayUnderTheLimits(t *testing.T) {
+// TestFunctionsStayUnderTheComplexityLimit fails when a function crosses the
+// complexity limit, or when a function that is already over it grows. The
+// functions over the limit today are listed in baseline.txt with their current
+// complexity, so the list can only get shorter and its entries smaller.
+func TestFunctionsStayUnderTheComplexityLimit(t *testing.T) {
 	current := overLimit(t, filepath.Join("..", "..", ".."))
 	if *update {
 		require.NoError(t, os.WriteFile(baselineFile, formatBaseline(current), 0o600))
@@ -50,35 +44,36 @@ func TestFunctionsStayUnderTheLimits(t *testing.T) {
 		was, listed := baseline[key]
 		if !listed {
 			assert.Failf(t, "new function over the limit",
-				"%s has complexity %d and %d lines; the limits are %d and %d. Split it along its steps, or turn a long chain of branches into a table.",
-				key, now.complexity, now.lines, maxComplexity, maxLines)
+				"%s has complexity %d; the limit is %d. Split it along its steps, or turn a long chain of branches into a table.",
+				key, now, maxComplexity)
 			continue
 		}
-		if now.complexity > was.complexity || now.lines > was.lines {
+		if now > was {
 			assert.Failf(t, "function over the limit grew",
-				"%s grew from complexity %d and %d lines to %d and %d. Move the new work into a helper with its own name rather than growing the function.",
-				key, was.complexity, was.lines, now.complexity, now.lines)
+				"%s grew from complexity %d to %d. Move the new work into a helper with its own name rather than adding branches to the function.",
+				key, was, now)
 		}
 	}
 }
 
 // overLimit measures every non-test, non-generated function under pkg/ and
-// cmd/ and returns those over either limit, keyed by file and function name.
-func overLimit(t *testing.T, root string) map[string]funcSize {
+// cmd/ and returns the complexity of those over the limit, keyed by file and
+// function name.
+func overLimit(t *testing.T, root string) map[string]int {
 	t.Helper()
-	m := measurer{t: t, root: root, fset: token.NewFileSet(), sizes: map[string]funcSize{}}
+	m := measurer{t: t, root: root, fset: token.NewFileSet(), sizes: map[string]int{}}
 	for _, dir := range []string{"pkg", "cmd"} {
 		require.NoError(t, filepath.WalkDir(filepath.Join(root, dir), m.visit), "measure functions under %s", dir)
 	}
 	return m.sizes
 }
 
-// measurer collects the functions over a limit, keyed by file and name.
+// measurer collects the functions over the limit, keyed by file and name.
 type measurer struct {
 	t     *testing.T
 	root  string
 	fset  *token.FileSet
-	sizes map[string]funcSize
+	sizes map[string]int
 }
 
 func (m measurer) visit(path string, d fs.DirEntry, err error) error {
@@ -123,7 +118,7 @@ func (m measurer) decl(rel string, decl ast.Decl) {
 	switch d := decl.(type) {
 	case *ast.FuncDecl:
 		if d.Body != nil {
-			m.function(rel, funcName(d), d, d.Body)
+			m.function(rel, funcName(d), d.Body)
 		}
 	case *ast.GenDecl:
 		for _, spec := range d.Specs {
@@ -139,22 +134,18 @@ func (m measurer) varFuncs(rel string, spec ast.Spec) {
 	}
 	for i, value := range vs.Values {
 		if lit, ok := value.(*ast.FuncLit); ok && i < len(vs.Names) {
-			m.function(rel, vs.Names[i].Name, lit, lit.Body)
+			m.function(rel, vs.Names[i].Name, lit.Body)
 		}
 	}
 }
 
-// function records a function or function literal when it is over a limit.
-func (m measurer) function(rel, name string, fn ast.Node, body *ast.BlockStmt) {
+// function records a function or function literal when it is over the limit.
+func (m measurer) function(rel, name string, body *ast.BlockStmt) {
 	key := rel + " " + name
 	_, seen := m.sizes[key]
 	require.False(m.t, seen, "%s names two functions over the limit; the baseline cannot tell them apart", key)
-	size := funcSize{
-		complexity: cyclomatic(body),
-		lines:      m.fset.Position(fn.End()).Line - m.fset.Position(fn.Pos()).Line + 1,
-	}
-	if size.complexity > maxComplexity || size.lines > maxLines {
-		m.sizes[key] = size
+	if complexity := cyclomatic(body); complexity > maxComplexity {
+		m.sizes[key] = complexity
 	}
 }
 
@@ -213,12 +204,12 @@ func funcName(fn *ast.FuncDecl) string {
 	return fn.Name.Name
 }
 
-func readBaseline(t *testing.T) map[string]funcSize {
+func readBaseline(t *testing.T) map[string]int {
 	t.Helper()
 	f, err := os.Open(baselineFile)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, f.Close()) }()
-	baseline := map[string]funcSize{}
+	baseline := map[string]int{}
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -226,22 +217,22 @@ func readBaseline(t *testing.T) map[string]funcSize {
 			continue
 		}
 		var path, name string
-		var size funcSize
-		_, err := fmt.Sscanf(line, "%s %s %d %d", &path, &name, &size.complexity, &size.lines)
+		var complexity int
+		_, err := fmt.Sscanf(line, "%s %s %d", &path, &name, &complexity)
 		require.NoError(t, err, "baseline line %q", line)
-		baseline[path+" "+name] = size
+		baseline[path+" "+name] = complexity
 	}
 	require.NoError(t, scanner.Err())
 	return baseline
 }
 
-func formatBaseline(sizes map[string]funcSize) []byte {
+func formatBaseline(sizes map[string]int) []byte {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Functions over complexity %d or %d lines, with their current size.\n", maxComplexity, maxLines)
-	b.WriteString("# Columns: file, function, complexity, lines. Regenerate with:\n")
+	fmt.Fprintf(&b, "# Functions over cyclomatic complexity %d, with their current complexity.\n", maxComplexity)
+	b.WriteString("# Columns: file, function, complexity. Regenerate with:\n")
 	b.WriteString("#   go test ./pkg/analyzers/complexity -update\n")
 	for _, key := range slices.Sorted(maps.Keys(sizes)) {
-		fmt.Fprintf(&b, "%s %d %d\n", key, sizes[key].complexity, sizes[key].lines)
+		fmt.Fprintf(&b, "%s %d\n", key, sizes[key])
 	}
 	return []byte(b.String())
 }
@@ -259,9 +250,9 @@ func TestOverLimitMeasuresDeclaredFunctionsAndVarLiterals(t *testing.T) {
 		"cmd/y/main.go":   "package main\n\nfunc main() {}\n",
 	})
 
-	assert.Equal(t, map[string]funcSize{
-		"pkg/x/x.go Big":        {complexity: maxComplexity + 1, lines: 3*maxComplexity + 3},
-		"pkg/x/x.go bigLiteral": {complexity: maxComplexity + 1, lines: 3*maxComplexity + 3},
+	assert.Equal(t, map[string]int{
+		"pkg/x/x.go Big":        maxComplexity + 1,
+		"pkg/x/x.go bigLiteral": maxComplexity + 1,
 	}, overLimit(t, root))
 }
 
