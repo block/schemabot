@@ -383,7 +383,9 @@ func nonGetPathsTheClientSends(t *testing.T) []string {
 			value, err := strconv.Unquote(lit.Value)
 			require.NoError(t, err)
 			if strings.HasPrefix(value, "/api/") {
-				paths[value] = true
+				// A query is not part of the path effectOf classifies.
+				path, _, _ := strings.Cut(value, "?")
+				paths[path] = true
 			}
 			return true
 		})
@@ -824,4 +826,12 @@ func TestEffectOfClassifiesFreezeRoutesWithIDs(t *testing.T) {
 	assert.Equal(t, shownBy("freeze list"), effectOf(http.MethodPost, "/api/freezes/freeze-abc/lift"))
 	assert.Equal(t, shownBy("freeze override <ovr-id>"), effectOf(http.MethodPost, "/schemabot/api/freezes/overrides/ovr-1/approve"))
 	assert.Equal(t, readsOnly, effectOf(http.MethodGet, "/api/freezes/freeze-abc"))
+}
+
+// A request whose path carries a query is classified by its route, so the
+// rollback plan, which declares in its query that the client shows restores,
+// is still a read.
+func TestEffectOfIgnoresTheQuery(t *testing.T) {
+	assert.Equal(t, readsOnly, effectOf(http.MethodPost, "/api/rollback/plan?shows_restores=true"))
+	assert.Equal(t, shownBy("status"), effectOf(http.MethodPost, "/schemabot/api/apply?x=1"))
 }

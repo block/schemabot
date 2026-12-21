@@ -15,8 +15,8 @@ import (
 
 // DatabasesCmd lists databases configured on the SchemaBot server.
 type DatabasesCmd struct {
-	Type string `help:"Only show databases of this type; the server validates the value against its configured database types"`
-	Name string `help:"Only show databases whose name contains this string, case-insensitively; a family prefix like omnibus matches every shard"`
+	Type string `help:"Only show databases of this type. The server validates the value against its configured database types"`
+	Name string `help:"Only show databases whose name contains this string, case-insensitively. A family prefix like omnibus matches every shard"`
 	JSON bool   `help:"Output as JSON"`
 }
 

@@ -666,6 +666,23 @@ terminal and the JSON error; and
 `TestMainWritesToStderrOnlyThroughErrorLine` (`pkg/cmd/cli/cli_test.go`) holding the CLI's error
 lines to `errorLine` (`pkg/cmd/cli/cli.go`).
 
+### AV-20: A freed driver goes to the apply that holds the fewest
+
+When a driver is free to start an operation, it starts one for the apply holding the fewest drivers
+among the applies with an operation it can start, and applies holding the same number go oldest
+first. Applies that run at once therefore share the drivers, and a wide apply never keeps every
+driver while a narrower one waits behind it. Recovering an operation whose driver crashed,
+delivering a stop or cancel, and running a deploy an operator started are not ordered this way,
+and applies that wait on a person take drivers in turn instead (AV-16).
+
+*Breaks if violated:* each operation a wide apply finishes hands its driver straight back to that
+apply, so an apply that started a moment later waits for every operation of the first one.
+*Enforced:* the claim's walk over held-driver levels, `claimFewestHeldFirst` and
+`heldDriverCeilingClause` (`pkg/storage/internal/sqlstore/apply_operations.go`), which the operator
+turns on for every claim it makes (`storage.ClaimFewestHeldFirst`, `pkg/api/operator.go`), with
+`TestMySQLFewestHeldFirst` and `TestPostgresFewestHeldFirst`
+(`pkg/storage/internal/sqlstore/fewest_held_first_test.go`).
+
 ## Merge gate (MG)
 
 The GitHub Check Run gate is the tier-0 safety feature: it is what stands between a schema PR
@@ -827,7 +844,8 @@ it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGu
 Rollback completion moves the check to `action_required` without ever passing through `success`.
 The rollback reverted the PR's change, so the live database no longer matches the PR. Only a fresh
 plan finding no diff may turn the gate green. *Enforced:* rollback-aware terminal check writes
-(`pkg/webhook/check_publisher.go`).
+(`pkg/webhook/check_publisher.go`), and for a rollback that restores tables from quarantine, the
+write before the first restore (`pkg/webhook/rollback_restores.go`).
 
 ### MG-8: Check trust is by App identity, never by name
 
@@ -1609,6 +1627,19 @@ that write's transaction: the task `Update`, retryable expiry and ended-operatio
 `ended_operation_applies.go`); and
 `ClaimNext` and `underLease` in `pkg/storage/internal/sqlstore/pending_drops.go`.
 
+### OW-13: A pull request keeps its lock until it merges, closes, or is unlocked
+
+A pull request holds its database lock from the first apply that runs until it merges or closes
+or someone unlocks it. An apply or apply-confirm that applies nothing, because a gate refused it,
+it found no changes, or it failed before anything ran, gives back only a lock it took itself. A lock the pull request held
+before the command stays held, carrying the pending plan it carried before, so a later confirmation
+runs only a plan the operator was asked to confirm. Each write is conditional on the lock still
+carrying the command's own plan, so a lock another command released or pinned again meanwhile is
+left alone. *Enforced:* `restoreApplyLock` (`pkg/webhook/apply_execute.go`), and the acquire in
+`applyCommandCore` (`pkg/webhook/apply_handlers.go`), which pins the command's plan only on the
+row it found and only while that row still carries the plan it found (`AcquireIfPendingPlanID`,
+`pkg/storage/internal/sqlstore/locks.go`).
+
 ## Control operations (CO)
 
 Full doctrine: [grpc-control-edge-cases.md](design/grpc-control-edge-cases.md) and the Control
@@ -1841,6 +1872,18 @@ required argument); the HTTP API (`decodeControlRequest`, `controlTarget`,
 registry (`ControlOperations()` in `pkg/storage/types.go`), so a new operation is held to the rule
 without anyone adding it to a list.
 
+### CO-12: A start never begins a stopped schema change's work over
+
+A start resumes a stopped schema change from where it stopped, or it does not run. When the window
+to resume that the stop stored has closed, by its deadline passing or by the engine reporting it
+closed, the start is refused with a reply that says to start a new apply, and the refusal records
+nothing, so the stopped apply does not hold the database against that new apply. A rollout is refused when any stopped member's window has closed, since one start
+resumes every member. *Breaks if violated:* a start the operator sent to resume a change quietly
+copies the table again from the beginning, at the full cost of a new apply, under an apply that
+reads as resumed. *Enforced:* `ExecuteStart` in `pkg/api/control_handlers.go`, which checks the
+stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and
+`TestStartAfterCheckpointExpiredIsRefused` in `pkg/api`.
+
 ## Operator surfaces (UX)
 
 The rest of this document is about what the system does. This family is about what the operator is
@@ -2035,12 +2078,17 @@ least finished state any target is in (`RollupTaskStatus`), so a table that fail
 never reads as in flight on one surface and failed on the other, and a table never reads further
 along than its slowest target. *Enforced:* the shared derivation (`SumTargetRows`, `PercentAcrossTargets`,
 `AcrossTargetsPercent`, `TableChangeKeys`, `TargetsTableSizeClause`, `ConstraintsRemovedClause`, `RollupTaskStatus`, and
-`ThrottleAcrossTargets` in `pkg/presentation`, and whether the table keeps its bar or reads as its halt,
-the halt's label, and whether any target began the table, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
+`ThrottleAcrossTargets` in `pkg/presentation`; a stored task's row, which `api.StoredTableProgress` builds for both surfaces
+and `templates.TableProgressFromResponse` converts for the PR comment; and whether the table keeps its bar or reads as its halt,
+the halt's label, whether any target began the table, and how far a stopped table got across its targets, in `pkg/presentation/halted_across_targets.go`), and tests that render the same
 rollouts through both surfaces and fail when they read differently
 (`TestRolledUpTableReadsTheSameInTheCLIAndThePRComment`,
-`TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`, and
-`TestThrottledTableReadsTheSameRolledUpAsOnOneTarget` in `pkg/cmd/internal/templates`).
+`TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment`,
+`TestThrottledTableReadsTheSameRolledUpAsOnOneTarget`, and
+`TestStoredRolloutReadsTheSameInTheCLIAndThePRComment`, which starts both surfaces
+from the same stored tasks, in `pkg/cmd/internal/templates`), and a completeness test that
+fails when a field the two surfaces' rows share leaves one stored task with different values
+(`TestStoredTaskReachesTheCLIAndThePRCommentAlike` in `pkg/webhook`).
 
 ### UX-8: A table in flight reads the same on every surface, whichever engine runs it
 
@@ -2122,14 +2170,17 @@ stored only after that second read is not found, so the sweep narrows that windo
 close it. The scenarios are in
 `pkg/webhook/plan_comment_retire_integration_test.go`.
 
-### UX-12: A previewed message says one thing per sentence
+### UX-12: A message says one thing per sentence
 
-Every PR comment, check summary, and CLI message that SchemaBot previews states each fact and each
-next step as its own sentence, never as clauses joined by a semicolon. A semicolon separates the
-items of a list only. Text another program wrote, such as a database server's error, is shown as
-that program wrote it. *Enforced:* `TestRenderedPreviewsUseSentencesNotSemicolonChains` in
-`pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
-current with the renderers.
+Every message SchemaBot returns, prints, or posts, including the PR comments and check summaries
+it previews, states each fact and each next step as its own sentence, never as clauses joined by a
+semicolon. A semicolon separates the items of a list only. A cause wrapped into a message goes in
+parentheses before its next step, never after a colon that runs into another sentence. Text
+another program wrote, such as a database server's error, is shown as that program wrote it.
+*Enforced:* `TestRenderedPreviewsUseSentencesNotSemicolonChains` in `pkg/webhook/templates`, over
+every preview in TEMPLATES.md, which `make check-templates` keeps current with the renderers, and
+`TestMessagesUseSentencesNotSemicolonChains` in `pkg/sentencecheck`, over every string literal
+outside a log call in the packages under `pkg/` and `cmd/`.
 
 ### UX-13: A kept copy's expiry reads the same on every surface
 
@@ -2140,6 +2191,45 @@ list and the note under the DROP in the PR summary. *Enforced:* `PendingDropExpi
 and the list reads each copy's expiry (`pkg/api/pending_drops_handlers.go`), `ui.FormatUTCMinute`,
 which both surfaces print it with, and `TestPendingDropExpiryReadsTheSameOnEverySurface` in
 `pkg/cmd/internal/templates`.
+
+### UX-14: A statement reads the same on every surface
+
+Every statement SchemaBot shows a person, in a PR comment, a check summary or the CLI, is rendered
+by the one display formatter for its database's dialect, so the same statement reads the same
+wherever it appears. A surface never prints a parser's canonical text or the plan's raw SQL in its
+place. Output with room for one line only, such as a log line, collapses the formatted statement
+onto it, and a schema file SchemaBot formats is laid out by the same formatter. *Enforced:*
+`FormatDDLForDialect` in `pkg/ddl/format.go`, whose layout `FormatSchemaFileForDialect` shares, and
+`TestPreviewedStatementsReadAsTheSharedFormatterRendersThem` in `pkg/webhook/templates`, over every
+statement in TEMPLATES.md, which `make check-templates` keeps current with the renderers, and
+`TestPlanCmdStatementsReadAsTheSharedFormatterRendersThem` in `pkg/cmd/commands`, over the
+statements `schemabot plan` prints for a plan from the server's own plan endpoint. Both read
+statements with `ddltest.RendersAsFormatted` in `pkg/ddl/ddltest`. The CLI formats a plan's
+statements in the dialect the plan response names, which
+`TestHandlePlan_NamesTheDatabaseAndItsType` in `pkg/api` holds the server to.
+
+### UX-15: A message names the fix, never someone else to ask
+
+Every PR comment, check summary, CLI message, and API error SchemaBot writes states its next step
+as something the reader does: the setting to change, the privilege to grant, the command to run,
+or where the cause is logged. It never hands the step to another person. The reader may be the one
+who runs SchemaBot, and for them a pointer to someone else is the dead end UX-4 rules out.
+*Enforced:* `scripts/check-terminology.sh` (`make check-terminology`), which runs on every PR and
+fails on that phrasing anywhere in the tree, TEMPLATES.md included.
+
+### UX-16: A stopped schema change's deadline to resume reads the same on every surface
+
+When a stop takes effect, the engine's reading of how long the stopped schema change can wait and
+still resume from where it stopped is stored with the apply, and every surface that shows the
+stopped apply states that one deadline in the same sentence: the PR comment and the CLI. A surface
+drawn again while the change waits adds the time left. Once the deadline has passed, or the engine
+reported it closed, the surface says to start a new apply and offers no start, since a start is
+refused then (CO-12). *Enforced:*
+`presentation.ReadResumeWindow`, which both surfaces render, and `presentation.RolloutResumeWindow`,
+which binds a rollout's one start command to its members' windows; the stop recording the window on
+the operation and the start clearing it (`pkg/tern/stopped_resume_window.go`), copied to the control
+plane in gRPC mode (`pkg/tern/grpc_client.go`); and `TestResumeWindowReadsTheSameOnEverySurface` and
+`TestRolloutResumeWindowReadsTheSameOnEverySurface` in `pkg/cmd/internal/templates`.
 
 ## Recovery (RC)
 
@@ -2416,7 +2506,9 @@ plan itself re-plans against its own live schema and judges the apply on that ve
 planning deployment's. *Enforced:* plan-time execution verdicts (`pkg/engine`; for MySQL the engine's refusal checks, including
 the judgement that a statement on a table the online copy refuses requires a copy, in
 `judgeStatement` in `pkg/engine/spirit/direct.go`, run by both the plan and the apply's
-routing; for PostgreSQL the
+routing, and the check of the privileges a new table needs, such as `REFERENCES` for its foreign
+keys, in `recordPrivileges` in the same file, which the apply repeats before it creates any table
+(`requirePrivileges` in `pkg/engine/spirit/execution.go`); for PostgreSQL the
 privilege, size, and partitioned index shape gates in `pkg/engine/postgres/postgres.go` and the
 table drop gates in `pkg/engine/postgres/table_drop.go`, plus the schema file parse refusals and
 the blocked changes recorded for files a planner refuses as written in
@@ -2586,15 +2678,15 @@ resolver identity assertions (`pkg/inventory/overrides.go`), discovery scoped to
 configured inventory environment (`pkg/etre/resolver.go`), rollout member selection
 (`pkg/api/rollout_member_selector.go`, `applyTargets` in `pkg/api/plan_handlers.go`), the PostgreSQL
 apply's check that planned DDL names the schema it targets (`pkg/engine/postgres/apply.go`, and
-`validateEnumValueAdd` in `pkg/engine/postgres/enum_type_apply.go` for an enum label addition), and
+`validateEnumTypeStep` in `pkg/engine/postgres/enum_type_apply.go` for an enum type step), and
 source policy (`pkg/webhook/schema_source_policy.go`).
 
 ### AZ-2: Authorization fails closed at every tier
 
 An API route not classified as a read is treated as a write. Planning counts as a write, since it
 stages a change. A target that cannot be resolved never authorizes. A configured grant that could
-never match any request is a startup error rather than silent dead config. An operator whose grant
-is limited to some environments is denied, and nothing is written, for work outside them, including
+never match any request is a startup error rather than silent dead config. A caller whose grant
+is limited to some databases, environments or commands is denied, and nothing is written, for work outside them, including
 when the request names a granted environment for work stored in another. And a new mutating
 endpoint cannot ship without a test proving it denies unauthorized callers. *Enforced:* the tier
 classification (`pkg/auth/tiers.go`), with structural sweep tests over the route table
@@ -2614,12 +2706,14 @@ control action is attributed to the verified caller rather than to any client-su
 string. A client-supplied string never proves ownership either: a scoped operator releases a lock
 only when its recorded verified acquirer shared one of the operator's groups for that database, a
 scoped operator never takes a lock without one, and a lock with no recorded acquirer is released
-only under a deployment-wide grant. *Enforced:* the
+only under a deployment-wide grant. A grant limited to the control commands never admits a caller
+whose identity is not verified. *Enforced:* the
 trust-anchor config, which refuses to start without one, and identity-precedence rules in the auth
 layer (`pkg/auth`); the scoped lock release and re-acquire in `pkg/api/lock_handlers.go`, the release
 pinned to the lock row it checked, or to the row the caller named when it sends one, and the
 re-acquire told which row its acquire created (`ReleaseByID`, `ReleaseByIDIfUnused`, `ForceReleaseByID` and `Acquire` in
-`pkg/storage/internal/sqlstore/locks.go`).
+`pkg/storage/internal/sqlstore/locks.go`); the control grant in `AuthorizeDirectControl`
+(`pkg/api/direct_write_authorization.go`).
 
 ### AZ-4: Applying takes an authorized actor
 
@@ -2710,8 +2804,10 @@ start for an apply that is stopped or waiting to start, and to record a cutover 
 apply. A change that started before the freeze keeps running, unless the freeze stops it (AZ-11).
 If any deployment the change runs on is covered, the whole change is refused; for an existing
 apply that includes every deployment its stored operations run on. "In effect" is decided by the
-database clock, so every pod agrees at the edges of a freeze. A pull request rollback is never held, at creation or at a later start or
-cutover, nor is a stop, a cancel or a revert. When SchemaBot cannot read the freezes, or the override
+database clock, so every pod agrees at the edges of a freeze. A freeze is set only when every
+deployment and database it names covers some change by that same rule, so a freeze reported as set
+always holds something. A pull request rollback is never held, at creation or at a later start or
+cutover, nor is a stop, a cancel, a revert or a pending drop restore. When SchemaBot cannot read the freezes, or the override
 requests below, it refuses the change with a retryable error, never letting it through unchecked.
 A freeze refuses a change unless an override covers every blocker on it. Only a verified
 requester asks for one, by giving an override reason with the apply, start or cutover. An override
@@ -2741,6 +2837,7 @@ the write does not move the epoch, so a change admitted in that moment runs. The
 request long.
 *Breaks if violated:* a schema change starts, or its cutover runs, during an incident or a code freeze.
 *Enforced:* the change gates and their evaluator (`checkChangeGates`, `pkg/api/change_gate.go`),
+with the scope a freeze is set with checked by `checkFreezeScopeHoldsSomething` (`pkg/api/freeze_scope.go`),
 run before apply creation in `queueValidatedApply` (`pkg/api/plan_handlers.go`), before a start is
 recorded in `executeStartForApply` and before a cutover is recorded in `executeCutoverForApply`
 (`pkg/api/control_handlers.go`), with the freeze query `ListInEffect`
@@ -2757,7 +2854,9 @@ is stored by `overrideOnReason` through `CreateOnReason`, and the work it starts
 through `approvedOverridesForApply`; the policy is `FreezeConfig.OverrideOnReason`. Under approval,
 `requestOverride` records the request, and the approver rules are `AuthorizeFreezeApprove`
 (`pkg/api/freeze_authorization.go`), `handleFreezeOverrideApprove`, `ApprovePullRequestOverride`
-and `Approve` (`pkg/storage/internal/sqlstore/freeze_overrides.go`).
+and `Approve` (`pkg/storage/internal/sqlstore/freeze_overrides.go`). A test
+(`TestRestorePendingDropGoesThroughAFreeze`, `pkg/api/pending_drops_restore_test.go`) fails if a
+freeze ever holds a pending drop restore.
 
 ### AZ-11: A stop freeze stops the admitted changes it covers
 
@@ -2827,6 +2926,74 @@ handler's own App client (`pkg/webhook/delivery_poll.go`); `TestUnsignedDelivery
 (`pkg/webhook/unsigned_delivery_test.go`), `TestHandlePolledDelivery_KeepsTheAppOwnershipCheck`
 (`pkg/webhook/polled_delivery_test.go`).
 
+### AZ-14: An apply is queued only after its plan's source is checked
+
+A plan made from a pull request records the repository, pull request, and schema path it came
+from, and server config says which sources may change each database. A request that queues an
+apply carries none of that. The apply reads the source back off the stored plan and checks it
+against the config as it stands when the apply is queued, so a repository taken off a database's
+allowed list after the plan was made can no longer apply it. Config that cannot answer the
+question, whether the server has no config or has none for the database, is a refusal and never a
+pass. A plan with no recorded source was made directly through the API rather than discovered from
+a pull request, so it has no source to check and stays governed by its route's authorization (AZ-2,
+AZ-4).
+
+Every request that queues an apply reaches the check, because `ExecuteApply` is the only way to
+queue one on a request's behalf and it runs the check first. `EnqueueAuthorizedApply` skips the
+check, for a host that has authorized its own callers, and so it is never reachable from a request:
+no HTTP handler and no webhook handler calls it, nothing else in this repository does, and no route
+reaches the code that stores an apply except through `ExecuteApply`. *Breaks if violated:* an apply
+runs against a database from a source the operator stopped allowing for it. *Enforced:*
+`ExecuteApply` and `authorizeStoredPlanSource` (`pkg/api/plan_handlers.go`), which call
+`ServerConfig.AuthorizePlanSource` (`pkg/api/source_policy.go`), reached from `POST /api/apply`
+(`handleApply`) and from the webhook's apply and rollback commands (`pkg/webhook/apply_execute.go`,
+`pkg/webhook/rollback.go`); `TestNoRouteQueuesAnApplyWithoutSourcePolicy` follows calls from every
+route in the table and fails on a path to the queue that avoids `ExecuteApply`, and on a new
+function that stores an apply; `TestEnqueueAuthorizedApplyHasNoInRepositoryCaller` fails on any
+caller of `EnqueueAuthorizedApply` that is not allowlisted with its reason;
+`TestHTTPApplyRefusesAPlanWhoseSourceTheServerNoLongerAllows` drives `POST /api/apply` against a
+plan whose repository the config does not allow (all in
+`pkg/api/apply_source_policy_guard_test.go`).
+
+### AZ-15: A pull request starts an apply only while it is open and ready for review
+
+A new apply from a pull request, whether the apply command or the confirmation that starts one
+after a re-plan, starts only while the pull request is open and not a draft. Its state is read
+fresh from the code host when the command is decided and again before the apply starts, never from
+a cached copy, and a state that cannot be read stops the command. Commands that act on an apply
+already started, such as stop, start, cutover and cancel, stay available, and so do rollback on a
+pull request closed without merging and unlock. *Enforced:* `enforcePRReadyToApply` in
+`pkg/webhook/apply_gating.go`, which the apply and apply-confirm commands in
+`pkg/webhook/apply_handlers.go` call before they plan, and `refusePRNotReadyToApply` on the final
+PR read in `pkg/webhook/apply_execute.go` after the re-plan.
+
+### AZ-16: A pull request is planned on its own or applied only when its author is trusted
+
+SchemaBot plans a pull request without being asked only when the repository trusts where the change
+came from: the head branch is in the repository itself, or the author is an owner, member, or
+collaborator of it. Any other pull request that touches managed schema waits for an owner, member,
+or collaborator to ask for a plan, and until then its check is pending and never passing (MG-1,
+MG-2). A plan request from anyone else, its author included, is refused. Such a pull request is
+never applied: its change has to move to a branch of the repository first. A trust answer the code
+host leaves out counts as untrusted. *Breaks if violated:* anyone who can open a pull request from
+a fork makes SchemaBot connect to the repository's databases and run a plan against them.
+*Enforced:* `autoPlanAuthorTrusted` (`pkg/webhook/auto_plan_author_gate.go`), checked by
+`dispatchAutoPlanForPR` (`pkg/webhook/pull_request.go`), which plans every pull request event,
+check re-run, and backfill; by `replanAfterTerminalApply` (`pkg/webhook/handler.go`), which
+re-plans a head that moved during an apply; and by the merge gate's sibling re-plan
+(`pkg/webhook/merge_gate.go`), which blocks the check in place of the re-plan;
+`enforceTrustedForkPlan` (`pkg/webhook/auto_plan_author_gate.go`), which refuses the plan command
+from an untrusted commenter; and `enforceTrustedForkApply` (`pkg/webhook/apply_gating.go`), which
+refuses the apply and apply-confirm commands;
+`TestAutoPlanAuthorTrusted` and `TestReplanAfterTerminalApplySkipsAnUntrustedForkHead`
+(`pkg/webhook/auto_plan_author_gate_test.go`),
+`TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor`,
+`TestE2EAutoPlanPlansAForkPRFromAMember`, `TestE2EApplyRefusesAForkPRFromAnOutsideAuthor`,
+`TestE2EPlanCommandOnAForkPRRequiresATrustedCommenter`,
+`TestE2EMergeGateBlocksAForkPRFromAnOutsideAuthorInsteadOfReplanning`, and
+`TestE2EMergeGateBlocksAForkPRPastTheReplanCapWithThePlanCommand`
+(`pkg/webhook/auto_plan_author_gate_integration_test.go`).
+
 ## Structural enforcement
 
 The strongest invariants are enforced by structure, so regressions fail CI instead of review:
@@ -2836,6 +3003,10 @@ The strongest invariants are enforced by structure, so regressions fail CI inste
   recovery arm (ST-8).
 - **Route-table sweep.** Every mutating endpoint requires a denial fixture proving its
   handler-level authorization check (AZ-2).
+- **Source policy coverage.** A call-graph test follows calls from every route in the table and
+  fails on any path that reaches the code storing an apply without passing through `ExecuteApply`,
+  where source policy is checked. A second test fails on any caller of `EnqueueAuthorizedApply`,
+  which skips that check (AZ-14).
 - **Change gate coverage.** A call-graph test fails on any path that creates an apply or records a
   start or cutover without running the change gates (AZ-10).
 - **Engine conformance.** Engines run a shared conformance kit, and an engine that cannot

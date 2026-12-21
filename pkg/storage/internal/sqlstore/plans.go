@@ -579,6 +579,8 @@ func namespacesWithShardPlans(plan *storage.Plan) map[string]*storage.NamespaceP
 			IgnoreTables:          nsData.IgnoreTables,
 			DropTables:            nsData.DropTables,
 			RollbackBlockers:      nsData.RollbackBlockers,
+			Restores:              nsData.Restores,
+			EmptyTables:           nsData.EmptyTables,
 			Finalize:              nsData.Finalize,
 		}
 	}

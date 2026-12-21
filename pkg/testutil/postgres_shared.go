@@ -59,7 +59,7 @@ func StartSharedPostgres(t *testing.T, database string) (string, *sql.DB) {
 	t.Helper()
 	if holder, ok := takeSharedPostgres(t.Name()); !ok {
 		require.FailNowf(t, "shared PostgreSQL server in use",
-			"%s holds the shared PostgreSQL server; tests that use it must not run in parallel or nest", holder)
+			"%s holds the shared PostgreSQL server. Tests that use it must not run in parallel or nest", holder)
 	}
 	locked := true
 	defer func() {

@@ -22,6 +22,7 @@ import (
 	"github.com/block/schemabot/pkg/checkstate"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 )
@@ -811,7 +812,7 @@ func TestTerminalOutputDropsControlRunesFromServerText(t *testing.T) {
 		for i := range warnings {
 			warnings[i].Suggestion = hostileMultilineText
 		}
-		return captureOutput(t, func() { templates.WriteLintViolations(warnings) })
+		return captureOutput(t, func() { templates.WriteLintViolations(warnings, presentation.NamespaceScope{}) })
 	}
 
 	renderers["apply and rollback plan errors"] = func(t *testing.T) string {

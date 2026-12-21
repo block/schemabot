@@ -143,7 +143,15 @@ jobs:
       # re-enable the action's built-in verify.
       - name: golangci-lint config verify (vendored schema)
         if: needs.changes.outputs.code == 'true' && matrix.name == 'default'
-        run: golangci-lint config verify --schema .github/golangci.v2.11.jsonschema.json
+        run: |
+          golangci-lint config verify --schema .github/golangci.v2.11.jsonschema.json
+          golangci-lint config verify --schema .github/golangci.v2.11.jsonschema.json --config .golangci.test-only-code.yaml
+      # The default config counts a call from a test as a use. This pass reads
+      # production files alone, so an unexported function that only tests call
+      # fails here. Exported functions always count as used.
+      - name: golangci-lint (production code only tests use)
+        if: needs.changes.outputs.code == 'true' && matrix.name == 'default'
+        run: golangci-lint run --config .golangci.test-only-code.yaml --timeout=5m ./...
       - name: webhookheaders analyzer
         if: needs.changes.outputs.code == 'true' && matrix.name == 'default'
         run: make check-webhookheaders

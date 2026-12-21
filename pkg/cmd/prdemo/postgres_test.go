@@ -1,18 +1,12 @@
-//go:build ignore
-
-// Generate fictional PostgreSQL PR comments through the production webhook
-// templates, for the PostgreSQL PR workflow recording.
-// scripts/prepare-pr-postgres-demo.py runs it from the repository root:
-// go run ./pkg/cmd/prdemo/postgres.go
-package main
+package prdemo
 
 import (
-	"encoding/json"
-	"fmt"
 	"math"
-	"os"
 	"strconv"
+	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/state"
@@ -20,54 +14,42 @@ import (
 )
 
 const (
-	database    = "shop"
-	namespace   = "public"
-	environment = "staging"
-	requestedBy = "octocat"
-	repository  = "example/shop"
-	headSHA     = "abcdef1234567890abcdef1234567890abcdef12"
-	lockOwner   = "example/shop#42"
-	applyID     = "apply-a1b2c3d4e5f6"
+	namespace       = "public"
+	postgresApplyID = "apply-a1b2c3d4e5f6"
 	// The plan shows the concurrent form pg-sprite chose for the file's
 	// plain CREATE INDEX; the build runs that statement against the table.
-	addIndex    = "CREATE INDEX CONCURRENTLY idx_email_created ON users USING btree (email, created_at)"
+	createIndex = "CREATE INDEX CONCURRENTLY idx_email_created ON users USING btree (email, created_at)"
 	runningStmt = "CREATE INDEX CONCURRENTLY idx_email_created ON public.users USING btree (email, created_at)"
 	blocksTotal = 48_000
 	tuplesTotal = 1_200_000
-	// percentStep is how far the build advances between progress updates.
-	percentStep = 4
 )
 
-var startedAt = time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
-
-func plan(locked bool) string {
+func postgresPlan(locked bool) string {
 	data := templates.PlanCommentData{
 		Database:     database,
-		Environment:  environment,
+		Environment:  staging,
 		HeadSHA:      headSHA,
 		Repository:   repository,
 		RequestedBy:  requestedBy,
 		DatabaseType: "postgres",
-		Changes:      []templates.KeyspaceChangeData{{Keyspace: namespace, Statements: []string{addIndex}}},
+		Changes:      []templates.KeyspaceChangeData{{Keyspace: namespace, Statements: []string{createIndex}}},
 	}
 	if locked {
-		data.IsLocked = true
-		data.LockOwner = lockOwner
-		data.LockAcquired = startedAt.Format("2006-01-02 15:04:05 UTC")
+		lock(&data)
 	}
 	return templates.RenderPlanComment(data)
 }
 
-func apply(applyState, taskState string) templates.ApplyStatusCommentData {
+func postgresApply(applyState, taskState string) templates.ApplyStatusCommentData {
 	return templates.ApplyStatusCommentData{
 		Database:    database,
-		Environment: environment,
+		Environment: staging,
 		RequestedBy: requestedBy,
 		State:       applyState,
 		Engine:      "postgres",
-		ApplyID:     applyID,
+		ApplyID:     postgresApplyID,
 		StartedAt:   startedAt.Format(time.RFC3339),
-		Tables:      []templates.TableProgressData{{Namespace: namespace, TableName: "users", DDL: addIndex, Status: taskState}},
+		Tables:      []templates.TableProgressData{{Namespace: namespace, TableName: "users", DDL: createIndex, Status: taskState}},
 	}
 }
 
@@ -95,7 +77,7 @@ var recordedBuild = []buildPhase{
 // reports and the detail line shows the current phase's counters. A running
 // build never reads 100%: its last counted phase ends below it.
 func running(step int) string {
-	data := apply(state.Apply.Running, state.Task.Running)
+	data := postgresApply(state.Apply.Running, state.Task.Running)
 	data.Step, data.StepsTotal = 1, 1
 	data.Statement = runningStmt
 	phase, inPhase := buildPhaseAt(step)
@@ -135,26 +117,26 @@ func buildPhaseAt(step int) (buildPhase, float64) {
 	return last, 1
 }
 
-func main() {
-	templates.TimestampFunc = func() string { return startedAt.Format("2006-01-02 15:04:05 UTC") }
-	templates.NowFunc = func() time.Time { return startedAt.Add(time.Minute) }
+// TestPostgresComments renders the comments of a concurrent index build on
+// PostgreSQL, from the plan to the summary.
+func TestPostgresComments(t *testing.T) {
+	pinClock(t)
 	progress := map[string]string{}
 	for p := 0; p <= 100; p += percentStep {
 		progress[strconv.Itoa(p)] = running(p)
 	}
-	summary := apply(state.Apply.Completed, state.Task.Completed)
+	summary := postgresApply(state.Apply.Completed, state.Task.Completed)
 	summary.CompletedAt = startedAt.Add(6 * time.Minute).Format(time.RFC3339)
-	out := map[string]any{
-		"plan":     plan(false),
-		"apply":    plan(true),
+	plan := postgresPlan(false)
+	writeComments(t, "postgres", map[string]any{
+		"plan":     plan,
+		"apply":    postgresPlan(true),
 		"running":  progress,
-		"complete": templates.RenderApplyStatusComment(apply(state.Apply.Completed, state.Task.Completed)),
+		"complete": templates.RenderApplyStatusComment(postgresApply(state.Apply.Completed, state.Task.Completed)),
 		"summary":  templates.RenderApplySummaryComment(summary),
-	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", " ")
-	if err := enc.Encode(out); err != nil {
-		fmt.Fprintln(os.Stderr, "encode PostgreSQL demo comments:", err)
-		os.Exit(1)
-	}
+	})
+
+	assert.Contains(t, plan, "idx_email_created")
+	assert.Len(t, progress, 100/percentStep+1)
+	assert.Contains(t, progress["48"], "Building index: 848,000 of 1,200,000 tuples")
 }

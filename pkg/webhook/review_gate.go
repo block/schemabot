@@ -12,6 +12,7 @@ import (
 
 	"github.com/hmarr/codeowners"
 
+	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/ddl"
 	ghclient "github.com/block/schemabot/pkg/github"
 	schemadialect "github.com/block/schemabot/pkg/schema"
@@ -140,8 +141,15 @@ func (h *Handler) enforceReviewGate(ctx context.Context, client *ghclient.Instal
 // evaluation failure. The error is used only to classify the failure — its
 // text is never rendered, because raw GitHub errors can carry internal detail
 // that must not land in PR markdown; operators triage from the server logs.
+// errNoReviewerTeamInRepoOrg is why a review gate has no reviewers when the
+// config lists reviewer teams but every one belongs to another organization.
+var errNoReviewerTeamInRepoOrg = errors.New("every configured reviewer team belongs to another GitHub organization, and only teams of the PR repository's organization can approve")
+
 func reviewGateErrorDetail(err error) string {
 	detail := "Review gate check failed. See the server logs for details"
+	if errors.Is(err, errNoReviewerTeamInRepoOrg) {
+		detail += ". Every reviewer team configured for this database belongs to another GitHub organization. Add a team of this repository's organization to the review policy."
+	}
 	if errors.Is(err, ghclient.ErrTeamMembershipUnreadable) {
 		detail += ". If approval is granted through a GitHub team, verify the GitHub App can read organization members and team membership."
 	}
@@ -194,11 +202,14 @@ func (h *Handler) checkReviewGate(ctx context.Context, client *ghclient.Installa
 		return nil, err
 	}
 	if len(policy.OperatorReviewers) == 0 && len(policy.OtherReviewers) == 0 {
+		if policy.LeftOutOtherOrgTeams {
+			return nil, fmt.Errorf("review policy has no reviewers for database %q on %s: %w", database, repo, errNoReviewerTeamInRepoOrg)
+		}
 		if policy.IncludeCodeowners {
 			// CODEOWNERS was the only possible source of reviewers and it
 			// contributed none, so name it and the fix: the generic error
 			// would leave the operator to guess which source was empty.
-			return nil, fmt.Errorf("review policy has no configured reviewers for database %q: no reviewers besides CODEOWNERS are configured, and no CODEOWNERS rule on base branch %q assigns owners to schema directory %q; add a CODEOWNERS rule that owns that directory, or configure admins or database operators in the review policy", database, prInfo.BaseRef, schemaPath)
+			return nil, fmt.Errorf("review policy has no configured reviewers for database %q: no reviewers besides CODEOWNERS are configured, and no CODEOWNERS rule on base branch %q assigns owners to schema directory %q. Add a CODEOWNERS rule that owns that directory, or configure admins or database operators in the review policy", database, prInfo.BaseRef, schemaPath)
 		}
 		return nil, fmt.Errorf("review policy has no configured reviewers for database %q", database)
 	}
@@ -686,6 +697,10 @@ type reviewGatePolicy struct {
 	// IncludeCodeowners records that CODEOWNERS was consulted, so an empty
 	// reviewer set can name CODEOWNERS as the source that contributed none.
 	IncludeCodeowners bool
+	// LeftOutOtherOrgTeams records that configured reviewer teams were left
+	// out for belonging to another organization, so an empty reviewer set
+	// can name that cause.
+	LeftOutOtherOrgTeams bool
 	// OperatorReviewers and OtherReviewers are the PR-facing reviewer lists on
 	// the review-required comment. The database's own operators get their own
 	// leading section — they are the reviewers the author should ping — while
@@ -748,9 +763,14 @@ func (h *Handler) loadReviewGatePolicy(ctx context.Context, client *ghclient.Ins
 	}
 	config := h.service.Config()
 	reviewPolicy := config.ReviewPolicy
-	repoAdminTeams, repoAdminUsers := config.RepoAdmins(repo)
+	// Only teams of the PR repository's organization can approve, and only
+	// they are listed as reviewers to ask.
+	adminTeams := api.GitHubTeamsInRepoOrg(repo, reviewPolicy.AdminTeams)
+	configuredRepoAdminTeams, repoAdminUsers := config.RepoAdmins(repo)
+	repoAdminTeams := api.GitHubTeamsInRepoOrg(repo, configuredRepoAdminTeams)
+	configuredTeams := len(reviewPolicy.AdminTeams) + len(configuredRepoAdminTeams)
 	policy := reviewGatePolicy{
-		AdminTeams:         reviewPolicy.AdminTeams,
+		AdminTeams:         adminTeams,
 		AdminUsers:         reviewPolicy.AdminUsers,
 		RepoAdminTeams:     repoAdminTeams,
 		RepoAdminUsers:     repoAdminUsers,
@@ -790,12 +810,14 @@ func (h *Handler) loadReviewGatePolicy(ctx context.Context, client *ghclient.Ins
 		if dbConfig == nil {
 			return reviewGatePolicy{}, fmt.Errorf("database %q is not configured for review policy", database)
 		}
-		policy.OperatorTeams = dbConfig.OperatorTeams
+		policy.OperatorTeams = api.GitHubTeamsInRepoOrg(repo, dbConfig.OperatorTeams)
+		configuredTeams += len(dbConfig.OperatorTeams)
 		policy.OperatorUsers = dbConfig.OperatorUsers
-		appendOperatorReviewers(dbConfig.OperatorTeams, dbConfig.OperatorUsers)
+		appendOperatorReviewers(policy.OperatorTeams, dbConfig.OperatorUsers)
 	}
 
-	appendOtherReviewers(reviewPolicy.AdminTeams, reviewPolicy.AdminUsers, repoAdminTeams, repoAdminUsers)
+	appendOtherReviewers(adminTeams, reviewPolicy.AdminUsers, repoAdminTeams, repoAdminUsers)
+	policy.LeftOutOtherOrgTeams = configuredTeams > len(adminTeams)+len(repoAdminTeams)+len(policy.OperatorTeams)
 
 	if reviewPolicy.IncludeCodeowners {
 		policy.IncludeCodeowners = true
@@ -858,7 +880,7 @@ func (h *Handler) matchReviewGateCodeowners(ctx context.Context, client *ghclien
 		h.logger.Error("review gate: CODEOWNERS holds a rule the parser cannot match; the gate fails closed until the rule is fixed",
 			"repo", repo, "pr", pr, "head_sha", headSHA, "database", database, "base_ref", baseRef, "schema_path", schemaPath,
 			"panic", unmatchable.Panic.Value, "stack", string(unmatchable.Panic.Stack))
-		return nil, fmt.Errorf("match CODEOWNERS for %s: the CODEOWNERS file on base branch %q holds a rule that cannot be matched; fix the rule on the base branch", schemaPath, baseRef)
+		return nil, fmt.Errorf("match CODEOWNERS for %s: the CODEOWNERS file on base branch %q holds a rule that cannot be matched. Fix the rule on the base branch", schemaPath, baseRef)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("match CODEOWNERS for %s: %w", schemaPath, err)

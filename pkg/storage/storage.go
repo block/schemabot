@@ -212,7 +212,10 @@ type LockStore interface {
 	// one intent can never overwrite an intent another command pinned since.
 	// A lock released since a non-empty observedPendingPlanID was observed
 	// also returns ErrLockIntentChanged and re-creates nothing: the pin the
-	// caller planned against is gone.
+	// caller planned against is gone. A non-zero lock.ID names the row the
+	// caller observed: only that row is re-pinned, and a lock released or
+	// replaced since returns ErrLockIntentChanged and is never re-created,
+	// whatever pin was observed.
 	AcquireIfPendingPlanID(ctx context.Context, lock *Lock, observedPendingPlanID string) error
 
 	// Release releases a lock. Only succeeds if caller is the owner.
@@ -383,6 +386,8 @@ type CheckStore interface {
 	// MarkPlanPending inserts a blocking placeholder or invalidates a successful
 	// result before retrying a failed plan. Existing blocking state and apply
 	// ownership are preserved; only a replacement result may restore success.
+	// The placeholder's summary is check.ChangeSummary when it is set, and
+	// PlanPendingSummary otherwise.
 	MarkPlanPending(ctx context.Context, check *Check) error
 
 	// ClearAggregateBlock clears the blocking reason on stored aggregate check
@@ -419,6 +424,13 @@ type CheckStore interface {
 	// apply's own terminal write or by a later plan that reconciled it, the
 	// outcome is already recorded or superseded, and the write changes nothing.
 	MarkActionRequiredForHeldApply(ctx context.Context, check *Check, apply *Apply) (bool, error)
+
+	// MarkActionRequiredBeforeRollbackRestore blocks stored check state before
+	// a rollback restores tables. Like MarkActionRequiredForApply it releases
+	// ownership and returns false when an apply newer than newest exists for
+	// the target, but it records no outcome of newest, so neither newest's
+	// lease nor a cancelled newest's completed task history refuses it.
+	MarkActionRequiredBeforeRollbackRestore(ctx context.Context, check *Check, newest *Apply) (bool, error)
 
 	// MarkCancelledApplyFailed marks stored check state as a terminal failure
 	// owned by a cancelled apply when a completed forward task proves that apply
@@ -1029,8 +1041,13 @@ type WebhookEventStore interface {
 	// reopenTerminalWebhookEvent), so this sweep is the automatic complement: it
 	// terminalizes rows nobody redelivered, emitting each as a durable failure
 	// (for metrics/alerting) and draining the stuck-processing gauge without
-	// operator action. Returns the number of rows terminated.
-	TerminateStuckProcessing(ctx context.Context, reason string) (int64, error)
+	// operator action. Returns exactly the rows this call terminated, as they
+	// were read just before the update, so the caller can answer a command that
+	// would otherwise never hear back. A row that another caller terminated or a
+	// redelivery reopened first is not returned, so one row is handed to one
+	// caller. When it fails part-way, the rows already terminated are returned
+	// together with the error.
+	TerminateStuckProcessing(ctx context.Context, reason string) ([]*WebhookEvent, error)
 
 	// DeleteTerminalOlderThan deletes at most limit rows that are in a terminal
 	// state (WebhookEventStatesTerminal) and were received more than age ago,
@@ -1344,7 +1361,10 @@ type UnsettledWork struct {
 // and environment in place before persisting; Update rewrites these fields on
 // the struct even though its SQL statement writes only state and progress.
 type ApplyStore interface {
-	// Create stores a new apply and returns its ID.
+	// Create stores a new apply and returns its ID. It records StartedAt and
+	// CompletedAt when they are set, so an apply stored already terminal, such
+	// as a rollback whose only work was restoring tables, carries the times
+	// terminal readers order and filter by.
 	// Returns ErrActiveApplyExists if another active apply already exists for
 	// the same database, database type, and environment.
 	Create(ctx context.Context, apply *Apply) (int64, error)
@@ -2043,6 +2063,8 @@ type TaskStore interface {
 	// fails closed with ErrApplyLeaseLost. On conflict the row is rewritten
 	// through Update: identity is preserved, and the statement text follows
 	// the caller's task like every other mutable column.
+	// Documented in docs/storage-schema.md (What the `tasks.shard` column holds);
+	// update it in the same change.
 	UpsertShardProgress(ctx context.Context, task *Task) error
 
 	// GetByApplyID returns all tasks for an apply, in creation order — the

@@ -260,6 +260,14 @@ func TestWriteJSONErrorNamesTheCodeAndCleansTheMessage(t *testing.T) {
 			err:  fmt.Errorf("pull schema for database shop environment nosuchenv: %w", &client.APIError{Status: 400, ErrorCode: "route_not_configured", Message: `database "shop" has no environment "nosuchenv" on this server. Use one of its environments: staging, production.`, Authored: true}),
 			want: `{"error":{"code":"route_not_configured","message":"database \"shop\" has no environment \"nosuchenv\" on this server. Use one of its environments: staging, production."}}`,
 		},
+		"database another owner locked": {
+			err:  &commands.DatabaseLockedError{Database: "shop", Lock: &client.LockInfo{ID: 7, Database: "shop", DatabaseType: "mysql", Owner: "github:octo/shop#42", Repository: "octo/shop", PullRequest: 42}},
+			want: `{"error":{"code":"database_locked","message":"shop is locked by another owner. Wait for their schema change to finish, or ask them to release the lock with ` + "`schemabot unlock -d shop`" + `.","current_lock":{"id":7,"database":"shop","database_type":"mysql","owner":"github:octo/shop#42","repository":"octo/shop","pull_request":42}}}`,
+		},
+		"database locked by an owner the CLI could not read": {
+			err:  &commands.DatabaseLockedError{Database: "shop"},
+			want: `{"error":{"code":"database_locked","message":"shop is locked, and the CLI could not read who holds the lock. Run ` + "`schemabot locks`" + ` to see who holds it, then wait for them or ask them to release it."}}`,
+		},
 		"plain error": {
 			err:  errors.New("dial tcp: connection refused\x1b[2J"),
 			want: `{"error":{"message":"dial tcp: connection refused[2J"}}`,
@@ -343,6 +351,15 @@ func TestReportFailureEndsAJSONLinesStreamWithOneLine(t *testing.T) {
 	var out bytes.Buffer
 	reportFailure(&out, jsonErrorLine, templates.SGRRed, errors.New("the apply was stopped; run 'schemabot start apply-1' to resume"))
 	assert.Equal(t, `{"error":{"message":"the apply was stopped; run 'schemabot start apply-1' to resume"}}`+"\n", out.String())
+}
+
+// A JSON error keeps the angle brackets of a command its message quotes, so
+// a reader copies --override "<reason>" as written rather than as \u003c
+// escapes.
+func TestJSONErrorKeepsTheQuotedCommandReadable(t *testing.T) {
+	var out bytes.Buffer
+	writeJSONError(&out, jsonErrorLine, errors.New(`If this change can't wait, run the same command with --override "<reason>".`))
+	assert.Equal(t, `{"error":{"message":"If this change can't wait, run the same command with --override \"<reason>\"."}}`+"\n", out.String())
 }
 
 // inJSONResponseError stands in for an error a command returns after writing

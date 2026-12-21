@@ -227,6 +227,8 @@ func RolloutTableStatus(applyState, taskStatus string) string {
 // partListInlineLimit is the most parts a listing names one per line. Past it,
 // the listing names only the parts that need attention or set the pace, and
 // the heading's counts cover the rest.
+// Documented in docs/storage-schema.md (What the `tasks.shard` column holds);
+// update it in the same change.
 const partListInlineLimit = 8
 
 // The caps on how many parts a wide listing names. Enough failed parts are
@@ -348,6 +350,8 @@ func TargetCoverage(done, running, queued, failed, retrying int, runningWord, pe
 // line. A table on one part, such as an unsharded keyspace's only shard,
 // already says on its own line what that part's line would say, so it lists
 // none.
+// Documented in docs/storage-schema.md (What the `tasks.shard` column holds);
+// update it in the same change.
 func ListsEachPart(n int) bool {
 	return n > 1
 }
@@ -367,6 +371,8 @@ type PartListLine struct {
 // ones of its kind left unnamed; the heading already counts every other
 // state, the parts waiting for the cutover or for their deploy among them, so
 // the listing does not repeat the rest.
+// Documented in docs/storage-schema.md (What the `tasks.shard` column holds);
+// update it in the same change.
 func ListParts(n int, part func(int) Part, noun Noun) []PartListLine {
 	if n <= partListInlineLimit {
 		lines := make([]PartListLine, n)
