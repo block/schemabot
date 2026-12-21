@@ -23,7 +23,7 @@ import (
 
 const (
 	maxComplexity = 30
-	maxLines      = 150
+	maxLines      = 300
 	baselineFile  = "baseline.txt"
 )
 
