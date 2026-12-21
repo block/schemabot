@@ -35,7 +35,7 @@ make check-docs-refs      # Docs cite repo paths and Go names that exist
 
 - **Always verify the active branch before starting work.** The deployed code may be on a feature branch (e.g., a worktree), not `main`. Before implementing, check which branch has the code you're building on: `git log --oneline <branch> -- <relevant-file>`. Never branch from `main` for features that depend on unreleased work — branch from (or commit directly to) the active development branch.
 - **Branch names must describe the work.** Use `<your-handle>/<short-topic>` — the topic being the change itself, in words a reviewer recognizes (`.../reaper-lease-gate`, `.../pull-api-rate-limit`). A branch name is a permanent label: it is what shows up in the PR list, in CI job names, in `git log --graph`, and in every link back to the work months later. Generated or placeholder names (`claude/intelligent-moser-4a453a`, `feature-1`, `patch-2`, a bare ticket id) say nothing, so every reader has to open the diff to find out what the branch is. When a tool creates the branch for you, rename it before the first push (`git branch -m <new-name>`); if it has already been pushed, push the new name and delete the old remote branch.
-- **Writing or reviewing a PR follows the [pull-requests skill](.claude/skills/pull-requests/SKILL.md).** It covers the title form, the summary template, diagrams, rendered previews and the self-review bar. Read it before every `gh pr create` or summary edit.
+- **Writing or reviewing a PR follows the [pull-requests skill](.agents/skills/pull-requests/SKILL.md).** It covers the title form, the summary template, diagrams, rendered previews and the self-review bar. Read it before every `gh pr create` or summary edit.
 - **Never bypass pre-commit hooks.** Do not use `--no-verify` or `core.hooksPath=/dev/null`. If the hook fails, fix the issue.
 - **Do not create PRs automatically.** Wait for the user to explicitly ask before running `gh pr create`. Pushing a branch is fine; creating the PR is a separate decision.
 - **Create PRs in draft mode** (`gh pr create --draft`) by default. The author will mark it ready for review.
@@ -166,13 +166,15 @@ When a change interacts with an invariant, one of these is true, and the PR shou
 
 ## Area rules
 
-Rules that apply to one part of the codebase live in `.claude/rules/`. Each file lists the paths it covers in its frontmatter, and Claude Code loads it when it reads a file there. Other agents should read the file for the area they change:
+Rules that apply to one part of the codebase live in `.agents/rules/`, as plain markdown any agent can read. Before changing code in an area, read its file. Each file also lists the paths it covers in its frontmatter, so tools that load rules by path can load it only where it applies; for Claude Code, `.claude/rules/agents` and `.claude/skills/pull-requests` are symlinks to these files, never copies.
 
-- [go.md](.claude/rules/go.md): errors, logging, comments, state comparisons, resource cleanup, concurrency and database connections, for every Go file.
-- [go-tests.md](.claude/rules/go-tests.md): the four test layers, how CI runs them, and how to write a test.
-- [engines.md](.claude/rules/engines.md): SQL parsing, fixing the engine upstream, Spirit and the Vitess fork, and lint finding wording.
-- [storage-schema.md](.claude/rules/storage-schema.md): SchemaBot's own storage schema and how it bootstraps.
-- [control-operations.md](.claude/rules/control-operations.md): what every operator control operation must provide.
-- [user-facing-text.md](.claude/rules/user-facing-text.md): docs, CLI GIFs, user-facing messages, and keeping the skill and guides in sync.
-- [invariant-entries.md](.claude/rules/invariant-entries.md): how to write an entry in `docs/invariants.md`.
-- [aws.md](.claude/rules/aws.md): deploying and destroying AWS infrastructure.
+**Agent instructions never assume one coding agent.** SchemaBot is worked on with many agents, so everything an agent needs lives in AGENTS.md or `.agents/`, in plain markdown. A tool-specific folder such as `.claude/` holds only links into `.agents/`, never rules or skills of its own.
+
+- [go.md](.agents/rules/go.md): errors, logging, comments, state comparisons, resource cleanup, concurrency and database connections, for every Go file.
+- [go-tests.md](.agents/rules/go-tests.md): the four test layers, how CI runs them, and how to write a test.
+- [engines.md](.agents/rules/engines.md): SQL parsing, fixing the engine upstream, Spirit and the Vitess fork, and lint finding wording.
+- [storage-schema.md](.agents/rules/storage-schema.md): SchemaBot's own storage schema and how it bootstraps.
+- [control-operations.md](.agents/rules/control-operations.md): what every operator control operation must provide.
+- [user-facing-text.md](.agents/rules/user-facing-text.md): docs, CLI GIFs, user-facing messages, and keeping the skill and guides in sync.
+- [invariant-entries.md](.agents/rules/invariant-entries.md): how to write an entry in `docs/invariants.md`.
+- [aws.md](.agents/rules/aws.md): deploying and destroying AWS infrastructure.
