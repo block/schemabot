@@ -28,6 +28,38 @@ linters:
               desc: 'import github.com/block/mysql instead (registered as driver name "block-mysql"). Two MySQL drivers in one binary define two field-identical but distinct *mysql.MySQLError types, and errors.As against one returns false for the other, so a classifier keeps compiling and silently stops recognizing deadlocks. Read codes through pkg/mysqlerr.'
             - pkg: github.com/go-mysql/hotswap-dsn-driver
               desc: 'use mysqlconn.OpenReloadable, which reloads credentials per pool on block/mysql. That driver embeds upstream go-sql-driver/mysql and cannot be pointed at the fork.'
+        # GitHub is one code host adapter. The decisions every code host needs
+        # (planning, apply admission, merge gate state, storage) stay out of
+        # the GitHub packages so a second adapter reuses them instead of
+        # copying them. Only the adapter and its wiring may import GitHub
+        # code. The three pkg/api files are existing exceptions to move out.
+        code-host-neutral:
+          files:
+            - $all
+            - '!$test'
+            - '!**/pkg/github/**'
+            - '!**/pkg/githubmanifest/**'
+            - '!**/pkg/webhook/**'
+            - '!**/pkg/serve/**'
+            - '!**/pkg/cmd/**'
+            - '!**/pkg/livee2e/**'
+            - '!**/cmd/**'
+            - '!**/e2e/**'
+            - '!**/integration/**'
+            - '!**/pkg/api/check_environments.go'
+            - '!**/pkg/api/checks_inspect.go'
+            - '!**/pkg/api/webhook_ops_handlers.go'
+          # A deny entry matches every import path it prefixes, so
+          # pkg/github also denies pkg/githubmanifest, which is GitHub code too.
+          deny:
+            - pkg: github.com/google/go-github
+              desc: 'GitHub code belongs in the GitHub adapter (pkg/github, pkg/webhook). Return a decision from here and let the adapter render and post it.'
+            - pkg: github.com/gofri/go-github-ratelimit
+              desc: 'GitHub code belongs in the GitHub adapter (pkg/github, pkg/webhook).'
+            - pkg: github.com/block/schemabot/pkg/github
+              desc: 'GitHub code belongs in the GitHub adapter. Return a decision from here and let pkg/webhook render and post it.'
+            - pkg: github.com/block/schemabot/pkg/webhook
+              desc: 'pkg/webhook is the GitHub adapter. Move the shared decision out of it instead of importing it.'
     # Tests use testify (see AGENTS.md). Setting forbid replaces forbidigo's
     # default fmt.Print* patterns, so only the calls listed here are banned.
     # analyze-types matches a call by the type it is made on, not by the name
