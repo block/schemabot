@@ -5,7 +5,8 @@ paths:
   - "pkg/tern/**"
   - "pkg/lint/**"
   - "pkg/localscale/**"
-  - "go.mod"
+  - "**/go.mod"
+  - "deploy/local/**"
 ---
 
 # Schema change engines, SQL parsing and lint
