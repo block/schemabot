@@ -447,7 +447,7 @@ func failedApplyRemedy(checks []*storage.Check, tenant string) string {
 		for i, t := range failed {
 			environments[i] = t.environment
 		}
-		return matchTargetRemedy(environments, tenant)
+		return matchTargetRemedy(environments, slices.ContainsFunc(checks, reapplicableFailure), tenant)
 	}
 	var commands []string
 	size := 0
@@ -466,8 +466,10 @@ func failedApplyRemedy(checks []*storage.Check, tenant string) string {
 // change the pull request should match rather than apply again. A pull
 // request that stopped changing a database has no schema files for a plan to
 // find that database by, so the plan names each environment instead.
-// Environments are few, so the list needs no budget.
-func matchTargetRemedy(environments []string, tenant string) string {
+// Environments are few, so the list needs no budget. When reapplicable, a
+// failed apply among the rows still has its change in the pull request, so the
+// remedy adds that such an apply can also be planned and applied again.
+func matchTargetRemedy(environments []string, reapplicable bool, tenant string) string {
 	var commands []string
 	for _, environment := range environments {
 		command := checkstate.PlanEnvironmentCommand(environment, tenant)
@@ -475,7 +477,17 @@ func matchTargetRemedy(environments []string, tenant string) string {
 			commands = append(commands, command)
 		}
 	}
-	return "\n**To clear this:** " + checkstate.MatchTargetRemedy(commands...) + "\n"
+	remedy := checkstate.MatchTargetRemedy(commands...)
+	if reapplicable {
+		remedy += " A failed apply whose change is still in the pull request can be planned and applied again instead."
+	}
+	return "\n**To clear this:** " + remedy + "\n"
+}
+
+// reapplicableFailure reports whether c is a failed apply whose change the
+// pull request still carries, so applying it again is a remedy.
+func reapplicableFailure(c *storage.Check) bool {
+	return settledApplyFailure(c) && !checkstate.ReapplyIsNotTheRemedy(c.BlockingReason)
 }
 
 // settledApplyRemedy says what clears the rows a person reconciles once their
@@ -493,7 +505,7 @@ func settledApplyRemedy(checks []*storage.Check, tenant string) string {
 	}
 	environments := append(environmentsOf(checks, settledApplyFailure), removed...)
 	slices.Sort(environments)
-	return matchTargetRemedy(environments, tenant)
+	return matchTargetRemedy(environments, slices.ContainsFunc(checks, reapplicableFailure), tenant)
 }
 
 // environmentsOf lists the environment of each check that matches.

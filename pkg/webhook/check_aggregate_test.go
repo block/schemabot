@@ -683,14 +683,15 @@ func TestAggregateSummary_FailedApplyNamesThePlanThatClearsIt(t *testing.T) {
 		assert.NotContains(t, summary, "rollback")
 	})
 
-	t.Run("one rolled-back database keeps the rollup from offering a reapply", func(t *testing.T) {
+	t.Run("one rolled-back database turns the rollup to matching the target", func(t *testing.T) {
 		mixed := []*storage.Check{
 			checks[0],
 			{Environment: "staging", DatabaseType: "mysql", DatabaseName: "users", ApplyID: 9, Status: checkStatusCompleted, Conclusion: checkConclusionFailure,
 				BlockingReason: checkstate.BlockRollbackCompleted},
 		}
 		_, summary := aggregateSummary(mixed, checkConclusionFailure, nil, nil, "")
-		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging")+"\n")
+		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging")+
+			" A failed apply whose change is still in the pull request can be planned and applied again instead.\n")
 		assert.NotContains(t, summary, "apply the change again")
 	})
 
@@ -892,9 +893,14 @@ func TestAggregateSummaryNamesTheReconciliationBesideOtherBlockers(t *testing.T)
 		Status: checkStatusCompleted, Conclusion: checkConclusionFailure, HasChanges: true, ErrorMessage: "apply failed"}
 	running := &storage.Check{DatabaseName: "users", DatabaseType: "mysql", Environment: "staging", ApplyID: 11,
 		Status: checkStatusInProgress, HasChanges: true}
+	removedWhileRunning := &storage.Check{DatabaseName: "orders", DatabaseType: "mysql", Environment: "staging", ApplyID: 12,
+		Status: checkStatusInProgress, HasChanges: true,
+		BlockingReason: schemaRemovedAfterApplyBlock.blockingReason, ErrorMessage: schemaRemovedAfterApplyBlock.message}
 	stagingOnly := "**To clear this:** " + checkstate.MatchTargetRemedy(checkstate.PlanEnvironmentCommand("staging", ""))
 	bothEnvironments := "**To clear this:** " + checkstate.MatchTargetRemedy(
-		checkstate.PlanEnvironmentCommand("production", ""), checkstate.PlanEnvironmentCommand("staging", ""))
+		checkstate.PlanEnvironmentCommand("production", ""), checkstate.PlanEnvironmentCommand("staging", "")) +
+		" A failed apply whose change is still in the pull request can be planned and applied again instead."
+	failedApplyOnly := "**To clear this:** " + checkstate.ReconciliationRemedy(checkstate.PlanCommand("production", "users", ""))
 
 	for _, tc := range []struct {
 		name       string
@@ -905,11 +911,18 @@ func TestAggregateSummaryNamesTheReconciliationBesideOtherBlockers(t *testing.T)
 		{name: "failed plan", checks: []*storage.Check{removed, failedPlan}, conclusion: checkConclusionFailure, remedy: stagingOnly},
 		{name: "failed apply", checks: []*storage.Check{removed, failedApply}, conclusion: checkConclusionFailure, remedy: bothEnvironments},
 		{name: "running apply", checks: []*storage.Check{removed, running}, conclusion: "", remedy: stagingOnly},
+		{name: "failed apply beside a running apply", checks: []*storage.Check{failedApply, running}, conclusion: "", remedy: failedApplyOnly},
+		{name: "removed change whose apply still runs", checks: []*storage.Check{removedWhileRunning}, conclusion: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conclusion, _ := computeAggregate(tc.checks, nil)
 			require.Equal(t, tc.conclusion, conclusion)
 			_, summary := aggregateSummary(tc.checks, conclusion, nil, nil, "")
+			if tc.remedy == "" {
+				assert.NotContains(t, summary, "**To clear this:**", "nothing is reconciled until the apply settles")
+				assert.NotContains(t, summary, "Needs reconciliation")
+				return
+			}
 			assert.Contains(t, summary, tc.remedy)
 			assert.Equal(t, 1, strings.Count(summary, "**To clear this:**"), "one remedy covers every blocked row")
 		})
