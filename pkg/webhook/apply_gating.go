@@ -54,19 +54,29 @@ func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.In
 		}
 		return false, fmt.Errorf("closed-PR gate fetch PR %s#%d: %w", repo, pr, err)
 	}
+	return h.refusePRNotReadyToApply(repo, pr, installationID, prInfo, commandName, environment, requestedBy), nil
+}
+
+// refusePRNotReadyToApply answers an apply from a PR that GitHub reports closed
+// or draft: it logs the refusal, posts the matching comment, and returns true.
+// It reads only the snapshot it is given, so the apply path can hold the final
+// PR read it takes after re-planning to the same rule as the command gate
+// (AZ-15): a PR closed or turned back to a draft while the re-plan ran must
+// not start the apply.
+func (h *Handler) refusePRNotReadyToApply(repo string, pr int, installationID int64, prInfo *ghclient.PullRequestInfo, commandName, environment, requestedBy string) bool {
 	if prInfo.IsClosed() {
 		h.logger.Info("apply command rejected: PR is closed",
 			"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy, "merged", prInfo.Merged)
 		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedClosedPR(environment, requestedBy, prInfo.Merged))
-		return true, nil
+		return true
 	}
 	if prInfo.Draft {
 		h.logger.Info("apply command rejected: PR is a draft",
 			"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy)
 		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedDraftPR(environment, requestedBy))
-		return true, nil
+		return true
 	}
-	return false, nil
+	return false
 }
 
 // enforceRollbackPRNotMerged refuses a rollback or rollback-confirm command

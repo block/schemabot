@@ -23,8 +23,10 @@ import (
 	"github.com/block/spirit/pkg/utils"
 
 	"github.com/block/schemabot/pkg/api"
+	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 // An apply command starts an automatic apply. The apply comment says who
@@ -227,6 +229,61 @@ func TestE2EApplyRejectedOnDraftPR(t *testing.T) {
 			lock, err := svc.Storage().Locks().Get(t.Context(), tc.dbName, "mysql")
 			require.NoError(t, err)
 			assert.Nil(t, lock)
+		})
+	}
+}
+
+// TestApplyRefusedWhenPRLeavesReadyDuringReplan covers a PR that was open and
+// ready when the apply command passed its gate, then turned back to a draft or
+// was closed while the apply re-planned. The final PR read before the apply
+// starts sees the change, so nothing runs against the database, the comment
+// says why, and the lock stays pinned to the plan the operator confirmed
+// (AZ-15).
+func TestApplyRefusedWhenPRLeavesReadyDuringReplan(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		leave   func(*planFlowResult)
+		refusal string
+	}{
+		{name: "draft", leave: func(f *planFlowResult) { f.PRDraft.Store(true) }, refusal: "Apply Blocked: PR Is a Draft"},
+		{name: "closed", leave: func(f *planFlowResult) { f.PRState.Store(new("closed")) }, refusal: "Apply Blocked: PR Is Closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := "webhook_replan_leaves_ready_" + tc.name
+			svc := setupE2EService(t, database)
+			ddl := "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+			seedTargetTable(t, database, ddl)
+			planID := "plan-pending-" + database
+			seedPendingConfirmation(t, svc, database, planID, "staging")
+
+			mux, client := newFakeGitHub(t)
+			fixture := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ddl + ";"}, fmt.Sprintf("database: %s\ntype: mysql\n", database), database)
+			ic := ghclient.NewInstallationClient(client, testLogger())
+			h := NewHandler(svc, &fakeClientFactory{client: ic}, nil, testLogger(), WithInsecureSkipSignatureVerification())
+
+			schema, err := h.createManagedSchemaRequestFromPR(t.Context(), ic, "octocat/hello-world", 1, "staging", database, action.ApplyConfirm)
+			require.NoError(t, err)
+			require.NoError(t, h.attachServerEnvironments(schema, "staging"))
+			disclosed, err := svc.Storage().Plans().Get(t.Context(), planID)
+			require.NoError(t, err)
+			// The confirm command hands the apply the lock it found, as
+			// applyConfirmCommandCore does.
+			pinned, err := svc.Storage().Locks().Get(t.Context(), database, "mysql")
+			require.NoError(t, err)
+			require.NotNil(t, pinned)
+			tc.leave(fixture)
+			h.executeApply(t.Context(), ic, "octocat/hello-world", 1, schema, nil, "staging", 12345, "alice", CommandResult{LockFound: pinned}, nil, disclosed, planID, nil, nil)
+
+			body := requireComment(t, fixture.comments, tc.name+" PR refusal")
+			assert.Contains(t, body, tc.refusal)
+			assert.NotContains(t, body, "Applying now")
+			lock, err := svc.Storage().Locks().Get(t.Context(), database, "mysql")
+			require.NoError(t, err)
+			require.NotNil(t, lock)
+			assert.Equal(t, planID, lock.PendingPlanID)
+			applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
+			require.NoError(t, err)
+			assert.Empty(t, applies)
 		})
 	}
 }
