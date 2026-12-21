@@ -422,6 +422,47 @@ func (s *checkStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, che
 	return rows > 0, nil
 }
 
+// SettleRemovedSchemaWithNoOpPlan passes a removed-schema block a no-op plan
+// proved matches the target. One conditional UPDATE is the whole decision: the
+// row's head, owner, status and reason are the ones the caller read, so a
+// newer commit's cleanup, a new apply's claim, or a plan result that replaced
+// the block leaves the row as that write left it.
+func (s *checkStore) SettleRemovedSchemaWithNoOpPlan(ctx context.Context, check *storage.Check, applyID int64, order storage.PlanOrder) (bool, error) {
+	canonicalizeCheck(check)
+	target := fmt.Sprintf("%s#%d %s/%s/%s (head %s)",
+		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, check.HeadSHA)
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE checks
+		SET apply_id = NULL,
+		    has_changes = FALSE,
+		    conclusion = ?,
+		    blocking_reason = '',
+		    error_message = '',
+		    change_summary = NULL,
+		    rollout_targets = 0,
+		    rollout_targets_with_work = 0,
+		    plan_refused = FALSE,
+		    planned_through_request_id = GREATEST(planned_through_request_id, ?),
+		    `+bumpWriteRevision+`,
+		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
+		WHERE repository = ? AND pull_request = ?
+		  AND environment = ? AND database_type = ? AND database_name = ?
+		  AND head_sha = ? AND apply_id = ? AND status = ? AND blocking_reason = ?
+		  AND (? OR planned_through_request_id <= ?)
+	`, checkConclusionSuccess, order.ThroughRequestID,
+		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
+		check.HeadSHA, applyID, checkStatusCompleted, storage.SchemaRemovedAfterApplyStartedBlockingReason,
+		!order.Ordered, order.ThroughRequestID)
+	if err != nil {
+		return false, fmt.Errorf("settle removed-schema check %s with no-op plan: %w", target, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("rows affected settling removed-schema check %s: %w", target, err)
+	}
+	return rows > 0, nil
+}
+
 func successfulNoOpPlanResult(check *storage.Check) bool {
 	return check != nil &&
 		check.Status == "completed" &&

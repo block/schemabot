@@ -1,0 +1,264 @@
+//go:build integration
+
+package webhook
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	gh "github.com/google/go-github/v93/github"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/storage"
+)
+
+const removedSchemaUsersDDL = "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+
+// removedSchemaScenario is a pull request whose earlier commit added the
+// `users` table to a database, ran that change to staging, and whose head
+// "abc123" no longer changes the database's schema files.
+type removedSchemaScenario struct {
+	svc    *api.Service
+	h      *Handler
+	flow   *planFlowResult
+	dbName string
+}
+
+// newRemovedSchemaScenario declares the `users` table in the repository at the
+// head and serves a pull request that changes no schema file.
+func newRemovedSchemaScenario(t *testing.T, dbName string) *removedSchemaScenario {
+	t.Helper()
+	svc := setupE2EService(t, dbName)
+	mux, client := newFakeGitHub(t)
+	flow := setupFakeGitHubForPlanWithPRFiles(t, mux,
+		map[string]string{"users.sql": removedSchemaUsersDDL + ";"},
+		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName, []*gh.CommitFile{})
+	return &removedSchemaScenario{svc: svc, h: newE2EHandler(t, svc, client), flow: flow, dbName: dbName}
+}
+
+// seedApply stores the apply that ran pull request pr's earlier commit, from a
+// plan that read the schema at "schema", and the row it owns on that commit.
+func (s *removedSchemaScenario) seedApply(t *testing.T, pr int, applyState string) int64 {
+	t.Helper()
+	return s.seedApplyFrom(t, removedApply{pr: pr, applyPR: pr, state: applyState, schemaPath: "schema"})
+}
+
+// removedApply is an apply that ran for pull request applyPR from a plan that
+// read the schema at schemaPath, and owns pull request pr's row.
+type removedApply struct {
+	pr, applyPR       int
+	state, schemaPath string
+}
+
+func (s *removedSchemaScenario) seedApplyFrom(t *testing.T, a removedApply) int64 {
+	t.Helper()
+	pr, applyPR, applyState, schemaPath := a.pr, a.applyPR, a.state, a.schemaPath
+	ctx := t.Context()
+	now := time.Now()
+	planIdentifier := fmt.Sprintf("plan_removed_%s_%d", s.dbName, pr)
+	planID, err := s.svc.Storage().Plans().Create(ctx, &storage.Plan{
+		PlanIdentifier: planIdentifier, Database: s.dbName, DatabaseType: storage.DatabaseTypeMySQL,
+		Repository: "octocat/hello-world", PullRequest: applyPR, Environment: "staging",
+		SchemaPath: schemaPath, CreatedAt: now,
+	})
+	require.NoError(t, err)
+	applyID, err := s.svc.Storage().Applies().CreateWithTasks(ctx, &storage.Apply{
+		ApplyIdentifier: fmt.Sprintf("apply_removed_%s_%d", s.dbName, pr),
+		PlanID:          planID,
+		Database:        s.dbName,
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Environment:     "staging",
+		Repository:      "octocat/hello-world",
+		PullRequest:     applyPR,
+		Engine:          storage.EngineSpirit,
+		State:           applyState,
+		Options:         []byte("{}"),
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}, []*storage.Task{{
+		TaskIdentifier: fmt.Sprintf("task_removed_%s_%d", s.dbName, pr),
+		PlanID:         planID,
+		Database:       s.dbName,
+		DatabaseType:   storage.DatabaseTypeMySQL,
+		Engine:         storage.EngineSpirit,
+		Repository:     "octocat/hello-world",
+		PullRequest:    applyPR,
+		Environment:    "staging",
+		State:          state.Task.Completed,
+		Namespace:      s.dbName,
+		TableName:      "users",
+		DDL:            removedSchemaUsersDDL,
+		DDLAction:      "create",
+		Options:        []byte("{}"),
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}})
+	require.NoError(t, err)
+	status := checkStatusCompleted
+	if !state.IsTerminalApplyState(applyState) {
+		status = checkStatusInProgress
+	}
+	require.NoError(t, s.svc.Storage().Checks().Upsert(ctx, &storage.Check{
+		Repository: "octocat/hello-world", PullRequest: pr, HeadSHA: "oldsha111",
+		Environment: "staging", DatabaseType: storage.DatabaseTypeMySQL, DatabaseName: s.dbName,
+		ApplyID: applyID, HasChanges: true, Status: status, Conclusion: completedConclusion(status),
+		ChangeSummary: "1 create",
+	}))
+	return applyID
+}
+
+func completedConclusion(status string) string {
+	if status == checkStatusCompleted {
+		return checkConclusionSuccess
+	}
+	return ""
+}
+
+// push runs the stale cleanup a push of "abc123" runs, and waits for every
+// plan it starts.
+func (s *removedSchemaScenario) push(t *testing.T) {
+	t.Helper()
+	s.h.cleanupStaleChecks("octocat/hello-world", 1, "abc123", 0, nil)
+	s.h.DrainInProcessWebhookWork(t.Context())
+}
+
+func (s *removedSchemaScenario) row(t *testing.T, pr int) *storage.Check {
+	t.Helper()
+	check, err := s.svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", pr, "staging", storage.DatabaseTypeMySQL, s.dbName)
+	require.NoError(t, err)
+	require.NotNil(t, check)
+	return check
+}
+
+// requireReconciliationOwed asserts the row still blocks the merge for the
+// apply that changed staging, waiting for the person who reconciles it.
+func (s *removedSchemaScenario) requireReconciliationOwed(t *testing.T, pr int, applyID int64) {
+	t.Helper()
+	check := s.row(t, pr)
+	assert.Equal(t, checkStatusCompleted, check.Status)
+	assert.Equal(t, checkConclusionActionRequired, check.Conclusion)
+	assert.Equal(t, schemaRemovedAfterApplyBlock.blockingReason, check.BlockingReason)
+	assert.Equal(t, applyID, check.ApplyID)
+}
+
+// A pull request ran its change to staging and then a push removed the change.
+// Staging already holds exactly the schema the head declares, so SchemaBot's
+// own plan of the database finds nothing to do and the row passes: nothing is
+// left for a person to reconcile.
+func TestE2ERemovedSchemaPassesWhenPlanFindsTargetMatches(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_matches")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	s.seedApply(t, 1, state.Apply.Completed)
+
+	s.push(t)
+
+	check := s.row(t, 1)
+	assert.Equal(t, "abc123", check.HeadSHA)
+	assert.Equal(t, checkStatusCompleted, check.Status)
+	assert.Equal(t, checkConclusionSuccess, check.Conclusion)
+	assert.Empty(t, check.BlockingReason)
+	assert.Zero(t, check.ApplyID)
+	assert.False(t, check.HasChanges)
+	assert.Empty(t, check.ChangeSummary)
+	waitForStoredAggregate(t, s.svc, "octocat/hello-world", 1, checkStatusCompleted, checkConclusionSuccess)
+}
+
+// Staging has a table the head no longer declares. The plan would drop it, so
+// the target differs from the pull request and the block stays for a person to
+// reconcile, with the aggregate naming the reconciliation it owes.
+func TestE2ERemovedSchemaKeepsBlockWhenPlanFindsWork(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_differs")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	seedTargetTable(t, s.dbName, "CREATE TABLE `orders` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
+	applyID := s.seedApply(t, 1, state.Apply.Completed)
+
+	s.push(t)
+
+	s.requireReconciliationOwed(t, 1, applyID)
+	aggregate := waitForStoredAggregate(t, s.svc, "octocat/hello-world", 1, checkStatusCompleted, checkConclusionActionRequired)
+	assert.NotEqual(t, checkConclusionSuccess, aggregate.Conclusion)
+}
+
+// The apply's plan read the schema from a directory the head no longer has a
+// config in. The plan cannot run, and a plan that did not run proves nothing,
+// so the block stays.
+func TestE2ERemovedSchemaKeepsBlockWhenPlanFails(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_fails")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	applyID := s.seedApplyFrom(t, removedApply{pr: 1, applyPR: 1, state: state.Apply.Completed, schemaPath: "moved/schema"})
+
+	s.push(t)
+
+	s.requireReconciliationOwed(t, 1, applyID)
+}
+
+// The apply is still running when the push removes its change. It can still
+// change staging, so SchemaBot plans nothing and the row keeps blocking.
+func TestE2ERemovedSchemaKeepsBlockWhileApplyRuns(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_running")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	applyID := s.seedApply(t, 1, state.Apply.Running)
+
+	s.push(t)
+
+	check := s.row(t, 1)
+	assert.Equal(t, checkStatusInProgress, check.Status)
+	assert.Equal(t, schemaRemovedAfterApplyBlock.blockingReason, check.BlockingReason)
+	assert.Equal(t, applyID, check.ApplyID)
+}
+
+// A push that leaves only a plan-only row behind settles that row as before and
+// plans nothing: no stored plan is added for the database.
+func TestE2ERemovedSchemaPlansNothingWithoutAnApply(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_only")
+	seedPlanCheck(t, s.svc, "oldsha111", "staging", storage.DatabaseTypeMySQL, s.dbName, 0, true, checkConclusionActionRequired)
+
+	s.push(t)
+
+	check := s.row(t, 1)
+	assert.Equal(t, checkConclusionSuccess, check.Conclusion)
+	plans, err := s.svc.Storage().Plans().GetByPR(t.Context(), "octocat/hello-world", 1)
+	require.NoError(t, err)
+	for _, plan := range plans {
+		assert.NotEqual(t, s.dbName, plan.Database, "a push with no apply-owned row runs no plan")
+	}
+}
+
+// The row's apply ran for another pull request. Its plan would answer for that
+// pull request's change, not this one's, so SchemaBot plans nothing and the
+// block stays even though staging matches the head.
+func TestE2ERemovedSchemaPlansNothingForAnotherPullRequestsApply(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_other_pr")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	applyID := s.seedApplyFrom(t, removedApply{pr: 1, applyPR: 2, state: state.Apply.Completed, schemaPath: "schema"})
+
+	s.push(t)
+
+	s.requireReconciliationOwed(t, 1, applyID)
+}
+
+// Another pull request is blocked the same way on the same database. The push
+// to this pull request settles only its own row; the other pull request's row
+// keeps blocking until that pull request is pushed or reconciled.
+func TestE2ERemovedSchemaLeavesSiblingPullRequestBlocked(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_sibling")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	s.seedApply(t, 1, state.Apply.Completed)
+	siblingApplyID := s.seedApply(t, 2, state.Apply.Completed)
+	sibling := s.row(t, 2)
+	sibling.BlockingReason = schemaRemovedAfterApplyBlock.blockingReason
+	sibling.ErrorMessage = schemaRemovedAfterApplyBlock.message
+	blocked, err := s.svc.Storage().Checks().BlockStaleStartedApply(t.Context(), sibling, "siblingsha")
+	require.NoError(t, err)
+	require.True(t, blocked)
+
+	s.push(t)
+
+	assert.Equal(t, checkConclusionSuccess, s.row(t, 1).Conclusion)
+	s.requireReconciliationOwed(t, 2, siblingApplyID)
+	assert.Equal(t, "siblingsha", s.row(t, 2).HeadSHA)
+}

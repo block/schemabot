@@ -1794,7 +1794,7 @@ func (h *Handler) cleanupStaleChecksInEnvironment(repo string, pr int, headSHA s
 	for key := range affectedDatabases {
 		plannedDatabaseNames[key.databaseName] = true
 	}
-	cleaned := false
+	var settled []*storage.Check
 
 	for _, check := range checks {
 		if isAggregateCheck(check) {
@@ -1840,11 +1840,14 @@ func (h *Handler) cleanupStaleChecksInEnvironment(repo string, pr int, headSHA s
 			"previous_blocking_reason", check.BlockingReason, "apply_id", check.ApplyID)
 
 		if h.settleStaleCheckState(ctx, repo, pr, headSHA, check) {
-			cleaned = true
+			settled = append(settled, check)
 		}
 	}
+	// The plans run after this cleanup returns: each settles its row and folds
+	// the aggregate itself, so the fold below never waits on them.
+	defer h.planRemovedSchemaRows(installationID, removedSchemaRowsAmong(repo, pr, headSHA, settled))
 
-	if !cleaned {
+	if len(settled) == 0 {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
 			Operation:  "stale_check_cleanup",
 			Repository: repo,
