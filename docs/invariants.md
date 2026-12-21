@@ -2938,6 +2938,18 @@ caller of `EnqueueAuthorizedApply` that is not allowlisted with its reason;
 plan whose repository the config does not allow (all in
 `pkg/api/apply_source_policy_guard_test.go`).
 
+### AZ-15: A pull request starts an apply only while it is open and ready for review
+
+A new apply from a pull request, whether the apply command or the confirmation that starts one
+after a re-plan, starts only while the pull request is open and not a draft. Its state is read
+fresh from the code host when the command is decided and again before the apply starts, never from
+a cached copy, and a state that cannot be read stops the command. Commands that act on an apply
+already started, such as stop, start, cutover and cancel, stay available, and so do rollback on a
+pull request closed without merging and unlock. *Enforced:* `enforcePRReadyToApply` in
+`pkg/webhook/apply_gating.go`, which the apply and apply-confirm commands in
+`pkg/webhook/apply_handlers.go` call before they plan, and `refusePRNotReadyToApply` on the final
+PR read in `pkg/webhook/apply_execute.go` after the re-plan.
+
 ## Structural enforcement
 
 The strongest invariants are enforced by structure, so regressions fail CI instead of review:

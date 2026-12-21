@@ -2322,6 +2322,12 @@ func PreviewCommentApplyBlockedClosedPR() string {
 	return RenderApplyBlockedClosedPR("staging", previewRequestedBy, false)
 }
 
+// PreviewCommentApplyBlockedDraftPR renders a sample apply rejection for a
+// draft PR.
+func PreviewCommentApplyBlockedDraftPR() string {
+	return RenderApplyBlockedDraftPR("staging", previewRequestedBy)
+}
+
 // PreviewCommentApplyBlockedMergedPR renders a sample apply rejection for a
 // merged PR.
 func PreviewCommentApplyBlockedMergedPR() string {
