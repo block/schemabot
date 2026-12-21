@@ -323,7 +323,7 @@ func createTestRepoForApp(ctx context.Context, gh ghCLI, apiURL *url.URL, saved 
 	case err != nil:
 		return "", fmt.Errorf("created %s, but could not find app %s on %s: %w", repo.FullName, saved.App.Slug, saved.App.Owner, err)
 	case !found:
-		return "", fmt.Errorf("created %s, but app %s is not installed on %s; install it on %s at %s and run create again", repo.FullName, saved.App.Slug, saved.App.Owner, repo.FullName, saved.App.InstallURL())
+		return "", fmt.Errorf("created %s, but app %s is not installed on %s. Install it on %s at %s and run create again", repo.FullName, saved.App.Slug, saved.App.Owner, repo.FullName, saved.App.InstallURL())
 	case inst.AllRepos:
 		slog.Info("aws create made a test repository the App's installation already covers", "repository", repo.FullName, "app", saved.App.Slug, "installation_id", inst.ID)
 	default:
@@ -332,7 +332,7 @@ func createTestRepoForApp(ctx context.Context, gh ghCLI, apiURL *url.URL, saved 
 			return "", err
 		}
 		if _, err := gh(ctx, nil, "api", "--method", "PUT", fmt.Sprintf("user/installations/%d/repositories/%d", inst.ID, repo.ID)); err != nil {
-			return "", fmt.Errorf("created %s, but could not add it to app %s; add it at %s and run create again: %w", repo.FullName, saved.App.Slug, inst.SettingsURL(githubURL), err)
+			return "", fmt.Errorf("created %s, but could not add it to app %s (%w). Add it at %s and run create again", repo.FullName, saved.App.Slug, err, inst.SettingsURL(githubURL))
 		}
 		slog.Info("aws create added the new test repository to the App's installation", "repository", repo.FullName, "app", saved.App.Slug, "installation_id", inst.ID)
 	}

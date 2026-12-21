@@ -294,7 +294,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 		// new test repository, made before anything in AWS like a new App.
 		repo, err := createTestRepoForApp(ctx, runGH, githubAPIURL, *plan.NewTestRepo, setup.Engine, out)
 		if err != nil {
-			return fmt.Errorf("create the test repository; nothing was created in AWS: %w", err)
+			return fmt.Errorf("create the test repository (nothing was created in AWS): %w", err)
 		}
 		setup.Demo = &awsDemo{Repo: repo, AppSlug: plan.NewTestRepo.App.Slug}
 	case setup.Demo != nil:
