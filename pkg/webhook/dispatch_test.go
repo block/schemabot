@@ -421,7 +421,30 @@ func TestDispatch_UnsignedRequestEventHeaderIsFolded(t *testing.T) {
 	assert.Equal(t, longHeaderAsLogged(madeUpEvent), record["event"])
 }
 
-// longHeaderAsLogged is how a rejection log shows a header longer than
+// GitHub signs the body but not the headers, so a delivery whose signature
+// verifies can still carry any event or delivery header. The log keeps only
+// the start of each.
+func TestDispatch_VerifiedRequestLogsKeepOnlyTheStartOfLongHeaders(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	h, secrets := newMultiAppTestHandlerWithLogger(t, logger)
+
+	longEvent := strings.Repeat("événement_", 20)
+	longDelivery := strings.Repeat("livraison-", 20)
+	req := newPingRequest(t, 1001, secrets["app-a"], "org-a/repo-x")
+	req.Header.Set("X-GitHub-Event", longEvent)
+	req.Header.Set(headerDeliveryID, longDelivery)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	record := findLogRecord(t, logs.Bytes(), "webhook ignored")
+	assert.Equal(t, longHeaderAsLogged(longEvent), record["event"])
+	assert.Equal(t, longHeaderAsLogged(longDelivery), record["delivery_id"])
+	assert.NotContains(t, rr.Body.String(), longEvent)
+}
+
+// longHeaderAsLogged is how a log shows a header longer than
 // maxUnverifiedHeaderLogRunes: cut between runes, with an ellipsis.
 func longHeaderAsLogged(header string) string {
 	return string([]rune(header)[:maxUnverifiedHeaderLogRunes-1]) + "…"
