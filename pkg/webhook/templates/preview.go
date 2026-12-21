@@ -1635,7 +1635,7 @@ func planRolloutTargetRowsData(total int) PlanCommentData {
 	unsafe := func(n int) []UnsafeChangeData {
 		return []UnsafeChangeData{{
 			Table:      "orders",
-			Reason:     fmt.Sprintf("Index `idx_legacy_%03d` should be made invisible before dropping", n),
+			Reason:     fmt.Sprintf("Index `idx_legacy_%03d` on columns (`status`) should be made invisible before dropping", n),
 			DDL:        fmt.Sprintf("ALTER TABLE `orders` DROP INDEX `idx_legacy_%03d`", n),
 			ChangeType: "drop",
 		}}
@@ -2814,8 +2814,8 @@ func PreviewCommentPlanManyLintWarnings() string {
 			},
 		},
 		UnsafeChanges: []UnsafeChangeData{
-			{Table: "orders", Reason: `Index "idx_legacy_status" should be made invisible before dropping to ensure it's not needed`},
-			{Table: "order_events", Reason: `Index "idx_events_archived" should be made invisible before dropping to ensure it's not needed`},
+			{Table: "orders", Reason: `Index "idx_legacy_status" on columns ("status") should be made invisible before dropping to ensure it's not needed`},
+			{Table: "order_events", Reason: `Index "idx_events_archived" on columns ("archived") should be made invisible before dropping to ensure it's not needed`},
 		},
 		LintViolations: []LintViolationData{
 			{Message: `Primary key column "order_ref" has type "varchar"`, Table: "orders", LinterName: "primary_key"},
