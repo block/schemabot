@@ -429,7 +429,9 @@ const usersWithTenantIndexSchema = "CREATE TABLE `users` (\n" +
 // the reshaped key and needs only the index, which the schema change engine
 // copies and cuts over. --defer-cutover has us's cutover to defer, so the apply
 // runs every target in one step and keeps the flag, though the primary plan
-// alone has nothing to defer.
+// alone has nothing to defer. Until a SchemaBot server reports its drivers, no
+// driver could wait at that cutover, so the apply command refuses the flag
+// before it takes the lock.
 func TestE2EApplyKeepsDeferCutoverForAnotherTargetsCutover(t *testing.T) {
 	dbName := "webhook_rollout_mixed_defer"
 	usersWithTenantIndexLive := strings.Replace(strings.TrimSuffix(usersWithTenantIndexSchema, ";"),
@@ -441,9 +443,14 @@ func TestE2EApplyKeepsDeferCutoverForAnotherTargetsCutover(t *testing.T) {
 	t.Cleanup(func() {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
-	registerLiveDriverPool(t, svc, dbName)
 	files := map[string]string{"users.sql": usersWithTenantIndexSchema}
 
+	refused := runRolloutCommandWithFiles(t, svc, dbName, "schemabot apply -e "+driftEnv+" --allow-unsafe --defer-cutover", files)
+	awaitCommentContaining(t, refused, "defer its cutover: no SchemaBot server running drivers has checked in during the last minute.")
+	requireNoApplies(t, svc, dbName)
+	requireNoApplyLock(t, svc, dbName)
+
+	registerLiveDriverPool(t, svc, dbName)
 	plan := runRolloutCommandWithFiles(t, svc, dbName, "schemabot plan -e "+driftEnv, files)
 	planBody := awaitCommentContaining(t, plan, "[Direct execution](")
 	assert.Contains(t, planBody, "idx_tenant", "the comment shows us's index")

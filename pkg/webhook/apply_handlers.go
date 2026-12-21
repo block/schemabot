@@ -495,52 +495,28 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return false, nil
 	}
 
-	// --defer-cutover only affects engine-driven statements; an apply whose
-	// every target runs only direct statements has no cutover to defer, so
-	// reject the flag instead of silently ignoring it. The apply has pinned
-	// nothing yet, so a plan that cannot be read leaves the command retryable.
+	// A refused --defer-cutover is refused before the lock is taken, so the
+	// command holds nothing and the operator re-runs it without the flag. A
+	// check that could not run leaves the command retryable.
 	if result.DeferCutover {
-		nothingToDefer, deferErr := h.deferCutoverHasNothingToDefer(ctx, planResp, environment, runsMemberWork)
-		if deferErr != nil {
-			h.logger.Error("apply rejected: could not read every target's plan to tell whether --defer-cutover has a cutover to defer",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-				"plan_id", planResp.PlanID, "error", deferErr)
-			if !result.SuppressRetryComments {
-				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-					msgOtherTargetPlansUnverified)
-			}
-			return true, fmt.Errorf("apply command defer-cutover check %s#%d: %w", repo, pr, deferErr)
-		}
-		if nothingToDefer {
+		err := h.service.RefuseDeferredCutover(ctx, api.ApplyRequest{
+			PlanID:      planResp.PlanID,
+			Environment: environment,
+			Options:     map[string]string{"defer_cutover": "true"},
+			Caller:      formatGitHubCaller(requestedBy, repo, pr),
+			Target:      result.Target,
+		}, planResp, runsMemberWork)
+		var refused *api.DeferredCutoverCapacityError
+		switch {
+		case err == nil:
+		case errors.Is(err, api.ErrNothingToDefer):
 			h.logger.Info("apply rejected: --defer-cutover on an apply whose every target runs only direct changes",
 				"repo", repo, "pr", pr, "database", database, "environment", environment,
 				"plan_id", planResp.PlanID, "runs_other_targets", runsMemberWork)
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
 				msgDeferCutoverAllDirect)
 			return false, nil
-		}
-		// An apply that would keep more drivers waiting at its cutover than it
-		// can have is refused before the operator is asked to confirm it, so
-		// the remedy is to re-run this command without the flag. Apply
-		// creation checks again, so this only moves the refusal earlier.
-		refused, capacityErr := h.service.DeferredCutoverCapacityRefusal(ctx, api.ApplyRequest{
-			PlanID:      planResp.PlanID,
-			Environment: environment,
-			Options:     map[string]string{"defer_cutover": "true"},
-			Caller:      formatGitHubCaller(requestedBy, repo, pr),
-			Target:      result.Target,
-		})
-		if capacityErr != nil {
-			h.logger.Error("apply rejected: could not check whether the fleet has the drivers --defer-cutover would keep waiting",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-				"plan_id", planResp.PlanID, "error", capacityErr)
-			if !result.SuppressRetryComments {
-				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-					msgDeferredCutoverCapacityUnverified)
-			}
-			return true, fmt.Errorf("apply command deferred cutover capacity check %s#%d: %w", repo, pr, capacityErr)
-		}
-		if refused != nil {
+		case errors.As(err, &refused):
 			h.logger.Info("apply rejected: --defer-cutover would keep more drivers waiting at the cutover than the apply can have",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "operations", refused.Operations, "drivers", refused.Drivers,
@@ -548,6 +524,18 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
 				deferredCutoverCapacityMessage(refused, action.Apply, environment, h.deploymentTenant()))
 			return false, nil
+		default:
+			h.logger.Error("apply rejected: could not tell whether --defer-cutover is refused",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+				"plan_id", planResp.PlanID, "error", err)
+			msg := msgOtherTargetPlansUnverified
+			if errors.Is(err, api.ErrDeferredCutoverCapacityUnverified) {
+				msg = msgDeferredCutoverCapacityUnverified
+			}
+			if !result.SuppressRetryComments {
+				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, msg)
+			}
+			return true, fmt.Errorf("apply command defer-cutover check %s#%d: %w", repo, pr, err)
 		}
 	}
 

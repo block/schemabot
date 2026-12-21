@@ -608,7 +608,7 @@ func (h *Handler) executeApply(
 	// here only when reading the targets' plans fails.
 	if result.DeferCutover {
 		automatic := storedPlan != nil
-		nothingToDefer, deferErr := h.deferCutoverHasNothingToDefer(ctx, planResp, environment, runsMemberWork)
+		nothingToDefer, deferErr := h.service.DeferCutoverHasNothingToDefer(ctx, planResp, environment, runsMemberWork)
 		if deferErr != nil {
 			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, automatic, pin, planResp.PlanID,
 				"could not read every target's plan to tell whether --defer-cutover has a cutover to defer", deferErr,
