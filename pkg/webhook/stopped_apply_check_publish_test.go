@@ -204,11 +204,12 @@ func newStoppedApplyCheckFixture(t *testing.T, repo string, pr int, applySHA, he
 			state = "closed"
 		}
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head:   &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
-			Base:   &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User:   &gh.User{Login: new("testuser")},
-			State:  &state,
-			Merged: &merged,
+			AuthorAssociation: new("MEMBER"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
+			State:             &state,
+			Merged:            &merged,
 		})
 	})
 	// A fold about to pass first lists the PR's files to confirm no expected

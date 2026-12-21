@@ -95,10 +95,11 @@ func mockLeaderPRHead(mux *http.ServeMux, headSHA string) {
 func mockLeaderPRHeadWithState(mux *http.ServeMux, headSHA, state string) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			State: &state,
-			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: &headSHA},
-			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User:  &gh.User{Login: new("testuser")},
+			AuthorAssociation: new("MEMBER"),
+			State:             &state,
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: &headSHA},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
 		})
 	})
 }

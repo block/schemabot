@@ -77,13 +77,17 @@ func (s *etagPRServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"state":  "closed",
-		"merged": true,
-		"draft":  true,
-		"head":   map[string]string{"ref": "feature", "sha": s.headSHA},
+		"state":              "closed",
+		"merged":             true,
+		"draft":              true,
+		"author_association": "MEMBER",
+		"head": map[string]any{
+			"ref": "feature", "sha": s.headSHA,
+			"repo": map[string]string{"full_name": "octo/repo"},
+		},
 		"base": map[string]any{
 			"ref": "main", "sha": "base111",
-			"repo": map[string]string{"default_branch": "main"},
+			"repo": map[string]string{"default_branch": "main", "full_name": "octo/repo"},
 		},
 		"user":   map[string]string{"login": "octocat"},
 		"stack":  map[string]any{"base": map[string]string{"ref": "release"}},
@@ -113,6 +117,7 @@ func TestFetchPullRequest_UnchangedPRIsAnsweredNotModified(t *testing.T) {
 		HeadRef: "feature", HeadSHA: "head111", BaseRef: "main", BaseSHA: "base111",
 		DefaultBranch: "main", User: "octocat", State: "closed", Merged: true, Draft: true,
 		NativeStack: true, StackBaseRef: "release",
+		AuthorAssociation: "MEMBER", HeadRepo: "octo/repo", BaseRepo: "octo/repo",
 		labels: []string{"example"},
 	}
 

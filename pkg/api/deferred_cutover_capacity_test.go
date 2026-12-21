@@ -289,6 +289,105 @@ func TestOperatorRegistersItsDriversWhileRunning(t *testing.T) {
 	assert.NotEqual(t, first, live[0].ServerID)
 }
 
+// During a rollout the old server stops claiming at its shutdown signal and
+// then drains its in-flight drives. Its drivers stop counting toward deferred
+// cutover admission when it stops claiming, so the old server and its
+// replacement are not counted together for the length of the drain. The row
+// stays, with no drivers, until the operator stops.
+func TestOperatorStopsCountingItsDriversWhenItStopsClaiming(t *testing.T) {
+	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})
+	svc.config.Drivers = 4
+	require.NoError(t, svc.SetOperatorPollInterval(time.Hour))
+	pools := &svc.storage.(*mockStorageWithApplyStores).driverPools
+
+	svc.operatorHeartbeatEvery = 10 * time.Millisecond
+
+	svc.StartOperator(t.Context())
+	t.Cleanup(svc.StopOperator)
+	live, err := pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	serverID := live[0].ServerID
+
+	svc.StopClaiming()
+	require.Eventually(t, func() bool {
+		live, err := pools.ListLive(t.Context())
+		return err == nil && len(live) == 1 && live[0].Drivers == 0
+	}, drivePassesDeadline, 5*time.Millisecond, "a server that stopped claiming still counts its drivers")
+	pools.mu.Lock()
+	beatsAtZero := pools.beats
+	pools.mu.Unlock()
+	require.Eventually(t, func() bool {
+		pools.mu.Lock()
+		defer pools.mu.Unlock()
+		return pools.beats >= beatsAtZero+3
+	}, drivePassesDeadline, 5*time.Millisecond, "the row stops being heartbeated during the drain, so it leaves the live window before the drives finish")
+	live, err = pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, serverID, live[0].ServerID)
+	assert.True(t, live[0].MovesHonorPendingDropFence, "the row still says the draining drives honor the pending drops fence")
+
+	svc.StopOperator()
+	live, err = pools.ListLive(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, live)
+}
+
+// The operator can stop without StopClaiming first, so the heartbeat loop can
+// see its context cancelled and the claim gate closed at the same time. It
+// stops counting the server's drivers whichever signal it takes.
+func TestHeartbeatLoopStopsCountingDriversOnEitherSignal(t *testing.T) {
+	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})
+	pools := &svc.storage.(*mockStorageWithApplyStores).driverPools
+	server := &storage.DriverPool{ServerID: "host-a/1/operator", Drivers: 4, MovesHonorPendingDropFence: true}
+	svc.heartbeatDriverPool(t.Context(), server)
+
+	stop := make(chan struct{})
+	close(stop)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	svc.operatorHeartbeatLoop(ctx, stop, time.Hour, server)
+
+	live, err := pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, 0, live[0].Drivers)
+	assert.True(t, live[0].MovesHonorPendingDropFence)
+}
+
+// Storage stops answering just as the server stops claiming, so the write
+// that stops counting its drivers times out. The server keeps counting until
+// storage answers again, and the next heartbeat then records it with no
+// drivers.
+func TestStoppingCountingDriversIsRetriedByTheNextHeartbeat(t *testing.T) {
+	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})
+	svc.operatorHeartbeatDeadline = 10 * time.Millisecond
+	pools := &svc.storage.(*mockStorageWithApplyStores).driverPools
+	server := &storage.DriverPool{ServerID: "host-a/1/operator", Drivers: 4, MovesHonorPendingDropFence: true}
+	svc.heartbeatDriverPool(t.Context(), server)
+
+	pools.mu.Lock()
+	pools.hang = true
+	pools.mu.Unlock()
+	draining := svc.stopCountingDrivers(t.Context(), server)
+	assert.Equal(t, 0, draining.Drivers)
+	live, err := pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, 4, live[0].Drivers, "a write that timed out leaves the old count")
+
+	pools.mu.Lock()
+	pools.hang = false
+	pools.mu.Unlock()
+	svc.heartbeatDriverPool(t.Context(), draining)
+	live, err = pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, 0, live[0].Drivers)
+	assert.True(t, live[0].MovesHonorPendingDropFence)
+}
+
 // The heartbeat keeps the row fresh on its own cadence while the operator runs.
 func TestOperatorHeartbeatsOnItsInterval(t *testing.T) {
 	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})

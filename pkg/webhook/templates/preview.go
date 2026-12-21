@@ -2334,6 +2334,29 @@ func PreviewCommentApplyBlockedMergedPR() string {
 	return RenderApplyBlockedClosedPR("staging", previewRequestedBy, true)
 }
 
+// previewForkPR is the fork and author the fork PR previews name.
+var previewForkPR = ForkPRData{Author: "stranger", HeadRepo: "stranger/orders-service"}
+
+// PreviewCommentAutoPlanNotRunForFork renders a sample comment for a PR from a
+// fork whose author the repository does not trust, which SchemaBot does not
+// plan on its own.
+func PreviewCommentAutoPlanNotRunForFork() string {
+	return RenderAutoPlanNotRunForFork(previewForkPR)
+}
+
+// PreviewCommentPlanBlockedForkPR renders a sample plan rejection for a PR
+// from a fork whose author the repository does not trust, commented by someone
+// who is not an owner, member, or collaborator either.
+func PreviewCommentPlanBlockedForkPR() string {
+	return RenderPlanBlockedForkPR("staging", previewRequestedBy, previewForkPR)
+}
+
+// PreviewCommentApplyBlockedForkPR renders a sample apply rejection for a PR
+// from a fork whose author the repository does not trust.
+func PreviewCommentApplyBlockedForkPR() string {
+	return RenderApplyBlockedForkPR("staging", previewRequestedBy, previewForkPR)
+}
+
 // PreviewCommentApplyConfirmNoLock renders a sample "no lock found" comment.
 func PreviewCommentApplyConfirmNoLock() string {
 	return RenderApplyConfirmNoLock("testapp", "staging")

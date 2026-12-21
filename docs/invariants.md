@@ -666,6 +666,23 @@ terminal and the JSON error; and
 `TestMainWritesToStderrOnlyThroughErrorLine` (`pkg/cmd/cli/cli_test.go`) holding the CLI's error
 lines to `errorLine` (`pkg/cmd/cli/cli.go`).
 
+### AV-20: A freed driver goes to the apply that holds the fewest
+
+When a driver is free to start an operation, it starts one for the apply holding the fewest drivers
+among the applies with an operation it can start, and applies holding the same number go oldest
+first. Applies that run at once therefore share the drivers, and a wide apply never keeps every
+driver while a narrower one waits behind it. Recovering an operation whose driver crashed,
+delivering a stop or cancel, and running a deploy an operator started are not ordered this way,
+and applies that wait on a person take drivers in turn instead (AV-16).
+
+*Breaks if violated:* each operation a wide apply finishes hands its driver straight back to that
+apply, so an apply that started a moment later waits for every operation of the first one.
+*Enforced:* the claim's walk over held-driver levels, `claimFewestHeldFirst` and
+`heldDriverCeilingClause` (`pkg/storage/internal/sqlstore/apply_operations.go`), which the operator
+turns on for every claim it makes (`storage.ClaimFewestHeldFirst`, `pkg/api/operator.go`), with
+`TestMySQLFewestHeldFirst` and `TestPostgresFewestHeldFirst`
+(`pkg/storage/internal/sqlstore/fewest_held_first_test.go`).
+
 ## Merge gate (MG)
 
 The GitHub Check Run gate is the tier-0 safety feature: it is what stands between a schema PR
@@ -2949,6 +2966,33 @@ pull request closed without merging and unlock. *Enforced:* `enforcePRReadyToApp
 `pkg/webhook/apply_gating.go`, which the apply and apply-confirm commands in
 `pkg/webhook/apply_handlers.go` call before they plan, and `refusePRNotReadyToApply` on the final
 PR read in `pkg/webhook/apply_execute.go` after the re-plan.
+
+### AZ-16: A pull request is planned on its own or applied only when its author is trusted
+
+SchemaBot plans a pull request without being asked only when the repository trusts where the change
+came from: the head branch is in the repository itself, or the author is an owner, member, or
+collaborator of it. Any other pull request that touches managed schema waits for an owner, member,
+or collaborator to ask for a plan, and until then its check is pending and never passing (MG-1,
+MG-2). A plan request from anyone else, its author included, is refused. Such a pull request is
+never applied: its change has to move to a branch of the repository first. A trust answer the code
+host leaves out counts as untrusted. *Breaks if violated:* anyone who can open a pull request from
+a fork makes SchemaBot connect to the repository's databases and run a plan against them.
+*Enforced:* `autoPlanAuthorTrusted` (`pkg/webhook/auto_plan_author_gate.go`), checked by
+`dispatchAutoPlanForPR` (`pkg/webhook/pull_request.go`), which plans every pull request event,
+check re-run, and backfill; by `replanAfterTerminalApply` (`pkg/webhook/handler.go`), which
+re-plans a head that moved during an apply; and by the merge gate's sibling re-plan
+(`pkg/webhook/merge_gate.go`), which blocks the check in place of the re-plan;
+`enforceTrustedForkPlan` (`pkg/webhook/auto_plan_author_gate.go`), which refuses the plan command
+from an untrusted commenter; and `enforceTrustedForkApply` (`pkg/webhook/apply_gating.go`), which
+refuses the apply and apply-confirm commands;
+`TestAutoPlanAuthorTrusted` and `TestReplanAfterTerminalApplySkipsAnUntrustedForkHead`
+(`pkg/webhook/auto_plan_author_gate_test.go`),
+`TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor`,
+`TestE2EAutoPlanPlansAForkPRFromAMember`, `TestE2EApplyRefusesAForkPRFromAnOutsideAuthor`,
+`TestE2EPlanCommandOnAForkPRRequiresATrustedCommenter`,
+`TestE2EMergeGateBlocksAForkPRFromAnOutsideAuthorInsteadOfReplanning`, and
+`TestE2EMergeGateBlocksAForkPRPastTheReplanCapWithThePlanCommand`
+(`pkg/webhook/auto_plan_author_gate_integration_test.go`).
 
 ## Structural enforcement
 
