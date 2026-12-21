@@ -613,6 +613,43 @@ func TestMergeGateRequests(t *testing.T, h Harness) {
 		require.Error(t, err, "a missing floor is refused rather than read as no floor")
 	})
 
+	// A rollback whose only work was restoring tables is stored already
+	// completed, with no drive to stamp its times. Create records them, so the
+	// sweep backfills its merge gate request if the inline record is lost.
+	t.Run("FindCompletedAppliesMissingRequestFindsAnApplyStoredCompleted", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		lock := CreateLockWithPR(t, store, "db_sweep_stored_completed", storage.DatabaseTypeMySQL, "org/repo", 86)
+		completedAt := time.Now().UTC().Truncate(time.Second)
+		apply := &storage.Apply{
+			ApplyIdentifier: "apply_sweep_stored_completed",
+			LockID:          lock.ID,
+			Database:        lock.DatabaseName,
+			DatabaseType:    lock.DatabaseType,
+			Repository:      lock.Repository,
+			PullRequest:     lock.PullRequest,
+			Environment:     "staging",
+			Engine:          storage.EngineForType(lock.DatabaseType),
+			State:           state.Apply.Completed,
+			StartedAt:       &completedAt,
+			CompletedAt:     &completedAt,
+		}
+		id, err := store.Applies().Create(ctx, apply)
+		require.NoError(t, err)
+
+		stored, err := store.Applies().Get(ctx, id)
+		require.NoError(t, err)
+		require.NotNil(t, stored.StartedAt)
+		require.NotNil(t, stored.CompletedAt)
+		assert.WithinDuration(t, completedAt, *stored.StartedAt, time.Second)
+		assert.WithinDuration(t, completedAt, *stored.CompletedAt, time.Second)
+
+		applies, err := store.MergeGateRequests().FindCompletedAppliesMissingRequest(ctx, time.Hour, completedAt.Add(-time.Minute), 10)
+		require.NoError(t, err)
+		require.Len(t, applies, 1)
+		assert.Equal(t, apply.ApplyIdentifier, applies[0].ApplyIdentifier)
+	})
+
 	// A driver is hard-killed on the request's final attempt, leaving it
 	// wedged in processing with an expired lease that ClaimNext will never
 	// hand out. The stuck sweep terminalizes exactly those rows; a wedged row

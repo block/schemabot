@@ -93,7 +93,7 @@ func (c *GRPCClient) sendRemoteCutoverSetShare(ctx context.Context, apply *stora
 	if stopReq, err := pendingControlRequest(ctx, c.storage, apply, storage.ControlOperationStop); err != nil {
 		return fmt.Errorf("check pending stop request before pending gRPC cutover for apply %s: %w", apply.ApplyIdentifier, err)
 	} else if stopReq != nil {
-		return fmt.Errorf("process pending gRPC cutover for apply %s: schema change has a pending stop request; cutover is blocked until stop is processed", apply.ApplyIdentifier)
+		return fmt.Errorf("process pending gRPC cutover for apply %s: schema change has a pending stop request. Cutover is blocked until stop is processed", apply.ApplyIdentifier)
 	}
 	remoteID := scope.remoteApplyID(apply)
 	if remoteID == "" {
@@ -122,14 +122,17 @@ func (c *GRPCClient) sendRemoteCutoverSetShare(ctx context.Context, apply *stora
 	}
 	resp, err := c.client.Cutover(ctx, req)
 	if err != nil {
-		if isAmbiguousRemoteCallError(err) {
+		if isCutoverOutcomeUnknownError(err) {
 			// The data plane records a cutover durably on receipt and answers
 			// a re-send of the command with the request it already holds or
-			// the outcome it settled, so a call that ended without an answer
+			// the outcome it settled, so a call that ended without a verdict
 			// leaves the request pending for the next drive tick to re-send.
-			logger.WarnContext(ctx, "remote cutover call ended without an answer; the cutover request stays pending and the next drive re-sends it",
-				"requested_by", controlRequestCaller(controlReq), "drive_operation_id", operationID, "remote_apply_id", remoteID, "error", err)
-			return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: outcome unknown, request left pending: %w", apply.ApplyIdentifier, remoteID, err)
+			return c.holdUnansweredRemoteCutover(ctx, unansweredRemoteCutover{
+				apply: apply, request: controlReq, operationID: operationID, remoteID: remoteID,
+				fail: func(reason string) (bool, error) {
+					return failCutoverSetIfCurrent(ctx, c.storage, logger, apply, controlReq, ids, operationID, reason, remoteID)
+				},
+			}, err)
 		}
 		return c.failRemoteCutoverSetShare(ctx, apply, controlReq, logger, ids, operationID, remoteID, fmt.Sprintf("remote cutover failed: %v", err))
 	}
@@ -138,6 +141,12 @@ func (c *GRPCClient) sendRemoteCutoverSetShare(ctx context.Context, apply *stora
 	}
 	if !resp.Accepted {
 		return c.failRemoteCutoverSetShare(ctx, apply, controlReq, logger, ids, operationID, remoteID, controlRefusalMessage(storage.ControlOperationCutover, resp.ErrorMessage))
+	}
+	// The share is re-sent on every tick until the whole set resolves, so an
+	// answered send clears an earlier lost answer's stamp. Otherwise one later
+	// lost answer would close a window opened long before.
+	if err := clearOutcomeUnknown(ctx, c.storage, apply, controlReq, operationID, logger); err != nil {
+		return fmt.Errorf("request remote gRPC cutover for apply %s operation %d remote %s: %w", apply.ApplyIdentifier, operationID, remoteID, err)
 	}
 	if alreadySent {
 		logger.DebugContext(ctx, "the remote apply still holds this drive's share of the pending gRPC cutover request; waiting for the rest of the set",

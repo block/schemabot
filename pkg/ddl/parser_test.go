@@ -129,7 +129,7 @@ func TestPackageHelpersPropagateDefaultParserErrors(t *testing.T) {
 func TestSeamClassifyRejectsMultiStatement(t *testing.T) {
 	_, _, err := ClassifyStatement("CREATE TABLE `a` (`id` INT); DROP TABLE `b`;")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "split with SplitStatements before classifying")
+	assert.Contains(t, err.Error(), "Split with SplitStatements before classifying")
 }
 
 func TestTiDBSplitReturnsEachStatementText(t *testing.T) {

@@ -222,6 +222,68 @@ func assertCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T, store stor
 	require.NoError(t, events.MarkCommandCommentPosting(ctx, reopened.ID, reopened.LeaseToken, storage.WebhookCommandCommentAutomaticApply))
 }
 
+func TestWebhookEventStore_StuckSweepReadsEachRowUnderItsLock(t *testing.T) {
+	clearTables(t)
+	assertStuckSweepReadsEachRowUnderItsLock(t, NewMySQL(testDB), testDB, func(query string) string { return query })
+}
+
+// assertStuckSweepReadsEachRowUnderItsLock acts between the sweep's list and
+// its per-row lock. Progress a driver records there is in the row the sweep
+// returns, and a row a redelivery reopened there is left to the redelivery.
+// The stuck shape is written with raw SQL, so each dialect suite runs it;
+// rebind adapts its placeholders.
+func assertStuckSweepReadsEachRowUnderItsLock(t *testing.T, store storage.Storage, db *sql.DB, rebind func(string) string) {
+	t.Helper()
+	ctx := t.Context()
+	events := store.WebhookEvents()
+	stuck := func(deliveryID string) *storage.WebhookEvent {
+		_, err := events.Create(ctx, &storage.WebhookEvent{
+			DeliveryID: deliveryID, Event: "issue_comment", Action: "created", Repository: "block/example",
+			PullRequest: 123, Payload: []byte(`{}`),
+		})
+		require.NoError(t, err)
+		claimed, err := events.FindNext(ctx, "driver-a", time.Minute)
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		require.Equal(t, deliveryID, claimed.DeliveryID)
+		require.NoError(t, events.RecordCommandPlan(ctx, claimed.ID, claimed.LeaseToken,
+			storage.WebhookCommandPlan{PlanID: "plan-" + deliveryID, LockOwner: "block/example#123"}))
+		_, err = db.ExecContext(ctx, rebind(`UPDATE webhook_events SET attempts = ?, lease_expires_at = ? WHERE id = ?`),
+			storage.MaxWebhookEventAttempts, time.Now().UTC().Add(-time.Hour), claimed.ID)
+		require.NoError(t, err)
+		return claimed
+	}
+	late := stuck("stuck-progress-late")
+	stuck("stuck-redelivered")
+
+	inbox := events.(*webhookEventStore)
+	t.Cleanup(func() { inbox.hooks = webhookEventHooks{} })
+	inbox.hooks.afterStuckSelect = func() {
+		inbox.hooks.afterStuckSelect = nil
+		require.NoError(t, events.MarkCommandCommentPosting(ctx, late.ID, late.LeaseToken, storage.WebhookCommandCommentPendingConfirmation))
+		require.NoError(t, events.MarkCommandCommentPosted(ctx, late.ID, late.LeaseToken, 4242))
+		reopened, err := events.Create(ctx, &storage.WebhookEvent{
+			DeliveryID: "stuck-redelivered", Event: "issue_comment", Action: "created", Repository: "block/example",
+			PullRequest: 123, Payload: []byte(`{}`),
+		})
+		require.NoError(t, err)
+		require.True(t, reopened, "the redelivery reopens the row whose lease expired")
+	}
+
+	terminated, err := events.TerminateStuckProcessing(ctx, "reconciler sweep")
+	require.NoError(t, err)
+	require.Len(t, terminated, 1, "the reopened row belongs to its redelivery, not the sweep")
+	assert.Equal(t, "stuck-progress-late", terminated[0].DeliveryID)
+	require.NotNil(t, terminated[0].CommandProgress)
+	assert.NotNil(t, terminated[0].CommandProgress.CommentPostedAt, "the sweep returns the progress recorded before it locked the row")
+	assert.Equal(t, int64(4242), terminated[0].CommandProgress.CommentID)
+
+	redelivered, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "stuck-redelivered")
+	require.NoError(t, err)
+	require.NotNil(t, redelivered)
+	assert.Equal(t, storage.WebhookEventPending, redelivered.State, "the sweep does not fail a row a redelivery reopened")
+}
+
 // assertDeleteTerminalOlderThan ages rows on the database clock and checks
 // which survive a purge. The aging statement is rendered SQL, so each dialect
 // suite runs it; rebind adapts that raw statement's placeholders.

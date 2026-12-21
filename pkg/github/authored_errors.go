@@ -30,7 +30,7 @@ func (e *DatabaseNotFoundError) AuthoredText() (string, bool) {
 	if len(e.UnreadableConfigs) == 1 {
 		noun = "config"
 	}
-	return fmt.Sprintf("%s; SchemaBot could not read %d schemabot.yaml %s, so the database may be declared in one of them",
+	return fmt.Sprintf("%s. SchemaBot could not read %d schemabot.yaml %s, so the database may be declared in one of them",
 		e.Error(), len(e.UnreadableConfigs), noun), false
 }
 

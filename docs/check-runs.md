@@ -449,6 +449,12 @@ SchemaBot listens to these GitHub `pull_request` webhook actions:
 
 Other `pull_request` actions are ignored by the check-run lifecycle.
 
+GitHub never resends a webhook that failed, so a lost `pull_request` delivery
+would leave a head with no check. SchemaBot stores each delivery before it acts
+on it, recovers a lost push from the `check_suite` delivery sent beside it, and
+scans open PRs for heads no delivery planned. See
+[Webhook recovery](webhook-recovery.md).
+
 ### Merge Queue Events
 
 When a repository uses a GitHub merge queue, branch protection re-evaluates the
@@ -980,8 +986,8 @@ does: a plan-only or rolled-back row turns successful, and a row an apply
 owns stays blocked until the target is reconciled. A plan comment naming one
 database (`-d`) leaves the other databases' rows as they are. To compare the pull request with
 the target, add or toggle a `# nonce` comment line in that database's
-`schemabot.yaml` and plan again; an empty plan means the two match (see
-[reconciling drift with a nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit)).
+`schemabot.yaml` and plan again. An empty plan means the two match. See
+[reconciling drift with a nonce edit](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit).
 The `do:` line says so.
 
 ### Backfilling missing Check Runs
@@ -992,7 +998,9 @@ backfill for PRs that predate check enablement. Per open PR it reports heads
 whose expected SchemaBot Check Run is missing and (outside `--dry-run`)
 recreates each by replaying the auto-plan flow server-side. Check Runs that
 exist but never completed are reported for investigation, never acted on — an
-uncompleted run can belong to a genuinely in-flight apply.
+uncompleted run can belong to a genuinely in-flight apply. The automatic layers
+that run before an operator needs this command, and a runbook for it, are in
+[Webhook recovery](webhook-recovery.md#running-checks-backfill).
 
 A PR that changes managed schema needs a plan to recreate its check, and a
 plan reads every changed database's schema once per environment. Without
@@ -1468,8 +1476,8 @@ The primary target is held to the confirmed plan while the environment has
 several targets, and also when the confirmed round stored plans for other
 targets, even if the rollout has since shrunk to the primary target alone.
 If the primary member's deployment or target changed since review, confirmation
-refuses even identical DDL, releases the pending confirmation, and asks for a fresh
-apply to review the current targets. It does not remap consent between members,
+refuses even identical DDL and asks for a fresh apply to review the current
+targets. It does not remap consent between members,
 and the same refusal, with the same reason, applies whichever comment the
 confirmation acts on, a single target's included: a target whose deployment or
 target changed is not the one the comment reviewed. An automatic apply plans and
@@ -1711,7 +1719,7 @@ another SchemaBot deployment.
 | --- | --- | --- |
 | `success` on the PR head commit | Yes | Prior environment is clean for the commit being applied. |
 | `action_required` on the PR head commit | No | Apply each verified pending database. If a remote check gives no verified list, open the linked check for details. |
-| `action_required` held by a stopped apply | No | Start the stopped apply in the prior environment again. |
+| `action_required` held by a stopped apply | No | Settle the stopped apply in the prior environment. Start it again, or apply the pull request's current schema there, which takes over the stopped copy. Cancelling it alone does not clear the gate. The [`apply_stopped` disposition](cli.md#dispositions) gives the exact commands. |
 | `in_progress` | No | Wait for the prior environment to finish. |
 | `failure` on the PR head commit | No | Fix and re-apply the prior environment. |
 | Completed on another commit | No | The result says nothing about the commit being applied. Re-check the prior environment on the PR head with `schemabot plan -e <prior-environment>`. |
@@ -1736,7 +1744,9 @@ environment:
   the deployment's configured check name. The run's conclusion decides whether
   the apply is blocked; when it is `action_required` with a stopped-apply title
   such as "1 apply stopped", the blocked comment asks for the stopped apply to
-  be started again instead of for a fresh apply.
+  be started again instead of for a fresh apply. The
+  [`apply_stopped` disposition](cli.md#dispositions) lists every way to settle
+  it.
 
 For a remote check with pending schema changes, the publishing deployment can
 put a versioned `schemabot:pending-databases:v1` marker on the first line of

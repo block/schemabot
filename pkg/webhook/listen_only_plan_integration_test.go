@@ -10,13 +10,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -39,7 +38,7 @@ func TestE2EAutoPlanOnListenOnlyRepositoryReadsPlanInputsForUnregisteredDatabase
 
 	// The base branch changed the schema after the PR branched. A plan warns
 	// that its comment says so and that apply is blocked.
-	stale := findLogEntry(t, logs, "plan is of a branch missing newer schema changes from its base branch; the plan comment says so and apply is blocked until the branch has them")
+	stale := findLogEntry(t, logs, "plan is of a branch missing newer schema changes from its base branch. The plan comment says so and apply is blocked until the branch has them")
 	assert.Equal(t, "DEBUG", stale["level"])
 	assert.Equal(t, true, stale["listen_only"])
 }
@@ -96,10 +95,7 @@ func runListenOnlyAutoPlan(t *testing.T, allowedEnvironments, environmentDirecto
 		mux.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	var err error
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
 
 	result := setupFakeGitHubForPlan(t, mux, schemaSQL, "database: listen_only_orders\ntype: mysql\n", "listen_only_orders")
 	var compares atomic.Int32

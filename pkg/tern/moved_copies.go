@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/block/schemabot/pkg/ddl"
 
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/presentation"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -22,7 +24,10 @@ import (
 // A sequential drive runs one statement per engine call, so every copy the
 // poll reports is its task's. A grouped drive runs several, and each task takes
 // the copies of its own table; see copiesOfTaskTable.
-func recordTaskMovedCopies(logger *slog.Logger, task *storage.Task, copies []engine.MovedCopy, groupedPoll bool) {
+//
+// Every copy is recorded with its expiry (withExpiry), so no path that
+// records the engine's copies can leave the PR without the deadline.
+func (c *LocalClient) recordTaskMovedCopies(logger *slog.Logger, task *storage.Task, copies []engine.MovedCopy, groupedPoll bool) {
 	if len(copies) == 0 {
 		return
 	}
@@ -32,7 +37,31 @@ func recordTaskMovedCopies(logger *slog.Logger, task *storage.Task, copies []eng
 			return
 		}
 	}
-	task.MovedCopies = copies
+	task.MovedCopies = c.withExpiry(copies)
+}
+
+// withExpiry returns copies with each one's ExpiresAt set from this
+// deployment's retention, so the control plane can say when a copy expires
+// without asking the target. A copy with no quarantine time, or a deployment
+// whose metadata carries no retention, keeps a zero expiry.
+func (c *LocalClient) withExpiry(copies []engine.MovedCopy) []engine.MovedCopy {
+	if len(copies) == 0 {
+		return copies
+	}
+	retention := c.pendingDropsRetention()
+	out := slices.Clone(copies)
+	if retention <= 0 {
+		return out
+	}
+	for i := range out {
+		if out[i].QuarantinedAt.IsZero() {
+			c.logger.Debug("moved copy has no quarantine time, so it is recorded without an expiry",
+				"database", c.config.Database, "drop_id", out[i].DropID, "quarantine_table", out[i].QuarantineTable)
+			continue
+		}
+		out[i].ExpiresAt = presentation.PendingDropExpiresAt(out[i].QuarantinedAt, retention)
+	}
+	return out
 }
 
 // copiesOfTaskTable returns the copies whose source is the task's table,
@@ -48,7 +77,7 @@ func copiesOfTaskTable(logger *slog.Logger, task *storage.Task, copies []engine.
 	for _, c := range copies {
 		if c.SourceTable == task.TableName {
 			ofTable = append(ofTable, c)
-			schemas[c.SourceSchema] = struct{}{}
+			schemas[c.SourceNamespace] = struct{}{}
 		}
 	}
 	if len(schemas) <= 1 {
@@ -56,7 +85,7 @@ func copiesOfTaskTable(logger *slog.Logger, task *storage.Task, copies []engine.
 	}
 	var ofNamespace []engine.MovedCopy
 	for _, c := range ofTable {
-		if c.SourceSchema == task.Namespace {
+		if c.SourceNamespace == task.Namespace {
 			ofNamespace = append(ofNamespace, c)
 		}
 	}
@@ -172,7 +201,7 @@ func (q *quarantineCopies) recordOn(ctx context.Context, task *storage.Task, set
 	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settles_to", settlesTo)
 	switch result.Outcome {
 	case engine.PendingDropSettleMoved:
-		task.MovedCopies = []engine.MovedCopy{movedCopyOf(result.Copy)}
+		task.MovedCopies = c.withExpiry([]engine.MovedCopy{movedCopyOf(result.Copy)})
 		c.logger.Info("recorded the copy a DROP moved on its task, which settles without a poll", attrs...)
 		q.oweMark(task, settlesTo)
 	case engine.PendingDropSettleNeverMoved:
@@ -323,11 +352,11 @@ func (q *quarantineCopies) fence(ctx context.Context, quarantine engine.PendingD
 	attrs := append(task.LogAttrs(), "apply_id", q.apply.ApplyIdentifier, "settled_to", settledTo, "fenced", result.Fenced)
 	switch result.Outcome {
 	case engine.PendingDropSettleMoved:
-		task.MovedCopies = []engine.MovedCopy{movedCopyOf(result.Copy)}
+		task.MovedCopies = c.withExpiry([]engine.MovedCopy{movedCopyOf(result.Copy)})
 		if err := c.storage.Tasks().Update(ctx, task); err != nil {
 			task.MovedCopies = nil
-			return false, fmt.Errorf("record the copy %s.%s that DROP task %s moved after its task settled; the copy stays unmarked and nothing expires it: %w",
-				result.Copy.QuarantineSchema, result.Copy.Table, task.TaskIdentifier, err)
+			return false, fmt.Errorf("record the copy %s.%s that DROP task %s moved after its task settled (the copy stays unmarked and nothing expires it): %w",
+				result.Copy.QuarantineNamespace, result.Copy.Table, task.TaskIdentifier, err)
 		}
 		c.logger.Warn("a DROP's move landed between its task's read and its settled write; recorded the copy on the settled task", attrs...)
 		return true, nil
@@ -392,15 +421,15 @@ func (q *quarantineCopies) settle(ctx context.Context, quarantine engine.Pending
 		operationKey = storage.ShardOperationKey(task.Namespace, task.Shard, task.TableName)
 	}
 	result, err := quarantine.SettlePendingDrop(ctx, &engine.SettlePendingDropRequest{
-		Credentials:  creds,
-		Database:     c.config.Database,
-		Environment:  q.apply.Environment,
-		SourceSchema: physical,
-		SourceTable:  task.TableName,
-		OperationKey: operationKey,
-		DropID:       engine.PendingDropID(origin, task.Namespace, task.TableName),
-		Mode:         mode,
-		Record:       record,
+		Credentials:     creds,
+		Database:        c.config.Database,
+		Environment:     q.apply.Environment,
+		SourceNamespace: physical,
+		SourceTable:     task.TableName,
+		OperationKey:    operationKey,
+		DropID:          engine.PendingDropID(origin, task.Namespace, task.TableName),
+		Mode:            mode,
+		Record:          record,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("settle the move of DROP task %s on %s.%s for database %s, whose table is already gone: %w",
@@ -453,11 +482,11 @@ func (q *quarantineCopies) loadApply(ctx context.Context, task *storage.Task) er
 // movedCopyOf returns the copy a settle found as the task records it.
 func movedCopyOf(copied engine.PendingDrop) engine.MovedCopy {
 	return engine.MovedCopy{
-		SourceSchema:     copied.SourceSchema,
-		SourceTable:      copied.SourceTable,
-		QuarantineSchema: copied.QuarantineSchema,
-		QuarantineTable:  copied.Table,
-		DropID:           copied.DropID,
-		QuarantinedAt:    copied.QuarantinedAt,
+		SourceNamespace:     copied.SourceNamespace,
+		SourceTable:         copied.SourceTable,
+		QuarantineNamespace: copied.QuarantineNamespace,
+		QuarantineTable:     copied.Table,
+		DropID:              copied.DropID,
+		QuarantinedAt:       copied.QuarantinedAt,
 	}
 }

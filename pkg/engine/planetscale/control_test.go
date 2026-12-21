@@ -226,7 +226,7 @@ func TestCancel_AlreadyClosedDeployRequest(t *testing.T) {
 		_, err := e.Cancel(t.Context(), controlReq())
 
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "cancel deploy request #121 (may have been deleted; state read also failed: deploy request not found)")
+		assert.Contains(t, err.Error(), "cancel deploy request #121 (it may have been deleted, and reading its state also failed: deploy request not found)")
 		assert.Contains(t, err.Error(), "The deploy request is closed.")
 	})
 
@@ -390,7 +390,7 @@ func TestCancel_CloseResponseReportingADeployIsNotAccepted(t *testing.T) {
 		{
 			name:          "deployment state has moved to queued",
 			closeResponse: &ps.DeployRequest{Number: 42, State: deployRequestClosed, DeploymentState: deployState.Queued, DeployedAt: &deployedAt},
-			wantInError:   []string{`"queued"`, "2026-01-02T03:04:05Z", "the cancel has not taken effect"},
+			wantInError:   []string{`"queued"`, "2026-01-02T03:04:05Z", "The cancel has not taken effect"},
 		},
 		{
 			name:          "deploy timestamp set while the deployment state still reads ready",

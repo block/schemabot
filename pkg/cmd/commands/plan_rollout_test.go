@@ -16,6 +16,7 @@ import (
 
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/cmd/internal/templates"
 )
 
 // addColumnTo is one ALTER adding column to the orders table.
@@ -259,15 +260,17 @@ func TestWritePlanBody_RolloutSummaryCountsATableEveryGroupAltersOnce(t *testing
 	}
 
 	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
-	assert.Contains(t, out, "▸ targets primary/testapp_1, primary/testapp_2\n", "%s", out)
-	assert.Contains(t, out, "▸ target primary/testapp_3\n", "%s", out)
+	assert.Equal(t, 1, strings.Count(out, addEmail), "the statement every target runs is listed once:\n%s", out)
+	assertBefore(t, out, "▸ targets primary/testapp_1, primary/testapp_2, primary/testapp_3\n", addEmail)
+	assertBefore(t, out, addEmail, "▸ target primary/testapp_3\n")
+	assertBefore(t, out, "▸ target primary/testapp_3\n", indexEmail)
 	assert.True(t, strings.HasSuffix(out, "\n📋 Plan: 1 table to alter\n\n"), "the one summary closes the plan as the comment's does:\n%s", out)
 }
 
 // A sharded rollout's plans open on a header per namespace, which brings its
 // own blank line. The group heading leaves that line to the header, so one
-// blank line separates the heading from "── ns_0 ──", as one does everywhere
-// else in the plan.
+// blank line separates the heading from "── 2 schemas ──", as one does
+// everywhere else in the plan.
 func TestWritePlanBody_RolloutGroupHeadingAndNamespaceHeaderAreOneBlankLineApart(t *testing.T) {
 	inNamespaces := func(namespaces ...string) []*apitypes.SchemaChangeResponse {
 		var changes []*apitypes.SchemaChangeResponse
@@ -296,7 +299,7 @@ func TestWritePlanBody_RolloutGroupHeadingAndNamespaceHeaderAreOneBlankLineApart
 	}
 
 	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
-	assert.Contains(t, out, "▸ targets prod/payments-001, prod/payments-002\n\n  ── ns_0 ──\n", "%s", out)
+	assert.Contains(t, out, "▸ targets prod/payments-001, prod/payments-002\n\n  ── 2 schemas ──\n  ns_0, ns_1\n", "%s", out)
 	assert.NotContains(t, out, "prod/payments-002\n\n\n", "no second blank line under the heading:\n%s", out)
 	assert.Contains(t, out, "▸ target prod/payments-003\n\n  No schema changes detected\n", "%s", out)
 }
@@ -474,13 +477,36 @@ func TestWritePlanBody_RolloutDisclosesDirectExecutionUnderTheTargetThatRunsIt(t
 	}
 
 	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
-	const notice = "Direct execution: runs as native MySQL DDL, not through Spirit, and blocks writes to the table while it runs:"
-	assert.Equal(t, 1, strings.Count(out, notice), "only the target that runs it natively discloses it:\n%s", out)
-	assertBefore(t, out, "▸ target prod/payments-002", notice)
-	assert.Contains(t, out, "1. orders: table is 12 MiB, within the direct execution bound", "%s", out)
-	first, _, found := strings.Cut(out, "▸ target prod/payments-002")
-	require.True(t, found)
-	assert.NotContains(t, first, notice, "the target running it through Spirit carries no disclosure")
+	const notice = "Direct execution: runs as native MySQL DDL, not through Spirit:"
+	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `region`"), "both targets run the statement, so it is listed once:\n%s", out)
+	assert.Equal(t, 1, strings.Count(out, notice), "%s", out)
+	assert.Contains(t, out, "1. orders on target prod/payments-002: table is 12 MiB, within the direct execution bound\n  📖 Docs: ", "the notice names the only target that runs it natively, then its docs:\n%s", out)
+}
+
+// Three targets run the same ALTER, and only one of them flags it unsafe:
+// its own table holds data the change would lose. The statement is listed
+// once, and the unsafe change names the one target that flags it.
+func TestWritePlanBody_RolloutNamesTheTargetThatFlagsASharedStatementUnsafe(t *testing.T) {
+	unsafe := addColumnTo("region")
+	unsafe[0].TableChanges[0].IsUnsafe = true
+	unsafe[0].TableChanges[0].UnsafeReason = "narrows a column that holds longer values"
+	plan := &apitypes.PlanResponse{
+		Database: "orders",
+		Engine:   "spirit",
+		Changes:  addColumnTo("region"),
+		Rollout: &apitypes.PlanRolloutResponse{
+			Members:     3,
+			Independent: true,
+			Groups: []*apitypes.PlanMemberGroupResponse{
+				{Members: []string{"prod/payments-001", "prod/payments-002"}, Primary: true, Changes: addColumnTo("region")},
+				{Members: []string{"prod/payments-003"}, Changes: unsafe},
+			},
+		},
+	}
+
+	out := stripAnsi(captureStdout(func() { writePlanBody(plan, "", false) }))
+	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `region`"), "every target runs the statement, so it is listed once:\n%s", out)
+	assertBefore(t, out, "Unsafe Changes Detected", "orders on target prod/payments-003: narrows a column that holds longer values")
 }
 
 // The primary plan that reported errors is the only plan the server makes, so
@@ -590,6 +616,40 @@ func TestPlanResponse_RolloutUnsafeChangesKeepTheSameTableInEachNamespace(t *tes
 		assert.Equal(t, "legacy", c.Table)
 		assert.Equal(t, "DROP TABLE `legacy`", c.DDL)
 	}
+}
+
+// One group's members each hold the database under a schema of their own,
+// so its drop names the first member's schema. The unsafe changes name, and
+// count, every member's own schema: consent to the drop covers all three
+// schemas it runs in, not the two the groups list.
+func TestPlanResponse_RolloutUnsafeChangesNameEachMembersOwnSchema(t *testing.T) {
+	dropIn := func(namespace string) []*apitypes.SchemaChangeResponse {
+		return []*apitypes.SchemaChangeResponse{{
+			Namespace: namespace,
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName: "legacy", Namespace: namespace, DDL: "DROP TABLE `legacy`", ChangeType: "drop", IsUnsafe: true, UnsafeReason: "drops a table",
+			}},
+		}}
+	}
+	plan := &apitypes.PlanResponse{
+		DatabaseType: "mysql",
+		Changes:      dropIn("ledger_0"),
+		Rollout: &apitypes.PlanRolloutResponse{
+			Members: 3,
+			Groups: []*apitypes.PlanMemberGroupResponse{
+				{Members: paymentsTargets(1, 2), MemberNamespaces: []string{"ledger_0", "ledger_1"}, Primary: true, Changes: dropIn("ledger_0")},
+				{Members: paymentsTargets(3, 3), Changes: dropIn("ledger_2")},
+			},
+		},
+	}
+
+	unsafe := plan.RolloutUnsafeChanges()
+	var namespaces []string
+	for _, c := range unsafe {
+		namespaces = append(namespaces, c.Namespace)
+		assert.Equal(t, 3, c.PlanNamespaces, "every member's schema counts toward the scope")
+	}
+	assert.Equal(t, []string{"ledger_0", "ledger_1", "ledger_2"}, namespaces)
 }
 
 func assertBefore(t *testing.T, out, first, second string) {
@@ -1088,7 +1148,7 @@ func TestApplyCmd_SuggestedCommandsDoNotRepeatTheRecordedEnvironment(t *testing.
 // refuses both from the plan, before it checks or takes the lock and before
 // it asks the server to apply, so a refused apply holds nothing.
 func TestApplyCmd_RefusesAnUnsupportedMultiTargetShapeBeforeLocking(t *testing.T) {
-	const spansDeployments = "orders/production rolls out to 3 targets across 2 deployments, and an apply to more than one deployment is not supported yet when a deployment has several targets; apply one target at a time, starting with --target payments-001"
+	const spansDeployments = "orders/production rolls out to 3 targets across 2 deployments, and an apply to more than one deployment is not supported yet when a deployment has several targets. Apply one target at a time, starting with --target payments-001"
 	for name, tt := range map[string]struct {
 		rollout      *apitypes.PlanRolloutResponse
 		deferCutover bool
@@ -1128,7 +1188,7 @@ func TestApplyCmd_RefusesAnUnsupportedMultiTargetShapeBeforeLocking(t *testing.T
 // nothing to apply, so the CLI says so and succeeds: an operator who applied
 // each target in turn can confirm the whole rollout converged with one apply.
 func TestApplyCmd_ConvergedUnsupportedMultiTargetShapeIsANoOp(t *testing.T) {
-	const spansDeployments = "orders/production rolls out to 3 targets across 2 deployments, and an apply to more than one deployment is not supported yet when a deployment has several targets; apply one target at a time, starting with --target payments-001"
+	const spansDeployments = "orders/production rolls out to 3 targets across 2 deployments, and an apply to more than one deployment is not supported yet when a deployment has several targets. Apply one target at a time, starting with --target payments-001"
 	rollout := &apitypes.PlanRolloutResponse{
 		Members: 3, MultiTarget: true, ShapeRefusal: spansDeployments,
 		Groups: []*apitypes.PlanMemberGroupResponse{{Members: paymentsTargets(1, 3), Primary: true, Changes: []*apitypes.SchemaChangeResponse{}}},
@@ -1172,4 +1232,90 @@ func TestWritePlanBody_SameDDLUnderOwnSchemasReadsAsOneGroup(t *testing.T) {
 	assert.Contains(t, out, "▸ all 2 targets\n  prod/payments-001 (orders_1_production),\n  prod/payments-002 (orders_2_production)\n", "%s", out)
 	assert.NotContains(t, out, "── orders_1_production ──", "%s", out)
 	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `region`"), "the DDL is shown once")
+}
+
+// Three targets each hold four schemas of a database and drop the same table
+// in each one. The drop is listed once, and its schemas are counted against
+// the twelve the rollout changes a table in, not the four of one target's
+// plan, so the consent disclosure reads "in all 12 schemas".
+func TestPlanResponse_RolloutUnsafeChangesCountEverySchemaTheRolloutChanges(t *testing.T) {
+	dropIn := func(namespaces ...string) []*apitypes.SchemaChangeResponse {
+		var changes []*apitypes.SchemaChangeResponse
+		for _, ns := range namespaces {
+			changes = append(changes, &apitypes.SchemaChangeResponse{
+				Namespace: ns,
+				TableChanges: []*apitypes.TableChangeResponse{{
+					TableName: "legacy", Namespace: ns, DDL: "DROP TABLE `legacy`", ChangeType: "drop", IsUnsafe: true, UnsafeReason: "drops a table",
+				}},
+			})
+		}
+		return changes
+	}
+	plan := &apitypes.PlanResponse{
+		DatabaseType: "mysql",
+		Changes:      dropIn("quotes_0", "quotes_1", "quotes_2", "quotes_3"),
+		Rollout: &apitypes.PlanRolloutResponse{
+			Members: 3,
+			Groups: []*apitypes.PlanMemberGroupResponse{
+				{Members: paymentsTargets(1, 1), Primary: true, Changes: dropIn("quotes_0", "quotes_1", "quotes_2", "quotes_3")},
+				{Members: paymentsTargets(2, 2), Changes: dropIn("quotes_4", "quotes_5", "quotes_6", "quotes_7")},
+				{Members: paymentsTargets(3, 3), Changes: dropIn("quotes_8", "quotes_9", "quotes_10", "quotes_11")},
+			},
+		},
+	}
+
+	unsafe := plan.RolloutUnsafeChanges()
+	require.Len(t, unsafe, 12)
+	for _, c := range unsafe {
+		assert.Equal(t, 12, c.PlanNamespaces, "the drop in %s is counted against every schema of the rollout", c.Namespace)
+	}
+	out := stripAnsi(captureStdout(func() { templates.WriteUnsafeChangesBlocked(unsafe, nil) }))
+	assert.Contains(t, out, "legacy in all 12 schemas: drops a table", "%s", out)
+}
+
+// A Vitess rollout drops a table in two keyspaces and removes a VSchema entry
+// in one. The table drops name their keyspace, but the VSchema finding names
+// its keyspace through its file, so it carries no namespace of its own and
+// its line names the keyspace once.
+func TestPlanResponse_RolloutUnsafeChangesLeaveVSchemaFindingsUnscoped(t *testing.T) {
+	dropIn := func(namespace string) *apitypes.SchemaChangeResponse {
+		return &apitypes.SchemaChangeResponse{
+			Namespace: namespace,
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName: "legacy", Namespace: namespace, DDL: "DROP TABLE `legacy`", ChangeType: "drop", IsUnsafe: true, UnsafeReason: "drops a table",
+			}},
+		}
+	}
+	commerce := dropIn("commerce")
+	commerce.Metadata = map[string]string{
+		apitypes.VSchemaChangedMetadataKey:   "true",
+		apitypes.VSchemaDeletionsMetadataKey: "{corrupt",
+	}
+	changes := []*apitypes.SchemaChangeResponse{commerce, dropIn("customer")}
+	plan := &apitypes.PlanResponse{
+		DatabaseType: "vitess",
+		Changes:      changes,
+		Rollout: &apitypes.PlanRolloutResponse{
+			Members: 1,
+			Groups:  []*apitypes.PlanMemberGroupResponse{{Members: paymentsTargets(1, 1), Primary: true, Changes: changes}},
+		},
+	}
+
+	unsafe := plan.RolloutUnsafeChanges()
+	require.Len(t, unsafe, 3)
+	var vschema []apitypes.UnsafeChange
+	for _, c := range unsafe {
+		if c.ChangeType == apitypes.VSchemaChangeType {
+			vschema = append(vschema, c)
+			continue
+		}
+		assert.Equal(t, 2, c.PlanNamespaces, "the drop in %s counts both keyspaces", c.Namespace)
+	}
+	require.Len(t, vschema, 1)
+	assert.Equal(t, "commerce/vschema.json", vschema[0].Table)
+	assert.Empty(t, vschema[0].Namespace, "the VSchema file already names its keyspace")
+	assert.Zero(t, vschema[0].PlanNamespaces)
+	out := stripAnsi(captureStdout(func() { templates.WriteUnsafeChangesBlocked(unsafe, nil) }))
+	assert.Contains(t, out, "commerce/vschema.json: VSchema deletions", "%s", out)
+	assert.NotContains(t, out, "commerce/vschema.json in", "%s", out)
 }

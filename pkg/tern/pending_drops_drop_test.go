@@ -39,25 +39,25 @@ func (c *pendingDropDroppingClient) DropPendingDrop(context.Context, *ternv1.Dro
 // is not retried, because the DROP TABLE may have landed.
 func TestGRPCClientDropPendingDrop(t *testing.T) {
 	req := &ternv1.DropPendingDropRequest{Database: "shop", Type: storage.DatabaseTypeMySQL, Environment: "staging", Target: "shop-eu",
-		SourceSchema: "shop_eu", Table: "20261208143022123_users", DropId: "drop-3e9b0c7d21a4f586"}
+		SourceNamespace: "shop_eu", Table: "20261208143022123_users", DropId: "drop-3e9b0c7d21a4f586"}
 	logger := slog.New(slog.DiscardHandler)
 
 	t.Run("a refusal passes through", func(t *testing.T) {
 		answering := &pendingDropDroppingClient{resp: &ternv1.DropPendingDropResponse{
 			Refusal:        ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED,
-			Copy:           &ternv1.PendingDropCopy{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users"},
+			Copy:           &ternv1.PendingDropCopy{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users"},
 			ServerIdentity: "3e9b0c7d-21a4-11ef-a586-0242ac120002",
 		}}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		resp, err := client.DropPendingDrop(t.Context(), req)
 		require.NoError(t, err)
 		assert.Equal(t, ternv1.DropPendingDropRefusal_DROP_PENDING_DROP_REFUSAL_NOT_EXPIRED, resp.GetRefusal())
-		assert.Equal(t, "shop_eu", resp.GetCopy().GetSourceSchema())
+		assert.Equal(t, "shop_eu", resp.GetCopy().GetSourceNamespace())
 		assert.Equal(t, "3e9b0c7d-21a4-11ef-a586-0242ac120002", resp.GetServerIdentity())
 	})
 	t.Run("a retry reports a copy an earlier drop removed", func(t *testing.T) {
 		answering := &pendingDropDroppingClient{resp: &ternv1.DropPendingDropResponse{
-			Copy:           &ternv1.PendingDropCopy{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"},
+			Copy:           &ternv1.PendingDropCopy{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users", DropId: "drop-3e9b0c7d21a4f586"},
 			AlreadyDropped: true,
 		}}
 		client := newRetryTestClient(t, NewServer(answering, logger))
@@ -80,7 +80,7 @@ func TestGRPCClientDropPendingDrop(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidPendingDropDropRequest)
 		assert.Equal(t, codes.InvalidArgument, status.Code(err))
 		assert.ErrorContains(t, err, "drop_id is required")
-		assert.NotContains(t, err.Error(), "see data plane logs")
+		assert.NotContains(t, err.Error(), "See data plane logs")
 	})
 	t.Run("a data plane that predates the RPC", func(t *testing.T) {
 		client := newRetryTestClient(t, &ternv1.UnimplementedTernServer{})
@@ -92,7 +92,7 @@ func TestGRPCClientDropPendingDrop(t *testing.T) {
 		answering := &pendingDropDroppingClient{err: errors.New("drop on 10.0.4.17:3306 timed out: Error 1045: Access denied for user 'tern'")}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		_, err := client.DropPendingDrop(t.Context(), req)
-		require.ErrorContains(t, err, "drop pending drop failed; see data plane logs")
+		require.ErrorContains(t, err, "drop pending drop failed. See data plane logs")
 		assert.NotContains(t, err.Error(), "10.0.4.17")
 		assert.NotContains(t, err.Error(), "Access denied")
 		assert.Equal(t, 1, answering.calls)
@@ -102,12 +102,12 @@ func TestGRPCClientDropPendingDrop(t *testing.T) {
 // Every refusal the target makes is reported as a refusal with the copy it is
 // about, so a driver can tell a copy to retry later from one to stop on.
 func TestDropRefusalOfCoversEveryRefusal(t *testing.T) {
-	about := engine.PendingDrop{Table: "20261208143022123_users", SourceSchema: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}
+	about := engine.PendingDrop{Table: "20261208143022123_users", SourceNamespace: "shop_eu", SourceTable: "users", DropID: "drop-3e9b0c7d21a4f586"}
 	for _, mapped := range dropRefusals {
 		refusal, copied, ok := dropRefusalOf(fmt.Errorf("drop: %w", &engine.PendingDropRefusedError{Copy: about, Reason: mapped.err}))
 		assert.True(t, ok, "%v", mapped.err)
 		assert.Equal(t, mapped.refusal, refusal)
-		assert.Equal(t, "shop_eu", copied.GetSourceSchema(), "%v", mapped.err)
+		assert.Equal(t, "shop_eu", copied.GetSourceNamespace(), "%v", mapped.err)
 	}
 	// NO_RETENTION is decided before the engine is asked, so no engine error
 	// maps to it.
@@ -125,10 +125,10 @@ func TestDropRefusalOfCoversEveryRefusal(t *testing.T) {
 // A local client whose engine has no quarantine refuses to drop rather than
 // open its target.
 func TestLocalClientDropPendingDropRefusesEnginesWithoutAQuarantine(t *testing.T) {
-	for _, databaseType := range []string{storage.DatabaseTypeVitess, storage.DatabaseTypePostgres} {
+	for _, databaseType := range []string{storage.DatabaseTypeVitess} {
 		t.Run(databaseType, func(t *testing.T) {
 			client := newResolveTestClient(databaseType, "unused", nil)
-			_, err := client.DropPendingDrop(t.Context(), &ternv1.DropPendingDropRequest{Database: "shop", SourceSchema: "shop_eu", Table: "20261203140509123_refunds", DropId: "drop-3e9b0c7d21a4f586"})
+			_, err := client.DropPendingDrop(t.Context(), &ternv1.DropPendingDropRequest{Database: "shop", SourceNamespace: "shop_eu", Table: "20261203140509123_refunds", DropId: "drop-3e9b0c7d21a4f586"})
 			require.ErrorIs(t, err, ErrPendingDropsUnsupported)
 		})
 	}
@@ -138,7 +138,8 @@ func TestLocalClientDropPendingDropRefusesEnginesWithoutAQuarantine(t *testing.T
 // target, as its own metadata reports it, so a control plane can never drop
 // a copy sooner than that deployment keeps it.
 func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
-	req := &ternv1.DropPendingDropRequest{Database: "shop", Environment: "staging", SourceSchema: "shop_eu", Table: "20261203140509123_refunds", DropId: "drop-3e9b0c7d21a4f586"}
+	req := &ternv1.DropPendingDropRequest{Database: "shop", Environment: "staging", SourceNamespace: "shop_eu", QuarantineNamespace: "quarantine",
+		Table: "20261203140509123_refunds", DropId: "drop-3e9b0c7d21a4f586"}
 	newClient := func(metadata map[string]string) (*LocalClient, *quarantineEngine) {
 		eng := &quarantineEngine{}
 		client := newResolveTestClient("examplesql", "examplesql://shop", nil)
@@ -158,7 +159,8 @@ func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
 		assert.Equal(t, 72*time.Hour, eng.dropped.Retention)
 		assert.Equal(t, engine.PendingDropsCleanupDrops, eng.dropped.Cleanup)
 		assert.Equal(t, "shop", eng.dropped.Database)
-		assert.Equal(t, "shop_eu", eng.dropped.SourceSchema)
+		assert.Equal(t, "shop_eu", eng.dropped.SourceNamespace)
+		assert.Equal(t, "quarantine", eng.dropped.QuarantineNamespace)
 		assert.Equal(t, "20261203140509123_refunds", eng.dropped.Table)
 		assert.Equal(t, "drop-3e9b0c7d21a4f586", eng.dropped.DropID)
 		assert.Equal(t, "server-1", resp.GetServerIdentity())
@@ -179,9 +181,9 @@ func TestLocalClientDropsUnderItsOwnPolicy(t *testing.T) {
 	})
 	t.Run("a request that names no copy never reaches the engine", func(t *testing.T) {
 		for name, mutate := range map[string]func(*ternv1.DropPendingDropRequest){
-			"no table":         func(r *ternv1.DropPendingDropRequest) { r.Table = "" },
-			"no source schema": func(r *ternv1.DropPendingDropRequest) { r.SourceSchema = "" },
-			"no drop id":       func(r *ternv1.DropPendingDropRequest) { r.DropId = "" },
+			"no table":            func(r *ternv1.DropPendingDropRequest) { r.Table = "" },
+			"no source namespace": func(r *ternv1.DropPendingDropRequest) { r.SourceNamespace = "" },
+			"no drop id":          func(r *ternv1.DropPendingDropRequest) { r.DropId = "" },
 		} {
 			client, eng := newClient(map[string]string{
 				PendingDropsRetentionMetadataKey: "72h0m0s",

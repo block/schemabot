@@ -13,11 +13,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -55,12 +53,7 @@ func buildParticipantBotCommentRequest(t *testing.T, login string) *http.Request
 func TestE2EParticipantCommentNudgeRefoldsAggregate(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, nudgeLeaderConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -108,12 +101,7 @@ func TestE2EParticipantCommentNudgeRefoldsAggregate(t *testing.T) {
 func TestE2EParticipantCommentNudgeIgnoresUntrustedBot(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, nudgeLeaderConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 	checkRuns := captureLeaderCheckRuns(mux)
 
 	h := newLeaderHandler(t, svc, client)
@@ -143,12 +131,7 @@ func TestE2EParticipantCommentNudgeLeaderOnly(t *testing.T) {
 	cfg.Repos["octocat/hello-world"] = repoCfg
 	svc := setupE2EServiceWithConfig(t, cfg)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 	checkRuns := captureLeaderCheckRuns(mux)
 
 	h := newLeaderHandler(t, svc, client)
@@ -195,12 +178,7 @@ func collectAggregateConclusion(t *testing.T, checkRuns chan checkRunCapture, na
 func TestE2EParticipantCommentNudgeFailClosedThroughRollback(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, nudgeLeaderConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -263,12 +241,7 @@ func TestE2EParticipantCommentNudgeFailClosedThroughRollback(t *testing.T) {
 func TestE2EParticipantCommentNudgeBlocksOnInProgressParticipant(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, nudgeLeaderConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)

@@ -28,7 +28,7 @@ func TestMatchCodeownersPathReturnsAnErrorForAnUnmatchableRule(t *testing.T) {
 	owners, err := MatchCodeownersPath(broken, "schema/orders/.schema")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "schema/orders/.schema")
-	assert.Contains(t, err.Error(), "fix the rule on the base branch")
+	assert.Contains(t, err.Error(), "Fix the rule on the base branch")
 	assert.NotContains(t, err.Error(), "index out of range")
 	assert.Nil(t, owners)
 

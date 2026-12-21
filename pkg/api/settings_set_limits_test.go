@@ -80,7 +80,7 @@ func TestSettingsSetBoundsKeyAndValueSizes(t *testing.T) {
 
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
 		assert.Contains(t, rec.Body.String(),
-			fmt.Sprintf("setting value is %d bytes; the limit is %d bytes",
+			fmt.Sprintf("setting value is %d bytes, but the limit is %d bytes",
 				storage.MaxSettingValueBytes+1, storage.MaxSettingValueBytes))
 		assert.Empty(t, store.written, "nothing is written")
 	})
@@ -90,7 +90,7 @@ func TestSettingsSetBoundsKeyAndValueSizes(t *testing.T) {
 
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
 		assert.Contains(t, rec.Body.String(),
-			fmt.Sprintf("setting key is %d bytes; the limit is %d bytes",
+			fmt.Sprintf("setting key is %d bytes, but the limit is %d bytes",
 				storage.MaxSettingKeyBytes+1, storage.MaxSettingKeyBytes))
 		assert.Empty(t, store.written, "nothing is written")
 	})
@@ -179,7 +179,7 @@ func TestSettingsSetValueLimitCountsBytesNotCharacters(t *testing.T) {
 	overLimit := atLimit + "€"
 	rec, store, _ = set("pause_applies", overLimit)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
-	assert.Contains(t, rec.Body.String(), "setting value is 65538 bytes; the limit is 65535 bytes")
+	assert.Contains(t, rec.Body.String(), "setting value is 65538 bytes, but the limit is 65535 bytes")
 	assert.Empty(t, store.written)
 }
 

@@ -17,7 +17,7 @@ func previewPlanOutput() {
 
 	changes := samplePlanChanges()
 	WriteSQLChanges(changes, schema.DialectMySQL)
-	WriteLintViolations(samplePlanLintViolations())
+	WriteLintViolations(samplePlanLintViolations(), presentation.NamespaceScope{})
 	WritePlanSummary(changes)
 	WriteOptions(true, false) // Show defer cutover option
 }
@@ -207,6 +207,6 @@ func previewMultiEnvPlanLintOutput() {
 	})
 	changes := samplePlanChanges()
 	WriteSQLChanges(changes, schema.DialectMySQL)
-	WriteLintViolations(samplePlanLintViolations())
+	WriteLintViolations(samplePlanLintViolations(), presentation.NamespaceScope{})
 	WritePlanSummary(changes)
 }

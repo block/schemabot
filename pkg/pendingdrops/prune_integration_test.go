@@ -272,8 +272,8 @@ func TestPruneReportsADeleteThatMatchedNoRow(t *testing.T) {
 	require.NoError(t, err)
 
 	changedRecord := PruneRecord{Table: changed, DropID: changedID}
-	read := &pruneRecordRow{table: changed, dropID: changedID, status: statusQuarantined, recorded: true}
-	pruned, err := prunedNothing(t.Context(), session, slog.Default(), changedRecord, read, nil)
+	read := &pruneRecordRow{copied: Copy{Table: changed}, dropID: changedID, status: statusQuarantined, recorded: true}
+	pruned, err := prunedNothing(t.Context(), mysqlQuarantine{session: session}, slog.Default(), changedRecord, read, nil)
 	require.NoError(t, err)
 	assert.Equal(t, PruneKept, pruned.Outcome)
 	require.ErrorIs(t, pruned.Reason, ErrRecordChanged)
@@ -281,8 +281,8 @@ func TestPruneReportsADeleteThatMatchedNoRow(t *testing.T) {
 	assert.True(t, logHasRecord(t, db, changed), "the changed record stays in the log")
 
 	goneRecord := PruneRecord{Table: gone, DropID: goneID}
-	read = &pruneRecordRow{table: gone, dropID: goneID, status: statusQuarantined, recorded: true}
-	pruned, err = prunedNothing(t.Context(), session, slog.Default(), goneRecord, read, nil)
+	read = &pruneRecordRow{copied: Copy{Table: gone}, dropID: goneID, status: statusQuarantined, recorded: true}
+	pruned, err = prunedNothing(t.Context(), mysqlQuarantine{session: session}, slog.Default(), goneRecord, read, nil)
 	require.NoError(t, err)
 	assert.Equal(t, PruneAlreadyGone, pruned.Outcome)
 	assert.NoError(t, pruned.Reason)

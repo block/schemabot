@@ -136,6 +136,9 @@ const DefaultStorageApplyTimeout = time.Hour
 //
 // A request naming more is refused rather than silently clamped, so a command
 // never reports a budget it did not get.
+//
+// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+// update it in the same change.
 const MaxStorageApplyTimeout = DefaultStorageApplyTimeout
 
 // ResolveStorageApplyTimeout resolves the convergence budget a request asked
@@ -192,7 +195,7 @@ func ResolveStorageApplyTimeout(timeoutSeconds int64, unnamed time.Duration) (ti
 	case timeoutSeconds < 0:
 		return 0, fmt.Errorf("a convergence budget must be positive, or zero to name none and run under %s", unnamed)
 	case timeoutSeconds > maxSeconds:
-		return 0, fmt.Errorf("a convergence budget of %s exceeds the maximum of %s; a convergence holds the storage bootstrap lock for its whole budget, so pods booting in that window will not come up",
+		return 0, fmt.Errorf("a convergence budget of %s exceeds the maximum of %s. A convergence holds the storage bootstrap lock for its whole budget, so pods booting in that window will not come up",
 			describeBudgetSeconds(timeoutSeconds), MaxStorageApplyTimeout)
 	}
 	return time.Duration(timeoutSeconds) * time.Second, nil

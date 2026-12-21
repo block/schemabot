@@ -39,6 +39,13 @@ const (
 	DirectWriteReasonNotDatabaseOperator   = "not_database_operator"
 	DirectWriteReasonEnvironmentNotAllowed = "environment_not_allowed"
 	DirectWriteReasonMissingDatabaseConfig = "missing_database_config"
+	// DirectWriteReasonControlAllow is a control command allowed by the
+	// database's control groups.
+	DirectWriteReasonControlAllow = "control_allow"
+	// DirectWriteReasonControlUnverified is a control-group member whose
+	// identity the server did not verify, such as a loopback break-glass
+	// caller. Its groups are only claimed, so the grant does not apply.
+	DirectWriteReasonControlUnverified = "control_identity_unverified"
 )
 
 // DirectWriteAuthorizationResult describes the decision for a direct API/CLI
@@ -51,17 +58,17 @@ type DirectWriteAuthorizationResult struct {
 }
 
 // scopedWriteEnabled reports whether any caller outside the write groups can
-// pass the middleware write gate: a database opts into scoped direct write,
-// or freeze groups are configured. When false, the middleware write gate
-// (write groups only) is the whole decision and the handler-level check is a
-// pass-through, preserving the semantics of deployments that configure
+// pass the middleware write gate: a database opts into scoped direct write or
+// control, or freeze groups are configured. When false, the middleware write
+// gate (write groups only) is the whole decision and the handler-level check
+// is a pass-through, preserving the semantics of deployments that configure
 // neither.
 func (c *ServerConfig) scopedWriteEnabled() bool {
 	if len(trimmedNonEmpty(c.Freeze.Groups)) > 0 {
 		return true
 	}
 	for _, dbConfig := range c.DatabaseConfigs() {
-		if len(trimmedNonEmpty(dbConfig.OperatorGroups)) > 0 {
+		if len(trimmedNonEmpty(dbConfig.OperatorGroups)) > 0 || len(trimmedNonEmpty(dbConfig.ControlGroups)) > 0 {
 			return true
 		}
 	}
@@ -94,6 +101,31 @@ func (c *ServerConfig) AuthorizeDirectWrite(user *auth.User, database, environme
 		return DirectWriteAuthorizationResult{Allowed: false, Reason: DirectWriteReasonEnvironmentNotAllowed}
 	}
 	return DirectWriteAuthorizationResult{Allowed: true, Reason: DirectWriteReasonScopedAllow, MatchedPrincipal: matched}
+}
+
+// AuthorizeDirectControl decides whether the caller may run a control command
+// (stop, start, cutover, cancel, release, revert, skip-revert) against an
+// apply on the given database and environment. Everyone AuthorizeDirectWrite
+// allows is allowed. A member of the database's control groups is allowed too,
+// in any of the database's environments, but only with a verified identity: an
+// unverified caller's groups are only claimed.
+func (c *ServerConfig) AuthorizeDirectControl(user *auth.User, verified bool, database, environment string) DirectWriteAuthorizationResult {
+	result := c.AuthorizeDirectWrite(user, database, environment)
+	if result.Allowed || user == nil {
+		return result
+	}
+	dbConfig, ok := c.DatabaseConfigs()[database]
+	if !ok {
+		return result
+	}
+	matched, isController := auth.MatchedGroup(user.Groups, trimmedNonEmpty(dbConfig.ControlGroups))
+	if !isController {
+		return result
+	}
+	if !verified {
+		return DirectWriteAuthorizationResult{Allowed: false, Reason: DirectWriteReasonControlUnverified}
+	}
+	return DirectWriteAuthorizationResult{Allowed: true, Reason: DirectWriteReasonControlAllow, MatchedPrincipal: matched}
 }
 
 // AuthorizeDirectDatabaseWrite is AuthorizeDirectWrite without the environment
@@ -203,6 +235,31 @@ func (c *ServerConfig) validateOperatorScoping() error {
 	return nil
 }
 
+// validateControlScoping rejects control grants that could never take
+// effect. Only the forward_auth authenticator forwards the groups a grant
+// matches against, so under any other auth type a grant is dead config.
+func (c *ServerConfig) validateControlScoping() error {
+	var grantedDatabases []string
+	for name, dbConfig := range c.DatabaseConfigs() {
+		groups := trimmedNonEmpty(dbConfig.ControlGroups)
+		if len(groups) == 0 {
+			continue
+		}
+		if err := validateUniqueNames("databases."+name+".control_groups", groups); err != nil {
+			return err
+		}
+		grantedDatabases = append(grantedDatabases, name)
+	}
+	if len(grantedDatabases) == 0 {
+		return nil
+	}
+	sort.Strings(grantedDatabases)
+	if c.Auth.Type != "forward_auth" {
+		return fmt.Errorf("databases.%s.control_groups requires auth type forward_auth (got %q): no other authenticator forwards the caller groups the grant matches against", grantedDatabases[0], c.Auth.Type)
+	}
+	return nil
+}
+
 // databaseHasAnyEnvironment reports whether the database defines at least one
 // of the given environments. A scoped grant on a database whose environments
 // are all outside the operator-environment policy can never authorize an
@@ -250,6 +307,19 @@ func (c *ServerConfig) OperatorGroupUnion() []string {
 	}
 	sort.Strings(union)
 	return union
+}
+
+// ControlGroupUnion returns the sorted, deduplicated union of every
+// database's ControlGroups. The forward-auth middleware admits its members to
+// the control tier; the per-database half of the decision runs in the handler
+// once the apply resolves.
+func (c *ServerConfig) ControlGroupUnion() []string {
+	var union []string
+	for _, dbConfig := range c.DatabaseConfigs() {
+		union = append(union, trimmedNonEmpty(dbConfig.ControlGroups)...)
+	}
+	sort.Strings(union)
+	return slices.Compact(union)
 }
 
 // metricDatabaseAttribute bounds the database metric attribute to configured
@@ -300,6 +370,14 @@ func trimmedNonEmpty(values []string) []string {
 // access, so a blocked caller knows who to ask instead of guessing.
 func (s *Service) authorizeDirectWrite(w http.ResponseWriter, r *http.Request, operation, database, environment string) bool {
 	result := s.config.AuthorizeDirectWrite(auth.UserFromContext(r.Context()), database, environment)
+	return s.finishDirectWriteDecision(w, r, operation, database, environment, result)
+}
+
+// authorizeDirectControl is authorizeDirectWrite for the control commands,
+// which a database's control groups may also run (AuthorizeDirectControl).
+func (s *Service) authorizeDirectControl(w http.ResponseWriter, r *http.Request, operation, database, environment string) bool {
+	_, verified := auth.VerifiedSubject(r.Context())
+	result := s.config.AuthorizeDirectControl(auth.UserFromContext(r.Context()), verified, database, environment)
 	return s.finishDirectWriteDecision(w, r, operation, database, environment, result)
 }
 
@@ -391,7 +469,8 @@ func (s *Service) finishDirectWriteDecision(w http.ResponseWriter, r *http.Reque
 		"environment", environment,
 		"subject", subject,
 		"reason", result.Reason)
-	s.writeError(w, http.StatusForbidden, s.directWriteDenialMessage(operation, database, environment, result))
+	s.writeError(w, http.StatusForbidden, s.directWriteDenialMessage(operation, database, environment, result,
+		auth.TierForRequest(r.Method, r.URL.Path) == auth.TierControl))
 	return false
 }
 
@@ -408,27 +487,38 @@ func directWriteMetricStatus(result DirectWriteAuthorizationResult) string {
 }
 
 // directWriteDenialMessage names the principals that would grant the denied
-// operation. Group names are visible only to callers already authenticated
-// behind the trusted proxy.
-func (s *Service) directWriteDenialMessage(operation, database, environment string, result DirectWriteAuthorizationResult) string {
+// operation. control says the operation is in the control tier, which the
+// database's control groups also grant. Group names are visible only to
+// callers already authenticated behind the trusted proxy.
+func (s *Service) directWriteDenialMessage(operation, database, environment string, result DirectWriteAuthorizationResult, control bool) string {
 	writeGroups := s.config.Auth.ForwardAuth.WriteGroups
+	var controlGroups []string
+	if dbConfig, ok := s.config.DatabaseConfigs()[database]; ok && control {
+		controlGroups = trimmedNonEmpty(dbConfig.ControlGroups)
+	}
 	switch result.Reason {
 	case DirectWriteReasonEnvironmentNotAllowed:
-		return fmt.Sprintf("%s on database %q is not allowed in environment %q for your operator grant (allowed: %s); deployment write groups (%s) may target any environment",
+		msg := fmt.Sprintf("%s on database %q is not allowed in environment %q for your operator grant (allowed: %s). Deployment write groups (%s) may target any environment",
 			operation, database, environment,
 			strings.Join(trimmedNonEmpty(s.config.Auth.ForwardAuth.OperatorEnvironments), ", "),
 			strings.Join(writeGroups, ", "))
+		if len(controlGroups) > 0 {
+			msg += fmt.Sprintf(", and the database's control groups (%s) may run %s in any of its environments", strings.Join(controlGroups, ", "), operation)
+		}
+		return msg
 	case DirectWriteReasonNotAdmin:
-		return fmt.Sprintf("%s requires membership in a deployment write group (%s); database operator grants do not cover it",
+		return fmt.Sprintf("%s requires membership in a deployment write group (%s). Database operator grants do not cover it",
 			operation, strings.Join(writeGroups, ", "))
 	case DirectWriteReasonMissingIdentity:
 		return fmt.Sprintf("%s requires an authenticated caller identity", operation)
 	case DirectWriteReasonNotFreezeAdmin:
 		return s.freezeDenialMessage(operation)
+	case DirectWriteReasonControlUnverified:
+		return fmt.Sprintf("%s on database %q through a control group needs an identity verified by the authenticating proxy. This request's identity was not verified", operation, database)
 	default:
 		grantingGroups := writeGroups
 		if dbConfig, ok := s.config.DatabaseConfigs()[database]; ok {
-			grantingGroups = append(slices.Clone(writeGroups), trimmedNonEmpty(dbConfig.OperatorGroups)...)
+			grantingGroups = slices.Concat(writeGroups, trimmedNonEmpty(dbConfig.OperatorGroups), controlGroups)
 		}
 		return fmt.Sprintf("%s on database %q requires membership in one of: %s",
 			operation, database, strings.Join(grantingGroups, ", "))

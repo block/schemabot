@@ -226,7 +226,7 @@ func (c *LocalClient) adoptEngineTerminalTruth(ctx context.Context, apply *stora
 		// name is read from the quarantine (see quarantineCopies). A read that
 		// fails keeps the task and the apply as stored, for the next claim to
 		// reconcile again.
-		recordTaskMovedCopies(c.logger, task, progress.MovedCopies, true)
+		c.recordTaskMovedCopies(c.logger, task, progress.MovedCopies, true)
 		if err := copies.recordOn(ctx, task, taskState); err != nil {
 			*task = asStored
 			// Tasks adopted before this one stay adopted, so the error wraps
@@ -303,7 +303,7 @@ func (c *LocalClient) adoptEngineTerminalTruth(ctx context.Context, apply *stora
 			"settled_task_count", settledCount,
 			"terminal_task_count", skippedCount)...)
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
-		fmt.Sprintf("Schema change reached %s on the engine before the pending stop/cancel was consumed; apply recorded as %s (%d tasks settled, %d already terminal)%s",
+		fmt.Sprintf("Schema change reached %s on the engine before the pending stop/cancel was consumed, so the apply is recorded as %s (%d tasks settled, %d already terminal)%s",
 			progress.State, applyState, settledCount, skippedCount, callerApplyLogSuffix(requestedBy)),
 		previousState, applyState)
 	return nil

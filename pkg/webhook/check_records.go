@@ -248,7 +248,7 @@ func codeSpanList(names []string) string {
 // this work could not be stored. The work counts the primary, so a plan for a
 // single target with changes of its own lands here too, and names no count.
 func (w memberWork) unstoredSummary() string {
-	const unstored = "SchemaBot could not record this plan's result; re-run plan"
+	const unstored = "SchemaBot could not record this plan's result. Re-run plan"
 	if w.members > 1 {
 		return unstored + " (" + w.summary() + ")"
 	}
@@ -290,7 +290,7 @@ func (h *Handler) storePlanCheckRecord(ctx context.Context, client *ghclient.Ins
 // namespacePlacementCheckSummary is the stored Change column for an environment
 // whose plan was refused by namespace placement. The plan comment carries the
 // refusal in full.
-const namespacePlacementCheckSummary = "namespace placement refused the plan; see the plan comment"
+const namespacePlacementCheckSummary = "namespace placement refused the plan. See the plan comment"
 
 // namespacePlacementUnstoredSummary is the failing aggregate's summary when an
 // environment's namespace placement refusal could not be stored. The aggregate
@@ -301,7 +301,7 @@ const namespacePlacementCheckSummary = "namespace placement refused the plan; se
 // anywhere. A re-run of the check or a new commit re-plans every environment,
 // which clears the block once the placement agrees and stores the refusal
 // again where it does not.
-const namespacePlacementUnstoredSummary = "namespace placement refused the plan and SchemaBot could not record it; see the plan comment, then re-run this check or push a commit to re-plan every environment"
+const namespacePlacementUnstoredSummary = "namespace placement refused the plan and SchemaBot could not record it. See the plan comment, then re-run this check or push a commit to re-plan every environment"
 
 // storeNamespacePlacementCheck stores a failing check for an environment whose
 // plan was refused because its targets entries and the schema files disagree on
@@ -320,14 +320,14 @@ func (h *Handler) storeNamespacePlacementCheck(ctx context.Context, client *ghcl
 // planFailedCheckSummary is the stored Change column for a plan that reported
 // errors, so the aggregate's row for it points at the plan comment that carries
 // the errors.
-const planFailedCheckSummary = "plan failed; see the plan comment"
+const planFailedCheckSummary = "plan failed. See the plan comment"
 
 // planFailedUnstoredSummary is the failing aggregate's summary when the failing
 // check for an environment that could not plan could not be stored either. The
 // aggregate then carries planFailedUnrecordedBlock, which a plan command does
 // not release, so the summary names what does: a re-run of the check or a new
 // commit, either of which re-plans every environment.
-const planFailedUnstoredSummary = "SchemaBot could not plan this environment or record the failure; see the plan comment, then re-run this check or push a commit to re-plan every environment"
+const planFailedUnstoredSummary = "SchemaBot could not plan this environment or record the failure. See the plan comment, then re-run this check or push a commit to re-plan every environment"
 
 // storePlanFailedCheck stores a failing check for an environment whose plan
 // could not be produced at all: its schema request, its environment
@@ -505,7 +505,7 @@ func (h *Handler) upsertPlanCheckRecord(ctx context.Context, client *ghclient.In
 			"repo", repo, "pr", pr, "head_sha", schema.HeadSHA,
 			"environment", environment, "database_type", schema.Type, "database", schema.Database,
 			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
-		return "", nil, planCheckNotWritten, fmt.Errorf("plan %s for repo %s pr %d environment %s database %s was narrowed to target %q shards %v; a narrowed plan never records stored check state",
+		return "", nil, planCheckNotWritten, fmt.Errorf("plan %s for repo %s pr %d environment %s database %s was narrowed to target %q shards %v, and a narrowed plan never records stored check state",
 			planResp.PlanID, repo, pr, environment, schema.Database, planResp.NarrowedTo, planResp.NarrowedToShards)
 	}
 	headSHA := schema.HeadSHA

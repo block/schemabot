@@ -166,14 +166,18 @@ func (c *LocalClient) pendingDropsMode(key string) ternv1.PendingDropsCleanup {
 
 func pendingDropCopyProto(copied engine.PendingDrop) *ternv1.PendingDropCopy {
 	out := &ternv1.PendingDropCopy{
-		Table:           copied.Table,
-		DropId:          copied.DropID,
-		SourceSchema:    copied.SourceSchema,
-		SourceTable:     copied.SourceTable,
-		ApplyIdentifier: copied.ApplyIdentifier,
-		Rows:            copied.Rows,
-		Bytes:           copied.Bytes,
-		Recorded:        copied.Recorded,
+		QuarantineNamespace: copied.QuarantineNamespace,
+		Table:               copied.Table,
+		DropId:              copied.DropID,
+		SourceNamespace:     copied.SourceNamespace,
+		SourceTable:         copied.SourceTable,
+		ApplyIdentifier:     copied.ApplyIdentifier,
+		Rows:                copied.Rows,
+		Bytes:               copied.Bytes,
+		Recorded:            copied.Recorded,
+		NamespaceObjects:    copied.NamespaceObjects,
+		Dependents:          copied.Dependents,
+		BlockersReported:    copied.BlockersReported,
 	}
 	if !copied.QuarantinedAt.IsZero() {
 		out.QuarantinedAt = copied.QuarantinedAt.UTC().Format(time.RFC3339Nano)
@@ -229,7 +233,7 @@ func (s *Server) ListPendingDrops(ctx context.Context, req *ternv1.ListPendingDr
 		if errors.Is(err, ErrPendingDropsUnsupported) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
-		return nil, status.Error(codes.Internal, "list pending drops failed; see data plane logs")
+		return nil, status.Error(codes.Internal, "list pending drops failed. See data plane logs")
 	}
 	return resp, nil
 }

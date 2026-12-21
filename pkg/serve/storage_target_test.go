@@ -164,7 +164,7 @@ func TestSchemaDSNCheckAgreesWithBootTargetCheck(t *testing.T) {
 				assert.NoError(t, err, "schema_dsn check")
 				return
 			}
-			assert.ErrorContains(t, err, "both must name the same storage database", "schema_dsn check")
+			assert.ErrorContains(t, err, "Both must name the same storage database", "schema_dsn check")
 		})
 	}
 }

@@ -27,7 +27,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/bradleyfalzon/ghinstallation/v2"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )
@@ -280,8 +280,14 @@ func (c *Client) jwtClient() (*gh.Client, error) {
 			c.appClientErr = fmt.Errorf("create GitHub App JWT transport for app %d: %w", c.appID, err)
 			return
 		}
-		client := gh.NewClient(&http.Client{Transport: appTransport, Timeout: appJWTRequestTimeout})
-		client.DisableRateLimitCheck = true
+		client, err := gh.NewClient(
+			gh.WithHTTPClient(&http.Client{Transport: appTransport, Timeout: appJWTRequestTimeout}),
+			gh.WithDisableRateLimitCheck(),
+		)
+		if err != nil {
+			c.appClientErr = fmt.Errorf("create GitHub App JWT client for app %d: %w", c.appID, err)
+			return
+		}
 		c.appClient = client
 	})
 	return c.appClient, c.appClientErr
@@ -290,6 +296,9 @@ func (c *Client) jwtClient() (*gh.Client, error) {
 // fetchAppSlug fetches the app slug from GitHub via GET /app, bounded by ctx
 // and the App client's own timeout. On failure, logs an error and leaves
 // appSlug empty.
+// Documented in docs/github-app-setup.md (Rotating the Private Key);
+// update it in the same change.
+// Its log messages are quoted there and checked by TestKeyRotationLogLinesAreDocumented.
 func (c *Client) fetchAppSlug(ctx context.Context) {
 	c.slugFetchMu.Lock()
 	c.lastSlugAttempt = time.Now()
@@ -394,8 +403,10 @@ func (c *Client) forInstallation(ctx context.Context, installationID int64) (*In
 		return nil, err
 	}
 	httpc := &http.Client{Transport: installationTransport, Timeout: 30 * time.Second}
-	ghClient := gh.NewClient(httpc)
-	ghClient.DisableRateLimitCheck = true
+	ghClient, err := gh.NewClient(gh.WithHTTPClient(httpc), gh.WithDisableRateLimitCheck())
+	if err != nil {
+		return nil, fmt.Errorf("create GitHub client for installation %d: %w", installationID, err)
+	}
 	ic := &InstallationClient{
 		client:                  ghClient,
 		logger:                  c.logger,
@@ -515,7 +526,7 @@ func (c *Client) lookUpRepoInstallation(ctx context.Context, repo, owner, name s
 	if err != nil {
 		return failed, fmt.Errorf("resolve installation for %s: %w", repo, err)
 	}
-	installation, _, err := appClient.Apps.FindRepositoryInstallation(ctx, owner, name)
+	installation, _, err := appClient.Apps.GetRepositoryInstallation(ctx, owner, name)
 	if err != nil {
 		return failed, findInstallationError(repo, err)
 	}
@@ -892,7 +903,11 @@ func responseBodyIsEmpty(resp *http.Response) bool {
 // GitHub reports both a primary rate limit and an unanswerable query there,
 // and neither clears within a read's retry window.
 func (ic *InstallationClient) readGraphQL(ctx context.Context, payload []byte, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
+	endpoint, err := ic.graphQLURL()
+	if err != nil {
+		return fmt.Errorf("build query: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("build query: %w", err)
 	}
@@ -939,6 +954,12 @@ func isGitHubUnavailable(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
+	if isTruncatedJSONBody(err) {
+		return true
+	}
+	if isAbortedHTTP2Answer(err) {
+		return true
+	}
 
 	var ghErr *gh.ErrorResponse
 	if errors.As(err, &ghErr) && ghErr.Response != nil {
@@ -952,6 +973,22 @@ func isGitHubUnavailable(err error) bool {
 	var opErr *net.OpError
 	return errors.As(err, &opErr)
 }
+
+// isTruncatedJSONBody reports whether decoding failed because the response body
+// ended partway through its JSON. An answer that declares no length ends
+// cleanly wherever it is cut off: an HTTP/1.1 body framed only by the
+// connection closing, or an HTTP/2 stream that ends early. go-github reads the
+// whole body before it decodes, so the cut surfaces as a decode error rather
+// than an unexpected end of file. A whole answer that is not JSON fails with a
+// different syntax error and stays final.
+func isTruncatedJSONBody(err error) bool {
+	var syntaxErr *json.SyntaxError
+	return errors.As(err, &syntaxErr) && syntaxErr.Error() == truncatedJSONMessage
+}
+
+// truncatedJSONMessage is the message encoding/json gives a body that ends
+// before its JSON does. encoding/json has no typed error for this case.
+const truncatedJSONMessage = "unexpected end of JSON input"
 
 // isGitHubSecondaryRateLimited reports whether the error is a GitHub
 // secondary (abuse) rate limit. Secondary limits clear within seconds, so
@@ -1002,8 +1039,8 @@ func splitRepo(repo string) (owner, repoName string) {
 // IsUnavailableError, so a caller that can retry the post knows to.
 func (ic *InstallationClient) CreateIssueComment(ctx context.Context, repo string, pr int, body string) (int64, string, error) {
 	owner, repoName := splitRepo(repo)
-	comment, _, err := ic.client.Issues.CreateComment(ctx, owner, repoName, pr, &gh.IssueComment{
-		Body: new(body),
+	comment, _, err := ic.client.Issues.CreateComment(ctx, owner, repoName, pr, gh.IssueCommentRequest{
+		Body: body,
 	})
 	if err != nil {
 		return 0, "", fmt.Errorf("create issue comment: %w", classifyGitHubAPIError(err))
@@ -1032,8 +1069,8 @@ func (ic *InstallationClient) GetIssueComment(ctx context.Context, repo string, 
 // The time is zero when the response omits it.
 func (ic *InstallationClient) EditIssueComment(ctx context.Context, repo string, commentID int64, body string) (time.Time, error) {
 	owner, repoName := splitRepo(repo)
-	edited, _, err := ic.client.Issues.EditComment(ctx, owner, repoName, commentID, &gh.IssueComment{
-		Body: new(body),
+	edited, _, err := ic.client.Issues.UpdateComment(ctx, owner, repoName, commentID, gh.IssueCommentRequest{
+		Body: body,
 	})
 	if err != nil {
 		return time.Time{}, fmt.Errorf("edit issue comment: %w", err)
@@ -1074,7 +1111,11 @@ func (ic *InstallationClient) MinimizeComment(ctx context.Context, repo, nodeID 
 	}
 
 	ctx = withGitHubRateLimitContext(ctx, metrics.GitHubOperationGraphQLMinimizeComment, repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
+	endpoint, err := ic.graphQLURL()
+	if err != nil {
+		return fmt.Errorf("minimize comment %s: %w", nodeID, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("minimize comment %s: build GraphQL request: %w", nodeID, err)
 	}
@@ -1119,13 +1160,16 @@ func (ic *InstallationClient) MinimizeComment(ctx context.Context, repo, nodeID 
 // github.com serves GraphQL at /graphql on the API host, while GitHub
 // Enterprise Server serves REST under /api/v3/ and GraphQL at /api/graphql on
 // the same host.
-func (ic *InstallationClient) graphQLURL() string {
-	base := ic.client.BaseURL
+func (ic *InstallationClient) graphQLURL() (string, error) {
+	base, err := url.Parse(ic.client.BaseURL())
+	if err != nil {
+		return "", fmt.Errorf("parse GitHub REST base URL %q: %w", ic.client.BaseURL(), err)
+	}
 	u := url.URL{Scheme: base.Scheme, Host: base.Host, Path: "/graphql"}
 	if strings.HasSuffix(base.Path, "/api/v3/") {
 		u.Path = strings.TrimSuffix(base.Path, "v3/") + "graphql"
 	}
-	return u.String()
+	return u.String(), nil
 }
 
 // AddReactionToComment adds a reaction emoji to a comment.
@@ -1211,13 +1255,13 @@ func (ic *InstallationClient) ListOpenPullRequestsPage(ctx context.Context, repo
 		},
 	}
 	var resp *gh.Response
-	ghPRs, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationListPullRequests, "list open pull requests", []any{"repo", repo, "page", page}, func(ctx context.Context) ([]*pullRequestWithStack, error) {
+	ghPRs, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationListPullRequests, "list open pull requests", []any{"repo", repo, "page", page}, func(ctx context.Context) ([]*gh.PullRequest, error) {
 		endpoint := fmt.Sprintf("repos/%s/%s/pulls?state=open&sort=updated&direction=desc&per_page=%d&page=%d", owner, repoName, opts.PerPage, opts.Page)
 		req, reqErr := ic.client.NewRequest(ctx, http.MethodGet, endpoint, nil)
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		var list []*pullRequestWithStack
+		var list []*gh.PullRequest
 		listResp, listErr := ic.client.Do(req, &list)
 		if listErr != nil {
 			return nil, classifyGitHubAPIError(listErr)
@@ -1244,12 +1288,12 @@ func (ic *InstallationClient) ListOpenPullRequestsPage(ctx context.Context, repo
 // when the PR is closed or merged.
 func (ic *InstallationClient) FetchOpenPullRequest(ctx context.Context, repo string, number int) (pr OpenPullRequest, open bool, err error) {
 	owner, repoName := splitRepo(repo)
-	ghPR, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationFetchPullRequest, "get pull request", []any{"repo", repo, "pr", number}, func(ctx context.Context) (*pullRequestWithStack, error) {
+	ghPR, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationFetchPullRequest, "get pull request", []any{"repo", repo, "pr", number}, func(ctx context.Context) (*gh.PullRequest, error) {
 		req, reqErr := ic.client.NewRequest(ctx, http.MethodGet, fmt.Sprintf("repos/%s/%s/pulls/%d", owner, repoName, number), nil)
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		var got pullRequestWithStack
+		var got gh.PullRequest
 		if _, getErr := ic.client.Do(req, &got); getErr != nil {
 			return nil, classifyGitHubAPIError(getErr)
 		}
@@ -1464,7 +1508,7 @@ func mergeQueueHeadFrom(ref, sha string) MergeQueueHead {
 	return head
 }
 
-func openPullRequestFrom(pr *pullRequestWithStack) OpenPullRequest {
+func openPullRequestFrom(pr *gh.PullRequest) OpenPullRequest {
 	info := OpenPullRequest{
 		DefaultBranch: pr.GetBase().GetRepo().GetDefaultBranch(),
 		Number:        pr.GetNumber(),
@@ -1475,9 +1519,9 @@ func openPullRequestFrom(pr *pullRequestWithStack) OpenPullRequest {
 		User:          pr.GetUser().GetLogin(),
 		UpdatedAt:     pr.GetUpdatedAt().Time,
 	}
-	if pr.Stack != nil {
+	if stack := pr.GetStack(); stack != nil {
 		info.NativeStack = true
-		info.StackBaseRef = pr.Stack.Base.Ref
+		info.StackBaseRef = stack.GetBase().GetRef()
 	}
 	return info
 }
@@ -1580,7 +1624,7 @@ func (ic *InstallationClient) fetchPullRequest(ctx context.Context, repo string,
 			req.Header.Set("If-None-Match", cached.etag)
 		}
 
-		ghPR := new(pullRequestWithStack)
+		ghPR := new(gh.PullRequest)
 		resp, err := ic.client.Do(req, ghPR)
 		if conditional && isNotModified(resp) {
 			info := cached.info
@@ -1599,7 +1643,7 @@ func (ic *InstallationClient) fetchPullRequest(ctx context.Context, repo string,
 // pullRequestInfoFromGitHub maps a full pull request read to the fields
 // SchemaBot keeps. The ETag cache stores its result, so every field it sets
 // must come from the pull request response itself, never from another read.
-func pullRequestInfoFromGitHub(ghPR *pullRequestWithStack) PullRequestInfo {
+func pullRequestInfoFromGitHub(ghPR *gh.PullRequest) PullRequestInfo {
 	info := PullRequestInfo{
 		HeadRef:       ghPR.GetHead().GetRef(),
 		HeadSHA:       ghPR.GetHead().GetSHA(),
@@ -1613,9 +1657,9 @@ func pullRequestInfoFromGitHub(ghPR *pullRequestWithStack) PullRequestInfo {
 	for _, label := range ghPR.Labels {
 		info.labels = append(info.labels, label.GetName())
 	}
-	if ghPR.Stack != nil {
+	if stack := ghPR.GetStack(); stack != nil {
 		info.NativeStack = true
-		info.StackBaseRef = ghPR.Stack.Base.Ref
+		info.StackBaseRef = stack.GetBase().GetRef()
 	}
 	return info
 }

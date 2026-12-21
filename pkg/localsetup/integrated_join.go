@@ -37,7 +37,7 @@ type StorageDiffersError struct {
 }
 
 func (e *StorageDiffersError) Error() string {
-	return "runtime storage differs; registration cannot replace durable state storage"
+	return "runtime storage differs, and registration cannot replace durable state storage"
 }
 
 func storageDiffersError(existing *api.ServerConfig, requested api.StorageConfig, ref string) *StorageDiffersError {

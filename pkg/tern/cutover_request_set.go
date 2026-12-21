@@ -189,13 +189,21 @@ func settleCutoverSet(ctx context.Context, store storage.Storage, logger *slog.L
 // failed or refused the cutover of operationID, naming how many members of
 // the set had cut over by then.
 func failCutoverSet(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, ids []int64, operationID int64, refusal string, remoteIDs ...string) error {
+	_, err := failCutoverSetIfCurrent(ctx, store, logger, apply, controlReq, ids, operationID, refusal, remoteIDs...)
+	return err
+}
+
+// failCutoverSetIfCurrent is failCutoverSet for a caller that acts on the
+// answer. settled reports whether this call failed the request: it is false
+// when the row had already been settled or re-armed for a newer command.
+func failCutoverSetIfCurrent(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, ids []int64, operationID int64, refusal string, remoteIDs ...string) (settled bool, err error) {
 	opStore := store.ApplyOperations()
 	if opStore == nil {
-		return fmt.Errorf("fail pending cutover of apply %s: apply operation store is not available", apply.ApplyIdentifier)
+		return false, fmt.Errorf("fail pending cutover of apply %s: apply operation store is not available", apply.ApplyIdentifier)
 	}
 	ops, err := opStore.ListByApply(ctx, apply.ID)
 	if err != nil {
-		return fmt.Errorf("list the operations the pending cutover of apply %s is for: %w", apply.ApplyIdentifier, err)
+		return false, fmt.Errorf("list the operations the pending cutover of apply %s is for: %w", apply.ApplyIdentifier, err)
 	}
 	cutOver := 0
 	for _, op := range ops {
@@ -207,11 +215,13 @@ func failCutoverSet(ctx context.Context, store storage.Storage, logger *slog.Log
 	logger.InfoContext(ctx, "failing pending cutover request: the engine did not take the cutover of one of its operations",
 		append(apply.LogAttrs(), "requested_by", controlRequestCaller(controlReq), "cutover_operation_ids", ids,
 			"refused_operation_id", operationID, "cut_over", cutOver, "reason", reason)...)
-	return settlePendingControlRequestRevision(ctx, store, logger, apply, controlReq, storage.ControlRequestFailed, reason, remoteIDs...)
+	return settleControlRequestRevisionIfCurrent(ctx, store, logger, apply, controlReq, storage.ControlRequestFailed, reason, remoteIDs...)
 }
 
 // cutoverSetNotAppliedMessage answers a cutover request set that not every
-// operation cut over on, with the reason of the first that did not.
+// operation cut over on, with the reason of the first that did not. The
+// reason is the engine's own text and may open with an identifier, so it is
+// quoted in parentheses as written rather than recased into a new sentence.
 func cutoverSetNotAppliedMessage(cutOver, total int, reason string) string {
-	return fmt.Sprintf("cutover reached %d of the %d operations it was sent for; %s", cutOver, total, reason)
+	return fmt.Sprintf("cutover reached %d of the %d operations it was sent for (%s)", cutOver, total, reason)
 }

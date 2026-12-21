@@ -137,7 +137,7 @@ func TestPostgresPullRefusesAMissingMappedSchemaWithTheOverrideFix(t *testing.T)
 			require.True(t, ok, "the pull is refused, not failed: %v", err)
 			text, _ := refusal.AuthoredText()
 			assert.Equal(t, `namespace "svc" maps through the target's schema overrides to a schema that does not exist on the target. `+
-				`Create the mapped schema on the target, or correct the schema override for "svc" in the server config; the server log names the schema`, text)
+				`Create the mapped schema on the target, or correct the schema override for "svc" in the server config. The server log names the schema`, text)
 			assert.NotContains(t, text, "svc-database-qa", "the physical schema stays server configuration")
 			_, namesPhysical := engine.CallerMissingNamespace(err)
 			assert.False(t, namesPhysical, "no answer is built from the engine's physical schema names")

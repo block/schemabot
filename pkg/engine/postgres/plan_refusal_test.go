@@ -174,7 +174,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 		err := plannerRefusal("billing", "invoices.sql", `table "invoices"`, fmt.Errorf("look up table facts billing.invoices: %w", denied))
 		assert.True(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, denied)
-		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: permission denied for schema billing (SQLSTATE 42501; file "billing"/"invoices.sql")`)
+		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: permission denied for schema billing (SQLSTATE 42501, file "billing"/"invoices.sql")`)
 	})
 
 	t.Run("a referenced table the role cannot read", func(t *testing.T) {
@@ -183,7 +183,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 		err := plannerRefusal("public", "orders.sql", `table "orders"`, cause)
 		assert.True(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, schemadiff.ErrReferencedTableNotReadable)
-		assert.EqualError(t, err, `grant SchemaBot's role SELECT on the table a foreign key references, then re-plan: permission denied for table customers (SQLSTATE 42501; file "public"/"orders.sql")`)
+		assert.EqualError(t, err, `grant SchemaBot's role SELECT on the table a foreign key references, then re-plan: permission denied for table customers (SQLSTATE 42501, file "public"/"orders.sql")`)
 	})
 
 	t.Run("a referenced table the role cannot reference", func(t *testing.T) {
@@ -200,7 +200,7 @@ func TestPlannerRefusalNamesTheGrantAPlanNeeds(t *testing.T) {
 		err := plannerRefusal("billing", "invoices.sql", `table "invoices"`, fmt.Errorf("failed to connect to `user=sb_planner database=app`: 10.0.0.7:5432 (db.internal.example): %w", denied))
 		assert.True(t, engine.IsPlanRefused(err))
 		assert.ErrorIs(t, err, denied)
-		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: permission denied for database app (SQLSTATE 42501; file "billing"/"invoices.sql")`)
+		assert.EqualError(t, err, `grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: permission denied for database app (SQLSTATE 42501, file "billing"/"invoices.sql")`)
 	})
 
 	t.Run("the grant survives the inline clamp at the longest names", func(t *testing.T) {
@@ -280,7 +280,7 @@ func TestPlanRefusalLocatesASyntaxError(t *testing.T) {
 	problem := refusal.Problems[0]
 	assert.Equal(t, "public/a.sql", problem.File)
 	assert.Equal(t, 3, problem.Line)
-	assert.Equal(t, `The parser stopped at column 13: syntax error at or near "text". Correct it in this file.`, problem.Message)
+	assert.Equal(t, `The parser stopped at column 13 (syntax error at or near "text"). Correct it in this file.`, problem.Message)
 	assert.Equal(t, "  name text text", problem.Statement)
 }
 

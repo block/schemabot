@@ -3,19 +3,16 @@
 package webhook
 
 import (
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"sync/atomic"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -55,13 +52,9 @@ func TestRollbackConfirmHandlerDoesNotFetchPRForNoLock(t *testing.T) {
 	_ = setupFakeGitHubForPlan(t, mux, schemaSQL, schemabotConfig, dbName)
 
 	httpClient := &http.Client{Transport: &prFetchCountingTransport{base: http.DefaultTransport, count: &prFetchCalls}}
-	client := gh.NewClient(httpClient)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newGitHubClient(t, gh.WithHTTPClient(httpClient), gh.WithURLs(new(server.URL+"/"), nil))
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	applyIdentifier := "apply_rbconfirm_dedup"
 	_, err := svc.Storage().Applies().Create(t.Context(), &storage.Apply{
@@ -79,10 +72,10 @@ func TestRollbackConfirmHandlerDoesNotFetchPRForNoLock(t *testing.T) {
 	// Call the handler entry point synchronously. No lock is acquired, so the
 	// handler must bail out without fetching the PR or discovering current schema
 	// files.
-	h.handleRollbackConfirmCommand("octocat/hello-world", 1, "staging", 12345, "testuser", CommandResult{
+	_, _ = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", CommandResult{
 		Environment: "staging",
 	})
 
 	assert.Equal(t, int32(0), prFetchCalls.Load(),
-		"handleRollbackConfirmCommand must not fetch the PR when no rollback lock is pending")
+		"rollbackConfirmCommandCore must not fetch the PR when no rollback lock is pending")
 }
