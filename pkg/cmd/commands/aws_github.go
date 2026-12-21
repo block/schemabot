@@ -59,7 +59,7 @@ func connectGitHub(ctx context.Context, out io.Writer, setup *awsSetup, dir stri
 	healthCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	if err := awsdeploy.WaitHealthy(healthCtx, http.DefaultClient, outputs.URL); err != nil {
-		return fmt.Errorf("SchemaBot did not come back after taking the GitHub App; check its logs in %s: %w", outputs.LogGroup, err)
+		return fmt.Errorf("SchemaBot did not come back after taking the GitHub App (%w). Check its logs in %s", err, outputs.LogGroup)
 	}
 
 	switch {
@@ -115,7 +115,7 @@ func runDemo(ctx context.Context, out io.Writer, gh ghCLI, setup *awsSetup, dir,
 	conclusion, err := waitForPlan(planCtx, gh, demo.Repo, demo.PR.Number, demo.AppSlug)
 	if err != nil {
 		slog.Warn("SchemaBot did not plan the demo pull request in time", "repository", demo.Repo, "pr", demo.PR.Number, "error", err)
-		_, _ = fmt.Fprintf(out, "SchemaBot has not planned it yet. Its logs are in %s; the pull request is %s\n", logGroup, demo.PR.URL)
+		_, _ = fmt.Fprintf(out, "SchemaBot has not planned it yet. Its logs are in %s. The pull request is %s\n", logGroup, demo.PR.URL)
 		return nil
 	}
 	url := demo.PR.URL
