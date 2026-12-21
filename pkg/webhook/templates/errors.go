@@ -582,6 +582,11 @@ const maxUnmanagedConfigsListed = 20
 // config whose line would pass the bound is counted rather than named.
 const maxUnmanagedConfigsSummaryBytes = 16 << 10
 
+// unmanagedConfigsOmittedLine counts the configs the passing summary leaves
+// out and tells the reader where to find them, since on a deployment scoped to
+// one environment no other comment on the PR names them.
+const unmanagedConfigsOmittedLine = "- and %d more. Each is a directory with a `schemabot.yaml` file and a schema file this PR changes.\n"
+
 // RenderUnmanagedSchemaPassingCheck renders the title and summary of the
 // passing aggregate Check Run for a PR whose schema changes all sit under
 // configs this deployment does not manage. "No schema files changed" would be
@@ -613,7 +618,7 @@ func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSc
 		listed++
 	}
 	if omitted := len(configs) - listed; omitted > 0 {
-		fmt.Fprintf(&sb, "- and %d more\n", omitted)
+		fmt.Fprintf(&sb, unmanagedConfigsOmittedLine, omitted)
 	}
 	return title, sb.String()
 }

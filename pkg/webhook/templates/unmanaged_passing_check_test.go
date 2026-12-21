@@ -34,7 +34,7 @@ func TestRenderUnmanagedSchemaPassingCheckBoundsTheList(t *testing.T) {
 		for _, cfg := range many[:maxUnmanagedConfigsListed] {
 			fmt.Fprintf(&want, "- `%s` declares database `%s`\n", cfg.SchemaPath, cfg.Database)
 		}
-		want.WriteString("- and 3 more\n")
+		fmt.Fprintf(&want, unmanagedConfigsOmittedLine, 3)
 		assert.Equal(t, want.String(), summary)
 		for _, cfg := range many[maxUnmanagedConfigsListed:] {
 			assert.NotContains(t, summary, cfg.SchemaPath)
@@ -56,21 +56,41 @@ func TestRenderUnmanagedSchemaPassingCheckBoundsTheList(t *testing.T) {
 		_, summary := RenderUnmanagedSchemaPassingCheck("production", configs)
 
 		named := strings.Count(summary, "declares database")
-		assert.LessOrEqual(t, len(summary), maxUnmanagedConfigsSummaryBytes+len(fmt.Sprintf("- and %d more\n", maxUnmanagedConfigsListed)))
+		assert.LessOrEqual(t, len(summary), maxUnmanagedConfigsSummaryBytes+len(fmt.Sprintf(unmanagedConfigsOmittedLine, maxUnmanagedConfigsListed)))
 		assert.Equal(t, 4, named, "four 3.3 KB lines fit in 16 KiB, a fifth does not")
-		assert.True(t, strings.HasSuffix(summary, fmt.Sprintf("- and %d more\n", maxUnmanagedConfigsListed-named)), summary[len(summary)-40:])
+		assert.True(t, strings.HasSuffix(summary, fmt.Sprintf(unmanagedConfigsOmittedLine, maxUnmanagedConfigsListed-named)), summary[len(summary)-40:])
 
 		huge := []UnmanagedSchemaConfigNoticeData{{Database: strings.Repeat("y", 70000), SchemaPath: "services/huge/schema"}}
 		_, summary = RenderUnmanagedSchemaPassingCheck("production", huge)
 
 		assert.NotContains(t, summary, "services/huge/schema")
-		assert.True(t, strings.HasSuffix(summary, ":\n\n- and 1 more\n"), "a config too long to fit is counted")
+		assert.True(t, strings.HasSuffix(summary, ":\n\n"+fmt.Sprintf(unmanagedConfigsOmittedLine, 1)), "a config too long to fit is counted")
+	})
+
+	t.Run("names a config whose line ends the summary exactly on its byte bound", func(t *testing.T) {
+		_, header := RenderUnmanagedSchemaPassingCheck("production", nil)
+		lineWithoutName := len("- `a` declares database ``\n")
+		onTheBound := []UnmanagedSchemaConfigNoticeData{{
+			Database:   strings.Repeat("d", maxUnmanagedConfigsSummaryBytes-len(header)-lineWithoutName),
+			SchemaPath: "a",
+		}}
+
+		_, summary := RenderUnmanagedSchemaPassingCheck("production", onTheBound)
+
+		assert.Len(t, summary, maxUnmanagedConfigsSummaryBytes)
+		assert.Equal(t, 1, strings.Count(summary, "declares database"))
+		assert.NotContains(t, summary, "- and ")
+
+		onTheBound[0].Database += "d"
+		_, summary = RenderUnmanagedSchemaPassingCheck("production", onTheBound)
+
+		assert.NotContains(t, summary, "declares database", "one byte past the bound is counted")
 	})
 
 	t.Run("names every config when there are exactly as many as the bound", func(t *testing.T) {
 		_, summary := RenderUnmanagedSchemaPassingCheck("", configs(maxUnmanagedConfigsListed))
 
 		assert.Equal(t, maxUnmanagedConfigsListed, strings.Count(summary, "declares database"))
-		assert.NotContains(t, summary, " more\n")
+		assert.NotContains(t, summary, "- and ")
 	})
 }

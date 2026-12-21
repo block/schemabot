@@ -93,6 +93,6 @@ func TestPassingAggregateOutput(t *testing.T) {
 		_, summary := passingAggregateOutput(aggregateSentinel, many)
 
 		assert.Less(t, len(summary), maxCheckRunTextLength)
-		assert.Contains(t, summary, "- and 1980 more\n")
+		assert.Contains(t, summary, "- and 1980 more. Each is a directory with a `schemabot.yaml` file and a schema file this PR changes.\n")
 	})
 }
