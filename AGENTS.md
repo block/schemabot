@@ -166,11 +166,11 @@ When a change interacts with an invariant, one of these is true, and the PR shou
 
 ## Area rules
 
-Rules that apply to one part of the codebase live in `.agents/rules/`, as plain markdown any agent can read. Before changing code in an area, read its file. Each file also lists the paths it covers in its frontmatter, so tools that load rules by path can load it only where it applies; for Claude Code, `.claude/rules/agents` and `.claude/skills/pull-requests` are symlinks to these files, never copies.
+Rules that apply to one part of the codebase live in `.agents/rules/`, as plain markdown any agent can read. Before changing code in an area, read its file. Read [aws.md](.agents/rules/aws.md) before any deploy or teardown, even one that changes no code. Each file also lists the paths it covers in its frontmatter, so tools that load rules by path can load it only where it applies; for Claude Code, `.claude/rules/agents` and `.claude/skills/pull-requests` are symlinks to these files, never copies.
 
 **Agent instructions never assume one coding agent.** SchemaBot is worked on with many agents, so everything an agent needs lives in AGENTS.md or `.agents/`, in plain markdown. A tool-specific folder such as `.claude/` holds only links into `.agents/`, never rules or skills of its own.
 
-- [go.md](.agents/rules/go.md): errors, logging, comments, state comparisons, resource cleanup, concurrency and database connections, for every Go file.
+- [go.md](.agents/rules/go.md): errors, logging, comments, state comparisons, resource cleanup, concurrency and database connections, for every Go and proto file.
 - [go-tests.md](.agents/rules/go-tests.md): the four test layers, how CI runs them, and how to write a test.
 - [engines.md](.agents/rules/engines.md): SQL parsing, fixing the engine upstream, Spirit and the Vitess fork, and lint finding wording.
 - [storage-schema.md](.agents/rules/storage-schema.md): SchemaBot's own storage schema and how it bootstraps.

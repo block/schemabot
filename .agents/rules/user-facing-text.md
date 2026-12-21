@@ -1,6 +1,9 @@
 ---
 paths:
   - "pkg/webhook/templates/**"
+  - "pkg/api/**"
+  - "pkg/apitypes/**"
+  - "pkg/presentation/**"
   - "pkg/cmd/**"
   - "pkg/ui/**"
   - "pkg/lint/**"

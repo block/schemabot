@@ -1,6 +1,7 @@
 ---
 paths:
   - "**/*.go"
+  - "**/*.proto"
 ---
 
 # Go rules
