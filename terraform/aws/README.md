@@ -34,6 +34,8 @@ output "schemabot_url" {
 
 Pin `ref` and `image` to the same release. Configure the `aws` provider and its region in your root module as usual.
 
+To try SchemaBot first, [`schemabot aws create`](../../docs/aws.md) runs this module for you, with a sample database. [`examples/`](examples) holds the Terraform folders it writes, one for each engine.
+
 ## What it creates
 
 | Piece | Details |

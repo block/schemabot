@@ -37,15 +37,16 @@ func TestVersionCommandPrintsTheBuild(t *testing.T) {
 	assert.Equal(t, flagOut.String(), out, "version prints the same line as --version")
 }
 
-// init, the local subcommands, and version run before any server is
-// configured, so the CLI skips resolving an endpoint and token for them. Every
+// init, the local subcommands, version, and the aws commands run before any
+// server is configured, so the CLI skips resolving an endpoint and token for
+// them: aws create makes the profile it would otherwise look up. Every
 // other command resolves both first, including the ones that read no schema
 // state, such as configure and serve.
 func TestReachesServer(t *testing.T) {
 	for _, command := range []string{"plan", "apply", "progress", "status", "configure", "serve"} {
 		assert.True(t, reachesServer(command), command)
 	}
-	for _, command := range []string{"init", "version", "local status", "local stop"} {
+	for _, command := range []string{"init", "version", "local status", "local stop", "aws create", "aws status", "aws destroy"} {
 		assert.False(t, reachesServer(command), command)
 	}
 }

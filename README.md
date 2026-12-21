@@ -101,6 +101,7 @@ Start here:
 - [Quick start](#quick-start): Try it on your machine
 - [Initialize a database](./docs/init.md): Start from a database you already have
 - [Pre-merge workflow](./docs/pre-merge-workflow.md): Take a schema change from your first edit to a merged PR
+- [Run SchemaBot on AWS](./docs/aws.md): One command creates it on your AWS account, with a sample database
 - [GitHub App setup](./docs/github-app-setup.md): Connect SchemaBot to your repositories
 - [CLI guide](./docs/cli.md): Inspect your databases and run changes
 - [Roll back a schema change](./docs/rollback.md): Undo an apply on an open PR, or reverse a merged one

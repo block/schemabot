@@ -80,6 +80,33 @@ func (t Terraform) Destroy(ctx context.Context) error {
 	return t.run(ctx, "destroy", "-input=false", "-auto-approve")
 }
 
+// databaseAddress is the database server in the root folder's state.
+const databaseAddress = "module.schemabot.aws_db_instance.database[0]"
+
+// UnprotectDatabase applies the root folder to the database server alone, so
+// a root written with deletion protection off turns it off on the server
+// before a destroy. It applies nothing, and reports false, when the state
+// holds no database: then there is nothing to protect, and a full apply
+// would instead build back whatever a failed create or a stopped destroy
+// left missing.
+func (t Terraform) UnprotectDatabase(ctx context.Context) (bool, error) {
+	cmd := exec.CommandContext(ctx, t.Binary, "state", "list", databaseAddress)
+	cmd.Dir = t.Dir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return false, fmt.Errorf("terraform state list in %s: %w: %s", t.Dir, err, strings.TrimSpace(stderr.String()))
+	}
+	if strings.TrimSpace(string(out)) == "" {
+		return false, nil
+	}
+	if err := t.run(ctx, "apply", "-input=false", "-auto-approve", "-target="+databaseAddress); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // Outputs are the root folder's outputs that the CLI reads.
 type Outputs struct {
 	URL                string `json:"url"`
