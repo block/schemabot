@@ -288,22 +288,28 @@ func (h *Handler) authorizeConfiguredDatabaseActor(
 	}
 
 	authConfig := config.PRCommandAuthorization
+	// Only teams of the PR repository's organization can authorize: GitHub
+	// answers membership of another organization's team with an error.
+	adminTeams := api.GitHubTeamsInRepoOrg(repo, authConfig.AdminTeams)
 	repoAdminTeams, repoAdminUsers := config.RepoAdmins(repo)
-	teamCount := len(authConfig.AdminTeams) + len(repoAdminTeams) + len(dbConfig.OperatorTeams)
+	repoAdminTeams = api.GitHubTeamsInRepoOrg(repo, repoAdminTeams)
+	operatorTeams := api.GitHubTeamsInRepoOrg(repo, dbConfig.OperatorTeams)
+	teamCount := len(adminTeams) + len(repoAdminTeams) + len(operatorTeams)
 	principalCount := teamCount + len(authConfig.AdminUsers) + len(repoAdminUsers) + len(dbConfig.OperatorUsers)
 	// Actor auth is enabled but no admin/operator principals exist for this
-	// database. Fail closed instead of treating an empty policy as "allow all".
+	// database and repository. Fail closed instead of treating an empty policy
+	// as "allow all".
 	if principalCount == 0 {
 		return api.ActorAuthorizationResult{Reason: api.ActorAuthReasonNoConfiguredPrincipal}, nil
 	}
 
 	// Global admin teams have the highest precedence and can approve any
 	// configured database. A non-member result falls through to admin users.
-	if len(authConfig.AdminTeams) > 0 {
+	if len(adminTeams) > 0 {
 		if client == nil {
 			return api.ActorAuthorizationResult{Reason: api.ActorAuthReasonGitHubError}, fmt.Errorf("github client is nil")
 		}
-		matched, principal, err := actorInAnyTeam(ctx, client, authConfig.AdminTeams, actor)
+		matched, principal, err := actorInAnyTeam(ctx, client, adminTeams, actor)
 		if err != nil {
 			return api.ActorAuthorizationResult{Reason: api.ActorAuthReasonGitHubError}, err
 		}
@@ -357,11 +363,11 @@ func (h *Handler) authorizeConfiguredDatabaseActor(
 
 	// Database operator teams authorize only the database currently being
 	// mutated by this PR command.
-	if len(dbConfig.OperatorTeams) > 0 {
+	if len(operatorTeams) > 0 {
 		if client == nil {
 			return api.ActorAuthorizationResult{Reason: api.ActorAuthReasonGitHubError}, fmt.Errorf("github client is nil")
 		}
-		matched, principal, err := actorInAnyTeam(ctx, client, dbConfig.OperatorTeams, actor)
+		matched, principal, err := actorInAnyTeam(ctx, client, operatorTeams, actor)
 		if err != nil {
 			return api.ActorAuthorizationResult{Reason: api.ActorAuthReasonGitHubError}, err
 		}

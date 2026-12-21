@@ -309,6 +309,54 @@ func TestAuthorizePRCommandActorTeams(t *testing.T) {
 	}
 }
 
+// A server serving repositories of two organizations lists teams of both. On
+// a PR of one organization only that organization's teams can authorize: the
+// fake GitHub has no route for the acme teams, so reading one would fail
+// the check. When every listed team belongs to another organization, nobody
+// is configured for the PR and the command is denied.
+func TestAuthorizePRCommandActorReadsOnlyThePROrganizationsTeams(t *testing.T) {
+	tests := map[string]struct {
+		configure  func(*api.ServerConfig)
+		wantReason string
+		wantMatch  string
+	}{
+		"the PR organization's operator team allows": {
+			configure: func(cfg *api.ServerConfig) {
+				cfg.PRCommandAuthorization.AdminTeams = []string{"acme/schema-admins"}
+				cfg.Repos = map[string]api.RepoConfig{
+					"octocat/hello-world": {AdminTeams: []string{"acme/repo-admins"}},
+				}
+				db := cfg.Databases["orders"]
+				db.OperatorTeams = []string{"acme/orders-operators", "octocat/orders-operators"}
+				cfg.Databases["orders"] = db
+			},
+			wantReason: api.ActorAuthReasonAllowedOperatorTeam,
+			wantMatch:  "octocat/orders-operators",
+		},
+		"only another organization's teams deny": {
+			configure: func(cfg *api.ServerConfig) {
+				cfg.PRCommandAuthorization.AdminTeams = []string{"acme/schema-admins"}
+			},
+			wantReason: api.ActorAuthReasonNoConfiguredPrincipal,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			handleTeamMembers(t, mux, "octocat", "orders-operators", http.StatusOK, "mona")
+			installClient := ghclient.NewInstallationClient(client, testLogger())
+			h := actorAuthTestHandler(actorAuthTestConfig(true, tt.configure), installClient)
+
+			result, err := h.authorizePRCommandActor(t.Context(), installClient, "mona", "octocat/hello-world", "orders")
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMatch != "", result.Allowed)
+			assert.Equal(t, tt.wantReason, result.Reason)
+			assert.Equal(t, tt.wantMatch, result.MatchedPrincipal)
+		})
+	}
+}
+
 func TestAuthorizePRCommandActorUsersOnlyDoesNotCallGitHub(t *testing.T) {
 	client, mux := setupGitHubServer(t)
 	var teamCalls atomic.Int32

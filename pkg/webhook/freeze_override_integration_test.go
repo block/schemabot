@@ -201,7 +201,7 @@ func TestE2EApplyOverrideOfAnUnsafeChange(t *testing.T) {
 }
 
 // approveTeam is the one freeze approver team the approval tests configure.
-const approveTeam = "acme/freeze-approvers"
+const approveTeam = "octocat/freeze-approvers"
 
 // approveFromPullRequest comments `schemabot freeze approve id` as login on the
 // pull request. The team holds dave, carol and testuser, and reads as
@@ -211,7 +211,7 @@ func approveFromPullRequest(t *testing.T, svc *api.Service, dbName, login, id st
 	return runRolloutWebhookWithFiles(t, svc, dbName, commentRequest(t, login, "schemabot freeze approve "+id),
 		map[string]string{"users.sql": usersWithEmailSchema},
 		func(mux *http.ServeMux, _ *planFlowResult) {
-			handleTeamMembers(t, mux, "acme", "freeze-approvers", teamStatus, "dave", "carol", "testuser")
+			handleTeamMembers(t, mux, "octocat", "freeze-approvers", teamStatus, "dave", "carol", "testuser")
 		})
 }
 

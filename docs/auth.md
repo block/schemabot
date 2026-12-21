@@ -233,6 +233,12 @@ and `myorg/payments-operators` can operate `payments`. The control commands use
 the same check as apply; [Who can run control commands](#control-commands)
 compares this with the CLI and API.
 
+One server can serve repositories in several GitHub organizations and list
+teams from each. A PR uses only the teams of its own repository's
+organization: they decide who may run commands and approve, and they are the
+only teams its comments list. SchemaBot reads team membership through the
+repository's installation, which can read only its own organization's teams.
+
 You can configure two separate checks:
 
 - **Who may run the command.** `pr_command_authorization` checks the comment

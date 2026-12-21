@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"log/slog"
 	"maps"
 	"regexp"
 	"slices"
@@ -101,6 +102,33 @@ func ParseGitHubTeamPrincipal(value string) (org, slug string, err error) {
 		return "", "", fmt.Errorf("value must be in org/team-slug form")
 	}
 	return parts[0], parts[1], nil
+}
+
+// GitHubTeamsInRepoOrg returns the teams that belong to the organization
+// owning repo, as "owner/name", and leaves out the rest. SchemaBot reads team
+// membership with the installation token of the PR's repository, and GitHub
+// answers that only for teams of the installation's own organization, so a
+// team of another organization can never authorize anyone on the PR. One
+// server can then list teams of several organizations, and each PR checks and
+// shows only its own organization's. A team that does not parse is kept, so
+// the membership check still rejects it, and a repo with no owner keeps every
+// team.
+func GitHubTeamsInRepoOrg(repo string, teams []string) []string {
+	owner, _, ok := strings.Cut(repo, "/")
+	if !ok || owner == "" {
+		return teams
+	}
+	var kept []string
+	for _, team := range teams {
+		org, _, err := ParseGitHubTeamPrincipal(team)
+		if err != nil || strings.EqualFold(strings.TrimPrefix(org, "@"), owner) {
+			kept = append(kept, team)
+			continue
+		}
+		slog.Debug("leaving out a GitHub team of another organization; it cannot authorize anyone on this repository's PRs",
+			"repo", repo, "team", team)
+	}
+	return kept
 }
 
 func validatePRCommandAuthorization(config PRCommandAuthorizationConfig) error {
@@ -305,7 +333,8 @@ func validateGitHubUsers(field string, users []string) error {
 // "org/team", plain user logins) allowed to run mutating PR commands for
 // database via repo, split into the database's own operator teams/users and
 // the broader principals (deployment-wide admins, then the repository's
-// admins). Rejection comments surface the two groups so a blocked user pings
+// admins). Teams of an organization other than repo's are left out, as
+// GitHubTeamsInRepoOrg describes. Rejection comments surface the two groups so a blocked user pings
 // the database's operators first; a principal configured in both groups is
 // listed only as an operator.
 func (c *ServerConfig) PRCommandAuthorizedPrincipals(repo, database string) (operators, others []string) {
@@ -328,13 +357,13 @@ func (c *ServerConfig) PRCommandAuthorizedPrincipals(repo, database string) (ope
 		return dst
 	}
 	if db, ok := c.DatabaseConfigs()[database]; ok {
-		operators = add(operators, db.OperatorTeams)
+		operators = add(operators, GitHubTeamsInRepoOrg(repo, db.OperatorTeams))
 		operators = add(operators, db.OperatorUsers)
 	}
-	others = add(others, c.PRCommandAuthorization.AdminTeams)
+	others = add(others, GitHubTeamsInRepoOrg(repo, c.PRCommandAuthorization.AdminTeams))
 	others = add(others, c.PRCommandAuthorization.AdminUsers)
 	repoAdminTeams, repoAdminUsers := c.RepoAdmins(repo)
-	others = add(others, repoAdminTeams)
+	others = add(others, GitHubTeamsInRepoOrg(repo, repoAdminTeams))
 	others = add(others, repoAdminUsers)
 	return operators, others
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/hmarr/codeowners"
 
+	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/ddl"
 	ghclient "github.com/block/schemabot/pkg/github"
 	schemadialect "github.com/block/schemabot/pkg/schema"
@@ -748,9 +749,13 @@ func (h *Handler) loadReviewGatePolicy(ctx context.Context, client *ghclient.Ins
 	}
 	config := h.service.Config()
 	reviewPolicy := config.ReviewPolicy
+	// Only teams of the PR repository's organization can approve, and only
+	// they are listed as reviewers to ask.
+	adminTeams := api.GitHubTeamsInRepoOrg(repo, reviewPolicy.AdminTeams)
 	repoAdminTeams, repoAdminUsers := config.RepoAdmins(repo)
+	repoAdminTeams = api.GitHubTeamsInRepoOrg(repo, repoAdminTeams)
 	policy := reviewGatePolicy{
-		AdminTeams:         reviewPolicy.AdminTeams,
+		AdminTeams:         adminTeams,
 		AdminUsers:         reviewPolicy.AdminUsers,
 		RepoAdminTeams:     repoAdminTeams,
 		RepoAdminUsers:     repoAdminUsers,
@@ -790,12 +795,12 @@ func (h *Handler) loadReviewGatePolicy(ctx context.Context, client *ghclient.Ins
 		if dbConfig == nil {
 			return reviewGatePolicy{}, fmt.Errorf("database %q is not configured for review policy", database)
 		}
-		policy.OperatorTeams = dbConfig.OperatorTeams
+		policy.OperatorTeams = api.GitHubTeamsInRepoOrg(repo, dbConfig.OperatorTeams)
 		policy.OperatorUsers = dbConfig.OperatorUsers
-		appendOperatorReviewers(dbConfig.OperatorTeams, dbConfig.OperatorUsers)
+		appendOperatorReviewers(policy.OperatorTeams, dbConfig.OperatorUsers)
 	}
 
-	appendOtherReviewers(reviewPolicy.AdminTeams, reviewPolicy.AdminUsers, repoAdminTeams, repoAdminUsers)
+	appendOtherReviewers(adminTeams, reviewPolicy.AdminUsers, repoAdminTeams, repoAdminUsers)
 
 	if reviewPolicy.IncludeCodeowners {
 		policy.IncludeCodeowners = true

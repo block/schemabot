@@ -103,19 +103,19 @@ func (h *Handler) postChangeGateRefusal(
 	repo string, pr int, installationID int64,
 	commandName, environment, requestedBy string, err error,
 ) bool {
-	return h.postCommentBestEffortID(repo, pr, installationID, h.changeGateRefusalBody(commandName, environment, requestedBy, err)) != 0
+	return h.postCommentBestEffortID(repo, pr, installationID, h.changeGateRefusalBody(repo, commandName, environment, requestedBy, err)) != 0
 }
 
 // changeGateRefusalBody renders a change gate's answer to a PR command. A
 // freeze refusal gets its own comment, which SchemaBot writes itself: what is
 // frozen, until when and why, and what the commenter can do next. A gate that
 // could not decide answers with its fixed message as a command error.
-func (h *Handler) changeGateRefusalBody(commandName, environment, requestedBy string, err error) string {
+func (h *Handler) changeGateRefusalBody(repo, commandName, environment, requestedBy string, err error) string {
 	if refused, ok := errors.AsType[*api.ChangeGateRefusedError](err); ok {
 		var approvers []string
 		onReason := true // the default policy
 		if config, ok := h.serverConfig(); ok {
-			approvers = config.Freeze.GitHubTeams
+			approvers = config.FreezeApproverTeams(repo)
 			onReason = config.Freeze.OverrideOnReason()
 		}
 		data := changeGateRefusalData(refused, commandName, h.deploymentTenant(), requestedBy, approvers)

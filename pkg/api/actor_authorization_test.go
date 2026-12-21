@@ -241,11 +241,32 @@ func TestServerConfigValidatePRCommandAuthorization(t *testing.T) {
 // groups surfaced on command-rejection comments so a blocked user pings the
 // operators first. A principal configured in both groups lists only as an
 // operator.
+// A team decides only on PRs of its own organization's repositories, matched
+// without regard to case. A malformed team is kept so the membership check
+// still rejects it, and a repository with no owner keeps every team.
+func TestGitHubTeamsInRepoOrg(t *testing.T) {
+	teams := []string{"octocat/db-admins", "Acme/db-admins", "malformed", "OctoCat/release-managers"}
+	tests := map[string]struct {
+		repo string
+		want []string
+	}{
+		"the repository's organization":         {repo: "octocat/hello-world", want: []string{"octocat/db-admins", "malformed", "OctoCat/release-managers"}},
+		"another organization, in another case": {repo: "acme/payments", want: []string{"Acme/db-admins", "malformed"}},
+		"an organization with no teams":         {repo: "hubot/hello-world", want: []string{"malformed"}},
+		"a repository with no owner":            {repo: "hello-world", want: teams},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.want, GitHubTeamsInRepoOrg(tt.repo, teams))
+		})
+	}
+}
+
 func TestPRCommandAuthorizedPrincipals(t *testing.T) {
 	cfg := &ServerConfig{
 		PRCommandAuthorization: PRCommandAuthorizationConfig{
 			Enabled:    true,
-			AdminTeams: []string{"octocat/db-admins"},
+			AdminTeams: []string{"octocat/db-admins", "acme/db-admins"},
 			AdminUsers: []string{"kara"},
 		},
 		Repos: map[string]RepoConfig{
@@ -256,11 +277,13 @@ func TestPRCommandAuthorizedPrincipals(t *testing.T) {
 		},
 		Databases: map[string]DatabaseConfig{
 			"orders": {
-				OperatorTeams: []string{"octocat/orders-operators", "octocat/db-admins"},
+				OperatorTeams: []string{"octocat/orders-operators", "octocat/db-admins", "acme/orders-operators"},
 				OperatorUsers: []string{"kara", "lee"},
 			},
 		},
 	}
+	// Every octocat repository below lists only octocat's teams, never the
+	// acme teams, and an acme repository only acme's.
 
 	operators, others := cfg.PRCommandAuthorizedPrincipals("octocat/hello-world", "orders")
 	assert.Equal(t,
@@ -278,6 +301,11 @@ func TestPRCommandAuthorizedPrincipals(t *testing.T) {
 		operators)
 	assert.Empty(t, others,
 		"a repo with no config entry contributes no repo admins, and the deployment admins are all operator duplicates")
+
+	operators, others = cfg.PRCommandAuthorizedPrincipals("acme/payments", "orders")
+	assert.Equal(t, []string{"acme/orders-operators", "kara", "lee"}, operators)
+	assert.Equal(t, []string{"acme/db-admins"}, others,
+		"kara is already listed as an operator")
 
 	operators, others = cfg.PRCommandAuthorizedPrincipals("octocat/hello-world", "unknown")
 	assert.Empty(t, operators, "an unknown database has no operators")
