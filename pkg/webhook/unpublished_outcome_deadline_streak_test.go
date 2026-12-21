@@ -49,6 +49,10 @@ func (s *perPRCheckStore) Upsert(context.Context, *storage.Check) error {
 	return nil
 }
 
+func (s *perPRCheckStore) CompleteForApply(context.Context, *storage.Check, *storage.Apply) (bool, error) {
+	return true, nil
+}
+
 func (s *perPRCheckStore) ClearOutcomePublishToken(_ context.Context, check *storage.Check, _ string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -65,6 +69,20 @@ type streakOutcomeStorage struct {
 
 func (s *streakOutcomeStorage) Checks() storage.CheckStore {
 	return s.checks
+}
+
+// inProgressApplyStore also serves the owed applies as terminal applies whose
+// stored check state is still in progress.
+type inProgressApplyStore struct {
+	*pagedApplyStore
+}
+
+func (s inProgressApplyStore) FindTerminalWithInProgressCheck(_ context.Context, limit int) ([]*storage.Apply, error) {
+	return s.owed[:min(limit, len(s.owed))], nil
+}
+
+func (s *streakOutcomeStorage) Applies() storage.ApplyStore {
+	return inProgressApplyStore{s.applies}
 }
 
 // streakRow is how GitHub treats the read of one owed outcome's pull request.
@@ -161,10 +179,23 @@ func (f *streakFixture) pass(t *testing.T) []int {
 
 func (f *streakFixture) passWith(t *testing.T, ctx context.Context) []int {
 	t.Helper()
+	return f.run(func() { f.handler.reconcileUnpublishedTerminalApplyChecks(ctx) })
+}
+
+// inProgressPass runs one in-progress terminal check pass and returns the pull
+// requests it asked GitHub about, in order.
+func (f *streakFixture) inProgressPass(t *testing.T) []int {
+	t.Helper()
+	return f.run(func() { f.handler.reconcileTerminalApplyChecksInProgress(t.Context()) })
+}
+
+// run runs one pass of a stage and returns the pull requests it asked GitHub
+// about, in order.
+func (f *streakFixture) run(stage func()) []int {
 	f.mu.Lock()
 	f.seen = map[int]bool{}
 	f.mu.Unlock()
-	f.handler.reconcileUnpublishedTerminalApplyChecks(ctx)
+	stage()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Sorted(maps.Keys(f.seen))
@@ -179,7 +210,7 @@ func (f *streakFixture) leftOutWarnings() func() []string {
 	return func() []string {
 		var lines []string
 		for line := range strings.Lines(buf.String()) {
-			if strings.Contains(line, "left out an installation's remaining stored check outcomes") {
+			if strings.Contains(line, "left out an installation's remaining") {
 				lines = append(lines, line)
 			}
 		}
@@ -263,6 +294,30 @@ func TestUnpublishedOutcomePassStreakOnTheLastRowEndsThePassNormally(t *testing.
 	assert.Equal(t, []int{1, 2, 3}, f.pass(t), "a short page resets the cursor, so the next pass starts over")
 	assert.Equal(t, []int64{0, 0}, f.applies.cursors)
 	assert.Empty(t, f.checks.cleared)
+}
+
+// Terminal applies of two installations still hold their stored check state
+// in progress. GitHub never answers for the first installation and refuses the
+// second's reads at once. Once the first installation's refreshes reach the
+// streak limit, the in-progress stage skips its remaining rows and still
+// refreshes the second installation's rows behind them, warning once for the
+// installation it left out. The stage keeps no cursor, so the next pass reads
+// the same rows and makes the same choice.
+func TestInProgressCheckPassSkipsOnlyTheInstallationThatStopsAnswering(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowHangs, rowHangs, rowFails, rowHangs, rowFails})
+	for i, installationID := range []int64{1, 1, 1, 1, 2, 1, 2} {
+		f.applies.owed[i].InstallationID = installationID
+	}
+	leftOut := f.leftOutWarnings()
+
+	assert.Equal(t, []int{1, 2, 3, 5, 7}, f.inProgressPass(t), "the pass skips installation 1's rows 4 and 6 and refreshes installation 2's rows 5 and 7")
+	warns := leftOut()
+	require.Len(t, warns, 1, "one warning for the one installation left out")
+	assert.Contains(t, warns[0], "in-progress stored check state")
+	assert.Contains(t, warns[0], "apply_id=apply-streak-4", "the warning names the first row left out")
+	assert.Contains(t, warns[0], "installation_id=1")
+	assert.Contains(t, warns[0], "skipped=2")
+	assert.Equal(t, []int{1, 2, 3, 5, 7}, f.inProgressPass(t), "the next pass reads the same rows and skips the same ones")
 }
 
 // The caller ends the pass, as a shutdown does. Each row's publish ends
