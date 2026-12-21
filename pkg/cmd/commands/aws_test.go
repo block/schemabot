@@ -69,7 +69,7 @@ func TestAWSCreateKeepsTheDatabaseType(t *testing.T) {
 	assert.Equal(t, "postgres", engine)
 
 	_, err = (&AWSCreateCmd{awsSetupFlags: awsSetupFlags{Name: "schemabot"}, Type: "mysql"}).engine(previous)
-	require.ErrorContains(t, err, "schemabot already uses postgres; changing it would delete that database")
+	require.ErrorContains(t, err, "schemabot already uses postgres. Changing it would delete that database")
 }
 
 // A new setup takes --type without asking.
@@ -126,9 +126,9 @@ func TestAWSCreateRefusesToMoveASetup(t *testing.T) {
 
 	err := setup.refuseMove("123456789012", "eu-west-1")
 	require.Error(t, err)
-	assert.Equal(t, "schemabot is in us-west-2, not eu-west-1; pass --region us-west-2, or use another --name", err.Error())
+	assert.Equal(t, "schemabot is in us-west-2, not eu-west-1. Pass --region us-west-2, or use another --name", err.Error())
 
 	err = setup.refuseMove("210987654321", "us-west-2")
 	require.Error(t, err)
-	assert.Equal(t, "schemabot keeps its state in schemabot-tfstate-123456789012-us-west-2, in another AWS account than 210987654321; sign in to the account that created it, or use another --name", err.Error())
+	assert.Equal(t, "schemabot keeps its state in schemabot-tfstate-123456789012-us-west-2, in another AWS account than 210987654321. Sign in to the account that created it, or use another --name", err.Error())
 }

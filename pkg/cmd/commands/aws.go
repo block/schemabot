@@ -80,10 +80,10 @@ func liveAWSSetup(previous *awsSetup) *awsSetup {
 // under the same name and leave status and destroy reading the wrong one.
 func (s awsSetup) refuseMove(account, region string) error {
 	if s.Region != region {
-		return fmt.Errorf("%s is in %s, not %s; pass --region %s, or use another --name", s.Name, s.Region, region, s.Region)
+		return fmt.Errorf("%s is in %s, not %s. Pass --region %s, or use another --name", s.Name, s.Region, region, s.Region)
 	}
 	if s.Bucket != awsdeploy.StateBucketName(account, region) {
-		return fmt.Errorf("%s keeps its state in %s, in another AWS account than %s; sign in to the account that created it, or use another --name", s.Name, s.Bucket, account)
+		return fmt.Errorf("%s keeps its state in %s, in another AWS account than %s. Sign in to the account that created it, or use another --name", s.Name, s.Bucket, account)
 	}
 	return nil
 }
@@ -207,7 +207,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 	healthCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	if err := awsdeploy.WaitHealthy(healthCtx, http.DefaultClient, outputs.URL); err != nil {
-		return fmt.Errorf("SchemaBot was created but does not answer yet; check its logs in %s: %w", outputs.LogGroup, err)
+		return fmt.Errorf("SchemaBot was created but does not answer yet (%w). Check its logs in %s", err, outputs.LogGroup)
 	}
 
 	profileFlag := " --profile " + setup.Profile
@@ -231,7 +231,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 func (cmd *AWSCreateCmd) engine(previous *awsSetup) (string, error) {
 	if previous != nil {
 		if cmd.Type != "" && cmd.Type != previous.Engine {
-			return "", fmt.Errorf("%s already uses %s; changing it would delete that database. Run `%s aws destroy` first, or use another --name", cmd.Name, previous.Engine, cliname.Name())
+			return "", fmt.Errorf("%s already uses %s. Changing it would delete that database. Run `%s aws destroy` first, or use another --name", cmd.Name, previous.Engine, cliname.Name())
 		}
 		return previous.Engine, nil
 	}
@@ -288,7 +288,7 @@ func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
 	healthCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := awsdeploy.WaitHealthy(healthCtx, http.DefaultClient, outputs.URL); err != nil {
-		answer = "does not answer; check its logs in " + outputs.LogGroup
+		answer = "does not answer. Check its logs in " + outputs.LogGroup
 	}
 	_, _ = fmt.Fprintf(out, "%s in %s: %s %s\n", setup.Name, setup.Region, outputs.URL, answer)
 	_, _ = fmt.Fprintf(out, "Database: %s, with the shop sample\n", engineTitle(setup.Engine))
