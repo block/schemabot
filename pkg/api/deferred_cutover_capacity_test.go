@@ -289,6 +289,41 @@ func TestOperatorRegistersItsDriversWhileRunning(t *testing.T) {
 	assert.NotEqual(t, first, live[0].ServerID)
 }
 
+// During a rollout the old server stops claiming at its shutdown signal and
+// then drains its in-flight drives. Its drivers stop counting toward deferred
+// cutover admission when it stops claiming, so the old server and its
+// replacement are not counted together for the length of the drain. The row
+// stays, with no drivers, until the operator stops.
+func TestOperatorStopsCountingItsDriversWhenItStopsClaiming(t *testing.T) {
+	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})
+	svc.config.Drivers = 4
+	require.NoError(t, svc.SetOperatorPollInterval(time.Hour))
+	pools := &svc.storage.(*mockStorageWithApplyStores).driverPools
+
+	svc.StartOperator(t.Context())
+	t.Cleanup(svc.StopOperator)
+	live, err := pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	serverID := live[0].ServerID
+
+	svc.StopClaiming()
+	require.Eventually(t, func() bool {
+		live, err := pools.ListLive(t.Context())
+		return err == nil && len(live) == 1 && live[0].Drivers == 0
+	}, drivePassesDeadline, 5*time.Millisecond, "a server that stopped claiming still counts its drivers")
+	live, err = pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, serverID, live[0].ServerID)
+	assert.True(t, live[0].MovesHonorPendingDropFence, "the row still says the draining drives honor the pending drops fence")
+
+	svc.StopOperator()
+	live, err = pools.ListLive(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, live)
+}
+
 // The heartbeat keeps the row fresh on its own cadence while the operator runs.
 func TestOperatorHeartbeatsOnItsInterval(t *testing.T) {
 	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})

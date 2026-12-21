@@ -330,14 +330,15 @@ func (s *Service) heartbeatDriverPool(ctx context.Context, server *storage.Drive
 }
 
 // operatorHeartbeatLoop heartbeats server every interval until the claim gate
-// closes or ctx ends.
+// closes or ctx ends. When the gate closes it reports the server's drivers as
+// gone before it returns.
 func (s *Service) operatorHeartbeatLoop(ctx context.Context, stop <-chan struct{}, interval time.Duration, server *storage.DriverPool) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-stop:
-			s.logger.Debug("operator: heartbeat stopping", "server_id", server.ServerID)
+			s.stopCountingDrivers(ctx, server)
 			return
 		case <-ctx.Done():
 			s.logger.Debug("operator: heartbeat stopping", "server_id", server.ServerID, "error", ctx.Err())
@@ -346,6 +347,34 @@ func (s *Service) operatorHeartbeatLoop(ctx context.Context, stop <-chan struct{
 			s.heartbeatDriverPool(ctx, server)
 		}
 	}
+}
+
+// stopCountingDrivers rewrites this server's row with no drivers once it stops
+// claiming. A server that stops claiming takes no new work, so its drivers
+// stop counting at once, while its replacement's already count during a
+// rollout. The row itself stays until StopOperator removes it: its drives
+// still hold their leases, and the row is what says this process honors the
+// pending drops fence. The heartbeat loop is the only writer of the row until
+// StopOperator, so no heartbeat lands after this write and restores the count.
+func (s *Service) stopCountingDrivers(ctx context.Context, server *storage.DriverPool) {
+	draining := *server
+	draining.Drivers = 0
+	timeout := s.operatorHeartbeatDeadline
+	if timeout <= 0 {
+		timeout = operatorHeartbeatTimeout
+	}
+	// The claim gate can close as the operator stops, so the write must not
+	// end with the drives' context.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	if err := s.storage.DriverPools().Heartbeat(ctx, &draining); err != nil {
+		s.logger.Warn("operator stopped claiming but could not stop counting its drivers; they keep counting toward deferred cutover admission until the operator stops or its last heartbeat leaves the live window",
+			"server_id", server.ServerID, "drivers", server.Drivers,
+			"live_window", storage.DriverPoolLiveWindow, "timeout", timeout, "error", err)
+		return
+	}
+	s.logger.Info("operator stopped claiming, so its drivers no longer count toward deferred cutover admission",
+		"server_id", server.ServerID, "drivers", server.Drivers)
 }
 
 // deregisterDriverPool removes this server's driver pool row at shutdown, so
