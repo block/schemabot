@@ -1291,6 +1291,11 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 		metrics.RecordOperatorClaimFailure(ctx, "operation_parent_missing")
 		return claimSpent
 	}
+	// The claim checkpoint for a start: a stopped operation whose window to
+	// resume closed while its start waited is not resumed (CO-12).
+	if s.holdClaimForExpiredCheckpoint(ctx, apply, op, ops) {
+		return claimSpent
+	}
 	// The claim checkpoint: a stop freeze in effect holds an operation that
 	// has not started, so the driver stops the apply instead (AZ-11).
 	if s.holdClaimForStopFreeze(ctx, driverID, apply, op, opLease) {
