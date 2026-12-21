@@ -2099,6 +2099,18 @@ func PreviewCommentStoppedAfterStartResumed() string {
 	})
 }
 
+// PreviewCommentCommandOutcomeUnknown renders the answer to a command whose
+// driver stopped before it recorded what the command did.
+func PreviewCommentCommandOutcomeUnknown() string {
+	return RenderCommandOutcomeUnknown(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		CommandName: action.Unlock,
+		ErrorDetail: "SchemaBot stopped before it recorded whether this command finished. " +
+			"Check the latest SchemaBot comments on this PR for its result before you comment the command again.",
+	})
+}
+
 // PreviewCommentMissingEnv renders the "missing -e flag" error comment.
 func PreviewCommentMissingEnv() string {
 	return RenderMissingEnv(action.Plan)

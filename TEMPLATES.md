@@ -4893,6 +4893,17 @@ A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2
 </details>
 
 <details>
+<summary><a name="command-outcome-unknown"></a><strong>Command Outcome Unknown</strong></summary>
+
+
+## ⚠️ Unlock Outcome Unknown
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+SchemaBot stopped before it recorded whether this command finished. Check the latest SchemaBot comments on this PR for its result before you comment the command again.
+</details>
+
+<details>
 <summary><a name="freeze-apply-refused"></a><strong>Freeze: Apply Refused</strong></summary>
 
 

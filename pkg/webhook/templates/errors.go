@@ -437,6 +437,17 @@ const nothingToControlTemplate = "## " + glyph.Info + ` Nothing to {{.CommandNam
 
 {{.ErrorDetail}}`
 
+// commandOutcomeUnknownTemplate answers a command whose driver stopped before
+// it recorded what the command did. The command may have finished, so the
+// heading claims no failure.
+const commandOutcomeUnknownTemplate = "## " + glyph.Attention + ` {{.CommandName}} Outcome Unknown
+
+{{with .EnvironmentHeader}}{{.}}
+
+{{end}}{{.Attribution}}
+
+{{.ErrorDetail}}`
+
 const genericErrorTemplate = commandFailedHeaderTemplate + `
 
 ### Error
@@ -459,6 +470,7 @@ var (
 	tmplGenericError          = template.Must(template.New("genericError").Parse(genericErrorTemplate))
 	tmplCommandFailedHeader   = template.Must(template.New("commandFailedHeader").Parse(commandFailedHeaderTemplate))
 	tmplNothingToControl      = template.Must(template.New("nothingToControl").Parse(nothingToControlTemplate))
+	tmplCommandOutcomeUnknown = template.Must(template.New("commandOutcomeUnknown").Parse(commandOutcomeUnknownTemplate))
 )
 
 // RenderDatabaseNotFound renders the "database not found" error comment. When
@@ -654,6 +666,15 @@ func RenderNothingToControl(data SchemaErrorData) string {
 	data.CommandName = capitalizeFirst(data.CommandName)
 	data.ErrorDetail = errorDetailMarkdown(sanitizeCommentError(data.ErrorDetail))
 	return renderTemplate(tmplNothingToControl, data)
+}
+
+// RenderCommandOutcomeUnknown answers a command SchemaBot stopped driving
+// before it recorded an outcome, so it cannot say whether the command ran.
+// ErrorDetail is the line that says what to check before running it again.
+func RenderCommandOutcomeUnknown(data SchemaErrorData) string {
+	data.CommandName = capitalizeFirst(data.CommandName)
+	data.ErrorDetail = errorDetailMarkdown(sanitizeCommentError(data.ErrorDetail))
+	return renderTemplate(tmplCommandOutcomeUnknown, data)
 }
 
 // renderPlanRefusal lists the statements a refused plan names, with where each

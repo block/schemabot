@@ -2,7 +2,10 @@ package webhook
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -12,6 +15,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/api"
+	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -68,10 +73,11 @@ func (c *prCommentCapture) snapshot() (bodies []string, attempts int) {
 	return append([]string(nil), c.bodies...), c.attempts
 }
 
-// A command whose driver is hard-killed on every attempt is swept to failed by
-// the reconciler. The PR hears the same answer a command gets when it fails
-// through its last attempt, exactly once, and a later sweep that finds nothing
-// left to terminate posts nothing more.
+// A command whose driver is hard-killed on every attempt before it records any
+// progress is swept to failed by the reconciler. The command may have finished,
+// so the PR is told, exactly once, that its outcome is unknown and where to
+// look, and a later sweep that finds nothing left to terminate posts nothing
+// more.
 func TestWebhookReconcilerAnswersSweptIssueCommentCommandOnce(t *testing.T) {
 	store := newRecordingWebhookEventStore()
 	_, err := store.Create(t.Context(), stuckIssueCommentEvent("delivery-stuck-apply", "schemabot apply -e staging"))
@@ -89,9 +95,9 @@ func TestWebhookReconcilerAnswersSweptIssueCommentCommandOnce(t *testing.T) {
 	assert.Equal(t, storage.WebhookEventFailed, got.State)
 	bodies, _ := capture.snapshot()
 	require.Len(t, bodies, 1, "the command gets one terminal answer however many sweeps run")
-	assert.Contains(t, bodies[0], "Apply Failed")
-	assert.Contains(t, bodies[0], unexpectedFailureMessage)
-	assert.NotContains(t, bodies[0], errDurableCommandStuck.Error(), "the answer never renders the cause's own text")
+	assert.Contains(t, bodies[0], "Apply Outcome Unknown")
+	assert.Contains(t, bodies[0], sweptCommandOutcomeUnknownMessage)
+	assert.NotContains(t, bodies[0], "Failed", "the sweep cannot know the command failed")
 }
 
 // An apply command posted its plan comment and recorded it before its driver
@@ -122,6 +128,172 @@ func TestWebhookReconcilerDoesNotContradictSweptCommandsPostedAnswer(t *testing.
 	assert.Equal(t, storage.WebhookEventFailed, got.State)
 	_, attempts := capture.snapshot()
 	assert.Zero(t, attempts, "no failure comment is posted over the answer the PR already shows")
+}
+
+// sweepPlanStore, sweepLockStore, and sweepApplyStore serve the plan, lock,
+// and applies a swept apply command's recorded pin leads to.
+type sweepPlanStore struct {
+	storage.PlanStore
+	plan *storage.Plan
+}
+
+func (s *sweepPlanStore) Get(_ context.Context, planIdentifier string) (*storage.Plan, error) {
+	if s.plan == nil || s.plan.PlanIdentifier != planIdentifier {
+		return nil, nil
+	}
+	return s.plan, nil
+}
+
+type sweepLockStore struct {
+	storage.LockStore
+	lock *storage.Lock
+}
+
+func (s *sweepLockStore) Get(_ context.Context, database, _ string) (*storage.Lock, error) {
+	if s.lock == nil || s.lock.DatabaseName != database {
+		return nil, nil
+	}
+	return s.lock, nil
+}
+
+type sweepApplyStore struct {
+	storage.ApplyStore
+	applies map[string][]*storage.Apply
+}
+
+func (s *sweepApplyStore) GetByLockAndPendingPlan(_ context.Context, _ int64, pendingPlanID string) ([]*storage.Apply, error) {
+	return s.applies[pendingPlanID], nil
+}
+
+// newSweepAnswerHandler builds a reconciler whose storage holds plan-1 for
+// database orders under a lock, and the applies given for that pin.
+func newSweepAnswerHandler(t *testing.T, store storage.WebhookEventStore, applies []*storage.Apply) (*Handler, *prCommentCapture) {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ghc, mux := setupGitHubServer(t)
+	st := &durableWebhookTestStorage{
+		webhookEvents: store,
+		settings:      newMemorySettingsStore(),
+		plans:         &sweepPlanStore{plan: &storage.Plan{PlanIdentifier: "plan-1", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL}},
+		locks:         &sweepLockStore{lock: &storage.Lock{ID: 5, DatabaseName: "orders", Owner: "octocat/hello-world#7", PendingPlanID: "plan-1"}},
+		applies:       &sweepApplyStore{applies: map[string][]*storage.Apply{"plan-1": applies}},
+	}
+	service := api.New(st, &api.ServerConfig{}, nil, logger)
+	h := NewHandler(service, &fakeClientFactory{client: ghclient.NewInstallationClient(ghc, logger)}, nil, logger,
+		WithDurableWebhookDispatch(), WithWebhookReconciler(), WithInsecureSkipSignatureVerification())
+	h.webhookReconcileScanClaim = 0
+	capture := &prCommentCapture{}
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", capture.handler(t))
+	return h, capture
+}
+
+// A swept command's recorded progress decides what the PR is told. The sweep
+// cannot see what the command did, so it stays silent when the PR already shows
+// the command's answer or the apply it started, says nothing ran only when
+// storage shows the apply was never created, and otherwise says the outcome is
+// unknown rather than claiming a failure.
+func TestWebhookReconcilerAnswersSweptCommandByItsRecordedProgress(t *testing.T) {
+	at := time.Now().Add(-2 * time.Minute)
+	pin := storage.WebhookCommandPlan{PlanID: "plan-1", LockOwner: "octocat/hello-world#7"}
+	storedApply := []*storage.Apply{{ApplyIdentifier: "apply-1"}}
+	tests := []struct {
+		name     string
+		progress *storage.WebhookCommandProgress
+		applies  []*storage.Apply
+		want     string
+	}{
+		{
+			name:     "an automatic apply announced on the PR whose apply was never created",
+			progress: &storage.WebhookCommandProgress{WebhookCommandPlan: pin, CommentPostingAt: &at, CommentPostedAt: &at, CommentID: 42, CommentKind: storage.WebhookCommandCommentAutomaticApply},
+			want:     sweptApplyNeverStartedMessage,
+		},
+		{
+			name:     "an automatic apply announced on the PR whose apply was created",
+			progress: &storage.WebhookCommandProgress{WebhookCommandPlan: pin, CommentPostingAt: &at, CommentPostedAt: &at, CommentID: 42, CommentKind: storage.WebhookCommandCommentAutomaticApply, HandedOverAt: &at},
+			applies:  storedApply,
+		},
+		{
+			name:     "a hand-over whose announcement post never completed and whose apply was created",
+			progress: &storage.WebhookCommandProgress{WebhookCommandPlan: pin, CommentPostingAt: &at, CommentKind: storage.WebhookCommandCommentAutomaticApply, HandedOverAt: &at},
+			applies:  storedApply,
+		},
+		{
+			name:     "a hand-over whose apply was never created",
+			progress: &storage.WebhookCommandProgress{WebhookCommandPlan: pin, CommentPostingAt: &at, CommentKind: storage.WebhookCommandCommentAutomaticApply, HandedOverAt: &at},
+			want:     sweptApplyNeverStartedMessage,
+		},
+		{
+			name:     "a pending confirmation whose post never completed",
+			progress: &storage.WebhookCommandProgress{WebhookCommandPlan: pin, CommentPostingAt: &at, CommentKind: storage.WebhookCommandCommentPendingConfirmation},
+			want:     sweptCommandOutcomeUnknownMessage,
+		},
+		{
+			name:     "a pending confirmation posted on the PR",
+			progress: &storage.WebhookCommandProgress{WebhookCommandPlan: pin, CommentPostingAt: &at, CommentPostedAt: &at, CommentID: 42, CommentKind: storage.WebhookCommandCommentPendingConfirmation},
+		},
+		{
+			name:     "a pending confirmation posted and then handed over whose apply was never created",
+			progress: &storage.WebhookCommandProgress{WebhookCommandPlan: pin, CommentPostingAt: &at, CommentPostedAt: &at, CommentID: 42, CommentKind: storage.WebhookCommandCommentPendingConfirmation, HandedOverAt: &at},
+			want:     sweptApplyNeverStartedMessage,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newRecordingWebhookEventStore()
+			event := stuckIssueCommentEvent("delivery-swept", "schemabot apply -e staging")
+			event.CommandProgress = tt.progress
+			_, err := store.Create(t.Context(), event)
+			require.NoError(t, err)
+			h, capture := newSweepAnswerHandler(t, store, tt.applies)
+
+			h.reconcileWebhookInbox(t.Context())
+
+			bodies, attempts := capture.snapshot()
+			if tt.want == "" {
+				assert.Zero(t, attempts, "the PR already shows the command's answer")
+				return
+			}
+			require.Len(t, bodies, 1)
+			assert.Contains(t, bodies[0], tt.want)
+			if tt.want == sweptApplyNeverStartedMessage {
+				assert.Contains(t, bodies[0], "Apply Failed")
+			} else {
+				assert.Contains(t, bodies[0], "Apply Outcome Unknown")
+			}
+		})
+	}
+}
+
+// partialSweepStore fails its sweep part-way: it terminates the stuck rows but
+// reports an error alongside them, as a store whose update of a later row
+// failed does.
+type partialSweepStore struct {
+	*recordingWebhookEventStore
+}
+
+func (s partialSweepStore) TerminateStuckProcessing(ctx context.Context, reason string) ([]*storage.WebhookEvent, error) {
+	terminated, err := s.recordingWebhookEventStore.TerminateStuckProcessing(ctx, reason)
+	if err != nil {
+		return terminated, err
+	}
+	return terminated, errors.New("terminate stuck processing webhook event 9: connection reset")
+}
+
+// A sweep that fails part-way still answers the rows it already moved: they
+// are failed in storage, so no later sweep returns them again.
+func TestWebhookReconcilerAnswersRowsMovedBeforeTheSweepFailed(t *testing.T) {
+	store := partialSweepStore{newRecordingWebhookEventStore()}
+	_, err := store.Create(t.Context(), stuckIssueCommentEvent("delivery-moved", "schemabot unlock"))
+	require.NoError(t, err)
+	h, mux := newReconcileTestHandler(t, store, nil)
+	capture := &prCommentCapture{}
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", capture.handler(t))
+
+	h.reconcileWebhookInbox(t.Context())
+
+	bodies, _ := capture.snapshot()
+	require.Len(t, bodies, 1, "the row moved before the error is answered")
+	assert.Contains(t, bodies[0], sweptCommandOutcomeUnknownMessage)
 }
 
 // A swept delivery that is not a PR comment command is terminated, logged, and

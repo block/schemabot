@@ -1348,6 +1348,15 @@ func TestPostgresCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T) {
 	assertCommandProgressIgnoresAPlanFromBeforeAReopen(t, NewPostgres(db), db, PostgresDialect{}.Rebind)
 }
 
+// The stuck sweep reads each row under its lock on PostgreSQL too.
+func TestPostgresStuckSweepReadsEachRowUnderItsLock(t *testing.T) {
+	db, fixtureDB, _ := startStoragePostgres(t, "sqlstore_webhook_stuck_sweep")
+	applyPostgresTestSchema(t, fixtureDB)
+	clearPostgresTables(t, db)
+
+	assertStuckSweepReadsEachRowUnderItsLock(t, NewPostgres(db), db, PostgresDialect{}.Rebind)
+}
+
 // Retention keeps the newest covering row of each pull request on PostgreSQL
 // too: the guard's correlated subquery and the delete's derived table are
 // rendered per dialect.

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,6 +37,7 @@ type webhookEventStore struct {
 type webhookEventHooks struct {
 	afterDuplicateInsert func()
 	afterPurgeSelect     func()
+	afterStuckSelect     func()
 }
 
 // maxCreateAttempts bounds how often Create re-inserts a delivery whose row a
@@ -904,39 +906,33 @@ func webhookStuckProcessingArgs() []any {
 // lease-token-agnostic: the owning driver is gone, so there is no token to
 // present.
 //
-// It reads the candidate rows, then terminates each with a conditional update
-// that repeats the predicate, so a row another pod swept first, or that a
-// redelivery reopened in between, changes nothing and is left out of the
-// result. The returned rows are exactly the ones this call moved, as they were
-// read just before the update. When an update fails, the rows already
+// It lists the candidate rows, then terminates each in its own transaction:
+// it reads the row under its exclusive lock with the predicate repeated, and
+// updates it under that same lock. A row another pod swept first, or that a
+// redelivery reopened after the list, no longer matches and is left out of the
+// result. The row returned is the one read under the lock, so its command
+// progress is the last a driver recorded: a driver whose lease expired cannot
+// record more between the read and the update, and once the update clears the
+// lease token it cannot record more at all. When a row fails, the rows already
 // terminated are returned alongside the error so the caller can still answer
 // them.
 func (s *webhookEventStore) TerminateStuckProcessing(ctx context.Context, reason string) ([]*storage.WebhookEvent, error) {
-	candidates, err := s.selectStuckProcessing(ctx)
+	ids, err := s.selectStuckProcessingIDs(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if s.hooks.afterStuckSelect != nil {
+		s.hooks.afterStuckSelect()
+	}
 	var terminated []*storage.WebhookEvent
-	for _, event := range candidates {
-		args := append([]any{storage.WebhookEventFailed, nullString(reason)}, webhookStuckProcessingArgs()...)
-		args = append(args, event.ID)
-		result, err := s.db.ExecContext(ctx, `
-			UPDATE webhook_events
-			SET state = ?, last_error = ?, completed_at = COALESCE(completed_at, NOW()),
-				lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
-				retry_after = NULL, updated_at = NOW()
-			WHERE `+s.webhookStuckProcessingPredicate()+` AND id = ?
-		`, args...)
+	for _, id := range ids {
+		event, err := s.terminateStuckProcessingRow(ctx, id, reason)
 		if err != nil {
-			return terminated, fmt.Errorf("terminate stuck processing webhook event %d: %w", event.ID, err)
+			return terminated, err
 		}
-		rows, err := result.RowsAffected()
-		if err != nil {
-			return terminated, fmt.Errorf("read terminate stuck processing webhook event %d rows affected: %w", event.ID, err)
-		}
-		if rows == 0 {
-			// Another pod terminated the row or a redelivery reopened it after
-			// the read, and whoever moved it owns the answer.
+		if event == nil {
+			slog.DebugContext(ctx, "stuck processing webhook event moved before the sweep locked it; whoever moved it owns the answer",
+				"webhook_event_id", id)
 			continue
 		}
 		terminated = append(terminated, event)
@@ -944,11 +940,48 @@ func (s *webhookEventStore) TerminateStuckProcessing(ctx context.Context, reason
 	return terminated, nil
 }
 
-// selectStuckProcessing reads every row webhookStuckProcessingPredicate matches,
-// oldest first.
-func (s *webhookEventStore) selectStuckProcessing(ctx context.Context) ([]*storage.WebhookEvent, error) {
-	rows, err := s.db.QueryContext(ctx, `
+// terminateStuckProcessingRow marks one stuck row failed and returns it as read
+// under its lock, or nil when it no longer matches the stuck predicate.
+func (s *webhookEventStore) terminateStuckProcessingRow(ctx context.Context, id int64, reason string) (*storage.WebhookEvent, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, fmt.Errorf("begin terminate stuck processing webhook event %d transaction: %w", id, err)
+	}
+	defer rollbackTx(ctx, tx, "terminate stuck processing webhook event")
+
+	row := tx.QueryRowContext(ctx, `
 		SELECT `+webhookEventColumns+`
+		FROM webhook_events
+		WHERE `+s.webhookStuckProcessingPredicate()+` AND id = ?
+		FOR UPDATE
+	`, append(webhookStuckProcessingArgs(), id)...)
+	event, err := scanWebhookEventInto(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock stuck processing webhook event %d: %w", id, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE webhook_events
+		SET state = ?, last_error = ?, completed_at = COALESCE(completed_at, NOW()),
+			lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+			retry_after = NULL, updated_at = NOW()
+		WHERE id = ?
+	`, storage.WebhookEventFailed, nullString(reason), id); err != nil {
+		return nil, fmt.Errorf("terminate stuck processing webhook event %d: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit terminate stuck processing webhook event %d: %w", id, err)
+	}
+	return event, nil
+}
+
+// selectStuckProcessingIDs lists the rows webhookStuckProcessingPredicate
+// matches, oldest first.
+func (s *webhookEventStore) selectStuckProcessingIDs(ctx context.Context) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id
 		FROM webhook_events
 		WHERE `+s.webhookStuckProcessingPredicate()+`
 		ORDER BY id
@@ -957,18 +990,18 @@ func (s *webhookEventStore) selectStuckProcessing(ctx context.Context) ([]*stora
 		return nil, fmt.Errorf("select stuck processing webhook events: %w", err)
 	}
 	defer utils.CloseAndLog(rows)
-	var events []*storage.WebhookEvent
+	var ids []int64
 	for rows.Next() {
-		event, err := scanWebhookEventInto(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan stuck processing webhook event: %w", err)
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan stuck processing webhook event id: %w", err)
 		}
-		events = append(events, event)
+		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read stuck processing webhook events: %w", err)
 	}
-	return events, nil
+	return ids, nil
 }
 
 // webhookPurgeCandidate matches the rows a purge may delete, for the

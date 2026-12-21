@@ -93,6 +93,8 @@ func driveWebhookEventToStuck(t *testing.T, store storage.Storage, deliveryID st
 		require.Equal(t, deliveryID, claimed.DeliveryID)
 		require.NoError(t, store.WebhookEvents().MarkFailed(ctx, claimed.ID, claimed.LeaseToken, "attempt failed", &past))
 	}
+	before, err := store.WebhookEvents().InboxStats(ctx)
+	require.NoError(t, err)
 	claimed, err := store.WebhookEvents().FindNext(ctx, "driver-a", time.Millisecond)
 	require.NoError(t, err)
 	require.NotNil(t, claimed)
@@ -104,6 +106,6 @@ func driveWebhookEventToStuck(t *testing.T, store storage.Storage, deliveryID st
 		if !assert.NoError(collect, statsErr) {
 			return
 		}
-		assert.Positive(collect, stats.StuckProcessing)
+		assert.Greater(collect, stats.StuckProcessing, before.StuckProcessing, "this delivery's lease has expired")
 	}, pollDeadline, pollInterval)
 }
