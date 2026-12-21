@@ -3,7 +3,6 @@ package webhook
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"strings"
 	"testing"
 
@@ -113,7 +112,7 @@ func TestReplayMatchesWebhook_TargetsUnderSchemasOfTheirOwn(t *testing.T) {
 	assert.Equal(t, []string{"ledger_3", "ledger_4", "ledger_5", "ledger_6"}, plan.Rollout.Groups[1].MemberNamespaces,
 		"the printed plan carries each target's schema")
 	assert.Equal(t, webhook, replay)
-	assert.Contains(t, replay, "| `commerce/ledger-005` | `ledger_6` |", "each target is listed beside the schema it runs under")
+	assert.Contains(t, replay, "| `commerce/ledger-002..005` | `ledger_3..6` |", "the targets numbered in step with their schemas read as one row of ranges")
 }
 
 // Targets whose plans differ fall into groups of their own, and members with
@@ -378,24 +377,4 @@ func TestReplayPlanComment_ListsIgnoredNamespacesFromTheOptions(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Contains(t, body, "ledger_archive")
-}
-
-// lintResponses is a member's findings as its plan reports them, the inverse
-// of lintViolationsToProto.
-func lintResponses(findings []*ternv1.LintViolation) []*apitypes.LintViolationResponse {
-	out := make([]*apitypes.LintViolationResponse, 0, len(findings))
-	for _, v := range findings {
-		out = append(out, &apitypes.LintViolationResponse{
-			Message:    v.GetMessage(),
-			Table:      v.GetTable(),
-			Column:     v.GetColumn(),
-			Linter:     v.GetLinter(),
-			Severity:   v.GetSeverity(),
-			FixType:    v.GetFixType(),
-			Suggestion: v.GetSuggestion(),
-			Context:    maps.Clone(v.GetContext()),
-			Namespace:  v.GetNamespace(),
-		})
-	}
-	return out
 }

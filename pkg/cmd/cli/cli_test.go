@@ -345,6 +345,15 @@ func TestReportFailureEndsAJSONLinesStreamWithOneLine(t *testing.T) {
 	assert.Equal(t, `{"error":{"message":"the apply was stopped; run 'schemabot start apply-1' to resume"}}`+"\n", out.String())
 }
 
+// A JSON error keeps the angle brackets of a command its message quotes, so
+// a reader copies --override "<reason>" as written rather than as \u003c
+// escapes.
+func TestJSONErrorKeepsTheQuotedCommandReadable(t *testing.T) {
+	var out bytes.Buffer
+	writeJSONError(&out, jsonErrorLine, errors.New(`If this change can't wait, run the same command with --override "<reason>".`))
+	assert.Equal(t, `{"error":{"message":"If this change can't wait, run the same command with --override \"<reason>\"."}}`+"\n", out.String())
+}
+
 // inJSONResponseError stands in for an error a command returns after writing
 // it inside its --json response.
 type inJSONResponseError struct{ err error }

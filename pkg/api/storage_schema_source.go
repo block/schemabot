@@ -116,7 +116,7 @@ func StorageSchemaFromFiles(description string, files map[string]string) (*Stora
 		// version. A supplied set wearing it would be relabelled with a version
 		// that did not produce it, which is the misattribution this whole
 		// surface exists to prevent — so the phrase is reserved.
-		return nil, fmt.Errorf("%q is reserved for a binary's own embedded schema; describe a supplied schema by where it came from, so the report can attribute the answer to it", description)
+		return nil, fmt.Errorf("%q is reserved for a binary's own embedded schema. Describe a supplied schema by where it came from, so the report can attribute the answer to it", description)
 	}
 	if len(files) == 0 {
 		return nil, fmt.Errorf("no schema files supplied for %s: a diff against an empty schema would propose dropping every existing storage table", description)
@@ -147,10 +147,10 @@ func validateStorageSchemaFileName(name string) error {
 		return fmt.Errorf("has no name")
 	}
 	if name != path.Base(name) || strings.ContainsAny(name, `/\`) {
-		return fmt.Errorf("is a path, not a file name; a storage schema is a flat directory of .sql files")
+		return fmt.Errorf("is a path, not a file name. A storage schema is a flat directory of .sql files")
 	}
 	if !strings.HasSuffix(name, ".sql") {
-		return fmt.Errorf("is not a .sql file; a storage schema is a flat directory of .sql files, one per storage table")
+		return fmt.Errorf("is not a .sql file. A storage schema is a flat directory of .sql files, one per storage table")
 	}
 	if strings.TrimSuffix(name, ".sql") == "" {
 		return fmt.Errorf("names no table")
@@ -236,7 +236,7 @@ func (s *StorageSchemaSource) postgresSchemaFiles() ([]string, map[string]string
 	for name, content := range s.Files {
 		table := strings.TrimSuffix(name, ".sql")
 		if existing, ok := files[table]; ok && existing != content {
-			return nil, nil, fmt.Errorf("two schema files from %s declare table %q with different contents; one file per storage table", s.Describe(), table)
+			return nil, nil, fmt.Errorf("two schema files from %s declare table %q with different contents, but each storage table has one file", s.Describe(), table)
 		}
 		files[table] = content
 		tables = append(tables, table)

@@ -3,6 +3,7 @@
 package sqlstore
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -232,6 +233,24 @@ func TestApplyCommentStore_MutationsStampUpdatedAt(t *testing.T) {
 			require.NotNil(t, got)
 			assert.True(t, got.UpdatedAt.After(stale),
 				"mutation must renew updated_at (stale=%s got=%s)", stale, got.UpdatedAt)
+		})
+	}
+}
+
+// A comment marker update that changes no row is benign without a lease and
+// reports a lost lease with a stale one, for both writes that share the update.
+func TestApplyCommentStore_MarkerUpdateWithNoRowNeedsTheLease(t *testing.T) {
+	clearTables(t)
+	store := NewMySQL(testDB)
+	apply := createTestApply(t, store, createTestLock(t, store, "testdb", "mysql"), "apply_comment_marker_zero_rows", 1)
+	staleCtx := storage.WithApplyLease(t.Context(), storage.ApplyLease{ApplyID: apply.ID, Owner: "driver-old", Token: "stale-token"})
+	for name, update := range map[string]func(context.Context, int64, string) error{
+		"supersede":            store.ApplyComments().Supersede,
+		"clear pending freeze": store.ApplyComments().ClearPendingFreeze,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, update(t.Context(), apply.ID, state.Comment.Progress), "a missing row without a lease is not an error")
+			require.ErrorIs(t, update(staleCtx, apply.ID, state.Comment.Progress), storage.ErrApplyLeaseLost)
 		})
 	}
 }

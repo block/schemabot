@@ -41,7 +41,7 @@ func (s *Service) ResolveNamespaces(ctx context.Context, database, environment s
 	if errors.Is(err, tern.ErrResolveNamespacesUnimplemented) {
 		s.logger.Warn("data plane predates namespace resolution, so the shared schema check will refuse the plan",
 			"database", database, "environment", environment, "deployment", target.Deployment, "target", target.Target, "error", err)
-		return NamespacePlacement{}, fmt.Errorf("the data plane of deployment %q cannot report which schemas the namespaces of database %q address on target %q. Upgrade that data plane: %w",
+		return NamespacePlacement{}, fmt.Errorf("the data plane of deployment %q cannot report which schemas the namespaces of database %q address on target %q (%w). Upgrade that data plane",
 			target.Deployment, database, target.Target, err)
 	}
 	if errors.Is(err, tern.ErrResolveNamespacesUnsupported) {

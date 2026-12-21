@@ -33,7 +33,7 @@ type GitHubCmd struct {
 type GitHubCreateAppCmd struct {
 	Name       string `help:"App name, unique on GitHub (default: schemabot-<org or user>)"`
 	Org        string `help:"Create the App under this GitHub organization instead of your personal account"`
-	WebhookURL string `name:"webhook-url" help:"Public https URL GitHub sends events to; without it, set one later in the App's settings"`
+	WebhookURL string `name:"webhook-url" help:"Public https URL GitHub sends events to. Without it, set one later in the App's settings"`
 	NoBrowser  bool   `name:"no-browser" help:"Print the setup URL instead of opening a browser"`
 	SchemaDir  string `name:"schema-dir" short:"s" default:"schema" help:"Schema files a test repository starts with, if you ask the setup page for one"`
 
@@ -126,11 +126,11 @@ func (cmd *GitHubCreateAppCmd) create(ctx context.Context) (githubmanifest.Saved
 		Open:           open,
 		TestRepo:       offer,
 		Exchanging: func() error {
-			_, err := fmt.Fprintln(out, "GitHub created the App. Saving its credentials; don't interrupt.")
+			_, err := fmt.Fprintln(out, "GitHub created the App. Saving its credentials. Don't interrupt.")
 			return err
 		},
 		Installing: func() error {
-			_, err := fmt.Fprint(out, "Saved. Waiting for you to install the App on GitHub; Ctrl-C skips this step.\n\n")
+			_, err := fmt.Fprint(out, "Saved. Waiting for you to install the App on GitHub. Ctrl-C skips this step.\n\n")
 			return err
 		},
 	})
@@ -215,7 +215,7 @@ Saved its credentials to %s
 %s
 
 %s
-Lost a credential? Generate a new private key or webhook secret in the App's settings; the App itself stays.
+Lost a credential? Generate a new private key or webhook secret in the App's settings. The App itself stays.
 `, app.Slug, app.ID, saved.Dir, installSummary(saved), testRepoSummary(saved), webhook, intro, config)
 	if err != nil {
 		return fmt.Errorf("print the created App: %w", err)

@@ -521,7 +521,7 @@ func (r *TargetRouter) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*te
 		}
 	}
 	if target == "" {
-		return nil, fmt.Errorf("apply for plan %q has no execution target; the request supplied none and the plan has no stored target", req.PlanId)
+		return nil, fmt.Errorf("apply for plan %q has no execution target. The request supplied none and the plan has no stored target", req.PlanId)
 	}
 
 	gen, resolved, err := r.clientForTarget(ctx, target, databaseType, environment, namespace)
@@ -1024,7 +1024,7 @@ func (r *TargetRouter) clientForApplyIdentifier(ctx context.Context, applyIdenti
 		return nil, nil, fmt.Errorf("apply %q for %s routing: %w", applyIdentifier, operation, storage.ErrApplyNotFound)
 	}
 	if requestEnvironment != "" && requestEnvironment != apply.Environment {
-		return nil, nil, fmt.Errorf("apply %q is stored for environment %q, not %q; cannot route %s", applyIdentifier, apply.Environment, requestEnvironment, operation)
+		return nil, nil, fmt.Errorf("apply %q is stored for environment %q, not %q, so %s cannot be routed", applyIdentifier, apply.Environment, requestEnvironment, operation)
 	}
 	gen, err := r.clientForStoredApply(ctx, apply)
 	if err != nil {

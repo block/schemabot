@@ -277,7 +277,7 @@ func vschemaChangeMetadata(deletions, mutations string) map[string]string {
 
 // undecodableVSchemaDeletionsReason is the reason the unsafe VSchema admission
 // gate reports for a namespace whose recorded deletions cannot be decoded.
-const undecodableVSchemaDeletionsReason = "VSchema deletions were recorded on this plan but could not be decoded, so the VSchema change is treated as unsafe; re-plan to record them"
+const undecodableVSchemaDeletionsReason = "VSchema deletions were recorded on this plan but could not be decoded, so the VSchema change is treated as unsafe. Re-plan to record them"
 
 // A non-primary deployment's live VSchema can differ from the primary's, so
 // its own re-plan can find a VSchema deletion or routing change the primary's
@@ -352,7 +352,7 @@ func TestMaterializedPlanCarriesReplannedVSchemaUnsafeRecords(t *testing.T) {
 			name:              "a dispatch without VSchema change-metadata stays unsafe however the re-plan judged it",
 			dispatched:        nil,
 			replanned:         vschemaChangeMetadata(emailVindexDeletionJSON, ""),
-			wantUnsafeReasons: []string{"the stored plan does not record whether this VSchema change removes or mutates vindexes or routing entries, so it is treated as unsafe; re-plan to record it"},
+			wantUnsafeReasons: []string{"the stored plan does not record whether this VSchema change removes or mutates vindexes or routing entries, so it is treated as unsafe. Re-plan to record it"},
 			wantDeletions:     emailVindexDeletionJSON,
 		},
 		{

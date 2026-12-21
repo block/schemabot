@@ -166,7 +166,7 @@ func (c *GRPCClient) returnUndispatchedOperationToStopped(ctx context.Context, a
 	if err := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, message, remoteID); err != nil {
 		return fmt.Errorf("fail pending start of apply %s after deployment %s's data-plane apply %s did not resume: %w", apply.ApplyIdentifier, op.Deployment, remoteID, err)
 	}
-	return fmt.Errorf("deployment %s's data-plane apply %s did not resume (%s); operation %s of apply %s is stopped again", op.Deployment, remoteID, cause, op.OperationKey, apply.ApplyIdentifier)
+	return fmt.Errorf("deployment %s's data-plane apply %s did not resume (%s). Operation %s of apply %s is stopped again", op.Deployment, remoteID, cause, op.OperationKey, apply.ApplyIdentifier)
 }
 
 // returnOperationToStopped writes the undispatched operation back to stopped,

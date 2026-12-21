@@ -62,7 +62,7 @@ func (m Manager) updateConfig(ctx context.Context, transform func([]byte) ([]byt
 	}
 	if !available {
 		if len(resolved) == 0 {
-			return false, fmt.Errorf("runtime is active; configuration changes require validated registration")
+			return false, fmt.Errorf("runtime is active, so configuration changes require validated registration")
 		}
 		r, err := m.Status(ctx)
 		if err != nil {
@@ -72,7 +72,7 @@ func (m Manager) updateConfig(ctx context.Context, transform func([]byte) ([]byt
 			return false, errConfigChanged
 		}
 		if r.State != "ready" {
-			return false, fmt.Errorf("runtime is %s; existing work was left running", r.State)
+			return false, fmt.Errorf("runtime is %s. Existing work was left running", r.State)
 		}
 		if m.Binary != "" {
 			binary, err := binaryDigest(m.Binary)
@@ -116,4 +116,4 @@ type ConfigUpdate struct {
 // publication step. The host persists declarations before calling that step.
 type PrepareConfig func([]byte, map[string]map[string]string) (func(), error)
 
-var errConfigChanged = errors.New("runtime configuration changed; retry registration")
+var errConfigChanged = errors.New("runtime configuration changed. Retry registration")
