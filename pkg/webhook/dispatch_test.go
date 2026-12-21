@@ -6,12 +6,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -403,7 +406,7 @@ func TestDispatch_UnsignedRequestEventHeaderIsFolded(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	h, _ := newMultiAppTestHandlerWithLogger(t, logger)
 
-	madeUpEvent := strings.Repeat("made_up_event_", 20)
+	madeUpEvent := strings.Repeat("événement_", 20)
 	req := newPingRequest(t, 1001, []byte("not-the-secret"), "org-a/repo-x")
 	req.Header.Set("X-GitHub-Event", madeUpEvent)
 	rr := httptest.NewRecorder()
@@ -415,5 +418,55 @@ func TestDispatch_UnsignedRequestEventHeaderIsFolded(t *testing.T) {
 	assertStringAttr(t, points[0].Attributes, "event_type", metrics.UnknownWebhookLabel)
 
 	record := findLogRecord(t, logs.Bytes(), "webhook rejected")
-	assert.Equal(t, madeUpEvent[:maxUnverifiedHeaderLogBytes], record["event"])
+	assert.Equal(t, longHeaderAsLogged(madeUpEvent), record["event"])
+}
+
+// longHeaderAsLogged is how a rejection log shows a header longer than
+// maxUnverifiedHeaderLogRunes: cut between runes, with an ellipsis.
+func longHeaderAsLogged(header string) string {
+	return string([]rune(header)[:maxUnverifiedHeaderLogRunes-1]) + "…"
+}
+
+// A request turned away before its signature is checked, because its body is
+// too large or could not be read, logs only the start of its long headers.
+func TestDispatch_RejectedBodyLogsKeepOnlyTheStartOfLongHeaders(t *testing.T) {
+	longEvent := strings.Repeat("événement_", 20)
+	longDelivery := strings.Repeat("livraison-", 20)
+	tests := []struct {
+		name     string
+		body     io.Reader
+		wantCode int
+		wantLog  string
+	}{
+		{
+			name:     "body too large",
+			body:     bytes.NewReader(make([]byte, maxWebhookBodyBytes+1)),
+			wantCode: http.StatusRequestEntityTooLarge,
+			wantLog:  "webhook rejected: request body too large",
+		},
+		{
+			name:     "body read failure",
+			body:     iotest.ErrReader(errors.New("connection reset")),
+			wantCode: http.StatusBadRequest,
+			wantLog:  "webhook rejected: failed to read request body",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			h, _ := newMultiAppTestHandlerWithLogger(t, logger)
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", tt.body)
+			req.Header.Set("X-GitHub-Event", longEvent)
+			req.Header.Set(headerDeliveryID, longDelivery)
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			require.Equal(t, tt.wantCode, rr.Code)
+
+			record := findLogRecord(t, logs.Bytes(), tt.wantLog)
+			assert.Equal(t, longHeaderAsLogged(longEvent), record["event"])
+			assert.Equal(t, longHeaderAsLogged(longDelivery), record["delivery_id"])
+		})
+	}
 }

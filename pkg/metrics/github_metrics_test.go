@@ -190,16 +190,7 @@ func TestRecordWebhookEventKnownObservedGitHubLabels(t *testing.T) {
 // values are still counted under "unknown", the limit is logged once, and no
 // value gets a warning of its own.
 func TestUnknownWebhookLabelWarningsStayBounded(t *testing.T) {
-	seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(3)
-	t.Cleanup(func() {
-		seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxUnknownWebhookMetricLabelWarnings)
-	})
-	var logs bytes.Buffer
-	previousLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	t.Cleanup(func() {
-		slog.SetDefault(previousLogger)
-	})
+	logs := captureUnknownLabelWarnings(t, 3)
 
 	for i := range 10 {
 		RecordWebhookEvent(t.Context(), "default", fmt.Sprintf("made_up_event_%d", i), "", "", "invalid_signature")
@@ -221,21 +212,67 @@ func TestUnknownWebhookLabelWarningsStayBounded(t *testing.T) {
 	assert.Equal(t, 1, limitReached, "reaching the limit is logged once")
 }
 
-// The event type of a request whose origin is not proven is folded before it
-// is recorded, so the value that request chose is neither remembered nor
-// logged.
-func TestWebhookEventTypeLabelFoldsUnknownEvents(t *testing.T) {
-	seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxUnknownWebhookMetricLabelWarnings)
+// A request whose origin is not proven chose its own event header, so its
+// event type is counted under "unknown" without being remembered or logged.
+func TestRecordUnverifiedWebhookEventFoldsWithoutAWarning(t *testing.T) {
+	logs := captureUnknownLabelWarnings(t, maxUnknownWebhookMetricLabelWarnings)
+
+	RecordUnverifiedWebhookEvent(t.Context(), "default", "made_up_event", "invalid_signature")
+	RecordUnverifiedWebhookEvent(t.Context(), "default", "pull_request", "invalid_signature")
+
+	assert.Zero(t, len(seenUnknownWebhookMetricLabels.seen), "an unverified event type is not remembered")
+	assert.Empty(t, logs.String(), "an unverified event type is not logged")
+}
+
+// A verified delivery whose event header is literally "unknown" is still an
+// event type the metrics do not know, so it gets the same single warning as
+// any other.
+func TestVerifiedWebhookEventNamedUnknownIsWarnedAbout(t *testing.T) {
+	logs := captureUnknownLabelWarnings(t, maxUnknownWebhookMetricLabelWarnings)
+
+	RecordWebhookEvent(t.Context(), "default", UnknownWebhookLabel, "", "org/repo", "accepted")
+
+	assert.Equal(t, 1, strings.Count(logs.String(), "webhook metric label normalized to unknown"))
+}
+
+// A value is warned about once, however many repositories, Apps, and
+// statuses it arrives with, and it takes one entry in the set. The warning
+// keeps only the start of a long value, cut between runes.
+func TestUnknownWebhookLabelIsWarnedAboutOncePerValue(t *testing.T) {
+	logs := captureUnknownLabelWarnings(t, maxUnknownWebhookMetricLabelWarnings)
+	longEvent := strings.Repeat("événement_", 20)
+
+	for i := range 5 {
+		RecordWebhookEvent(t.Context(), fmt.Sprintf("app-%d", i), longEvent, "", fmt.Sprintf("org/repo-%d", i), fmt.Sprintf("status_%d", i))
+	}
+
+	assert.Equal(t, 1, len(seenUnknownWebhookMetricLabels.seen))
+	var warnings []map[string]any
+	for line := range strings.Lines(logs.String()) {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		warnings = append(warnings, entry)
+	}
+	require.Len(t, warnings, 1)
+	assert.Equal(t, string([]rune(longEvent)[:maxLoggedUnknownLabelRunes-1])+"…", warnings[0]["value"])
+	assert.Equal(t, "org/repo-0", warnings[0]["repo"])
+}
+
+// captureUnknownLabelWarnings gives the test a fresh warning set of the given
+// size and returns the buffer the default logger writes to.
+func captureUnknownLabelWarnings(t *testing.T, maxEntries int) *bytes.Buffer {
+	t.Helper()
+	seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxEntries)
 	t.Cleanup(func() {
 		seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxUnknownWebhookMetricLabelWarnings)
 	})
-
-	assert.Equal(t, "pull_request", WebhookEventTypeLabel("pull_request"))
-	assert.Equal(t, UnknownWebhookLabel, WebhookEventTypeLabel("made_up_event"))
-	assert.Equal(t, UnknownWebhookLabel, WebhookEventTypeLabel(""))
-
-	RecordWebhookEvent(t.Context(), "default", WebhookEventTypeLabel("made_up_event"), "", "", "invalid_signature")
-	assert.Zero(t, len(seenUnknownWebhookMetricLabels.seen), "a folded event type is not remembered")
+	var logs bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(previousLogger)
+	})
+	return &logs
 }
 
 func assertMetricAttribute(t *testing.T, attrs attribute.Set, key string, want string) {

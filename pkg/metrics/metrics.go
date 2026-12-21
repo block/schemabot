@@ -14,6 +14,7 @@ import (
 	otelmetric "go.opentelemetry.io/otel/metric"
 
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // Meter name used for all SchemaBot metrics.
@@ -1754,20 +1755,9 @@ func (w *unknownLabelWarnings) observe(key string) (warn, filled bool) {
 // event type or action it does not know.
 const UnknownWebhookLabel = "unknown"
 
-// maxLoggedUnknownLabelBytes is how much of a folded label value the warning
+// maxLoggedUnknownLabelRunes is how much of a folded label value the warning
 // logs. The value can come from a request header of any length.
-const maxLoggedUnknownLabelBytes = 64
-
-// WebhookEventTypeLabel returns eventType when it is an event type the
-// webhook metrics know, and UnknownWebhookLabel otherwise. Callers recording
-// a request whose origin is not proven pass the event type through it, so a
-// header value an unsigned request chose is never remembered or logged.
-func WebhookEventTypeLabel(eventType string) string {
-	if knownWebhookEvents[eventType] {
-		return eventType
-	}
-	return UnknownWebhookLabel
-}
+const maxLoggedUnknownLabelRunes = 64
 
 // GitHubRequestSample describes a GitHub API request attempt observed by
 // SchemaBot — one sample per attempt, whether it produced an HTTP response or
@@ -2029,15 +2019,38 @@ func RecordWebhookEvent(ctx context.Context, appName, eventType, action, repo, s
 		webhookEventAttributes(appName, eventType, action, repo, status)...)
 }
 
+// RecordUnverifiedWebhookEvent increments the webhook events counter for a
+// request whose origin is not proven, such as one whose signature did not
+// verify. That request chose its own event header, so an event type the
+// metrics do not know is counted under "unknown" without a warning: the value
+// is never remembered or logged.
+func RecordUnverifiedWebhookEvent(ctx context.Context, appName, eventType, status string) {
+	if !knownWebhookEvents[eventType] {
+		eventType = UnknownWebhookLabel
+	}
+	addCounter(ctx, "schemabot.webhook.events_total",
+		"Total number of GitHub webhook events received", "{event}",
+		webhookEventAttributeList(appName, eventType, "", "", status)...)
+}
+
+// webhookEventAttributes folds an event type or action the metrics do not
+// know to "unknown", warning about the value it replaces, and returns the
+// attributes of the webhook events counter.
 func webhookEventAttributes(appName, eventType, action, repo, status string) []attribute.KeyValue {
-	if eventType != UnknownWebhookLabel && !knownWebhookEvents[eventType] {
+	if !knownWebhookEvents[eventType] {
 		logUnknownWebhookMetricLabel("schemabot.webhook.events_total", "event_type", eventType, appName, repo, status)
 		eventType = UnknownWebhookLabel
 	}
-	if action != UnknownWebhookLabel && !knownWebhookActions[action] {
+	if !knownWebhookActions[action] {
 		logUnknownWebhookMetricLabel("schemabot.webhook.events_total", "action", action, appName, repo, status)
 		action = UnknownWebhookLabel
 	}
+	return webhookEventAttributeList(appName, eventType, action, repo, status)
+}
+
+// webhookEventAttributeList returns the attributes of the webhook events
+// counter for labels that are already known or folded.
+func webhookEventAttributeList(appName, eventType, action, repo, status string) []attribute.KeyValue {
 	if appName == "" {
 		appName = "default"
 	}
@@ -2056,18 +2069,20 @@ func webhookEventAttributes(appName, eventType, action, repo, status string) []a
 	return attrs
 }
 
-// logUnknownWebhookMetricLabel warns once per distinct label tuple when a
-// webhook metric label is folded to "unknown". metric names the instrument the
+// logUnknownWebhookMetricLabel warns once per metric, label and value when a
+// webhook metric label is folded to "unknown". The App, repository and status
+// are logged with the first warning but do not make a value new, so a value
+// seen across many repositories still takes one entry. metric names the instrument the
 // fold happened on; status is the webhook event status being recorded and must
 // be empty for instruments that do not carry one, so the event_status log field
 // only ever holds real statuses. repo is empty when the instrument records no
 // repository, and the repo log field is then left out rather than logged empty.
 //
-// It remembers at most maxUnknownWebhookMetricLabelWarnings tuples. Past that
+// It remembers at most maxUnknownWebhookMetricLabelWarnings values. Past that
 // it logs once that the limit was reached, and folds every later value without
 // a warning.
 func logUnknownWebhookMetricLabel(metric, label, value, appName, repo, status string) {
-	key := metric + "\x00" + label + "\x00" + value + "\x00" + appName + "\x00" + repo + "\x00" + status
+	key := metric + "\x00" + label + "\x00" + value
 	warn, filled := seenUnknownWebhookMetricLabels.observe(key)
 	if filled {
 		slog.Warn("webhook metric labels normalized to unknown reached the warning limit; later values are folded without a warning",
@@ -2076,13 +2091,10 @@ func logUnknownWebhookMetricLabel(metric, label, value, appName, repo, status st
 	if !warn {
 		return
 	}
-	if len(value) > maxLoggedUnknownLabelBytes {
-		value = value[:maxLoggedUnknownLabelBytes]
-	}
 	attrs := []any{
 		"metric", metric,
 		"label", label,
-		"value", value,
+		"value", ui.ClampLine(value, maxLoggedUnknownLabelRunes),
 		"app_name", appName,
 	}
 	if repo != "" {
@@ -2100,8 +2112,7 @@ func logUnknownWebhookMetricLabel(metric, label, value, appName, repo, status st
 // deployment will not process. The counter carries no repository label: the set
 // of repositories that can deliver to an App is not bounded by SchemaBot's
 // configuration, so callers log the repository instead. For the same reason the
-// warning for an event type or action folded to "unknown" names no repository,
-// and is logged once per App and value rather than once per repository.
+// warning for an event type or action folded to "unknown" names no repository.
 func RecordUnregisteredRepositoryWebhook(ctx context.Context, appName, eventType, action string) {
 	if !knownWebhookEvents[eventType] {
 		logUnknownWebhookMetricLabel("schemabot.webhook.unregistered_repository_ignored_total", "event_type", eventType, appName, "", "ignored")

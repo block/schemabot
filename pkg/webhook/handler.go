@@ -31,6 +31,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -1521,20 +1522,18 @@ func (h *Handler) releaseSummaryClaim(ctx context.Context, apply *storage.Apply)
 	}
 }
 
-// maxUnverifiedHeaderLogBytes is how much of a header value from a request
+// maxUnverifiedHeaderLogRunes is how much of a header value from a request
 // whose signature has not been verified is logged. GitHub's event names and
 // delivery IDs are far shorter, so the cut only trims values GitHub did not
 // send.
-const maxUnverifiedHeaderLogBytes = 64
+const maxUnverifiedHeaderLogRunes = 64
 
 // unverifiedHeaderForLog cuts a header value from a request whose origin is
-// not proven to maxUnverifiedHeaderLogBytes, so a rejected request cannot make
-// one log line as large as its headers.
+// not proven to maxUnverifiedHeaderLogRunes, so a rejected request cannot make
+// one log line as large as its headers. The cut falls between runes and drops
+// control characters, so the logged value stays valid UTF-8 on one line.
 func unverifiedHeaderForLog(value string) string {
-	if len(value) <= maxUnverifiedHeaderLogBytes {
-		return value
-	}
-	return value[:maxUnverifiedHeaderLogBytes]
+	return ui.ClampLine(value, maxUnverifiedHeaderLogRunes)
 }
 
 // ServeHTTP handles incoming webhook requests.
@@ -1574,7 +1573,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"app_id", appID,
 			"delivery_id", unverifiedHeaderForLog(r.Header.Get(headerDeliveryID)),
 			"event", unverifiedHeaderForLog(eventType))
-		metrics.RecordWebhookEvent(r.Context(), metricAppName(appName), metrics.WebhookEventTypeLabel(eventType), "", "", authStatus)
+		metrics.RecordUnverifiedWebhookEvent(r.Context(), metricAppName(appName), eventType, authStatus)
 		h.writeError(w, http.StatusUnauthorized, "invalid webhook dispatch")
 		return
 	}
