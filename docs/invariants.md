@@ -808,7 +808,10 @@ explicit plan command and is skipped outright when review-time deployment drift 
 The fourth path settles a row MG-6 blocked. It fires only for the head the block was written on,
 only while the same apply still owns the row and the row is `completed` and blocked for that reason,
 and only after SchemaBot's own plan of the database at that head found no changes, no errors, and
-no blocking drift. Because no person asked for that plan, the owning apply having completed for the
+no blocking drift. That plan runs only while the PR is open at that head and its author is one
+SchemaBot plans for unasked (AZ-16), only when the head still declares every namespace the apply
+planned, and the PR is read again just before the settle, so a push that lands during the plan
+leaves the row blocked. Because no person asked for that plan, the owning apply having completed for the
 same PR is a guard here, read from stored records, not from the PR's current files.
 
 Everywhere else the refusal is decided, never inferred. Ownership is read and the write made in a
@@ -831,6 +834,8 @@ the check stays blocked (`schema_removed_after_apply_started`) until the apply s
 target is shown to match the PR. A person shows it by reconciling the target and planning it.
 SchemaBot shows it only when the apply completed for the same PR and its own plan of the database
 finds nothing to do. Closing and reopening the PR does not wash this state away.
+A plan compares only the tables the PR declares, so it cannot see objects outside them, such as
+tables an apply left behind under other names. An empty plan does not show those are gone.
 *Enforced:* stale-check cleanup and the plan that settles the rows a database left under an old
 type or in an environment it no longer has, both of which block a row a started apply owns instead
 of clearing it (`cleanupStaleChecks` and `settleLeftBehindChecks` in `pkg/webhook/pull_request.go`,
@@ -887,7 +892,7 @@ A block an operator owes a target a reconciliation for is not an exception to th
 too, by a person reconciling the target and then planning it. It must not converge on its own
 while the divergence behind it may remain. The one case SchemaBot settles itself is a schema change
 the PR removed after its own apply completed: SchemaBot plans the database, and lifts the block only
-when that plan finds nothing to do (MG-6).
+when that plan finds nothing to do within what a plan compares (MG-6).
 
 A block that stands in for a re-plan the merge gate's per-apply bound left out is the other
 exception. It converges by the PR's next plan: a re-run, a push, or a later apply with a re-plan slot

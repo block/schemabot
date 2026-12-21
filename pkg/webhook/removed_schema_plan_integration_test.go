@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -49,10 +50,12 @@ func (s *removedSchemaScenario) seedApply(t *testing.T, pr int, applyState strin
 }
 
 // removedApply is an apply that ran for pull request applyPR from a plan that
-// read the schema at schemaPath, and owns pull request pr's row.
+// read the schema at schemaPath, and owns pull request pr's row. The plan
+// declared the database's own namespace, and extraNamespaces besides.
 type removedApply struct {
 	pr, applyPR       int
 	state, schemaPath string
+	extraNamespaces   []string
 }
 
 func (s *removedSchemaScenario) seedApplyFrom(t *testing.T, a removedApply) int64 {
@@ -61,10 +64,14 @@ func (s *removedSchemaScenario) seedApplyFrom(t *testing.T, a removedApply) int6
 	ctx := t.Context()
 	now := time.Now()
 	planIdentifier := fmt.Sprintf("plan_removed_%s_%d", s.dbName, pr)
+	declared := schema.SchemaFiles{s.dbName: {Files: map[string]string{"users.sql": removedSchemaUsersDDL + ";"}}}
+	for _, namespace := range a.extraNamespaces {
+		declared[namespace] = &schema.Namespace{Files: map[string]string{"audit_log.sql": ordersTableDDL + ";"}}
+	}
 	planID, err := s.svc.Storage().Plans().Create(ctx, &storage.Plan{
 		PlanIdentifier: planIdentifier, Database: s.dbName, DatabaseType: storage.DatabaseTypeMySQL,
 		Repository: "octocat/hello-world", PullRequest: applyPR, Environment: "staging",
-		SchemaPath: schemaPath, CreatedAt: now,
+		SchemaPath: schemaPath, SchemaFiles: declared, CreatedAt: now,
 	})
 	require.NoError(t, err)
 	applyID, err := s.svc.Storage().Applies().CreateWithTasks(ctx, &storage.Apply{
@@ -357,4 +364,120 @@ func TestE2ERemovedSchemaPlanCommandKeepsBlockWhileTargetDiffers(t *testing.T) {
 	comments := received(s.flow.comments)
 	require.Len(t, comments, 1)
 	assert.Contains(t, comments[0], "Schema Change Reconciliation Required")
+}
+
+// requirePlansStored asserts how many plans of the database are stored for the
+// pull request: the apply's own plan, and one for each plan SchemaBot ran.
+func (s *removedSchemaScenario) requirePlansStored(t *testing.T, want int) {
+	t.Helper()
+	plans, err := s.svc.Storage().Plans().GetByPR(t.Context(), "octocat/hello-world", 1)
+	require.NoError(t, err)
+	stored := 0
+	for _, plan := range plans {
+		if plan.Database == s.dbName {
+			stored++
+		}
+	}
+	assert.Equal(t, want, stored)
+}
+
+// The pull request comes from a fork whose author the repository does not
+// trust. SchemaBot plans such a pull request only when someone trusted asks,
+// so it does not plan the database on its own and the block stays, even though
+// staging matches the head.
+func TestE2ERemovedSchemaPlansNothingForAnUntrustedFork(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_fork")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	applyID := s.seedApply(t, 1, state.Apply.Completed)
+	s.flow.ForkAuthorAssociation.Store(new("NONE"))
+
+	s.push(t)
+
+	s.requireReconciliationOwed(t, 1, applyID)
+	s.requirePlansStored(t, 1)
+}
+
+// A second push lands while SchemaBot plans the database, before its webhook
+// reaches the row. The plan answered for the head the block was written on, so
+// it does not settle the row: the row keeps blocking until the new head's own
+// cleanup decides it.
+func TestE2ERemovedSchemaKeepsBlockWhenTheHeadMovesWhilePlanning(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_head_moves")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	applyID := s.seedApply(t, 1, state.Apply.Completed)
+	// The plan lists the pull request's files once it has read the head its
+	// schema files come from, so a push that lands after that listing lands
+	// after the plan read its inputs at the head the block was written on.
+	moveHeadAfterSchemaRead := func() {
+		if s.flow.prFilesRequests.Load() > 0 {
+			s.flow.MovedHeadSHA.Store(new("def999"))
+		}
+	}
+	s.flow.BeforePRRead.Store(&moveHeadAfterSchemaRead)
+
+	s.push(t)
+
+	s.requireReconciliationOwed(t, 1, applyID)
+}
+
+// The apply's plan declared a second namespace, `audit`, which the head no
+// longer declares. A plan compares only the namespaces the head declares, so
+// finding nothing to do would say nothing about the tables `audit` holds on
+// staging, and the block stays.
+func TestE2ERemovedSchemaKeepsBlockWhenTheHeadStopsDeclaringANamespace(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_namespace")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	applyID := s.seedApplyFrom(t, removedApply{pr: 1, applyPR: 1, state: state.Apply.Completed, schemaPath: "schema",
+		extraNamespaces: []string{"audit"}})
+
+	s.push(t)
+
+	s.requireReconciliationOwed(t, 1, applyID)
+	s.requirePlansStored(t, 1)
+}
+
+// A Check Run backfill without --plan reaches a pull request whose head
+// changes no schema. Its cleanup records the block the removed change owes,
+// but it plans nothing, so it reads no live database.
+func TestE2ERemovedSchemaBackfillWithoutPlanLeavesTheBlock(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_backfill")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	applyID := s.seedApply(t, 1, state.Apply.Completed)
+
+	_, err := s.h.BackfillPRCheckRuns(t.Context(), "octocat/hello-world", 1, 0, api.CheckRunBackfillOptions{})
+	require.NoError(t, err)
+	s.h.DrainInProcessWebhookWork(t.Context())
+
+	s.requireReconciliationOwed(t, 1, applyID)
+	s.requirePlansStored(t, 1)
+}
+
+// A removed change's database shares its production target with another
+// database, whose ignore_tables SchemaBot's own plan compares. It looks that
+// database's schemabot.yaml up only in the directories the server allows the
+// config in. With none configured it does not search the repository, and the
+// block stays.
+func TestE2ERemovedSchemaLooksPeerConfigsUpOnlyInTheirDirectories(t *testing.T) {
+	row := removedSchemaRow{repo: "octocat/hello-world", pr: 1, headSHA: "abc123", check: &storage.Check{
+		DatabaseName: sharedSchemaUnshardedDB, DatabaseType: storage.DatabaseTypeMySQL, Environment: "production"}}
+	peerConfigs := func(t *testing.T, h *sharedSchemaHarness) (*sharedSchemaPeerConfigs, error) {
+		t.Helper()
+		client, err := h.handler.clientForRepo("octocat/hello-world", 0)
+		require.NoError(t, err)
+		return row.sharedSchemaPeerConfigs(t.Context(), client, h.handler.service.Config(), sharedSchemaUnshardedDB)
+	}
+
+	_, err := peerConfigs(t, newSharedSchemaHarness(t, sharedSchemaUnshardedConfig, nil, sharedSchemaBaseFiles))
+	require.ErrorContains(t, err, "no directories bound")
+
+	allowDirs := func(c *api.ServerConfig) {
+		for name, dir := range map[string]string{sharedSchemaUnshardedDB: "schema/shop", sharedSchemaShardedDB: "schema/shop_sharded"} {
+			db := c.Databases[name]
+			db.AllowedDirs = []string{dir}
+			c.Databases[name] = db
+		}
+	}
+	configs, err := peerConfigs(t, newSharedSchemaHarness(t, sharedSchemaUnshardedConfig, nil, sharedSchemaBaseFiles, allowDirs))
+	require.NoError(t, err)
+	assert.Equal(t, "schema/shop_sharded", configs.found[sharedSchemaShardedDB].configDir)
 }

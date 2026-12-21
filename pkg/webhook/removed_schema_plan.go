@@ -52,17 +52,36 @@ func removedSchemaRowsAmong(repo string, pr int, headSHA string, written []*stor
 // leaves the block in place for a person to reconcile (MG-6). Each plan is of
 // one database in one environment of this pull request, so it never reads or
 // writes another pull request's rows. It reports whether any row settled; the
-// caller folds the aggregate.
+// caller folds the aggregate. The rows share one PR-info cache, so the pull
+// request's changed files are listed once however many rows a push blocked
+// (AV-15); each row's own reads of the pull request bypass it.
 func (h *Handler) settleRemovedSchemaRows(installationID int64, rows []removedSchemaRow) bool {
+	batch := ghclient.WithPRInfoCache(withRunParent(context.Background()))
 	settledAny := false
 	for _, row := range rows {
-		ctx, cancel := autoPlanContext(context.Background())
+		ctx, cancel := context.WithTimeout(batch, autoPlanTimeout)
 		if h.settleRemovedSchemaRowIfTargetMatches(ctx, installationID, row) {
 			settledAny = true
 		}
 		cancel()
 	}
 	return settledAny
+}
+
+// planRemovedSchemaRowsBeforeFold runs settleRemovedSchemaRows for the rows
+// a stale cleanup just blocked, before the cleanup folds the aggregate, unless
+// scope says its caller was asked not to plan.
+func (h *Handler) planRemovedSchemaRowsBeforeFold(installationID int64, rows []removedSchemaRow, scope staleCleanupScope) {
+	if len(rows) == 0 {
+		return
+	}
+	if scope.skipRemovedSchemaPlans {
+		first := rows[0]
+		h.logger.Info("stale cleanup leaves the checks it blocked after a removed schema change unplanned, because its caller defers plans",
+			"repo", first.repo, "pr", first.pr, "head_sha", first.headSHA, "checks", len(rows))
+		return
+	}
+	h.settleRemovedSchemaRows(installationID, rows)
 }
 
 // planRemovedSchemaRows runs settleRemovedSchemaRows in the background and
@@ -131,6 +150,9 @@ func (h *Handler) settleRemovedSchemaRowIfTargetMatches(ctx context.Context, ins
 		h.logger.Warn("cannot create a GitHub client to plan a removed-schema check, so the check keeps blocking", append(attrs, "error", err)...)
 		return false
 	}
+	if !h.pullRequestStillPlannable(ctx, client, row, append(attrs, "step", "plan")) {
+		return false
+	}
 	matches, order, err := h.planRemovedSchemaTarget(ctx, client, row, apply)
 	if err != nil {
 		api.PlanFailureLog(h.logger, err)("plan of a removed-schema check failed, so the check keeps blocking", append(attrs, "error", err)...)
@@ -140,7 +162,52 @@ func (h *Handler) settleRemovedSchemaRowIfTargetMatches(ctx context.Context, ins
 		h.logger.Info("plan of a removed-schema check found the target differs from the pull request, so the check keeps blocking until it is reconciled", attrs...)
 		return false
 	}
+	if !h.pullRequestStillPlannable(ctx, client, row, append(attrs, "step", "settle")) {
+		return false
+	}
+	return h.settleRemovedSchemaRow(ctx, row, order, attrs)
+}
 
+// pullRequestStillPlannable reads row's pull request from GitHub, bypassing
+// any cache, and reports whether it is open, still at the head the block was
+// written on, and from an author SchemaBot plans for without being asked
+// (AZ-16). It is checked before the plan, which reads the target's live schema,
+// and again before the settle, so the settle answers only for the head the plan
+// read. The caller's attrs name which of the two steps is refused.
+func (h *Handler) pullRequestStillPlannable(ctx context.Context, client *ghclient.InstallationClient, row removedSchemaRow, attrs []any) bool {
+	info, err := client.FetchPullRequestNoCache(ctx, row.repo, row.pr)
+	if err != nil {
+		h.logger.Warn("cannot read the pull request of a removed-schema check, so the check keeps blocking", append(attrs, "error", err)...)
+		return false
+	}
+	refusal := removedSchemaPlanRefusal(info, row.headSHA)
+	if refusal != "" {
+		h.logger.Info("removed-schema check keeps blocking: "+refusal,
+			append(attrs, "current_head_sha", info.HeadSHA, "author", info.User, "author_association", info.AuthorAssociation)...)
+		return false
+	}
+	return true
+}
+
+// removedSchemaPlanRefusal says why SchemaBot does not plan, or settle, a
+// removed-schema check of the pull request info describes at headSHA, or
+// returns "" when nothing refuses it.
+func removedSchemaPlanRefusal(info *ghclient.PullRequestInfo, headSHA string) string {
+	switch {
+	case !info.IsOpen():
+		return "the pull request is not open"
+	case info.HeadSHA != headSHA:
+		return "the pull request head moved"
+	case !autoPlanAuthorTrusted(info):
+		return "SchemaBot does not plan this pull request's author's changes on its own"
+	default:
+		return ""
+	}
+}
+
+// settleRemovedSchemaRow passes row with the no-op plan at order, and reports
+// whether it did.
+func (h *Handler) settleRemovedSchemaRow(ctx context.Context, row removedSchemaRow, order storage.PlanOrder, attrs []any) bool {
 	settled, err := h.service.Storage().Checks().SettleRemovedSchemaWithNoOpPlan(ctx, &storage.Check{
 		Repository:   row.repo,
 		PullRequest:  row.pr,
@@ -213,7 +280,11 @@ func (h *Handler) planRemovedSchemaTarget(ctx context.Context, client *ghclient.
 		return false, storage.UnorderedPlan, err
 	}
 	env := row.check.Environment
-	if _, err := h.verifySharedSchemaIgnoreLists(ctx, client, row.repo, row.pr, env, removedSchemaPlanSource, schemaResult, nil); err != nil {
+	peerConfigs, err := row.sharedSchemaPeerConfigs(ctx, client, h.service.Config(), schemaResult.Database)
+	if err != nil {
+		return false, storage.UnorderedPlan, err
+	}
+	if _, err := h.verifySharedSchemaIgnoreLists(ctx, client, row.repo, row.pr, env, removedSchemaPlanSource, schemaResult, peerConfigs); err != nil {
 		return false, storage.UnorderedPlan, fmt.Errorf("verify the ignore_tables of databases sharing %s's schema: %w", schemaResult.Database, err)
 	}
 	planReq := prPlanRequest(row.repo, row.pr, env, schemaResult)
@@ -260,7 +331,60 @@ func (h *Handler) removedSchemaRequest(ctx context.Context, client *ghclient.Ins
 	if err := row.requireSameSchemaInputs(result, plan.SchemaPath); err != nil {
 		return nil, err
 	}
+	if err := row.requireDeclaredNamespaces(result, plan); err != nil {
+		return nil, err
+	}
 	return result, h.authorizeRemovedSchemaSource(ctx, row, result)
+}
+
+// requireDeclaredNamespaces refuses a head that no longer declares a
+// namespace the apply's plan declared. A plan compares only the namespaces the
+// head declares, so it would leave the live tables of one it stopped declaring
+// out of the comparison, and its finding nothing to do would not show the
+// target matches. A plan that records no schema files is refused the same way.
+func (r removedSchemaRow) requireDeclaredNamespaces(result *ghclient.SchemaRequestResult, plan *storage.Plan) error {
+	if len(plan.SchemaFiles) == 0 {
+		return fmt.Errorf("the plan of %s's apply records no schema files to compare the namespaces at %s with", r.check.DatabaseName, r.headSHA)
+	}
+	var missing []string
+	for namespace := range plan.SchemaFiles {
+		if _, declared := result.SchemaFiles[namespace]; !declared {
+			missing = append(missing, namespace)
+		}
+	}
+	if len(missing) > 0 {
+		slices.Sort(missing)
+		return fmt.Errorf("%s at %s no longer declares namespaces %v that its apply's plan declared", r.check.DatabaseName, r.headSHA, missing)
+	}
+	return nil
+}
+
+// sharedSchemaPeerConfigs finds the schemabot.yaml of each database sharing
+// database's target in r's environment only in the directories the server allows that database's config
+// in, so the plan's reads stay bounded (AV-15). A peer the server allows no
+// directories for, or whose config is not in them, is an error, which keeps
+// the block; a plan someone asks for may search the repository instead. A peer
+// this repository may not plan at all is left out, as every plan leaves it.
+func (r removedSchemaRow) sharedSchemaPeerConfigs(ctx context.Context, client *ghclient.InstallationClient, config *api.ServerConfig, database string) (*sharedSchemaPeerConfigs, error) {
+	peers, err := config.SharedSchemaPeers(r.repo, database, r.check.Environment)
+	if err != nil {
+		return nil, fmt.Errorf("find the databases that share a target with %s in %s: %w", r.check.DatabaseName, r.check.Environment, err)
+	}
+	configs := newSharedSchemaPeerConfigs()
+	for _, peer := range peers {
+		peerConfig, configDir, scoped, err := client.FindConfigByDatabaseNameInItsDirs(ctx, r.repo, r.headSHA, peer)
+		switch {
+		case !scoped:
+			return nil, fmt.Errorf("no directories bound where %s, which shares a target with %s, keeps its schemabot.yaml", peer, r.check.DatabaseName)
+		case peerConfigOutsideRepository(err):
+			configs.outside[peer] = err
+		case err != nil:
+			return nil, fmt.Errorf("find the schemabot.yaml of %s, which shares a target with %s, at %s: %w", peer, r.check.DatabaseName, r.headSHA, err)
+		default:
+			configs.found[peer] = sharedSchemaPeerConfig{config: peerConfig, configDir: configDir}
+		}
+	}
+	return configs, nil
 }
 
 // requireSameSchemaInputs refuses a schema read that is not of row's head, or
@@ -295,14 +419,12 @@ func (h *Handler) authorizeRemovedSchemaSource(ctx context.Context, row removedS
 
 // configAtSchemaPath reads the schemabot.yaml of r's database at its head from
 // schemaPath, the schema root its apply's plan read, or from the directory
-// above it when that root was the environment's own subdirectory. A config
+// above it, where the config sits when that root is the environment's own
+// subdirectory or the directory the environment's link points to. A config
 // there for another database, or none at all, is an error: the lookup never
 // searches further, so its cost stays fixed.
 func (r removedSchemaRow) configAtSchemaPath(ctx context.Context, client *ghclient.InstallationClient, schemaPath string) (*ghclient.SchemabotConfig, string, error) {
-	dirs := []string{schemaPath}
-	if path.Base(schemaPath) == r.check.Environment {
-		dirs = append(dirs, path.Dir(schemaPath))
-	}
+	dirs := configDirsForSchemaPath(schemaPath)
 	for _, dir := range dirs {
 		configPath := path.Join(dir, ghclient.ConfigFileName)
 		config, err := client.FetchConfig(ctx, r.repo, configPath, r.headSHA)
@@ -319,6 +441,16 @@ func (r removedSchemaRow) configAtSchemaPath(ctx context.Context, client *ghclie
 		return config, dir, nil
 	}
 	return nil, "", fmt.Errorf("no schemabot.yaml for %s at %s in %v: %w", r.check.DatabaseName, r.headSHA, dirs, ghclient.ErrNoConfig)
+}
+
+// configDirsForSchemaPath lists, in lookup order, the directories that may
+// hold the schemabot.yaml of the database whose schema root is schemaPath.
+func configDirsForSchemaPath(schemaPath string) []string {
+	parent := path.Dir(schemaPath)
+	if parent == schemaPath {
+		return []string{schemaPath}
+	}
+	return []string{schemaPath, parent}
 }
 
 func (r removedSchemaRow) configuredBy(config *ghclient.SchemabotConfig) bool {

@@ -2222,7 +2222,7 @@ func (h *Handler) settleStaleChecksForEnvironmentPlan(ctx context.Context, repo 
 	h.logger.Info("environment plan runs the stale-check cleanup a push runs, for databases the PR no longer plans",
 		"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment,
 		"planned_databases", checkDatabaseKeyStrings(planned), "candidate_rows", candidates)
-	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, planned, environment)
+	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, planned, staleCleanupScope{environment: environment})
 }
 
 // multiEnvPlanIDs names the stored plan each environment of a combined plan
