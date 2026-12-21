@@ -192,15 +192,8 @@ func (s *artifactReleaseStore) ListByApply(ctx context.Context, applyID int64) (
 	}
 	defer utils.CloseAndLog(rows)
 
-	var releases []*storage.ArtifactRelease
-	for rows.Next() {
-		release, err := scanArtifactRelease(rows)
-		if err != nil {
-			return nil, fmt.Errorf("list artifact releases for apply %d: %w", applyID, err)
-		}
-		releases = append(releases, release)
-	}
-	if err := rows.Err(); err != nil {
+	releases, err := scanRows(rows, scanArtifactRelease)
+	if err != nil {
 		return nil, fmt.Errorf("read artifact releases for apply %d: %w", applyID, err)
 	}
 	return releases, nil
@@ -240,11 +233,7 @@ func encodeReleaseConstraints(applyID int64, constraints []storage.ReleaseConstr
 	return string(encoded), nil
 }
 
-type artifactReleaseScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanArtifactRelease(row artifactReleaseScanner) (*storage.ArtifactRelease, error) {
+func scanArtifactRelease(row scanner) (*storage.ArtifactRelease, error) {
 	var release storage.ArtifactRelease
 	var status string
 	var remaining []byte

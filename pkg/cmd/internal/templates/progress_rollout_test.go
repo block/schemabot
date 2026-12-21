@@ -269,7 +269,7 @@ func TestWriteProgress_TargetRollupCountsSettledTargetsApart(t *testing.T) {
 	finished.State = state.Apply.Completed
 	out := renderRollout(t, finished)
 	assert.Contains(t, out, "Targets:      2 completed · 1 already had it")
-	assert.Contains(t, out, "1 of 3 targets already had this schema; nothing ran there.")
+	assert.Contains(t, out, "1 of 3 targets already had this schema, so nothing ran there.")
 	assert.NotContains(t, out, "have not reported progress yet", "a finished target is not waiting to report:\n%s", out)
 
 	reaped := rolloutTarget{opState: state.ApplyOperation.Completed}
@@ -1137,7 +1137,7 @@ func TestWriteProgress_TableByTableRolloutLeavesOutConvergedTargets(t *testing.T
 	out := renderRollout(t, data)
 
 	assert.Contains(t, out, "🔄 1 of 2 tables done on 2 targets\n", "%s", out)
-	assert.Contains(t, out, "1 of 3 targets already had this schema; nothing ran there.")
+	assert.Contains(t, out, "1 of 3 targets already had this schema, so nothing ran there.")
 }
 
 // tableStepRow is one target's row for one table of a rollout run table by

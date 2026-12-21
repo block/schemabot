@@ -206,8 +206,8 @@ SchemaBot records an override request for the commenter and the pull request's
 author, and the comment names it. The reason is trimmed, must not be blank, and
 is at most 500 characters. `apply-confirm` takes it because an apply that must
 discard an unfinished copy stops for that confirmation before the freeze gate
-runs. A refused `apply-confirm` releases the pending confirmation, so the
-comment tells the commenter to run `apply` again and then `apply-confirm`.
+runs. A refused `apply-confirm` keeps the pending confirmation, so the
+comment tells the commenter to run the same command again.
 `rollback` and `revert` do not take the flag, and rollbacks skip the freeze
 gate.
 
@@ -251,8 +251,8 @@ Schema request errors are mapped to specific GitHub comment templates:
 | `ErrMultipleConfigs` | "Multiple Databases Detected" | Use `-d <database>` |
 | `DatabaseNotFoundError` | "Database Not Found" | Check database name; on a repository too large to search in full, the comment lists the configured directories that were searched |
 | `DatabaseNotFoundError` (`RepositoryNotAccepted`) | "Database Not Available to This Repository" | Add the repository to the database's `allowed_repos` if it should manage the database |
-| `api.DatabaseNotConfiguredError` | "Database Not Configured" | Ask an operator to configure the database on the server |
-| `ErrConfigDiscoveryTruncated` | "Repository Too Large to Search" | Ask an operator to bound the database's config location with `allowed_dirs` |
+| `api.DatabaseNotConfiguredError` | "Database Not Configured" | Add the database to the server config |
+| `ErrConfigDiscoveryTruncated` | "Repository Too Large to Search" | Bound the database's config location with `allowed_dirs` in the server config |
 | Other | "Plan Failed" | Check error details |
 
 ## Not Implemented In Webhooks

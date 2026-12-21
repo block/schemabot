@@ -79,7 +79,7 @@ func (cmd *ConfigureSetupCmd) Run(g *Globals) error {
 	if err := client.UpdateConfig(context.Background(), func(latest *client.Config) error {
 		current, exists := latest.Profiles[profileName]
 		if exists != existed || !sameEndpoint(current.Endpoint, existingProfile.Endpoint) || current.LocalRuntime != existingProfile.LocalRuntime || !reflect.DeepEqual(current.OIDC, existingProfile.OIDC) {
-			return fmt.Errorf("profile %q changed its connection while configure was open; your newer settings were preserved. Run `%s configure` again to review them", profileName, cliname.Name())
+			return fmt.Errorf("profile %q changed its connection while configure was open. Your newer settings were preserved. Run `%s configure` again to review them", profileName, cliname.Name())
 		}
 		var profile client.Profile
 		profile, loginCleared = reconfiguredProfile(current, endpoint)
@@ -93,7 +93,7 @@ func (cmd *ConfigureSetupCmd) Run(g *Globals) error {
 		return fmt.Errorf("save config: %w", err)
 	}
 	if loginCleared {
-		fmt.Printf("\nEndpoint changed; the cached login was cleared. Run `%s login` to sign in to the new endpoint.\n", cliname.Name())
+		fmt.Printf("\nEndpoint changed, so the cached login was cleared. Run `%s login` to sign in to the new endpoint.\n", cliname.Name())
 	}
 
 	configPath, _ := client.ConfigPath()

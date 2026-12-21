@@ -160,7 +160,7 @@ func (p *DeliveryPoller) Open(ctx context.Context) error {
 		return fmt.Errorf("read the GitHub App's webhook URL: %w", err)
 	}
 	if !webhookUnclaimed(current) {
-		return fmt.Errorf("the GitHub App sends its webhooks to %s, so another SchemaBot already acts on its events; reading them here too would act on each event twice. Use an App of your own (schemabot github create-app)", current)
+		return fmt.Errorf("the GitHub App sends its webhooks to %s, so another SchemaBot already acts on its events. Reading them here too would act on each event twice. Use an App of your own (schemabot github create-app)", current)
 	}
 	page, err := p.log.HookDeliveries(ctx, "", "")
 	if err != nil {

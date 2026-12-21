@@ -1963,7 +1963,7 @@ func TestChecks(t *testing.T, h Harness) {
 			blocked.HasChanges = true
 			blocked.BlockingReason = "schema_changed_replan_failed"
 			blocked.ErrorMessage = "re-plan failed"
-			blocked.ChangeSummary = "schema changed; re-plan failed"
+			blocked.ChangeSummary = "schema changed. Re-plan failed"
 			return store.Checks().MarkBlockedForFailedRefresh(ctx, &blocked)
 		}
 
@@ -1977,7 +1977,7 @@ func TestChecks(t *testing.T, h Harness) {
 		assert.Equal(t, "action_required", got.Conclusion)
 		assert.Equal(t, "schema_changed_replan_failed", got.BlockingReason)
 		assert.Equal(t, "re-plan failed", got.ErrorMessage)
-		assert.Equal(t, "schema changed; re-plan failed", got.ChangeSummary)
+		assert.Equal(t, "schema changed. Re-plan failed", got.ChangeSummary)
 		assert.True(t, got.HasChanges)
 
 		// The flip raises the marker to the requests the block stands for and
@@ -2363,7 +2363,7 @@ func TestChecks(t *testing.T, h Harness) {
 		remaining, err := store.Checks().GetByPR(ctx, "org/repo", 123)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"added", "claimed", "replanned"}, checkDatabaseNames(remaining),
-			"only the listed row still as listed is deleted; a row inserted since the listing is not touched")
+			"only the listed row still as listed is deleted, and a row inserted since the listing is not touched")
 	})
 
 	// A close lists the PR's aggregate row, and before the delete runs a
@@ -2454,7 +2454,7 @@ func TestChecks(t *testing.T, h Harness) {
 		remaining, err := store.Checks().GetByPR(ctx, "org/repo", 123)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"replanned", "upserted"}, checkDatabaseNames(remaining),
-			"the rewritten rows survive the close; the untouched row is deleted")
+			"the rewritten rows survive the close, and the untouched row is deleted")
 	})
 
 	t.Run("Upsert_DBError", func(t *testing.T) {

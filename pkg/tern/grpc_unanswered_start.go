@@ -94,7 +94,7 @@ func (c *GRPCClient) holdUnansweredRemoteStart(ctx context.Context, send unanswe
 	logger := c.applyLogger(apply)
 	since, err := send.request.CutoverOutcomeUnknownSince(send.operationID)
 	if err != nil {
-		return fmt.Errorf("start gRPC apply %s remote %s: %w; %w", apply.ApplyIdentifier, send.remoteID, sendErr, err)
+		return fmt.Errorf("start gRPC apply %s remote %s: %w (and %w)", apply.ApplyIdentifier, send.remoteID, sendErr, err)
 	}
 	if since.IsZero() {
 		since = time.Now()
@@ -102,7 +102,7 @@ func (c *GRPCClient) holdUnansweredRemoteStart(ctx context.Context, send unanswe
 		err := stampOutcomeUnknown(stampCtx, c.storage, apply, send.request, send.operationID, since, logger)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("start gRPC apply %s remote %s: %w; %w", apply.ApplyIdentifier, send.remoteID, sendErr, err)
+			return fmt.Errorf("start gRPC apply %s remote %s: %w (and %w)", apply.ApplyIdentifier, send.remoteID, sendErr, err)
 		}
 	}
 	attrs := append(apply.MutableLogAttrs(), "requested_by", controlRequestCaller(send.request), "remote_apply_id", send.remoteID, "error", sendErr)

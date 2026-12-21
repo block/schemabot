@@ -176,8 +176,8 @@ are examples of each stage, not a transcript of one apply.
 The full command set, with every flag, is in the help comment
 (`schemabot help` on any PR) and in
 [architecture.md](architecture.md#user-layer-cli--pr-comments--api).
-Every control operation (`stop`, `start`, `cutover`, `cancel`, `rollback`) is
-a PR comment too, so the whole lifecycle of a change stays on the PR. Copy the
+Every control command (`stop`, `start`, `cutover`, `cancel`, `release`,
+`revert`, `skip-revert`) and `rollback` is a PR comment too, so the whole lifecycle of a change stays on the PR. Copy the
 next command from SchemaBot's own comment rather than typing it: the comment
 always renders the exact next command with the apply ID, the environment, and
 any other required flags filled in.
@@ -293,9 +293,9 @@ on PRs without schema edits too. Try these ways to refresh it:
 2. **Comment `schemabot plan`.** That asks SchemaBot to re-plan the current
    head directly, refreshing the check without changing the branch.
 
-If the check is still missing, ask an operator to check event processing and
-branch-protection configuration. Operators can also sweep open PRs for missing
-or stuck checks with
+If the check is still missing, look at SchemaBot's event processing and the
+branch-protection configuration. You can also sweep open PRs for missing or
+stuck checks with
 `schemabot checks backfill`, described in
 [check-runs.md](check-runs.md#backfilling-missing-check-runs). SchemaBot also
 recovers many lost webhooks on its own: within minutes for a push, and otherwise
@@ -476,7 +476,7 @@ One frame from the live output (illustrative values):
 ```text
 ~ orders: 🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜ 60.00% (throttled)
   ALTER TABLE `orders`
-      ADD INDEX `idx_status`(`status`);
+      ADD INDEX `idx_status` (`status`);
   • Rows: 6,000,000 / 10,000,000 · ETA: 42m
   • ℹ️ Throttled: threads-running 21 > 18 · backing off while the database's active threads exceed its budget
 

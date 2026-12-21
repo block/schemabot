@@ -17,7 +17,9 @@ import (
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/internal/templates"
+	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
@@ -28,7 +30,7 @@ type ApplyCmd struct {
 	SchemaDir    string        `short:"s" required:"" help:"Schema directory with schemabot.yaml and .sql files" name:"schema_dir"`
 	Environment  string        `short:"e" required:"" help:"Target environment"`
 	Target       string        `help:"Plan and apply only this rollout member of the environment: its target, or deployment/target when the name is ambiguous" name:"target"`
-	Shards       []string      `help:"Plan and apply the schema change on these shards of a sharded target first; apply again without --shard to finish; a comma-separated list or a repeated flag, written --shard=-80,80-c0 since a name can start with -" name:"shard"`
+	Shards       []string      `help:"Plan and apply the schema change on these shards of a sharded target first. Apply again without --shard to finish. Pass a comma-separated list or repeat the flag, written --shard=-80,80-c0 since a name can start with -" name:"shard"`
 	Repository   string        `help:"Repository name (optional, for tracking)"`
 	PullRequest  int           `help:"Pull request number (optional, for tracking)" name:"pull-request"`
 	AutoApprove  bool          `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
@@ -46,8 +48,14 @@ type ApplyCmd struct {
 	LogHeartbeat time.Duration `help:"Interval between progress heartbeats in log mode" default:"10s" name:"log-heartbeat"`
 }
 
-// Run executes the apply command.
+// Run executes the apply command. Under -o json, stdout carries only the JSON
+// answer: the plan, the lock lines and the prompt go to stderr, where the
+// person at the terminal reads them.
 func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
+	return writeToTerminal(cmd.Output == OutputFormatJSON, func() error { return cmd.run(ctx, g) })
+}
+
+func (cmd *ApplyCmd) run(ctx context.Context, g *Globals) error {
 	// Read from the format the operator chose, before the watch resolves it
 	// for the terminal, so redirecting output never changes the deploy.
 	deferDeploy := reviewsDeploy(cmd.DeferDeploy, cmd.Watch, cmd.Output)
@@ -161,10 +169,11 @@ func (cmd *ApplyCmd) Run(ctx context.Context, g *Globals) error {
 		// place an operator whose target has nothing to reconcile learns which
 		// live tables the plan was not shown. Every other path reaches the
 		// body, which discloses them on both of its own branches.
-		if cmd.Output != OutputFormatJSON {
-			templates.WriteExemptTables(planResult.ExemptTables, cmd.Environment)
-			writeUnmatchedDropTables(planResult)
+		if cmd.Output == OutputFormatJSON {
+			return writeNoChangeJSON(noChangeAnswer{Database: cfg.Database, Environment: cmd.Environment})
 		}
+		templates.WriteExemptTables(planResult.ExemptTables, cmd.Environment)
+		writeUnmatchedDropTables(planResult)
 		return nil
 	}
 
@@ -1245,12 +1254,15 @@ func logfmtNeedsQuoting(s string) bool {
 	return ui.TerminalSafeLine(s) != s
 }
 
-// collapseDDL collapses a multi-line DDL statement into a single line for log output.
-func collapseDDL(ddl string) string {
+// collapseDDL renders a statement through the shared display formatter for
+// the dialect and collapses it onto one line, for output that has room for
+// only one line, so it reads as it does on every other surface.
+func collapseDDL(dialect schema.Dialect, stmt string) string {
+	formatted := ddl.FormatDDLForDialect(dialect, stmt)
 	var b strings.Builder
-	b.Grow(len(ddl))
+	b.Grow(len(formatted))
 	prevSpace := false
-	for _, c := range ddl {
+	for _, c := range formatted {
 		if c == '\n' || c == '\r' || c == '\t' {
 			c = ' '
 		}
@@ -1416,7 +1428,7 @@ func watchApplyProgressLog(poller *progressPoller, heartbeatInterval time.Durati
 				ts.lastEmit = time.Now()
 				kvs := tableKVs("Table started", tbl, ts)
 				if tbl.DDL != "" {
-					kvs = append(kvs, "ddl", collapseDDL(tbl.DDL))
+					kvs = append(kvs, "ddl", collapseDDL(schema.DialectForDatabaseType(result.DatabaseType), tbl.DDL))
 				}
 				log.emitAt(recorded(tbl.StartedAt), kvs...)
 
@@ -1853,7 +1865,7 @@ func watchApplyProgressJSON(poller *progressPoller) error {
 		if result.Summary != "" {
 			line["summary"] = result.Summary
 		}
-		if err := json.NewEncoder(os.Stdout).Encode(line); err != nil {
+		if err := json.NewEncoder(jsonStdout()).Encode(line); err != nil {
 			return err
 		}
 

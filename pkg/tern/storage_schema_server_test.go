@@ -96,7 +96,7 @@ func TestServerStorageSchemaMapsCallerErrorsToInvalidArgument(t *testing.T) {
 			name:        "the data plane's own storage is unreachable",
 			err:         errors.New("dial tcp 10.0.0.1:5432: connection refused"),
 			want:        codes.Internal,
-			wantMessage: "see data plane logs",
+			wantMessage: "See data plane logs",
 		},
 	}
 

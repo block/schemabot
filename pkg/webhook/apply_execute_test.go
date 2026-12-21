@@ -47,7 +47,7 @@ func TestApplyExecutionErrorMessage(t *testing.T) {
 	})
 
 	t.Run("lock intent change remains actionable", func(t *testing.T) {
-		assert.Contains(t, applyExecutionErrorMessage(action.Apply, "staging", "", fmt.Errorf("verify lock: %w", storage.ErrLockIntentChanged)), "review the latest plan")
+		assert.Contains(t, applyExecutionErrorMessage(action.Apply, "staging", "", fmt.Errorf("verify lock: %w", storage.ErrLockIntentChanged)), "Review the latest plan")
 	})
 
 	// A refusal of one target's own plan names that target and the table, from

@@ -139,7 +139,7 @@ func (t *supersededTakeover) event(successorIdentifier string) string {
 	if len(t.tables) > 0 {
 		work = fmt.Sprintf("this change's unfinished work on %s", strings.Join(t.tables, ", "))
 	}
-	return fmt.Sprintf("Superseded by %s, which took over %s. This apply can no longer be started; any of its work the successor did not take over reaches the database through a fresh apply instead.",
+	return fmt.Sprintf("Superseded by %s, which took over %s. This apply can no longer be started. Any of its work the successor did not take over reaches the database through a fresh apply instead.",
 		successorIdentifier, work)
 }
 
