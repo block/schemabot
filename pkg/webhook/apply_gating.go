@@ -52,7 +52,7 @@ func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.In
 		if !suppressRetryComments {
 			h.postCommandError(repo, pr, installationID, commandName, environment, requestedBy, "Could not verify the pull request state, so the command was blocked. Retry, and see server logs if it persists.")
 		}
-		return false, fmt.Errorf("closed-PR gate fetch PR %s#%d: %w", repo, pr, err)
+		return false, fmt.Errorf("ready-to-apply gate fetch PR %s#%d: %w", repo, pr, err)
 	}
 	return h.refusePRNotReadyToApply(repo, pr, installationID, prInfo, commandName, environment, requestedBy), nil
 }

@@ -136,7 +136,7 @@ func TestE2EApplyRejectedOnClosedPR(t *testing.T) {
 	assert.Nil(t, lock)
 }
 
-// TestE2EApplyConfirmRejectedOnClosedPR verifies the closed-PR gate also
+// TestE2EApplyConfirmRejectedOnClosedPR verifies the ready-to-apply gate also
 // covers the manual confirmation path: apply-confirm on a closed PR is
 // rejected before any lock or freshness handling, so a confirmation comment
 // cannot execute a pending apply after the PR closes.
@@ -288,7 +288,52 @@ func TestApplyRefusedWhenPRLeavesReadyDuringReplan(t *testing.T) {
 	}
 }
 
-// TestE2EApplyRejectedOnMergedPR verifies the closed-PR gate's merged flavor:
+// TestApplyStoppedWhenPRClosedDuringPlanningAnswersItsCurrentState covers a PR
+// that closed while an apply was being planned and was reopened before the
+// answer was read. Nothing ran, so the lock the plan pinned is released either
+// way. A PR reopened as a draft gets the draft refusal, which is the command's
+// answer. A PR reopened ready for review gets a retry message, and the command
+// stays retryable.
+func TestApplyStoppedWhenPRClosedDuringPlanningAnswersItsCurrentState(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		draft     bool
+		comment   string
+		retryable bool
+	}{
+		{name: "reopened as draft", draft: true, comment: "Apply Blocked: PR Is a Draft"},
+		{name: "reopened ready", comment: "closed and reopened while this apply was being planned", retryable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := "webhook_closed_planning_" + strings.ReplaceAll(tc.name, " ", "_")
+			svc := setupE2EService(t, database)
+			planID := "plan-pinned-" + database
+			seedPendingConfirmation(t, svc, database, planID, "staging")
+
+			mux, client := newFakeGitHub(t)
+			fixture := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": "CREATE TABLE `users` (`id` bigint unsigned NOT NULL PRIMARY KEY) ENGINE=InnoDB;"}, fmt.Sprintf("database: %s\ntype: mysql\n", database), database)
+			fixture.PRDraft.Store(tc.draft)
+			ic := ghclient.NewInstallationClient(client, testLogger())
+			h := NewHandler(svc, &fakeClientFactory{client: ic}, nil, testLogger(), WithInsecureSkipSignatureVerification())
+
+			retry, err := h.stopApplyOnClosedPR(t.Context(), ic, "octocat/hello-world", 1, 12345, database, "mysql", "staging", planID, "alice", false)
+			assert.Equal(t, tc.retryable, retry)
+			if tc.retryable {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			body := requireComment(t, fixture.comments, tc.name+" answer")
+			assert.Contains(t, body, tc.comment)
+			lock, err := svc.Storage().Locks().Get(t.Context(), database, "mysql")
+			require.NoError(t, err)
+			assert.Nil(t, lock, "nothing ran, so the plan's lock is released")
+		})
+	}
+}
+
+// TestE2EApplyRejectedOnMergedPR verifies the ready-to-apply gate's merged flavor:
 // GitHub reports a merged PR as closed, so the gate still blocks the apply,
 // but the rejection copy must not tell the operator to reopen the PR (a
 // merged PR cannot be reopened) or claim its changes can never merge (they

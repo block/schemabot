@@ -140,7 +140,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	}
 
 	if blocked, gateErr := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply command open-PR gate %s#%d: %w", repo, pr, gateErr)
+		return true, fmt.Errorf("apply command ready-to-apply gate %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		return false, nil
 	}
@@ -1016,19 +1016,19 @@ func (h *Handler) storeGateRefusedApplyCheck(ctx context.Context, client *ghclie
 }
 
 // stopApplyOnClosedPR answers an apply whose check state store found the PR
-// closed. The closed-PR gate passed earlier in the command, so the PR closed
+// closed. The ready-to-apply gate passed earlier in the command, so the PR closed
 // while the apply was being planned. Nothing has run yet: the lock this plan
 // pinned is released, since close cleanup has already run and will not
 // release it, and the author gets the answer the gate gives for the PR's state
 // now: closed, or a draft if it was reopened as one. A PR that is open and
 // ready for review again by the time the answer is read stays retryable.
 func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, database, dbType, environment, planID, requestedBy string, suppressRetryComments bool) (bool, error) {
-	h.logger.Info("apply stopped before anything ran because the PR is closed; its check state is not stored and the lock is released",
+	h.logger.Info("apply stopped before anything ran because the PR closed while it was planned; its check state is not stored, the lock is released, and the PR's current state decides the answer",
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID)
 	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, "PR closed before the apply check state was stored")
 	blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, suppressRetryComments)
 	if err != nil {
-		return true, fmt.Errorf("apply command closed-PR answer %s#%d: %w", repo, pr, err)
+		return true, fmt.Errorf("apply command answer for a PR closed during planning %s#%d: %w", repo, pr, err)
 	}
 	if !blocked {
 		h.logger.Warn("PR is open again after the apply found it closed; nothing was applied and the command stays retryable",
@@ -1166,7 +1166,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	}
 
 	if blocked, gateErr := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.ApplyConfirm, environment, requestedBy, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply-confirm command open-PR gate %s#%d: %w", repo, pr, gateErr)
+		return true, fmt.Errorf("apply-confirm command ready-to-apply gate %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		return false, nil
 	}
