@@ -8,6 +8,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 )
@@ -445,11 +446,8 @@ func PlanFreezesText(environment string, freezes []apitypes.Freeze) []string {
 		if len(lines) > 0 {
 			lines = append(lines, "")
 		}
-		subject := "A freeze is scheduled"
-		if len(scheduled) > 1 {
-			subject = "Freezes are scheduled"
-		}
-		lines = append(lines, fmt.Sprintf("%s %s in %s. Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a start or cutover the change still needs.", glyph.Frozen, subject, env))
+		lines = append(lines, fmt.Sprintf("%s %s in %s. %s", glyph.Frozen, presentation.ScheduledFreezesHeading(len(scheduled)), env,
+			presentation.ScheduledFreezesAdvice(len(scheduled), "start", "cutover")))
 		for _, f := range scheduled {
 			lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(f.ID), quotedFreezeReason(f.Reason),
 				scopedUntil(ui.FreezeScope{Deployments: f.Deployments, Databases: f.Databases}, "starts "+freezeTime(f.StartsAt)+", "+freezeUntil(f))))

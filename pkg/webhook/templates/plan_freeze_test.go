@@ -73,7 +73,7 @@ func TestRenderPlanCommentShowsAScheduledFreeze(t *testing.T) {
 		OverrideOnReason: true,
 	}))
 
-	assert.Contains(t, out, "❄️ **A freeze is scheduled in `production`.** Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs.")
+	assert.Contains(t, out, "❄️ **A freeze is scheduled in `production`.** Apply early enough for the change to finish before the freeze starts. During the freeze, SchemaBot refuses the apply and any `start` or `cutover` the change still needs.")
 	assert.Contains(t, out, "| `freeze-8c41d2e9a7f03b56` | Whole environment | 2026-12-01T00:00:00Z | until 2026-12-02T00:00:00Z | Launch week code freeze |")
 	assert.NotContains(t, out, "is frozen", "nothing refuses the apply yet")
 	assert.NotContains(t, out, "--override", "an apply before the freeze starts needs no override")
@@ -92,7 +92,7 @@ func TestRenderPlanCommentShowsInEffectAndScheduledFreezes(t *testing.T) {
 
 	assert.Contains(t, out, "Wait for the freezes to end before you apply.")
 	assert.Contains(t, out, "2 more freezes also hold it.")
-	assert.Contains(t, out, "❄️ **Freezes are scheduled in `staging`.**")
+	assert.Contains(t, out, "❄️ **Freezes are scheduled in `staging`.** Apply early enough for the change to finish before the first one starts. During a freeze, SchemaBot refuses the apply and any `start` or `cutover` the change still needs.")
 	assert.Contains(t, out, "2 more freezes are scheduled.")
 	assert.Less(t, strings.Index(out, "is frozen"), strings.Index(out, "are scheduled"))
 }
