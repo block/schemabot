@@ -951,12 +951,12 @@ func (h *Handler) refuseApplyByChangeGate(ctx context.Context, client *ghclient.
 	}
 	if _, isRefusal := errors.AsType[*api.ChangeGateRefusedError](gateErr); !isRefusal {
 		h.logger.Error("apply stopped before it pinned its plan on the lock: a change gate could not decide; the command stays retryable", attrs...)
-		h.postGatedApplyRetryable(a, h.changeGateRefusalBody(action.Apply, a.environment, requestedBy, gateErr))
+		h.postGatedApplyRetryable(a, h.changeGateRefusalBody(repo, action.Apply, a.environment, requestedBy, gateErr))
 		return true, true, fmt.Errorf("apply command change gate check %s#%d: %w", repo, pr, gateErr)
 	}
 	h.logger.Info("apply refused by a change gate before it pinned its plan on the lock", attrs...)
 	retry, err = h.postTerminalAnswer(repo, pr, a.installationID, a.result,
-		h.changeGateRefusalBody(action.Apply, a.environment, requestedBy, gateErr))
+		h.changeGateRefusalBody(repo, action.Apply, a.environment, requestedBy, gateErr))
 	return true, retry, err
 }
 

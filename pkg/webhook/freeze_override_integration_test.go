@@ -201,7 +201,7 @@ func TestE2EApplyOverrideOfAnUnsafeChange(t *testing.T) {
 }
 
 // approveTeam is the one freeze approver team the approval tests configure.
-const approveTeam = "acme/freeze-approvers"
+const approveTeam = "octocat/freeze-approvers"
 
 // approveFromPullRequest comments `schemabot freeze approve id` as login on the
 // pull request. The team holds dave, carol and testuser, and reads as
@@ -211,7 +211,7 @@ func approveFromPullRequest(t *testing.T, svc *api.Service, dbName, login, id st
 	return runRolloutWebhookWithFiles(t, svc, dbName, commentRequest(t, login, "schemabot freeze approve "+id),
 		map[string]string{"users.sql": usersWithEmailSchema},
 		func(mux *http.ServeMux, _ *planFlowResult) {
-			handleTeamMembers(t, mux, "acme", "freeze-approvers", teamStatus, "dave", "carol", "testuser")
+			handleTeamMembers(t, mux, "octocat", "freeze-approvers", teamStatus, "dave", "carol", "testuser")
 		})
 }
 
@@ -499,6 +499,21 @@ func TestE2EStartAndCutoverOverrideFromAPullRequest(t *testing.T) {
 			assert.Zero(t, count)
 		})
 	}
+}
+
+// The footer of a cutover a freeze holds names the freeze approver teams of the
+// PR's organization only, though freeze.github_teams lists another
+// organization's team too.
+func TestE2ECutoverFooterNamesOnlyThePROrganizationsApprovers(t *testing.T) {
+	f := newControlOverrideFixture(t, "apply_ce0f1003", "override_cutover_footer_db", true, "alice")
+	f.handler.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers", approveTeam}
+	apply, err := f.store.Applies().GetByApplyIdentifier(t.Context(), f.applyID)
+	require.NoError(t, err)
+
+	freeze := f.handler.cutoverFreezeForApply(t.Context(), apply)
+
+	assert.True(t, freeze.Held)
+	assert.Equal(t, []string{approveTeam}, freeze.Approvers)
 }
 
 // e2eCount runs a counting query against the SchemaBot storage database.

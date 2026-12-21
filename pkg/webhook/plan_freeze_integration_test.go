@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -74,6 +75,22 @@ func TestE2EMultiEnvPlanShowsTheFreeze(t *testing.T) {
 
 	assert.Contains(t, body, "Database `"+dbName+"` in `staging` is frozen, so applying this plan would be refused now.")
 	assert.Contains(t, body, "| `"+freezeID+"` | Database `"+dbName+"` | until lifted | incident 43 |")
+}
+
+// Under the approval policy the notice names the freeze approver teams of the
+// PR's organization only, though freeze.github_teams lists another
+// organization's team too.
+func TestE2EPlanCommandNamesOnlyThePROrganizationsApprovers(t *testing.T) {
+	dbName := "webhook_plan_frozen_approvers"
+	h, _, result := newBaseSchemaPlanFlow(t, dbName)
+	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers", "octocat/freeze-approvers"}
+	h.service.Config().Freeze.OverridePolicy = api.FreezeOverridePolicyApproval
+	freezeForPlan(t, h, "staging", dbName, "incident 45", time.Now().Add(-time.Hour), nil)
+
+	body := requestPlan(t, h, result, "schemabot plan -e staging")
+
+	assert.Contains(t, body, "A freeze approver other than you and the PR author, a member of `octocat/freeze-approvers`, must approve it")
+	assert.NotContains(t, body, "acme/")
 }
 
 // A freeze of another database is not named.

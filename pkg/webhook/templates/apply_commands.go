@@ -91,6 +91,10 @@ type ActorAuthorizationCommentData struct {
 	// OtherPrincipals are the broader principals also allowed to run mutating
 	// commands: deployment-wide admins and the repository's admins.
 	OtherPrincipals []string
+	// RepoOrgWithoutTeams is the PR repository's organization when every team
+	// configured for the command belongs to another organization, so the
+	// comment names that cause instead of saying nobody is configured.
+	RepoOrgWithoutTeams string
 }
 
 // RenderPRCommandNotAuthorized renders a comment when a GitHub PR command
@@ -126,6 +130,8 @@ func RenderPRCommandNotAuthorized(data ActorAuthorizationCommentData) string {
 		sb.WriteString("**Who can run this command** — members of these teams, or these users:\n")
 		writeMentionList(&sb, data.OtherPrincipals)
 		writeAskPrincipalsGuidance(&sb, data.OtherPrincipals)
+	case data.RepoOrgWithoutTeams != "":
+		fmt.Fprintf(&sb, "Every team allowed to run this command belongs to another GitHub organization, and only teams of `%s` can act on this repository's PRs. Add a team of `%s` to the database's `operator_teams` or the repository's `admin_teams`.\n", data.RepoOrgWithoutTeams, data.RepoOrgWithoutTeams)
 	default:
 		sb.WriteString("A configured SchemaBot admin/database operator must run this command.\n")
 	}

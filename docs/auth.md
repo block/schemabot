@@ -233,6 +233,14 @@ and `myorg/payments-operators` can operate `payments`. The control commands use
 the same check as apply; [Who can run control commands](#control-commands)
 compares this with the CLI and API.
 
+One server can serve repositories in several GitHub organizations and list
+teams from each. A PR uses only the teams of its own repository's
+organization: they decide who may run commands and approve, and they are the
+only teams its comments list. SchemaBot reads team membership through the
+repository's installation, which can read only its own organization's teams.
+[Example: repositories in two GitHub organizations](#example-repositories-in-two-github-organizations)
+shows the configuration.
+
 You can configure two separate checks:
 
 - **Who may run the command.** `pr_command_authorization` checks the comment
@@ -355,6 +363,60 @@ where a database's schema may be declared, not who may edit application code.
 Use GitHub review rules or CODEOWNERS for code ownership. The operator grant
 is per database, not per directory or environment; it covers that database's
 configured environments. Keep review requirements separate from the grant.
+
+#### Example: repositories in two GitHub organizations
+
+Suppose one server serves `acme/payments` and `octocat/storefront`, the
+GitHub App is installed in both organizations, and both repositories change
+the `orders` database. Each list a PR uses names a team from each
+organization, so a PR of either one has teams it can check:
+
+```yaml
+repos:
+  acme/payments:
+    admin_teams: [acme/payments-maintainers]
+  octocat/storefront:
+    admin_teams: [octocat/storefront-maintainers]
+
+pr_command_authorization:
+  enabled: true
+  admin_teams: [acme/db-admins, octocat/db-admins]
+
+review_policy:
+  enabled: true
+  admin_teams: [acme/db-admins, octocat/db-admins]
+
+freeze:
+  github_teams: [acme/incident-commanders, octocat/incident-commanders]
+
+databases:
+  orders:
+    type: mysql
+    allowed_repos: [acme/payments, octocat/storefront]
+    operator_teams: [acme/orders-operators, octocat/orders-operators]
+    environments:
+      staging:
+        dsn: "env:ORDERS_STAGING_DSN"
+```
+
+On every PR, SchemaBot keeps the teams whose organization is the
+repository's owner and skips the rest. An `octocat/storefront` PR checks
+`octocat/db-admins`, `octocat/storefront-maintainers`,
+`octocat/orders-operators`, and `octocat/incident-commanders`, and its
+comments name only those teams. Users are not tied to an organization, so
+`admin_users` and `operator_users` count on every PR.
+
+| Situation | Result |
+|---|---|
+| An `octocat/orders-operators` member comments `schemabot apply` on an `octocat/storefront` PR | The operator grant allows the command |
+| An `acme/db-admins` member, in no `octocat` team, comments on the same PR | Command authorization denies it: `acme` teams are not checked on `octocat` PRs |
+| `orders` and every admin list name only `acme` teams | A command on an `octocat` PR is denied with a reply that says every allowed team belongs to another organization, and the review gate's check says the same |
+| `freeze.github_teams` names only `acme` teams | Nobody can approve a freeze override from an `octocat` PR, and the reply says so |
+| `repos.octocat/storefront.admin_teams` names an `acme` team | The server refuses to start, because that team could never act on the repository's PRs |
+
+The deployment-wide lists and a database's `operator_teams` may mix
+organizations. A repository's `admin_teams` may not: they apply only to that
+repository's PRs, so every team in them must belong to its organization.
 
 ### Check the GitHub connection
 
