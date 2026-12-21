@@ -259,7 +259,7 @@ func TestOutputStorageSchemaConvergence_RefusedRunsSayNothingRan(t *testing.T) {
 	out := captureStdout(func() {
 		require.NoError(t, outputStorageSchemaConvergence(gated, gated, false, []string{"storage", "apply", "--allow-unsafe"}))
 	})
-	assert.Contains(t, out, glyph.Refused+" Ran no statements against schemabot on db-1.example; the storage schema is unchanged.")
+	assert.Contains(t, out, glyph.Refused+" Ran no statements against schemabot on db-1.example. The storage schema is unchanged.")
 	assert.NotContains(t, out, "✓ Ran", "nothing ran, so nothing succeeded")
 	assert.Equal(t, 1, strings.Count(out, "Needs manual remediation"))
 
@@ -468,7 +468,7 @@ func TestOutputStorageSchemaPlan_ManualEntryIsOneLinePerStatement(t *testing.T) 
 			Table:     "checks",
 			Operation: "add_column",
 			DDL:       "ALTER TABLE checks ADD COLUMN head_sha varchar(64) NOT NULL",
-			Reason:    "definition is NOT NULL without a DEFAULT; add it manually or ship the column with a DEFAULT",
+			Reason:    "definition is NOT NULL without a DEFAULT. Add it manually or ship the column with a DEFAULT",
 		}},
 	}
 
@@ -483,7 +483,7 @@ func TestOutputStorageSchemaPlan_ManualEntryIsOneLinePerStatement(t *testing.T) 
 	// fix, one of them the remedy for the other.
 	_, notice, found := strings.Cut(out, "Needs manual remediation")
 	require.True(t, found, "the plan discloses the manual entry")
-	assert.Contains(t, notice, "1. checks: definition is NOT NULL without a DEFAULT; add it manually or ship the column with a DEFAULT")
+	assert.Contains(t, notice, "1. checks: definition is NOT NULL without a DEFAULT. Add it manually or ship the column with a DEFAULT")
 	assert.NotContains(t, notice, "2.", "one entry per statement, so the numbering ends where the list does")
 	assert.NotContains(t, notice, "CREATE TABLE",
 		"the notice names statements; the DDL is in the section above it")

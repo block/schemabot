@@ -498,7 +498,7 @@ func TestE2EMergeGateReplanFailureFailsCheckClosed(t *testing.T) {
 	assert.True(t, blocked.HasChanges)
 	assert.Equal(t, schemaChangedReplanFailedBlock.blockingReason, blocked.BlockingReason)
 	assert.Equal(t, schemaChangedReplanFailedBlock.message, blocked.ErrorMessage)
-	assert.Contains(t, blocked.ChangeSummary, "re-plan failed — see server logs")
+	assert.Contains(t, blocked.ChangeSummary, "re-planning failed. See the server logs")
 	assert.Contains(t, blocked.ChangeSummary, applyIdentifier)
 
 	finished, err := svc.Storage().MergeGateRequests().GetByApplyID(t.Context(), gateReq.ApplyID)

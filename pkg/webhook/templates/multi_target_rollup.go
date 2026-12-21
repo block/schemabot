@@ -467,6 +467,19 @@ func writeTargetTableLine(sb *strings.Builder, table string, cells []TableProgre
 		// The list counts the targets, so the headline does not repeat them.
 		coverage = ""
 	}
+	if status == state.Task.Stopped && anyTargetBegan(cells) {
+		if stopped, ok := presentation.StoppedAcrossTargets(parts); ok {
+			// Laid out the way a stopped table of one target is: its bar at
+			// where the targets stopped, its DDL, and the rows they copied.
+			fmt.Fprintf(sb, "**%s**: %s ⏹️ Stopped at %s%s%s\n", name, ui.ProgressBarStopped(stopped.Percent), stopped.Text, coverage, removedTail)
+			writeDDL()
+			fmt.Fprintf(sb, "- Rows: %s / %s\n", ui.FormatNumber(stopped.Copied), ui.FormatNumber(stopped.Total))
+			if lists {
+				writeMemberList(sb, presentation.TargetNoun, strip, pendingWord, presentation.RunningCopying, budget)
+			}
+			return
+		}
+	}
 	fmt.Fprintf(sb, "**%s**: %s%s%s\n", name, phrase, coverage, removedTail)
 	writeDDL()
 	if status == state.Task.Pending && !settled {

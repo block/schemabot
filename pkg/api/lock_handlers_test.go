@@ -603,7 +603,7 @@ func TestScopedLockReacquireIsPerOperatorGroup(t *testing.T) {
 
 		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 		assert.Contains(t, rec.Body.String(), `lock_acquire on database \"payments\": your identity is not verified`)
-		assert.Contains(t, rec.Body.String(), "this request took no lock")
+		assert.Contains(t, rec.Body.String(), "This request took no lock")
 		assert.Contains(t, rec.Body.String(), "schema-admins", "the refusal names the write groups that can take the lock")
 		assert.Contains(t, rec.Body.String(), "ask a member of a deployment write group to run the command for you")
 		assert.Nil(t, locks.lock, "a refused acquire takes no lock")
@@ -620,7 +620,7 @@ func TestScopedLockReacquireIsPerOperatorGroup(t *testing.T) {
 
 		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 		assert.Contains(t, rec.Body.String(), `lock_acquire on database \"payments\": your identity is not verified`)
-		assert.Contains(t, rec.Body.String(), "this request took no lock")
+		assert.Contains(t, rec.Body.String(), "This request took no lock")
 		assertUnchanged(t, locks, held)
 	})
 
@@ -652,7 +652,7 @@ func TestScopedLockReacquireIsPerOperatorGroup(t *testing.T) {
 
 		assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 		assert.Contains(t, rec.Body.String(), "was acquired but could not be read back, so it is not reported held")
-		assert.Contains(t, rec.Body.String(), `the lock may be held under owner \"`+owner+`\"`)
+		assert.Contains(t, rec.Body.String(), `The lock may be held under owner \"`+owner+`\"`)
 		assert.Contains(t, rec.Body.String(), "release it under that owner")
 		assert.NotContains(t, rec.Body.String(), `"lock":`, "a lock that could not be read back is not reported held")
 		require.NotNil(t, locks.lock, "the created lock is left held")

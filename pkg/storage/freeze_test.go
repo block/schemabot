@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +31,31 @@ func TestEnvironmentFreezeInEffectAt(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, tt.freeze.InEffectAt(tt.at))
+		})
+	}
+}
+
+func TestEnvironmentFreezeEndedAt(t *testing.T) {
+	start := time.Date(2026, 11, 25, 8, 0, 0, 0, time.UTC)
+	end := start.Add(5 * 24 * time.Hour)
+	lifted := start.Add(time.Hour)
+
+	tests := []struct {
+		name   string
+		freeze *EnvironmentFreeze
+		at     time.Time
+		want   bool
+	}{
+		{name: "nil", freeze: nil, at: end, want: false},
+		{name: "before start", freeze: &EnvironmentFreeze{StartsAt: start, EndsAt: &end}, at: start.Add(-time.Second), want: false},
+		{name: "inside window", freeze: &EnvironmentFreeze{StartsAt: start, EndsAt: &end}, at: start.Add(time.Hour), want: false},
+		{name: "at end", freeze: &EnvironmentFreeze{StartsAt: start, EndsAt: &end}, at: end, want: true},
+		{name: "open-ended", freeze: &EnvironmentFreeze{StartsAt: start}, at: start.Add(365 * 24 * time.Hour), want: false},
+		{name: "lifted", freeze: &EnvironmentFreeze{StartsAt: start, EndsAt: &end, LiftedAt: &lifted}, at: end.Add(time.Hour), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.freeze.EndedAt(tt.at))
 		})
 	}
 }
@@ -76,6 +102,10 @@ func TestEnvironmentFreezeValidate(t *testing.T) {
 	planned.ExternalID = "event-1"
 	require.NoError(t, planned.Validate())
 
+	atLimit := valid()
+	atLimit.Reason = strings.Repeat("é", FreezeReasonMax)
+	require.NoError(t, atLimit.Validate(), "the limit counts characters, not bytes")
+
 	tests := []struct {
 		name   string
 		mutate func(*EnvironmentFreeze)
@@ -92,6 +122,8 @@ func TestEnvironmentFreezeValidate(t *testing.T) {
 		{name: "blank deployment", mutate: func(f *EnvironmentFreeze) { f.Deployments = []string{"cash", " "} }, want: "deployments must not contain an empty name"},
 		{name: "blank database", mutate: func(f *EnvironmentFreeze) { f.Databases = []string{""} }, want: "databases must not contain an empty name"},
 		{name: "reason", mutate: func(f *EnvironmentFreeze) { f.Reason = "  " }, want: "reason is required"},
+		{name: "padded reason", mutate: func(f *EnvironmentFreeze) { f.Reason = strings.Repeat(" ", FreezeReasonMax) + "incident" }, want: "freeze reason is 508 characters. The limit is 500"},
+		{name: "long reason", mutate: func(f *EnvironmentFreeze) { f.Reason = strings.Repeat("é", FreezeReasonMax+1) }, want: "freeze reason is 501 characters. The limit is 500"},
 		{name: "creator", mutate: func(f *EnvironmentFreeze) { f.CreatedBy = "" }, want: "creator is required"},
 		{name: "source", mutate: func(f *EnvironmentFreeze) { f.Source = "" }, want: "source is required"},
 		{name: "manual with external id", mutate: func(f *EnvironmentFreeze) { f.ExternalID = "x" }, want: "manual freeze has no external id"},

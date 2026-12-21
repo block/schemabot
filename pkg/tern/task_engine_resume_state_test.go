@@ -100,7 +100,7 @@ func TestTaskEngineResumeState(t *testing.T) {
 			name:       "a missing apply row is an error",
 			applies:    &exactProgressApplyStore{},
 			operations: &controlTestApplyOperationStore{},
-			wantErr:    "the apply of task task-orders does not exist; its engine work cannot be addressed for cancel",
+			wantErr:    "the apply of task task-orders does not exist. Its engine work cannot be addressed for cancel",
 		},
 		{
 			name:       "a failed apply read is an error",
