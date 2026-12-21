@@ -560,6 +560,7 @@ var knownPRCommandActorAuthReasons = map[string]bool{
 	"missing_server_config":   true,
 	"missing_database_config": true,
 	"no_configured_principal": true,
+	"no_team_in_repo_org":     true,
 	"not_authorized":          true,
 	"github_error":            true,
 	"unknown":                 true,

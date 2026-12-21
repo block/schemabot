@@ -55,6 +55,13 @@ func TestRenderPRCommandNotAuthorizedListsPrincipals(t *testing.T) {
 	})
 	require.Contains(t, fallback, "A configured SchemaBot admin/database operator must run this command.")
 	require.NotContains(t, fallback, "Who can run this command")
+
+	otherOrg := RenderPRCommandNotAuthorized(ActorAuthorizationCommentData{
+		RequestedBy: "dave", CommandName: "apply", Database: "orders", Environment: "production",
+		RepoOrgWithoutTeams: "octocat",
+	})
+	require.Contains(t, otherOrg, "Every team allowed to run this command belongs to another GitHub organization, and only teams of `octocat` can act on this repository's PRs.")
+	require.NotContains(t, otherOrg, "A configured SchemaBot admin/database operator must run this command.")
 }
 
 func TestRenderBaseSchemaFreshnessRejection(t *testing.T) {

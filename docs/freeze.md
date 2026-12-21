@@ -644,8 +644,10 @@ freeze:
 `freeze.github_teams` names the GitHub teams, as `org/team-slug`, whose
 members approve overrides asked for on a pull request. SchemaBot reads team
 membership through the repository's installation, which needs the GitHub
-App's **Members: Read** permission. With no team listed, nobody can approve
-from a pull request, and the refusal says so.
+App's **Members: Read** permission. Only the teams of the pull request's own
+organization can approve on it, and only they are named in its comments. With
+no team of that organization listed, nobody can approve from that pull
+request, and the refusal says so.
 
 See [freeze groups](configuration.md#freeze-groups-forward-auth) for every
 rule, and [GitHub App setup](github-app-setup.md) for the permission.

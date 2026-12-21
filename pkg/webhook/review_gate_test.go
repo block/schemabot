@@ -2178,6 +2178,73 @@ func TestCheckReviewGate_OperatorsSplitFromOtherReviewers(t *testing.T) {
 	}, result.OtherReviewers)
 }
 
+// A server serving repositories of two organizations lists reviewer teams of
+// both. On a PR of one organization the gate reads only that organization's
+// teams, so a member of its operator team approves without SchemaBot asking
+// GitHub about the other organization's teams, and the review-required
+// comment lists only the PR organization's teams.
+func TestCheckReviewGate_OnlyThePROrganizationsTeams(t *testing.T) {
+	config := reviewGateTestConfig(func(cfg *api.ServerConfig) {
+		cfg.ReviewPolicy.AdminTeams = []string{"acme/global-admins", "octocat/global-admins"}
+		cfg.Repos = map[string]api.RepoConfig{
+			"octocat/hello-world": {AdminTeams: []string{"acme/repo-admins"}},
+		}
+		db := cfg.Databases["orders"]
+		db.OperatorTeams = []string{"acme/db-admins", "octocat/db-admins"}
+		cfg.Databases["orders"] = db
+	})
+	// checkGate runs the gate on octocat/hello-world#1 with reviews, where bob
+	// is octocat/db-admins' one member and octocat/global-admins has none. The
+	// acme teams have no route on the fake GitHub, so reading one would
+	// fail the gate.
+	checkGate := func(t *testing.T, reviews []*gh.PullRequestReview) *ReviewGateResult {
+		t.Helper()
+		h, mux := setupReviewGateHandler(t, config)
+		registerPREndpoint(mux, "alice")
+		registerReviewsEndpoint(mux, reviews)
+		handleTeamMembers(t, mux, "octocat", "global-admins", http.StatusOK)
+		handleTeamMembers(t, mux, "octocat", "db-admins", http.StatusOK, "bob")
+		client, err := h.clientForRepo("octocat/hello-world", 12345)
+		require.NoError(t, err)
+		result, err := h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		return result
+	}
+
+	approval := checkGate(t, []*gh.PullRequestReview{{
+		User:        &gh.User{Login: new("bob")},
+		State:       new(ghclient.ReviewApproved),
+		SubmittedAt: &gh.Timestamp{Time: time.Now()},
+	}})
+	assert.True(t, approval.Approved, "a member of the PR organization's operator team approves")
+
+	unreviewed := checkGate(t, nil)
+	assert.False(t, unreviewed.Approved)
+	assert.Equal(t, []string{"octocat/db-admins"}, unreviewed.OperatorReviewers)
+	assert.Equal(t, []string{"octocat/global-admins"}, unreviewed.OtherReviewers)
+}
+
+// A review policy whose every team belongs to another organization fails the
+// gate with that cause, and the check summary names it.
+func TestCheckReviewGate_NoReviewerTeamInThePROrganization(t *testing.T) {
+	h, mux := setupReviewGateHandler(t, reviewGateTestConfig(func(cfg *api.ServerConfig) {
+		cfg.ReviewPolicy.AdminTeams = []string{"acme/global-admins"}
+		db := cfg.Databases["orders"]
+		db.OperatorTeams = []string{"acme/db-admins"}
+		cfg.Databases["orders"] = db
+	}))
+	registerPREndpoint(mux, "alice")
+	registerReviewsEndpoint(mux, nil)
+	client, err := h.clientForRepo("octocat/hello-world", 12345)
+	require.NoError(t, err)
+
+	_, err = h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
+
+	require.ErrorIs(t, err, errNoReviewerTeamInRepoOrg)
+	assert.Contains(t, reviewGateErrorDetail(err), "Every reviewer team configured for this database belongs to another GitHub organization.")
+}
+
 func TestCheckReviewGate_CodeownersIgnoredByDefault(t *testing.T) {
 	h, mux := setupReviewGateHandler(t, reviewGateTestConfig(func(cfg *api.ServerConfig) {
 		db := cfg.Databases["orders"]
