@@ -82,7 +82,7 @@ func (s awsSetup) refuseExported(command string) error {
 	if s.ExportedTo == "" {
 		return nil
 	}
-	return fmt.Errorf("%s was exported to %s and is managed there now; run Terraform in that folder instead of `%s aws %s`", s.Name, s.ExportedTo, cliname.Name(), command)
+	return fmt.Errorf("%s was exported to %s and is managed there now. Run Terraform in that folder instead of `%s aws %s`", s.Name, s.ExportedTo, cliname.Name(), command)
 }
 
 // liveAWSSetup is the setup a create builds on: the recorded one, unless a
@@ -100,10 +100,10 @@ func liveAWSSetup(previous *awsSetup) *awsSetup {
 // under the same name and leave status and destroy reading the wrong one.
 func (s awsSetup) refuseMove(account, region string) error {
 	if s.Region != region {
-		return fmt.Errorf("%s is in %s, not %s; pass --region %s, or use another --name", s.Name, s.Region, region, s.Region)
+		return fmt.Errorf("%s is in %s, not %s. Pass --region %s, or use another --name", s.Name, s.Region, region, s.Region)
 	}
 	if s.Bucket != awsdeploy.StateBucketName(account, region) {
-		return fmt.Errorf("%s keeps its state in %s, in another AWS account than %s; sign in to the account that created it, or use another --name", s.Name, s.Bucket, account)
+		return fmt.Errorf("%s keeps its state in %s, in another AWS account than %s. Sign in to the account that created it, or use another --name", s.Name, s.Bucket, account)
 	}
 	return nil
 }
@@ -292,7 +292,7 @@ func (cmd *AWSCreateCmd) Run(ctx context.Context, g *Globals) error {
 				healthCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 				defer cancel()
 				if err := awsdeploy.WaitHealthy(healthCtx, http.DefaultClient, outputs.URL); err != nil {
-					return fmt.Errorf("SchemaBot was created but does not answer yet; check its logs in %s: %w", outputs.LogGroup, err)
+					return fmt.Errorf("SchemaBot was created but does not answer yet (%w). Check its logs in %s", err, outputs.LogGroup)
 				}
 				return nil
 			},
@@ -501,7 +501,7 @@ func (cmd *AWSCreateCmd) connectsGitHub(setup awsSetup) bool {
 func (cmd *AWSCreateCmd) engine(previous *awsSetup) (string, error) {
 	if previous != nil {
 		if cmd.Type != "" && cmd.Type != previous.Engine {
-			return "", fmt.Errorf("%s already uses %s; changing it would delete that database. Run `%s aws destroy` first, or use another --name", cmd.Name, previous.Engine, cliname.Name())
+			return "", fmt.Errorf("%s already uses %s. Changing it would delete that database. Run `%s aws destroy` first, or use another --name", cmd.Name, previous.Engine, cliname.Name())
 		}
 		return previous.Engine, nil
 	}
@@ -558,7 +558,7 @@ func (cmd *AWSStatusCmd) Run(ctx context.Context) error {
 	healthCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := awsdeploy.WaitHealthy(healthCtx, http.DefaultClient, outputs.URL); err != nil {
-		answer = "does not answer; check its logs in " + outputs.LogGroup
+		answer = "does not answer. Check its logs in " + outputs.LogGroup
 	}
 	_, _ = fmt.Fprintf(out, "%s in %s: %s %s\n", setup.Name, setup.Region, outputs.URL, answer)
 	_, _ = fmt.Fprintf(out, "Database: %s, with the shop sample\n", engineTitle(setup.Engine))
@@ -661,7 +661,7 @@ func (cmd *AWSDestroyCmd) Run(ctx context.Context) error {
 // AWSExportCmd copies a setup's Terraform into a folder the user owns.
 type AWSExportCmd struct {
 	awsSetupFlags
-	Dir string `arg:"" optional:"" help:"Folder to export into; it must be empty or not exist (default: ./<name>-terraform)"`
+	Dir string `arg:"" optional:"" help:"Folder to export into. It must be empty or not exist (default: ./<name>-terraform)"`
 }
 
 func (cmd *AWSExportCmd) Run() error {
@@ -750,7 +750,7 @@ func (f awsSetupFlags) nameFlag() string {
 func lockAWSSetup(dir, name string) (release func(), err error) {
 	lock, err := filelock.Lock(filepath.Join(dir, awsSetupLockFile))
 	if errors.Is(err, filelock.ErrBusy) {
-		return nil, fmt.Errorf("another `%s aws` command is working on %s; wait for it to finish", cliname.Name(), name)
+		return nil, fmt.Errorf("another `%s aws` command is working on %s. Wait for it to finish", cliname.Name(), name)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("lock setup %s: %w", name, err)
