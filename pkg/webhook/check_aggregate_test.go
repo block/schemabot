@@ -844,3 +844,35 @@ func TestAggregateSummaryNamesAReplanForAChangedSchema(t *testing.T) {
 		}
 	}
 }
+
+// A PR's apply created four tables in staging, then a push removed the change
+// from the PR. Stale cleanup kept the apply's row blocking. The aggregate says
+// the database needs reconciliation and ends with the remedy `checks show`
+// gives the row, instead of calling the settled apply pending and leaving its
+// four creates in the Change column.
+func TestAggregateSummaryNamesTheReconciliationARemovedSchemaChangeOwes(t *testing.T) {
+	removed := &storage.Check{DatabaseName: "orders", DatabaseType: "mysql", Environment: "staging", ApplyID: 9,
+		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, HasChanges: true,
+		BlockingReason: schemaRemovedAfterApplyBlock.blockingReason, ErrorMessage: schemaRemovedAfterApplyBlock.message,
+		ChangeSummary: "4 creates"}
+	pendingApply := &storage.Check{DatabaseName: "users", DatabaseType: "mysql", Environment: "staging",
+		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, HasChanges: true, ChangeSummary: "1 alter"}
+	remedy := "**To clear this:** " + checkstate.MatchTargetRemedy(checkstate.PlanEnvironmentCommand("staging", ""))
+
+	conclusion, status := computeAggregate([]*storage.Check{removed}, nil)
+	require.Equal(t, checkStatusCompleted, status)
+	require.Equal(t, checkConclusionActionRequired, conclusion, "the check keeps blocking merge")
+	title, summary := aggregateSummary([]*storage.Check{removed}, conclusion, nil, nil, "")
+	assert.Equal(t, "1 database needs reconciliation", title)
+	assert.Contains(t, summary, "Needs reconciliation")
+	assert.NotContains(t, summary, "4 creates", "the settled apply's summary is not work the PR still asks for")
+	assert.NotContains(t, summary, "Pending")
+	assert.Contains(t, summary, remedy)
+	assert.Equal(t, remedy, "**To clear this:** "+checkstate.Diagnose(removed, removed.HeadSHA, nil, "", "").Remedy,
+		"the Check Run and checks show give the same remedy")
+
+	title, summary = aggregateSummary([]*storage.Check{removed, pendingApply}, conclusion, nil, nil, "")
+	assert.Equal(t, "1 apply pending, reconciliation needed", title)
+	assert.Contains(t, summary, "1 alter")
+	assert.Contains(t, summary, remedy)
+}
