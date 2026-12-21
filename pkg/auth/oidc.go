@@ -108,7 +108,7 @@ func (a *OIDCAuthorizer) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if tier == TierWrite && !a.isAdmin(user.Groups) {
+		if tier.Mutates() && !a.isAdmin(user.Groups) {
 			a.logger.Warn("authorization denied for write operation",
 				"path", r.URL.Path, "subject", user.Subject)
 			authDecision(r, tier, "deny", "not_admin")

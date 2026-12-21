@@ -832,7 +832,7 @@ func TestResumeStoppedApplyRefusesAStartOverAFailedTask(t *testing.T) {
 	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
 
 	require.NoError(t, err)
-	want := "start refused: table orders failed before the apply was stopped (" + duplicateKeyFailureMessage + "); plan the schema change again and apply the new plan"
+	want := "start refused: table orders failed before the apply was stopped (" + duplicateKeyFailureMessage + "). Plan the schema change again and apply the new plan"
 	assert.Equal(t, state.Apply.Failed, applyStore.apply.State)
 	assert.Equal(t, want, applyStore.apply.ErrorMessage)
 	assert.Equal(t, state.Task.Failed, tasks[0].State, "the stopped sibling settles with the apply rather than staying resumable")
@@ -891,7 +891,7 @@ func TestResumeStoppedOperationRefusesAStartOverAFailedTaskWithoutWritingThePare
 	err := client.resumeApplyWithTasks(ctx, apply, nil, tasks, nil, false, false)
 
 	require.NoError(t, err)
-	want := "start refused: table orders failed before the apply was stopped (" + duplicateKeyFailureMessage + "); plan the schema change again and apply the new plan"
+	want := "start refused: table orders failed before the apply was stopped (" + duplicateKeyFailureMessage + "). Plan the schema change again and apply the new plan"
 	assert.Equal(t, state.Task.Failed, tasks[0].State, "the operation's stopped task settles failed for the operator to derive the operation row from")
 	assert.Equal(t, want, tasks[0].ErrorMessage)
 	assert.Equal(t, duplicateKeyFailureMessage, tasks[1].ErrorMessage)

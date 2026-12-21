@@ -1,15 +1,10 @@
-//go:build ignore
-
-// Generate fictional multi-target PR comments through the production webhook
-// templates, for the PR workflow recordings. scripts/prepare-pr-multi-target-demo.py
-// runs it from the repository root: go run ./pkg/cmd/prdemo/main.go
-package main
+package prdemo
 
 import (
-	"encoding/json"
-	"fmt"
-	"os"
+	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
@@ -18,21 +13,14 @@ import (
 )
 
 const (
-	database    = "shop"
-	environment = "production"
-	deployment  = "prod"
-	requestedBy = "octocat"
-	repository  = "example/shop"
-	headSHA     = "abcdef1234567890abcdef1234567890abcdef12"
-	lockOwner   = "example/shop#42"
-	addIndex    = "ALTER TABLE `orders` ADD INDEX `idx_status`(`status`)"
+	production = "production"
+	deployment = "prod"
 	// The freeze recording adds a column, which MySQL applies instantly.
 	addColumn = "ALTER TABLE `orders` ADD COLUMN `gift_note` varchar(255)"
 )
 
 var (
-	startedAt = time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
-	targets   = []string{"shop-001", "shop-002", "shop-003", "shop-004"}
+	targets = []string{"shop-001", "shop-002", "shop-003", "shop-004"}
 	// Each target holds a different share of the orders, so their copies
 	// finish at different times.
 	rows = map[string]int64{"shop-001": 6_000_000, "shop-002": 9_000_000, "shop-003": 7_500_000, "shop-004": 4_500_000}
@@ -68,7 +56,7 @@ func planComment(target string, locked bool) string {
 	data := templates.PlanCommentData{
 		Database:     database,
 		SchemaName:   database,
-		Environment:  environment,
+		Environment:  production,
 		HeadSHA:      headSHA,
 		Repository:   repository,
 		RequestedBy:  requestedBy,
@@ -81,9 +69,7 @@ func planComment(target string, locked bool) string {
 		data.DeploymentDrift = rollout()
 	}
 	if locked {
-		data.IsLocked = true
-		data.LockOwner = lockOwner
-		data.LockAcquired = startedAt.Format("2006-01-02 15:04:05 UTC")
+		lock(&data)
 	}
 	return templates.RenderPlanComment(data)
 }
@@ -127,7 +113,7 @@ func operationState(percent int, stopped bool) string {
 func detail(target, opState string, tables []templates.TableProgressData) *templates.ApplyStatusCommentData {
 	return &templates.ApplyStatusCommentData{
 		Database:    target,
-		Environment: environment,
+		Environment: production,
 		State:       opState,
 		Engine:      "Spirit",
 		ApplyID:     "apply-example-91",
@@ -157,7 +143,7 @@ func rolloutCommentStopped(percents []int, elapsed time.Duration, summary, stopp
 	data := templates.MultiDeploymentApplyData{
 		Model:       presentation.Derive(ops),
 		ApplyID:     "apply-example-91",
-		Environment: environment,
+		Environment: production,
 		StartedAt:   startedAt.Format(time.RFC3339),
 		Details:     details,
 	}
@@ -177,7 +163,7 @@ func narrowedComment(target string, percent int, elapsed time.Duration, summary 
 	table := tableProgress(target, percent, false)
 	data := templates.ApplyStatusCommentData{
 		Database:    database,
-		Environment: environment,
+		Environment: production,
 		State:       operationState(percent, false),
 		Engine:      "Spirit",
 		ApplyID:     "apply-example-92",
@@ -223,7 +209,11 @@ type scenario struct {
 	Summary  string   `json:"summary"`
 }
 
-func main() {
+// TestMultiTargetComments renders the comments of a four-target rollout: run
+// in parallel, narrowed to one target, stopped and started again, and
+// refused by a freeze.
+func TestMultiTargetComments(t *testing.T) {
+	pinClock(t)
 	// Every target copies in parallel and cuts over as soon as its own copy is
 	// done, so the smallest finishes first.
 	steps := [][]int{
@@ -262,13 +252,15 @@ func main() {
 		narrowed.Progress = append(narrowed.Progress, narrowedComment(narrowedTo, percent, 0, false))
 	}
 
-	out := map[string]any{"multiTarget": fanOut, "target": narrowed, "stop": stopDemo(), "freeze": freezeDemo(), "freezeReason": freezeReasonDemo()}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", " ")
-	if err := enc.Encode(out); err != nil {
-		fmt.Fprintln(os.Stderr, "encode PR demo comments:", err)
-		os.Exit(1)
-	}
+	stop, freeze, freezeReason := stopDemo(), freezeDemo(), freezeReasonDemo()
+	writeComments(t, "multi-target", map[string]any{"multiTarget": fanOut, "target": narrowed, "stop": stop, "freeze": freeze, "freezeReason": freezeReason})
+
+	assert.Len(t, fanOut.Progress, len(steps))
+	assert.Contains(t, fanOut.Summary, "1 table done on 4 targets")
+	assert.Contains(t, narrowed.Apply, narrowedTo)
+	assert.Contains(t, stop.StopAck, "apply-example-91")
+	assert.Contains(t, freeze.Refusal, "ovr-123")
+	assert.Contains(t, freezeReason.Rerun, "--override")
 }
 
 func stopDemo() stopScenario {
@@ -297,13 +289,13 @@ func stopDemo() stopScenario {
 		// Stop and start act on every task of the apply: the targets still
 		// copying stop, and the one that already finished is skipped.
 		StopAck: templates.RenderStopCommandAccepted(templates.StopCommandAcceptedData{
-			ApplyID: applyID, Environment: environment, RequestedBy: requestedBy, StoppedCount: 3, SkippedCount: 1,
+			ApplyID: applyID, Environment: production, RequestedBy: requestedBy, StoppedCount: 3, SkippedCount: 1,
 		}),
 		Stopped:   stopped,
 		StoppedAt: rolloutCommentStopped(stoppedAt, 2*time.Minute, true, true),
 		Start:     "schemabot start " + applyID + " -e production",
 		StartAck: templates.RenderStartCommandAccepted(templates.StartCommandAcceptedData{
-			ApplyID: applyID, Environment: environment, RequestedBy: requestedBy, StartedCount: 3, SkippedCount: 1,
+			ApplyID: applyID, Environment: production, RequestedBy: requestedBy, StartedCount: 3, SkippedCount: 1,
 		}),
 		Frozen: templates.RenderResumeSupersededProgressComment(templates.SupersededProgressData{
 			Repo: repository, PR: 42, NewCommentID: 1002, PreviousBody: stopped,
@@ -343,13 +335,11 @@ type freezeScenario struct {
 // recording uses. refused marks an apply comment a change gate refused.
 func freezePlanComment(locked, refused bool) string {
 	data := templates.PlanCommentData{
-		Database: database, SchemaName: database, Environment: environment, HeadSHA: headSHA,
+		Database: database, SchemaName: database, Environment: production, HeadSHA: headSHA,
 		Repository: repository, RequestedBy: requestedBy, IsMySQL: true, DatabaseType: "mysql", Changes: changesOf(addColumn),
 	}
 	if locked {
-		data.IsLocked = true
-		data.LockOwner = lockOwner
-		data.LockAcquired = startedAt.Format("2006-01-02 15:04:05 UTC")
+		lock(&data)
 	}
 	if refused {
 		data.RefusedByChangeGate, data.LockReleased, data.RefusalPosted = true, true, true
@@ -369,7 +359,7 @@ func freezeDemo() freezeScenario {
 		Apply:   freezePlanComment(true, false),
 		Refused: freezePlanComment(true, true),
 		Refusal: templates.RenderChangeGateRefusal(templates.ChangeGateRefusalData{
-			CommandName: action.Apply, TakesOverride: true, Environment: environment, RequestedBy: requestedBy,
+			CommandName: action.Apply, TakesOverride: true, Environment: production, RequestedBy: requestedBy,
 			Timestamp: startedAt.Format("2006-01-02 15:04:05"),
 			Freezes:   []templates.RefusingFreeze{{ID: "freeze-abc", Reason: "Holiday code freeze"}},
 			Override: &templates.RefusalOverrideRequest{
@@ -380,7 +370,7 @@ func freezeDemo() freezeScenario {
 		Approver: approver,
 		Approve:  "schemabot freeze approve " + overrideID,
 		Approved: templates.RenderFreezeOverrideApproved(templates.FreezeOverrideApprovedData{
-			ID: overrideID, Approver: approver, Action: action.Apply, Database: database, Environment: environment,
+			ID: overrideID, Approver: approver, Action: action.Apply, Database: database, Environment: production,
 			RequestedBy: requestedBy, Reason: reason, ExpiresAt: startedAt.Add(24 * time.Hour),
 		}),
 		Rerun:    "schemabot apply -e production",
@@ -413,7 +403,7 @@ func freezeReasonDemo() freezeReasonScenario {
 		Apply:   freezePlanComment(true, false),
 		Refused: freezePlanComment(true, true),
 		Refusal: templates.RenderChangeGateRefusal(templates.ChangeGateRefusalData{
-			CommandName: action.Apply, TakesOverride: true, Environment: environment, RequestedBy: requestedBy,
+			CommandName: action.Apply, TakesOverride: true, Environment: production, RequestedBy: requestedBy,
 			Timestamp:        startedAt.Format("2006-01-02 15:04:05"),
 			Freezes:          []templates.RefusingFreeze{{ID: "freeze-abc", Reason: "Holiday code freeze"}},
 			OverrideOnReason: true,
@@ -429,7 +419,7 @@ func freezeReasonDemo() freezeReasonScenario {
 func instantComment(summary bool) string {
 	data := templates.ApplyStatusCommentData{
 		Database:    database,
-		Environment: environment,
+		Environment: production,
 		State:       state.Apply.Completed,
 		Engine:      "Spirit",
 		ApplyID:     "apply-example-94",

@@ -23,17 +23,17 @@ func TestNewObjectSetRefusalNamesTheFix(t *testing.T) {
 		tables: []string{"orders", "refunds"},
 		err:    fmt.Errorf("index %q: %w", "shared_idx", executor.ErrDuplicateCreateName),
 	}
-	assert.Equal(t, "`orders` and `refunds` can't be created in one change: index \"shared_idx\": "+executor.ErrDuplicateCreateName.Error()+". Rename the object in one of the files.", duplicate.Error())
+	assert.Equal(t, "`orders` and `refunds` can't be created in one change (index \"shared_idx\": "+executor.ErrDuplicateCreateName.Error()+"). Rename the object in one of the files.", duplicate.Error())
 	require.ErrorIs(t, duplicate, executor.ErrDuplicateCreateName)
 
 	other := &newObjectSetRefusal{tables: []string{"a", "b", "c"}, withTypes: true, err: errors.New("boom")}
-	assert.Equal(t, "`a`, `b` and `c` can't be created in one change with the enum types they use: boom. Apply the types first, then these tables.", other.Error())
+	assert.Equal(t, "`a`, `b` and `c` can't be created in one change with the enum types they use (boom). Apply the types first, then these tables.", other.Error())
 
 	linked := &newObjectSetRefusal{tables: []string{"categories", "posts"}, err: errors.New("boom")}
-	assert.Equal(t, "`categories` and `posts` can't be created in one change with the new tables they share foreign keys with: boom. Apply the tables they reference first, then these tables.", linked.Error())
+	assert.Equal(t, "`categories` and `posts` can't be created in one change with the new tables they share foreign keys with (boom). Apply the tables they reference first, then these tables.", linked.Error())
 
 	alone := &newObjectSetRefusal{tables: []string{"posts"}, err: errors.New("boom")}
-	assert.Equal(t, "`posts` can't be created in one change with the new tables it shares foreign keys with: boom. Apply the tables it references first, then this table.", alone.Error())
+	assert.Equal(t, "`posts` can't be created in one change with the new tables it shares foreign keys with (boom). Apply the tables it references first, then this table.", alone.Error())
 }
 
 // A foreign key cycle among new tables is refused naming each step of the

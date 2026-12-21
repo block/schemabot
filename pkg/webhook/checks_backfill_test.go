@@ -89,7 +89,7 @@ func TestBackfillPRCheckRunsRefusesNonTerminalApply(t *testing.T) {
 	result, err := h.BackfillPRCheckRuns(t.Context(), "octocat/hello-world", 1, 12345, api.CheckRunBackfillOptions{})
 
 	require.NoError(t, err)
-	assert.Equal(t, api.CheckRunBackfillResult{Outcome: "skipped: apply apply-running is running; backfill will not re-plan over a started apply"}, result)
+	assert.Equal(t, api.CheckRunBackfillResult{Outcome: "skipped: apply apply-running is running, so backfill will not re-plan over a started apply"}, result)
 }
 
 // When the apply rows cannot be read, the backfill fails instead of

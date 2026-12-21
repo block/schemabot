@@ -92,7 +92,7 @@ func TestGRPCClientPrunePendingDropRecords(t *testing.T) {
 		answering := &pendingDropPruningClient{err: errors.New("prune on 10.0.4.17:3306 timed out: Error 1045: Access denied for user 'tern'")}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		_, err := client.PrunePendingDropRecords(t.Context(), req)
-		require.ErrorContains(t, err, "prune pending drop records failed; see data plane logs")
+		require.ErrorContains(t, err, "prune pending drop records failed. See data plane logs")
 		assert.NotContains(t, err.Error(), "10.0.4.17")
 		assert.NotContains(t, err.Error(), "Access denied")
 	})

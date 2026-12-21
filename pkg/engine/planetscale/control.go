@@ -66,9 +66,9 @@ func (e *Engine) cancelDeployRequest(ctx context.Context, operation engine.Contr
 			// cancel — retrying cannot make it appear.
 			var psErr *ps.Error
 			if errors.As(getErr, &psErr) && psErr.Code == ps.ErrNotFound {
-				return nil, engine.NewPermanentError("cancel deploy request #%d rejected (%w); deploy request not found: %w", meta.DeployRequestID, err, getErr)
+				return nil, engine.NewPermanentError("cancel deploy request #%d rejected (%w): deploy request not found: %w", meta.DeployRequestID, err, getErr)
 			}
-			return nil, fmt.Errorf("cancel deploy request #%d (may have been deleted; state read also failed: %w): %w", meta.DeployRequestID, getErr, err)
+			return nil, fmt.Errorf("cancel deploy request #%d (it may have been deleted, and reading its state also failed: %w): %w", meta.DeployRequestID, getErr, err)
 		}
 		classification, classified := classifyCancelRejection(dr.DeploymentState)
 		if !classified {
@@ -92,7 +92,7 @@ func (e *Engine) cancelDeployRequest(ctx context.Context, operation engine.Contr
 				ResumeState: req.ResumeState,
 			}, nil
 		case cancelRejectionAlreadyCompleted:
-			return nil, engine.NewAlreadyCompletedError("Cancel rejected: deploy request #%d on database %s had already completed. Its deployment state is %q: %w", meta.DeployRequestID, ui.CodeSpan(req.Database), dr.DeploymentState, err)
+			return nil, engine.NewAlreadyCompletedError("Cancel rejected: deploy request #%d on database %s had already completed. Its deployment state is %q (%w)", meta.DeployRequestID, ui.CodeSpan(req.Database), dr.DeploymentState, err)
 		case cancelRejectionUndeployed:
 			return e.closeUndeployedDeployRequest(ctx, client, req, meta.DeployRequestID, dr, err)
 		case cancelRejectionAlreadyFailed:
@@ -172,7 +172,7 @@ func (e *Engine) closeUndeployedDeployRequest(ctx context.Context, client psclie
 		return nil, fmt.Errorf("close undeployed deploy request #%d after its rejected cancel (%w): close returned no deploy request", number, cancelErr)
 	}
 	if deployRequestReportsDeploy(closed) {
-		return nil, fmt.Errorf("close of deploy request #%d after its rejected cancel (%w) reported a deploy (deployment state %q, deployed at %s); the cancel has not taken effect",
+		return nil, fmt.Errorf("close of deploy request #%d after its rejected cancel (%w) reported a deploy (deployment state %q, deployed at %s). The cancel has not taken effect",
 			number, cancelErr, closed.DeploymentState, formatDeployedAt(closed.DeployedAt))
 	}
 	return &engine.ControlResult{
