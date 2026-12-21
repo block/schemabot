@@ -17,6 +17,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/block/schemabot/pkg/cmd/cliname"
+	"github.com/block/schemabot/pkg/filelock"
 )
 
 // Config represents the global SchemaBot CLI configuration.
@@ -217,9 +218,12 @@ func SaveConfig(cfg *Config) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
-	lease, err := lockConfig(path + ".lock")
+	lease, err := filelock.Lock(path + ".lock")
+	if errors.Is(err, filelock.ErrBusy) {
+		return fmt.Errorf("%w: %w", ErrConfigBusy, err)
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("lock the CLI configuration: %w", err)
 	}
 	defer utils.CloseAndLog(lease)
 	current, err := os.ReadFile(path)
