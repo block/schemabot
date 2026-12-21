@@ -1218,4 +1218,4 @@ API authentication does not cover every connection to SchemaBot:
 If you use gRPC mode, SchemaBot connects to the data planes listed in
 `tern_deployments` without adding authentication or encryption itself. Use
 network restrictions and, where needed, a service mesh with mTLS to protect
-those connections. See [configuration](configuration.md) for deployment modes.
+those connections. See [Connecting through a service mesh or gateway](configuration.md#connecting-through-a-service-mesh-or-gateway) for what the client sends, and [configuration](configuration.md) for deployment modes.
