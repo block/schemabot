@@ -324,6 +324,28 @@ func TestOperatorStopsCountingItsDriversWhenItStopsClaiming(t *testing.T) {
 	assert.Empty(t, live)
 }
 
+// The operator can stop without StopClaiming first, so the heartbeat loop can
+// see its context cancelled and the claim gate closed at the same time. It
+// stops counting the server's drivers whichever signal it takes.
+func TestHeartbeatLoopStopsCountingDriversOnEitherSignal(t *testing.T) {
+	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})
+	pools := &svc.storage.(*mockStorageWithApplyStores).driverPools
+	server := &storage.DriverPool{ServerID: "host-a/1/operator", Drivers: 4, MovesHonorPendingDropFence: true}
+	svc.heartbeatDriverPool(t.Context(), server)
+
+	stop := make(chan struct{})
+	close(stop)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	svc.operatorHeartbeatLoop(ctx, stop, time.Hour, server)
+
+	live, err := pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, 0, live[0].Drivers)
+	assert.True(t, live[0].MovesHonorPendingDropFence)
+}
+
 // The heartbeat keeps the row fresh on its own cadence while the operator runs.
 func TestOperatorHeartbeatsOnItsInterval(t *testing.T) {
 	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})

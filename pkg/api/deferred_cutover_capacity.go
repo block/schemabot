@@ -330,15 +330,16 @@ func (s *Service) heartbeatDriverPool(ctx context.Context, server *storage.Drive
 }
 
 // operatorHeartbeatLoop heartbeats server every interval until the claim gate
-// closes or ctx ends. When the gate closes it reports the server's drivers as
-// gone before it returns.
+// closes or ctx ends. Either way the server takes no new work after it, so the
+// loop reports the server's drivers as gone before it returns.
 func (s *Service) operatorHeartbeatLoop(ctx context.Context, stop <-chan struct{}, interval time.Duration, server *storage.DriverPool) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	defer s.stopCountingDrivers(ctx, server)
 	for {
 		select {
 		case <-stop:
-			s.stopCountingDrivers(ctx, server)
+			s.logger.Debug("operator: heartbeat stopping", "server_id", server.ServerID)
 			return
 		case <-ctx.Done():
 			s.logger.Debug("operator: heartbeat stopping", "server_id", server.ServerID, "error", ctx.Err())
@@ -363,8 +364,8 @@ func (s *Service) stopCountingDrivers(ctx context.Context, server *storage.Drive
 	if timeout <= 0 {
 		timeout = operatorHeartbeatTimeout
 	}
-	// The claim gate can close as the operator stops, so the write must not
-	// end with the drives' context.
+	// The loop also ends when the drives' context is cancelled, so the write
+	// must not end with it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	if err := s.storage.DriverPools().Heartbeat(ctx, &draining); err != nil {
