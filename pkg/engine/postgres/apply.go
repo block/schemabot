@@ -2384,6 +2384,38 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "quarantine-schema-exists",
 			cause:  fmt.Sprintf("the quarantine schema for table %s already exists", quotedTable(table)),
 			remedy: "apply again, so the quarantine chooses a new schema name"}, true
+	case executor.CodeQuarantineNotEmpty:
+		// SchemaBot never purges a quarantine through pg-sprite, so an apply
+		// never ends on this code; this arm keeps the switch total. Another
+		// object sits in the quarantine schema beside the table, and nothing
+		// was dropped.
+		return &refusal{reason: "quarantine-not-empty",
+			cause:  fmt.Sprintf("the quarantine schema for table %s holds another object beside the table", quotedTable(table)),
+			remedy: "move or drop the other object in the quarantine schema, then apply again"}, true
+	case executor.CodeQuarantineRestoreNameTaken:
+		// SchemaBot never restores a quarantined table through pg-sprite, so
+		// an apply never ends on this code; this arm keeps the switch total.
+		// A name the table needs back is taken, and nothing was moved.
+		return &refusal{reason: "quarantine-restore-name-taken",
+			cause:  fmt.Sprintf("a name that table %s needs back in its schema is taken", quotedTable(table)),
+			remedy: "rename or drop the object that holds the name, then apply again"}, true
+	case executor.CodeQuarantineRestoreForeignKeyNotValid:
+		// SchemaBot never restores a quarantined table through pg-sprite, so
+		// an apply never ends on this code; this arm keeps the switch total.
+		// The table is back, but a foreign key it got back failed validation
+		// and stays NOT VALID until its rows are corrected.
+		return &refusal{reason: "quarantine-restore-foreign-key-not-valid",
+			cause:  fmt.Sprintf("table %s was restored, but a foreign key it got back failed validation and stays NOT VALID", quotedTable(table)),
+			remedy: "correct the rows the foreign key rejects, then validate it with ALTER TABLE ... VALIDATE CONSTRAINT"}, true
+	case executor.CodePartitionedRetypeIndexShape:
+		// SchemaBot blocks the online partitioned retype at plan time, so an
+		// apply never ends on this code; this arm keeps the switch total. An
+		// index the retype would carry is invalid, backs a constraint, or has
+		// a setting its replacement would not keep, and the column and the
+		// indexes are unchanged.
+		return &refusal{reason: "partitioned-retype-index-shape",
+			cause:  fmt.Sprintf("an index the column type change on table %s would carry cannot be replaced as it is", quotedTable(table)),
+			remedy: "rebuild or change that index outside SchemaBot, then " + replanRemedy}, true
 	case executor.CodeAdoptedIndexDrift, executor.CodeValidatedConstraintDrift,
 		executor.CodeRenamedIndexDrift, executor.CodeDroppedIndexDrift:
 		// The index or constraint the planned statement names changed after
@@ -2502,7 +2534,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		executor.CodeInvalidIndexBuilderUnobservable, executor.CodeInvalidIndexUnproven,
 		executor.CodePartitionedIndexUnsettled, executor.CodePartitionedKeyUnsettled,
 		executor.CodePartitionedForeignKeyUnsettled, executor.CodePartitionedForeignKeyLeafChanged,
-		executor.CodePartitionedForeignKeyDeadlocked,
+		executor.CodePartitionedForeignKeyDeadlocked, executor.CodePartitionedRetypeTreeChanged,
 		executor.CodeDetachInterrupted, executor.CodeAttachPartitionParentChanged, executor.CodeAttachPartitionNotReady,
 		executor.CodeSlotLagExceeded, executor.CodeTableLockHeld, executor.CodeSynchronousStandbyMissing,
 		executor.CodeLockWaitFailed, executor.CodeExecutionFailed:
@@ -2511,7 +2543,9 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// context ending or an external stop, an invalid-index state a retry
 		// recovers or an operator clears or waits out, a partitioned index,
 		// key, or foreign key build that a rerun resumes, including one whose
-		// foreign key step lost a deadlock and rolled back, a concurrent detach that running the
+		// foreign key step lost a deadlock and rolled back, a partitioned
+		// retype whose tree changed before its swap, which a rerun copies
+		// again, a concurrent detach that running the
 		// same statement again finishes, an online attach whose parent changed
 		// under it or whose table is not yet ready, which a rerun brings up to
 		// the parent, a copy-and-swap run stopped at the
