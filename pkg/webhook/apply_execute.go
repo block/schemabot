@@ -276,12 +276,12 @@ func (h *Handler) executeApply(
 	}
 	if h.hiddenDropApplyRefused(repo, pr, installationID, environment, requestedBy, actionName, planResp, rollout) {
 		if storedPlan != nil {
-			h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, expectedPendingPlanID, "hidden-table drop refused")
+			h.restoreApplyLock(ctx, pin, "hidden-table drop refused")
 		}
 		return
 	}
 	if len(result.DropHiddenTables) > 0 && !rollout.blocks() &&
-		h.pauseChangedHiddenDropConfirmation(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, rolloutPreview, disclosedPlan, expectedPendingPlanID) {
+		h.pauseChangedHiddenDropConfirmation(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, rollout, rolloutPreview, disclosedPlan, expectedPendingPlanID, automaticDelivery, actionName, consentGivenOn) {
 		return
 	}
 

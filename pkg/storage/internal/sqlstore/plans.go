@@ -142,7 +142,7 @@ func (s *planStore) MarkPostingUnlessNewerPosting(ctx context.Context, planIdent
 	// ORDER BY only makes the plan reported to the caller the newest one that
 	// is posting; it does not decide the order the rows are locked in.
 	rows, err := tx.QueryContext(ctx, `
-		SELECT plan_identifier, posting_at
+		SELECT plan_identifier, posting_at, `+s.dialect.JSONMemberHasArrayEntry("plan_data", "drop_hidden_tables")+`
 		FROM plans
 		WHERE repository = ? AND pull_request = ? AND database_name = ? AND database_type = ? AND environment = ?
 		  AND primary_plan_identifier = '' AND id >= ?
@@ -157,11 +157,14 @@ func (s *planStore) MarkPostingUnlessNewerPosting(ctx context.Context, planIdent
 	for rows.Next() {
 		var identifier string
 		var postingAt sql.NullTime
-		if err := rows.Scan(&identifier, &postingAt); err != nil {
+		var hiddenCleanup bool
+		if err := rows.Scan(&identifier, &postingAt, &hiddenCleanup); err != nil {
 			utils.CloseAndLog(rows)
 			return "", fmt.Errorf("scan the plans stored after plan %s: %w", plan.PlanIdentifier, err)
 		}
-		if identifier != plan.PlanIdentifier && postingAt.Valid && newerPosting == "" {
+		// Cleanup previews have their own thread and never replace the
+		// declarative plan comment.
+		if identifier != plan.PlanIdentifier && postingAt.Valid && !hiddenCleanup && newerPosting == "" {
 			newerPosting = identifier
 		}
 	}

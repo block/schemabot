@@ -58,6 +58,9 @@ type Dialect interface {
 	// identifier object keys (letters, digits, and underscores), ordered from the
 	// root to the value. Implementations panic when a key is not a plain identifier.
 	JSONBooleanIsTrue(expression string, path []string) string
+	// JSONMemberHasArrayEntry reports whether a child object contains an
+	// array at key with at least one entry. The key must be a plain identifier.
+	JSONMemberHasArrayEntry(expression, key string) string
 	// IndexHint returns an optional table-level hint that directs lookups through
 	// index. The returned text includes any required leading whitespace and is
 	// placed immediately after a table name or alias; dialects without index-hint
@@ -290,6 +293,13 @@ func (MySQLDialect) JSONBooleanIsTrue(expression string, path []string) string {
 		jsonPath.WriteString(`."` + key + `"`)
 	}
 	return "(JSON_EXTRACT(" + expression + ", '" + jsonPath.String() + "') <=> CAST('true' AS JSON))"
+}
+
+func (MySQLDialect) JSONMemberHasArrayEntry(expression, key string) string {
+	if !plainJSONIdentifier.MatchString(key) {
+		panic(fmt.Sprintf("sqlstore: JSON path key %q is not a plain identifier", key))
+	}
+	return "JSON_CONTAINS_PATH(" + expression + ", 'one', '$.*." + key + "[0]')"
 }
 
 // IndexHint returns a MySQL FORCE INDEX hint for the named index.
@@ -530,6 +540,13 @@ func (PostgresDialect) JSONBooleanIsTrue(expression string, path []string) strin
 		keys[i] = "'" + key + "'"
 	}
 	return "(jsonb_extract_path(" + expression + ", " + strings.Join(keys, ", ") + ") IS NOT DISTINCT FROM 'true'::jsonb)"
+}
+
+func (PostgresDialect) JSONMemberHasArrayEntry(expression, key string) string {
+	if !plainJSONIdentifier.MatchString(key) {
+		panic(fmt.Sprintf("sqlstore: JSON path key %q is not a plain identifier", key))
+	}
+	return "jsonb_path_exists(" + expression + ", '$.*." + key + "[0]')"
 }
 
 // IndexHint returns an empty string: PostgreSQL has no index-hint syntax and

@@ -17,7 +17,6 @@ import (
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
-	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -115,11 +114,12 @@ func (h *Handler) pauseChangedHiddenDropConfirmation(
 	installationID int64, schema *ghclient.SchemaRequestResult, plan *apitypes.PlanResponse,
 	environment, requestedBy string, result CommandResult, outcome reviewDriftOutcome,
 	preview *templates.DeploymentDriftData, disclosedPlan *storage.Plan, pendingPlanID string,
+	delivery *storage.WebhookEvent, command, consentGivenOn string,
 ) bool {
 	changed, err := h.hiddenDropRoundChanged(ctx, pendingPlanID, plan.PlanID, environment)
 	if err != nil {
 		h.logger.Warn("could not compare reviewed hidden-table drop rounds", "pending_plan_id", pendingPlanID, "plan_id", plan.PlanID, "error", err)
-		h.postCommandError(repo, pr, installationID, action.ApplyConfirm, environment, requestedBy, "SchemaBot could not verify the reviewed hidden-table drop plan. Retry the command.")
+		h.postCommandError(repo, pr, installationID, command, environment, requestedBy, "SchemaBot could not verify the reviewed hidden-table drop plan. Retry the command.")
 		return true
 	}
 	if !changed {
@@ -130,12 +130,12 @@ func (h *Handler) pauseChangedHiddenDropConfirmation(
 	// The re-plan needs its own unsafe consent.
 	result.AllowUnsafe = false
 	if err := h.postAutoConfirmDowngrade(ctx, client, repo, pr, installationID, schema, plan, environment, result, requestedBy,
-		cause, preview, runsMemberWork, disclosedPlan, templates.UnsafeConsentGivenOnConfirmedPlan); err != nil {
+		cause, preview, runsMemberWork, disclosedPlan, consentGivenOn, delivery, pendingPlanID); err != nil {
 		h.logger.Warn("could not post the changed hidden-table drop confirmation", "plan_id", plan.PlanID, "error", err)
 		return true
 	}
-	refusal := applyLockIntentChangedRefusal(action.ApplyConfirm, schema.Database, environment, requestedBy, result.Database, applyCommandOptionsOf(result))
-	h.moveConfirmationToShownReplan(ctx, repo, pr, installationID, schema.Database, schema.Type, environment, action.ApplyConfirm, requestedBy,
+	refusal := applyLockIntentChangedRefusal(command, schema.Database, environment, requestedBy, result.Database, applyCommandOptionsOf(result))
+	h.moveConfirmationToShownReplan(ctx, repo, pr, installationID, schema.Database, schema.Type, environment, command, requestedBy,
 		pendingPlanID, plan.PlanID, rolloutDisclosedCopies(plan, outcome, runsMemberWork), refusal,
 		"hidden-table drop plan changed", "The hidden-table drop plan changed")
 	return true

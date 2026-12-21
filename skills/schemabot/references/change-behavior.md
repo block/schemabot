@@ -38,6 +38,8 @@ The gate does not catch every change that can lose data. Narrowing a column's ty
 
 Some statements the engine cannot run at all are listed under ⛔ Cannot apply. No flag overrides those: rewrite the change. [Lint and safety levels](https://github.com/block/schemabot/blob/main/docs/lint-and-safety-levels.md) explains each level.
 
+For one-time MySQL cleanup, `--drop-hidden-tables` takes a comma-separated list of exact table names beginning with `_`. On a PR, select the database and environment explicitly. Preview the drop with `plan`. The human must post the apply or confirmation with fresh unsafe consent. [One-time cleanup of hidden tables](../../../docs/namespaces.md#one-time-cleanup-of-hidden-tables)
+
 **Dropping an index:**
 
 - **Make it invisible first,** in its own PR, then drop it in a later PR once nothing has suffered. The optimizer treats an invisible index as if it were gone, but making it visible again is instant; recovering from a wrong drop means rebuilding the index while the application struggles. On MySQL, mark the index in the table file: `` KEY `idx_status` (`status`) INVISIBLE ``. SchemaBot plans `ALTER TABLE … ALTER INDEX … INVISIBLE`, which is instant.

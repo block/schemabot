@@ -45,20 +45,25 @@ func TestPlanPostingClaimWaitsForANewerPlanBeginningToPostUnderReadCommittedMySQ
 func testPlanPostingClaimWaitsForANewerPlanBeginningToPost(t *testing.T, newStore func(t *testing.T) *Storage, waiting lockWaiter) {
 	ctx := t.Context()
 	store := newStore(t)
-	create := func(identifier string) *storage.Plan {
+	create := func(identifier string, hiddenDrops []string) *storage.Plan {
 		t.Helper()
 		plan := &storage.Plan{
 			PlanIdentifier: identifier, Database: "orders", DatabaseType: storage.DatabaseTypeMySQL,
 			Repository: "octocat/hello-world", PullRequest: 7, Environment: "staging",
 			CreatedAt: time.Now().UTC().Truncate(time.Second),
 		}
+		if len(hiddenDrops) > 0 {
+			plan.Namespaces = map[string]*storage.NamespacePlanData{"orders": {DropHiddenTables: hiddenDrops}}
+		}
 		id, err := store.Plans().Create(ctx, plan)
 		require.NoError(t, err)
 		plan.ID = id
 		return plan
 	}
-	older := create("plan_race_older")
-	create("plan_race_newer")
+	older := create("plan_race_older", nil)
+	create("plan_race_newer", nil)
+	preview := create("plan_race_preview", []string{"_orders_old"})
+	require.NoError(t, store.Plans().MarkPosting(ctx, []string{preview.PlanIdentifier}))
 
 	var newerPlan string
 	err := writeDuringUncommittedSteal(t, store, waiting, "plan_identifier, posting_at",

@@ -51,18 +51,18 @@ func TestHiddenTableDropPreviewMatchesOnlyTheReviewedScope(t *testing.T) {
 	shown.Namespaces = map[string]*storage.NamespacePlanData{"commerce": {DropHiddenTables: []string{"_old"}}}
 	apply := *shown
 	apply.ID, apply.PlanIdentifier = 2, "apply"
-	assert.True(t, showsTheSameChangeAs(shown, &apply))
+	assert.True(t, showsTheSameChangeAtHead(shown, &apply, apply.HeadSHA))
 
 	apply.HeadSHA = "new-head"
-	assert.False(t, showsTheSameChangeAs(shown, &apply))
+	assert.False(t, showsTheSameChangeAtHead(shown, &apply, apply.HeadSHA))
 	apply.HeadSHA = shown.HeadSHA
 	apply.NarrowedTo = "east/commerce"
-	assert.False(t, showsTheSameChangeAs(shown, &apply))
+	assert.False(t, showsTheSameChangeAtHead(shown, &apply, apply.HeadSHA))
 	apply.NarrowedTo = ""
 	apply.Namespaces = map[string]*storage.NamespacePlanData{"commerce": {DropHiddenTables: []string{"_new"}}}
-	assert.False(t, showsTheSameChangeAs(shown, &apply))
+	assert.False(t, showsTheSameChangeAtHead(shown, &apply, apply.HeadSHA))
 	apply.Namespaces = nil
-	assert.False(t, showsTheSameChangeAs(shown, &apply))
+	assert.False(t, showsTheSameChangeAtHead(shown, &apply, apply.HeadSHA))
 }
 
 func TestParseHiddenTableDropWithQuotedName(t *testing.T) {
