@@ -163,7 +163,7 @@ func TestLocalClient_TasklessApplyCompletesWithDurableLog(t *testing.T) {
 	require.NoError(t, err)
 	var found bool
 	for _, entry := range logs {
-		if entry.EventType == storage.LogEventStateTransition && entry.Message == "Apply owns no task work; completed without engine work" {
+		if entry.EventType == storage.LogEventStateTransition && entry.Message == "Apply owns no task work, so it completed without engine work" {
 			found = true
 			break
 		}

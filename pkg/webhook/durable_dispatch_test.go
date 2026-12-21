@@ -1738,7 +1738,7 @@ func TestDurableWebhookDriverNamesTheUnreachableDeploymentAtAttemptCap(t *testin
 	<-store.failed
 	body := requireComment(t, comments, "terminal command answer")
 	assert.Contains(t, body, "SchemaBot could not complete this command after retrying, because it could not reach the remote deployment `tenant-a` for target `orders-staging`. "+
-		"Comment the command again once that deployment is healthy; the SchemaBot server logs have the cause.")
+		"Comment the command again once that deployment is healthy. The SchemaBot server logs have the cause.")
 	assert.NotContains(t, body, "10.0.4.17")
 	assert.NotContains(t, body, "connection refused")
 }

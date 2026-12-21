@@ -28,9 +28,9 @@ type PlanFreezeNotice struct {
 	Approvers []string
 }
 
-// offersOverride reports whether an override can get the change through from
+// OffersOverride reports whether an override can get the change through from
 // the pull request: on its reason, or with an approver team to approve it.
-func (n *PlanFreezeNotice) offersOverride() bool {
+func (n *PlanFreezeNotice) OffersOverride() bool {
 	return n.OverrideOnReason || len(n.Approvers) > 0
 }
 
@@ -41,6 +41,8 @@ type ScheduledFreeze struct {
 	StartsAt time.Time
 	// EndsAt is nil for a freeze that lasts until someone lifts it.
 	EndsAt *time.Time
+	// Scope is what the freeze covers in its environment.
+	Scope ui.FreezeScope
 }
 
 // HasFreezes reports whether the notice names any freeze.
@@ -58,7 +60,7 @@ func writePlanFreezes(sb *strings.Builder, environment string, notice *PlanFreez
 	}
 	env := ui.CodeSpan(environment)
 	if len(notice.InEffect) > 0 {
-		fmt.Fprintf(sb, "%s **%s is frozen, so applying this plan would be refused now.**\n\n", glyph.Frozen, env)
+		fmt.Fprintf(sb, "%s **%s, so applying this plan would be refused now.**\n\n", glyph.Frozen, frozenClause(environment, refusingScopes(notice.InEffect)))
 		writeRefusingFreezes(sb, notice.InEffect)
 		switch {
 		case notice.OverrideOnReason:
@@ -102,7 +104,7 @@ func writePlanFreezesIfApplyOffered(sb *strings.Builder, data PlanCommentData) {
 // the one that gets an urgent change through. A scheduled freeze adds nothing:
 // an apply before it starts needs no override.
 func appendFreezeOverride(command string, notice *PlanFreezeNotice) string {
-	if notice == nil || len(notice.InEffect) == 0 || !notice.offersOverride() {
+	if notice == nil || len(notice.InEffect) == 0 || !notice.OffersOverride() {
 		return command
 	}
 	return command + " " + overridePlaceholder
@@ -111,7 +113,7 @@ func appendFreezeOverride(command string, notice *PlanFreezeNotice) string {
 // writeScheduledFreezes writes the scheduled freezes as a table, at most
 // maxListedFreezes of them, and counts the rest.
 func writeScheduledFreezes(sb *strings.Builder, freezes []ScheduledFreeze) {
-	sb.WriteString("| Freeze | Starts | Holds | Reason |\n| :-- | :-- | :-- | :-- |\n")
+	sb.WriteString("| Freeze | Scope | Starts | Holds | Reason |\n| :-- | :-- | :-- | :-- | :-- |\n")
 	shown := freezes
 	if len(shown) > maxListedFreezes {
 		shown = shown[:maxListedFreezes]
@@ -121,7 +123,7 @@ func writeScheduledFreezes(sb *strings.Builder, freezes []ScheduledFreeze) {
 		if shownReason := RedactedReason(freeze.Reason, maxListedFreezeReason); shownReason != "" {
 			reason = tableCellText(markdownReason(shownReason))
 		}
-		fmt.Fprintf(sb, "| %s | %s | %s | %s |\n", inlineCodeCell(freeze.ID),
+		fmt.Fprintf(sb, "| %s | %s | %s | %s | %s |\n", inlineCodeCell(freeze.ID), freezeScopeCell(freeze.Scope),
 			freeze.StartsAt.UTC().Format(time.RFC3339), ui.FreezeUntil(freeze.EndsAt), reason)
 	}
 	switch unlisted := len(freezes) - len(shown); {

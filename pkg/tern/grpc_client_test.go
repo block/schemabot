@@ -1121,6 +1121,8 @@ type mockApplyOperationStore struct {
 	ops          map[int64]*storage.ApplyOperation
 	saveErr      error
 	savedResumes []*storage.EngineResumeState
+	// progressSaves counts SaveProgressMetadata writes.
+	progressSaves int
 	// operationIDWriteErr fails any SaveExternalID that carries a remote
 	// operation id, standing in for a pod that dies before that id reaches
 	// storage.
@@ -1383,6 +1385,67 @@ func TestGRPCClientMirrorsRemoteDisplayMetadata(t *testing.T) {
 		assert.Empty(t, blob, "a failed operation load returns the unchanged lastBlob")
 		assert.Empty(t, ops.savedResumes, "no write when the context can't be preserved")
 	})
+}
+
+func (m *mockApplyOperationStore) SaveProgressMetadata(_ context.Context, operationID int64, metadata map[string]string) error {
+	if m.saveErr != nil {
+		return m.saveErr
+	}
+	op, ok := m.ops[operationID]
+	if !ok {
+		return storage.ErrApplyOperationNotFound
+	}
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		return fmt.Errorf("encode progress metadata for apply_operation %d: %w", operationID, err)
+	}
+	op.ProgressMetadata = string(encoded)
+	m.progressSaves++
+	return nil
+}
+
+// A stopped remote change reports how long it can wait and still resume, and
+// the data plane stores that window where only its own surfaces see it. The
+// control plane copies it onto its own operation so the PR comment and the CLI
+// show the deadline, keeps the progress fields already there, skips the write
+// when a later poll reports the same window, and removes the window once the
+// remote change runs again.
+func TestGRPCClientMirrorsRemoteResumeWindow(t *testing.T) {
+	ops := &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		7: {ID: 7, ApplyID: 100, ProgressMetadata: `{"phase":"copy"}`},
+	}}
+	client := &GRPCClient{storage: &mockStorage{operations: ops}}
+	apply := &storage.Apply{ID: 100, ApplyIdentifier: "apply-x", Engine: storage.EngineSpirit}
+	scope := applyTaskScope{applyOperationID: 7, operation: ops.ops[7], multiOperation: true}
+	var last remoteResumeWindowMirror
+	stored := func() map[string]string {
+		md, err := ops.ops[7].ParseProgressMetadata()
+		require.NoError(t, err)
+		return md
+	}
+
+	stopped := &ternv1.ProgressResponse{State: ternv1.State_STATE_STOPPED, Metadata: map[string]string{
+		apitypes.ResumeWindowMetadataKey: "open",
+		apitypes.ResumeByMetadataKey:     "2099-06-20T12:00:00Z",
+		"remote_only":                    "kept on the data plane",
+	}}
+	client.mirrorRemoteResumeWindow(t.Context(), apply, scope, stopped, &last)
+	assert.Equal(t, map[string]string{
+		"phase":                          "copy",
+		apitypes.ResumeWindowMetadataKey: "open",
+		apitypes.ResumeByMetadataKey:     "2099-06-20T12:00:00Z",
+	}, stored())
+
+	client.mirrorRemoteResumeWindow(t.Context(), apply, scope, stopped, &last)
+	assert.Equal(t, 1, ops.progressSaves, "a poll reporting the same window does not write again")
+
+	running := &ternv1.ProgressResponse{State: ternv1.State_STATE_RUNNING, Metadata: map[string]string{
+		apitypes.ResumeWindowMetadataKey: "open",
+		apitypes.ResumeByMetadataKey:     "2099-06-20T12:00:00Z",
+	}}
+	client.mirrorRemoteResumeWindow(t.Context(), apply, scope, running, &last)
+	assert.Equal(t, map[string]string{"phase": "copy"}, stored(), "a running change has no window to resume within")
+	assert.Equal(t, 2, ops.progressSaves)
 }
 
 func (m *mockStorage) Applies() storage.ApplyStore {
@@ -8891,7 +8954,7 @@ func TestGRPCClient_ProcessPendingRevert(t *testing.T) {
 	}{
 		{applyState: state.Apply.Reverted, wantStatus: storage.ControlRequestCompleted},
 		{applyState: state.Apply.Completed, wantStatus: storage.ControlRequestFailed,
-			wantError: "the schema change completed before the revert could take effect; the change is live on the target"},
+			wantError: "the schema change completed before the revert could take effect. The change is live on the target"},
 		{applyState: state.Apply.Failed, wantStatus: storage.ControlRequestFailed,
 			wantError: "the schema change reached Failed before the revert could take effect"},
 		{applyState: state.Apply.Reverting, wantStatus: storage.ControlRequestPending},

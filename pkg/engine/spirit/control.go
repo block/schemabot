@@ -77,7 +77,16 @@ func (e *Engine) Stop(ctx context.Context, req *engine.ControlRequest) (*engine.
 		if err := settleAfterRunnerExit(e, rm, logger, "stop", database, tables); err != nil {
 			return nil, err
 		}
-		return settledStopOutcome(logger, engine.StateStopped, database, tables)
+		result, err := settledStopOutcome(logger, engine.StateStopped, database, tables)
+		if err != nil {
+			return nil, err
+		}
+		// A repeated stop, such as a redelivered request or one sent again
+		// after a pod restart, records the window again, so the stopped
+		// change keeps showing how long it can wait whichever stop the
+		// caller recorded last.
+		result.Metadata = e.stoppedResumeWindow(ctx, rm, logger)
+		return result, nil
 	}
 	if state.IsTerminal() {
 		return settledStopOutcome(logger, state, database, tables)
@@ -141,6 +150,7 @@ func (e *Engine) Stop(ctx context.Context, req *engine.ControlRequest) (*engine.
 	return &engine.ControlResult{
 		Accepted: true,
 		Message:  "Stopped - checkpoint saved for resume",
+		Metadata: e.stoppedResumeWindow(ctx, rm, logger),
 	}, nil
 }
 
@@ -195,7 +205,7 @@ func waitForInterruptedRunner(ctx context.Context, exit runExit, settleTimeout t
 		// The ceiling's own deadline error is left off: the caller's context
 		// has not ended, so the error must not read as it having done so to
 		// anything that tests for context.DeadlineExceeded.
-		return &engine.NotSettledError{Err: fmt.Errorf("%s on database %s tables %v: the runner has not returned within the %s settle ceiling; send the %s again once it has", operation, database, tables, settleTimeout, operation)}
+		return &engine.NotSettledError{Err: fmt.Errorf("%s on database %s tables %v: the runner has not returned within the %s settle ceiling. Send the %s again once it has", operation, database, tables, settleTimeout, operation)}
 	}
 	logger.Warn(operation+" wait ended at the caller's context before the runner returned; the schema change stays tracked and the "+operation+" can be sent again",
 		"operation", operation,
@@ -204,7 +214,7 @@ func waitForInterruptedRunner(ctx context.Context, exit runExit, settleTimeout t
 		"waited", waited,
 		"error", err,
 	)
-	return &engine.NotSettledError{Err: fmt.Errorf("%s on database %s tables %v: the runner has not returned after %w; send the %s again once it has", operation, database, tables, err, operation)}
+	return &engine.NotSettledError{Err: fmt.Errorf("%s on database %s tables %v: the runner has not returned after %w. Send the %s again once it has", operation, database, tables, err, operation)}
 }
 
 // settleAfterRunnerExit reads the change's state once its runner has returned
@@ -489,7 +499,7 @@ func (e *Engine) Start(ctx context.Context, req *engine.ControlRequest) (*engine
 			"database", database,
 			"tables", tables,
 		)
-		return nil, fmt.Errorf("start on database %s tables %v: the stopped runner has not returned; send the start again once it has", database, tables)
+		return nil, fmt.Errorf("start on database %s tables %v: the stopped runner has not returned. Send the start again once it has", database, tables)
 	}
 
 	host := rm.host
@@ -675,7 +685,7 @@ func (e *Engine) DeferredCutoverSignalExists(ctx context.Context, req *engine.De
 // request resolves it terminally instead of retrying a rejection that can never
 // succeed.
 func (e *Engine) Revert(ctx context.Context, req *engine.ControlRequest) (*engine.ControlResult, error) {
-	return nil, engine.NewUnsupportedOperationError("revert is not supported for MySQL schema changes: the change is copied into a shadow table and swapped in, with no revert window to undo it from; undo it by planning and applying the inverse schema change")
+	return nil, engine.NewUnsupportedOperationError("revert is not supported for MySQL schema changes: the change is copied into a shadow table and swapped in, with no revert window to undo it from. Undo it by planning and applying the inverse schema change")
 }
 
 // SkipRevert ends the revert window early. Spirit has no revert window to end,

@@ -94,9 +94,9 @@ func TestInitWizardNonInteractive(t *testing.T) {
 func TestInitMissingInputsNamesTheWaysForward(t *testing.T) {
 	bare := InitCmd{NonInteractive: true}
 	err := bare.collectInputsWithTerminalState(t.Context(), &Globals{}, false, false)
-	require.EqualError(t, err, "initialization needs --database, --environment, --type, --dsn, --storage-dsn (or --integrated), --namespace; "+
-		"provide them, or run init with terminal input and output to be asked; "+
-		"to try SchemaBot on a disposable local database instead, run init --sample")
+	require.EqualError(t, err, "initialization needs --database, --environment, --type, --dsn, --storage-dsn (or --integrated), --namespace. "+
+		"Provide them, or run init with terminal input and output to be asked. "+
+		"To try SchemaBot on a disposable local database instead, run init --sample")
 
 	for _, named := range []InitCmd{
 		{NonInteractive: true, DSN: "env:DATABASE_URL"},
@@ -184,7 +184,7 @@ func TestInitWizardContextCancellationLeavesInputsUntouched(t *testing.T) {
 	stderr := captureStderr(t, func() { status = initStopped(err) })
 	require.ErrorIs(t, status, ErrSilent)
 	require.Equal(t, ExitInterrupted, ExitCodeFor(status))
-	require.Equal(t, "Setup cancelled; nothing was changed.\n", stderr)
+	require.Equal(t, "Setup cancelled. Nothing was changed.\n", stderr)
 }
 
 // An operator presses Ctrl-C or Esc in the wizard. A terminal hands either to
@@ -213,7 +213,7 @@ func TestInitWizardCancelKeyExitsInterrupted(t *testing.T) {
 			stderr := captureStderr(t, func() { status = initStopped(err) })
 			require.ErrorIs(t, status, ErrSilent)
 			require.Equal(t, ExitInterrupted, ExitCodeFor(status))
-			require.Equal(t, "Setup cancelled; nothing was changed.\n", stderr)
+			require.Equal(t, "Setup cancelled. Nothing was changed.\n", stderr)
 			require.Equal(t, original.Database, cmd.Database)
 			require.Empty(t, cmd.Type)
 		})
@@ -584,10 +584,10 @@ func TestInitTerminalFailureJoinsCleanup(t *testing.T) {
 		defer close(cleaned)
 		close(started)
 		<-ctx.Done()
-		return nil, errors.New("initialization incomplete; runtime registration is retained for retry")
+		return nil, errors.New("initialization did not finish (import live schema). Runtime registration is retained for retry")
 	}, tea.WithInput(initBrokenTerminal{started: started}), tea.WithOutput(io.Discard), tea.WithoutRenderer())
 	require.ErrorContains(t, err, "terminal failed")
-	require.ErrorContains(t, err, "runtime registration is retained for retry")
+	require.ErrorContains(t, err, "Runtime registration is retained for retry")
 	select {
 	case <-cleaned:
 	default:
@@ -609,7 +609,7 @@ func TestInitTerminalFailureAfterRegistrationExitsOne(t *testing.T) {
 	}, tea.WithInput(initBrokenTerminal{started: started}), tea.WithOutput(io.Discard), tea.WithoutRenderer())
 
 	require.ErrorContains(t, err, "terminal failed")
-	require.ErrorContains(t, err, "initialization incomplete; runtime registration is retained for retry")
+	require.ErrorContains(t, err, "Runtime registration is retained for retry")
 	require.NotErrorIs(t, err, ErrSilent)
 	require.Equal(t, 1, ExitCodeFor(err))
 	var status error
@@ -654,7 +654,7 @@ func TestInitProgressCancelKeyAfterRegistrationExitsInterrupted(t *testing.T) {
 	stderr := captureStderr(t, func() { status = initStopped(err) })
 	require.ErrorIs(t, status, ErrSilent)
 	require.Equal(t, ExitInterrupted, ExitCodeFor(status))
-	require.Equal(t, fmt.Sprintf("Setup cancelled; runtime registration is retained for retry. Run `%s init` again with the same flags to finish it.\n", cliname.Name()), stderr)
+	require.Equal(t, fmt.Sprintf("Setup cancelled. Runtime registration is retained for retry. Run `%s init` again with the same flags or answers to finish it.\n", cliname.Name()), stderr)
 }
 
 type initStartupFailure struct{}
@@ -718,7 +718,7 @@ func TestInitCompletionShowsSchemaFiles(t *testing.T) {
 func TestInitCommandNamePreservesLocalBinary(t *testing.T) {
 	require.Equal(t, "./schemabot", initCommandName("schemabot", "./schemabot"))
 	require.Equal(t, "schemabot", initCommandName("schemabot", "schemabot"))
-	require.Equal(t, "sq schemabot", initCommandName("sq schemabot", "/tmp/sq-schemabot"))
+	require.Equal(t, "acme schemabot", initCommandName("acme schemabot", "/tmp/acme-schemabot"))
 	require.Equal(t, "'/tmp/my cli/schemabot'", initCommandName("schemabot", "/tmp/my cli/schemabot"))
 }
 

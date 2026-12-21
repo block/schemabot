@@ -73,7 +73,7 @@ func readPrivateLocalFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("%s must be a regular file", path)
 	}
 	if info.Mode().Perm()&0077 != 0 {
-		return nil, fmt.Errorf("%s must be private; run chmod 600 on this file", path)
+		return nil, fmt.Errorf("%s must be private. Run chmod 600 on this file", path)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
 	if err != nil {
@@ -200,15 +200,15 @@ func resolveLocalRuntimeID(id, profileFlag string) (string, error) {
 	profile, exists := cfg.Profiles[name]
 	if !exists {
 		if selection.Configured() || len(cfg.Profiles) > 0 {
-			return "", fmt.Errorf("unknown profile %q; select a local profile or provide a runtime ID", name)
+			return "", fmt.Errorf("unknown profile %q. Select a local profile or provide a runtime ID", name)
 		}
 		return "local", nil
 	}
 	if profile.LocalRuntime == "" {
-		return "", fmt.Errorf("profile %q does not select a local runtime; provide a runtime ID or select a local profile", name)
+		return "", fmt.Errorf("profile %q does not select a local runtime. Provide a runtime ID or select a local profile", name)
 	}
 	if profile.Endpoint != "" || profile.Token != "" || profile.RefreshToken != "" || profile.OIDC != nil {
-		return "", fmt.Errorf("profile %q mixes a local runtime with remote connection settings; provide a runtime ID or select an unambiguous local profile", name)
+		return "", fmt.Errorf("profile %q mixes a local runtime with remote connection settings. Provide a runtime ID or select an unambiguous local profile", name)
 	}
 	return profile.LocalRuntime, nil
 }

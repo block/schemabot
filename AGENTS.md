@@ -18,6 +18,7 @@ make test-e2e             # E2E tests (docker-compose: local + gRPC)
 make test-e2e-local       # E2E local tests only
 make test-e2e-grpc        # E2E gRPC tests only
 make lint                 # golangci-lint via Docker
+make check-docs-refs      # Docs cite repo paths and Go names that exist
 ```
 
 **Always run `make test` (full suite)** to validate changes before a PR push when the scope of the change is unclear or crosses package boundaries. Only use `make test-unit` or `make test-integration` when you are confident the change is scoped to a single layer.
@@ -141,13 +142,15 @@ The hook uses `--new-from-rev` to only flag issues introduced by the current bra
 
 ## Guidelines
 
+**Docs cite exported names and repo paths.** A doc names the exported entry point, such as `storage.MaxWebhookEventAttempts`, and a repo path such as `pkg/tern/grpc_client.go`, so a rename or a move shows up as a failure rather than a stale sentence. When the behavior sits behind an unexported name, describe the behavior, or cite the exported function that reaches it. `make check-docs-refs` (`cmd/docrefs-check`) runs in CI on every PR. In `docs/**/*.md`, the top-level README, and `pkg/**/README.md`, it checks that a backticked repo path or relative link exists, and that a qualified name such as `state.FullKeyRangeShard` is declared in a package of that name. A package name the module shares with a package it imports, such as `grpc`, is skipped. Fenced code blocks are skipped. A reference that is meant to point outside this checkout, such as a path in an operator's own repository, goes in `cmd/docrefs-check/allowlist.txt` with the reason.
+
 **Keep CLI GIFs in sync.** When changing CLI output, formatting, prompts, keybindings, defaults, or workflows shown in a CLI GIF, update the affected fixtures and regenerate the affected GIFs in the same PR. Use production command handlers and templates with fictional fixture data, keep the accompanying documentation consistent, and visually check SQL formatting, headers, controls, timing, clipping, and completion. Regenerate only the GIFs affected by the change.
 
 **Every CLI GIF draws the same terminal.** Render it through a page that loads `assets/src/terminal-theme.js`, the shared terminal colors, and style the page with that file's colors rather than hex values of its own, so a new GIF matches the rest. To change the look, change that file and render every CLI GIF again.
 
 **User-facing messages do the work so the reader doesn't have to.** Every PR comment, check summary, and CLI message should cost the reader as little thought as possible and end in something they can do now. When the next step depends on state SchemaBot can read (whether an apply is running, who holds a lock, whether the PR merged), look it up and render only the case that applies. Don't list every case and leave the reader to work out which is theirs, and don't send them to go find something SchemaBot already knows. Name the action directly: the command to run, the PR to look at, or what to wait for and what to do once it happens. If the lookup fails, log it and render wording that is still true and still actionable without it. Then use as few words as possible: one short sentence per fact, no hedging, nothing the heading already says.
 
-**One sentence per fact, never a semicolon chain.** A message that joins clauses with semicolons makes the reader parse it to find the part they can act on. Write the cause, then the next step, each as its own sentence: "The table is not rewritten. Raise the limit to run it", not "no table rewrite; raise the limit". A semicolon separates list items only. Text another program wrote, such as a MySQL error, stays as it was written. `TestRenderedPreviewsUseSentencesNotSemicolonChains` (UX-12) fails on a chained line in TEMPLATES.md, so a new message gets a preview.
+**One sentence per fact, never a semicolon chain.** A message that joins clauses with semicolons makes the reader parse it to find the part they can act on. Write the cause, then the next step, each as its own sentence: "The table is not rewritten. Raise the limit to run it", not "no table rewrite; raise the limit". A semicolon separates list items only. A wrapped cause goes in parentheses before the next step, "The sample could not start (%w). Run docker start to retry", never spliced in with a colon, "start sample: %w. Run docker start to retry". Text another program wrote, such as a MySQL error, stays as it was written. `TestRenderedPreviewsUseSentencesNotSemicolonChains` (UX-12) fails on a chained line in TEMPLATES.md, so a new message gets a preview. `TestMessagesUseSentencesNotSemicolonChains` (`pkg/sentencecheck`) does the same for every string literal outside a log call. Its `written` list holds text another program wrote.
 
 **The CLI and the PR comment tell the same story.** An operator watches one apply from both, and a percent, a row count, or a state that reads one way in the terminal and another on the PR makes them doubt both. When the two surfaces show the same fact, derive it once (in `pkg/presentation`, or `pkg/ui` for formatting) and have each surface render that result. Only markup, layout, and what fits on the surface may differ. Never re-derive the fact on one side. When one surface has to read differently, say why in a comment where it diverges. Where the agreement can be checked, pin it with a test that renders the same input through both surfaces, and state it as an invariant (UX-5, UX-6, UX-7, UX-8).
 
@@ -205,6 +208,16 @@ The rule is about prose only. Identifiers keep whatever form they need: file and
 "cutting over" is the one exception: it is the name of the `cutting_over` state that the PR comment and CLI show, so it stays when it names that state.
 
 `make check-terminology` enforces this on every markdown file in CI, the generated TEMPLATES.md included, and on AGENTS.md outside this Terminology section. It blanks URLs and inline code spans first, so a link or a quoted flag is not a hit. Text the docs do not preview, and whether "cutting over" names the state or is used as a verb, is left for review to catch.
+
+**A message names the fix, never someone else to ask.** Every message SchemaBot shows a person, and every doc, states the next step as something the reader does: the setting to change, the privilege to grant, the command to run, or where the cause is logged. Never send the reader to another person to act for them. The reader may be the one who runs SchemaBot, and for them a pointer to someone else is a dead end. It also reads as enterprise software talking down to its users.
+
+| Write | Not |
+|---|---|
+| Turn on `direct_execution` for it in the SchemaBot server config, then plan again. | Ask whoever runs SchemaBot to turn on `direct_execution`. |
+| If it keeps failing, the cause is in the SchemaBot server log. | If it keeps failing, whoever runs SchemaBot can find the cause in the server log. |
+| Add the database to the server config. | Ask an operator to configure the database. |
+
+`make check-terminology` enforces this on every tracked file, TEMPLATES.md included, outside this Terminology section. It matches a sentence that hands the step to whoever runs SchemaBot, and one that asks or contacts "a", "an" or "your" admin or operator. "The operator" is not a hit: code comments use it for the reader.
 
 **Driver terminology:** A *driver* is the operator worker that claims an apply via `FOR UPDATE SKIP LOCKED`, holds its lease (`LeaseOwner` / `LeaseToken`), and *drives* it to a terminal state. Use *driver* (noun) and *drive* (verb) — not *worker* — in new code, comments, logs, docs, and tests for the lease-holding goroutine and the work it performs. This is distinct from the **Go MySQL driver** (`github.com/go-sql-driver/mysql`, `database/sql/driver`): always refer to that as the "Go MySQL driver" or "SQL driver" and keep it import-qualified so the two senses never collide.
 
@@ -416,9 +429,9 @@ When the upstream fix is right but cannot wait for a release, land the smallest 
 ### Vitess Dependency
 
 - This project uses a fork of Vitess at [`github.com/block/vitess`](https://github.com/block/vitess), branch `release-24.0`, with per-shard sidecar database support for vtcombo.
-- The fork is referenced via a `replace` directive in `go.mod`. When updating, point to the latest commit on `release-24.0` (not `main`).
+- The fork is referenced via a `replace` directive in `go.mod`. When updating, point it at the fork's newest release tag in Go's form: `github.com/block/vitess v0.<minor>.<patch>`, for example `v0.24.6`. The fork tags each release twice on one commit (`v24.0.6` and `v0.24.6`); Go accepts only the `v0` form, because the module path has no `/v24` suffix.
 - `e2e/consumermodule/go.mod` carries its own copy of that replace — replaces do not propagate across module boundaries — so bump both together. `TestReplaceDirectivesMirrorParent` fails if they drift.
-- Bump the `FROM ghcr.io/block/vitess/vttestserver:<upstream version>-block.<n>-mysql84` tag in `deploy/local/Dockerfile.localscale` with the `replace`. The vtcombo binary LocalScale runs comes from that image, not from `go.mod`. The tag's commit should match the commit in the `replace` pseudo-version. If no tag exists yet, push a `v<upstream version>-block.<n>` tag on that commit in block/vitess, and its GHCR workflow publishes the image.
+- Bump the `FROM ghcr.io/block/vitess/vttestserver:v<upstream version>-mysql84` tag in `deploy/local/Dockerfile.localscale` with the `replace`, for example `v24.0.6-mysql84`, so both come from the same release tag. The vtcombo binary LocalScale runs comes from that image, not from `go.mod`. The fork's GHCR workflow publishes the image when the release tag is pushed, so wait for that build to finish before you bump.
 - The fork adds three features on top of upstream Vitess release-24.0, plus smaller fork-only fixes (in vtgate and `sqlparser`) that this list does not enumerate; compare the fork's `release-24.0` with upstream's for the full set. Only the first feature is one schemabot links (via `go/vt/vttest`); the rest ship in the fork regardless, so they are still part of what a bump brings in:
   - vtcombo VReplication/OnlineDDL support, including the `--per-shard-sidecar` flag for vtcombo/vttestserver, which gives each shard its own `_vt_{keyspace}_{shard}` sidecar database — required for online DDL and VReplication to work correctly in multi-shard test environments.
   - The `ALLOW_CROSS_SHARD` vtgate query directive, which changes vtgate planning behaviour.

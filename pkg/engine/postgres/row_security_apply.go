@@ -134,14 +134,18 @@ func grantsCommand(policies []schemadiff.Policy, command schemadiff.PolicyComman
 	return false
 }
 
+// findingSeparator joins the findings one unsafe reason lists. The plan gives
+// each finding its own line, so the separator never reads as a chain.
+const findingSeparator = "; "
+
 // rowSecurityUnsafeReason is the unsafe reason a row security change carries:
 // review each policy and setting it changes, plus, when it takes access away,
-// what it takes. Each is its own finding, so they are joined with "; ", the
-// separator that gives each finding its own line in the plan.
+// what it takes. Each is its own finding, so they are joined with
+// findingSeparator.
 func rowSecurityUnsafeReason(live, wanted schemadiff.RowSecurity) string {
 	reason := "Row security changes alter who can access rows, so review each policy and setting the plan changes"
 	if denied := newlyDeniedCommands(live, wanted); len(denied) > 0 {
-		reason += "; " + denyReason(denied)
+		reason += findingSeparator + denyReason(denied)
 	}
 	return reason
 }

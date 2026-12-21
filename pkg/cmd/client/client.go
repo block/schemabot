@@ -3,6 +3,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -343,6 +344,12 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 	if err := doPostIntoWithClient(ctx, planHTTPClient, endpoint, "/api/plan", req, &result); err != nil {
 		return nil, err
 	}
+	// A server from before plans named their database and its type leaves
+	// both out. The request's own stand in: the server refuses a type that
+	// differs from its config, so a stated type is the plan's. Without a type
+	// the CLI has no dialect to format the plan's statements in.
+	result.Database = cmp.Or(result.Database, database)
+	result.DatabaseType = cmp.Or(result.DatabaseType, dbType)
 	return &result, nil
 }
 
@@ -555,7 +562,7 @@ func findActiveSchemaChange(endpoint, database, environment, deployment string, 
 		// first page again, so a page that does not echo the anchor is not the
 		// page after it.
 		if after != "" && result.StartingAfter != after {
-			return nil, fmt.Errorf("the server did not continue after apply %s; it predates paging, so the active schema changes cannot all be listed", after)
+			return nil, fmt.Errorf("the server did not continue after apply %s. It predates paging, so it cannot list every active schema change", after)
 		}
 
 		for _, apply := range result.Applies {
@@ -1311,7 +1318,7 @@ func requireEchoedScope(kind, flag, requested, echoed string) error {
 		return nil
 	}
 	if echoed == "" {
-		return fmt.Errorf("the server does not support reading one %s's logs and returned the whole apply's; upgrade the server or omit %s", kind, flag)
+		return fmt.Errorf("the server does not support reading one %s's logs and returned the whole apply's. Upgrade the server, or omit %s", kind, flag)
 	}
 	return fmt.Errorf("the server answered a read of %s %q with %s %q's logs", kind, requested, kind, echoed)
 }

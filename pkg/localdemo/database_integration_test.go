@@ -72,7 +72,7 @@ func TestSampleDatabaseLifecycle(t *testing.T) {
 			require.NoError(t, err)
 			_, startErr := Ensure(ctx, project, engine, "", Progress{})
 			require.NoError(t, occupied.Close())
-			require.ErrorContains(t, startErr, "keep the container to preserve your data")
+			require.ErrorContains(t, startErr, "Keep the container to preserve your data")
 			same, err := Ensure(ctx, project, engine, "", Progress{})
 			require.NoError(t, err)
 			require.Equal(t, sample, same)
