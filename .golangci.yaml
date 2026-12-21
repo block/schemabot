@@ -64,6 +64,8 @@ linters:
         # every engine, so they carry no engine-specific types or calls.
         # Engine-specific data travels in their generic Metadata maps.
         # drop_tables.go is an existing exception to move into the engines.
+        # The glob covers only the top-level pkg/engine package on purpose:
+        # its subpackages are the engines.
         engine-neutral:
           files:
             - '**/pkg/engine/*.go'
@@ -93,8 +95,11 @@ linters:
         - pattern: ^testing\.(T|TB|B|F)\.Fatalf?$
           pkg: ^testing$
           msg: 'use testify instead: require.NoError, require.Equal and the like for a check, or require.FailNow(t, msg) to stop the test with a message.'
-        - pattern: ^sql\.Open$
+        - pattern: ^sql\.Open(DB)?$
           pkg: ^database/sql$
+          msg: 'open SchemaBot-managed connections with mysqlconn.Open or postgresconn.Open, which normalize the DSN and require TLS for RDS targets. Then call db.PingContext.'
+        - pattern: ^stdlib\.OpenDB(FromPool)?$
+          pkg: ^github\.com/jackc/pgx/v5/stdlib$
           msg: 'open SchemaBot-managed connections with mysqlconn.Open or postgresconn.Open, which normalize the DSN and require TLS for RDS targets. Then call db.PingContext.'
     errcheck:
       exclude-functions:
@@ -119,9 +124,10 @@ linters:
         text: use testify instead
       # Raw sql.Open stays allowed where connections are opened on purpose
       # without mysqlconn or postgresconn: the two connection packages
-      # themselves, local test infrastructure, and the PlanetScale engine,
-      # which manages its own mTLS config.
-      - path: ^pkg/(mysqlconn|postgresconn|localscale|testutil|engine/planetscale)/|_test\.go$|^(e2e|integration)/
+      # themselves, local test infrastructure, the PlanetScale engine, which
+      # manages its own mTLS config, and the PostgreSQL drop lock, which
+      # reuses the settings of a pool postgresconn already opened.
+      - path: ^pkg/(mysqlconn|postgresconn|localscale|testutil|engine/planetscale)/|^pkg/engine/postgres/table_drop\.go$|_test\.go$|^(e2e|integration)/
         linters:
           - forbidigo
         text: mysqlconn.Open or postgresconn.Open
