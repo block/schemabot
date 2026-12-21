@@ -113,16 +113,16 @@ func newSettleCopiesFixture() *settleCopiesFixture {
 		sessions: dropTask(22, "sessions", state.Task.Running),
 		queued:   dropTask(23, "audit_log", state.Task.Pending),
 		ordersCopy: engine.MovedCopy{
-			SourceSchema: "testdb", SourceTable: "orders",
-			QuarantineSchema: "_schemabot_pending_drops", QuarantineTable: "_orders_q", DropID: "drop-orders",
+			SourceNamespace: "testdb", SourceTable: "orders",
+			QuarantineNamespace: "_schemabot_pending_drops", QuarantineTable: "_orders_q", DropID: "drop-orders",
 		},
 	}
 	f.eng = &quarantineSettlingEngine{
 		controlCaptureEngine: &controlCaptureEngine{},
 		results: map[string]*engine.SettlePendingDropResult{
 			"orders": {Outcome: engine.PendingDropSettleMoved, Copy: engine.PendingDrop{
-				QuarantineSchema: f.ordersCopy.QuarantineSchema, Table: f.ordersCopy.QuarantineTable,
-				DropID: f.ordersCopy.DropID, SourceSchema: "testdb", SourceTable: "orders",
+				QuarantineNamespace: f.ordersCopy.QuarantineNamespace, Table: f.ordersCopy.QuarantineTable,
+				DropID: f.ordersCopy.DropID, SourceNamespace: "testdb", SourceTable: "orders",
 				ApplyIdentifier: apply.ApplyIdentifier,
 			}},
 		},
@@ -159,7 +159,7 @@ func TestMarkTasksWithState_RecordsTheCopyALandedDropMoved(t *testing.T) {
 	assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume}, f.eng.modesOf("orders"),
 		"a landed move is only read: there is nothing to fence")
 	assert.Equal(t, engine.PendingDropID(f.apply.ApplyIdentifier, "testdb", "orders"), orders.DropID)
-	assert.Equal(t, "testdb", orders.SourceSchema)
+	assert.Equal(t, "testdb", orders.SourceNamespace)
 	assert.Equal(t, "testdb", orders.Database)
 	assert.Equal(t, []engine.PendingDropSettleMode{engine.PendingDropSettleResume, engine.PendingDropSettleFinal}, f.eng.modesOf("sessions"),
 		"a move that never ran is read, then fenced after the cancel lands")
@@ -313,7 +313,7 @@ func TestQuarantineCopiesSettlesUnderTheMovesIdentity(t *testing.T) {
 	orders := f.eng.settled(t, "orders")
 	assert.Equal(t, engine.PendingDropID("apply-control-plane", "testdb", "orders"), orders.DropID,
 		"the ID comes from the admitting apply and the namespace the move named")
-	assert.Equal(t, "testdb_eu", orders.SourceSchema, "the table is read in the target's own schema")
+	assert.Equal(t, "testdb_eu", orders.SourceNamespace, "the table is read in the target's own schema")
 	assert.Equal(t, engine.PendingDropSettleResume, orders.Mode, "a stop keeps the apply's moves alive")
 	assert.False(t, orders.Record, "an apply whose admitting plane does not expire recorded copies leaves the copy unmarked")
 }
@@ -388,7 +388,7 @@ func TestQuarantineCopiesSettlesInTheDatabaseTheDSNBinds(t *testing.T) {
 	require.NoError(t, f.client.quarantineCopiesFor(f.apply).recordOn(t.Context(), f.orders, state.Task.Stopped))
 
 	orders := f.eng.settled(t, "orders")
-	assert.Equal(t, "testdb_eu", orders.SourceSchema, "the move ran in the database the DSN binds")
+	assert.Equal(t, "testdb_eu", orders.SourceNamespace, "the move ran in the database the DSN binds")
 	assert.Equal(t, engine.PendingDropID(f.apply.ApplyIdentifier, "testdb", "orders"), orders.DropID)
 }
 

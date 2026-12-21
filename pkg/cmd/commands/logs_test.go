@@ -24,6 +24,17 @@ import (
 // loop fails fast instead of hanging the suite.
 const followTestDeadline = 10 * time.Second
 
+// A truncated window below the server maximum tells the operator to raise -n.
+// One at the maximum cannot be widened, so the notice names the maximum and
+// points at a narrower read instead.
+func TestLogTruncationNoticeAdvisesOnlyWhatCanHelp(t *testing.T) {
+	below := logTruncationNotice(apitypes.MaxLogWindow - 1)
+	assert.Equal(t, "Showing the newest 998 entries. Older entries exist. Raise -n for a wider window.", below)
+
+	atMax := logTruncationNotice(apitypes.MaxLogWindow)
+	assert.Equal(t, "Showing the newest 999 entries. Older entries exist. The server returns at most 999 entries. Narrow the read with --target or --shard to see older entries for one target.", atMax)
+}
+
 func TestLogsCommandFlagValidation(t *testing.T) {
 	err := (&LogsCmd{Deployment: "data-plane", Database: "orders", Environment: "production"}).Run(t.Context(), &Globals{})
 	require.EqualError(t, err, "--deployment requires an explicit apply_id")

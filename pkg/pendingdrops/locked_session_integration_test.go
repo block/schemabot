@@ -40,7 +40,7 @@ func TestAFailedReleaseFreesTheLockWithItsSession(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, acquired)
 
-	releaseServerLock(t.Context(), slog.Default(), conn, locker, serverLockName, "operation", "test")
+	releaseServerLock(t.Context(), slog.Default(), conn, locker, "operation", "test")
 	closeLockConn(slog.Default(), conn)
 
 	deadline := time.Now().Add(operationDeadline)

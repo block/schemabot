@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -19,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -27,6 +25,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/clock"
+	"github.com/block/schemabot/pkg/engine"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -211,8 +210,7 @@ func setupFakeGitHubForComments(t *testing.T) (*ghclient.InstallationClient, *co
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClient(client, logger)
 
@@ -2377,6 +2375,106 @@ func TestE2EDeferredCutoverPromptStaysMutedWithoutCutover(t *testing.T) {
 	require.NotNil(t, prog)
 	assert.Equal(t, preCutoverProgressID, prog.GitHubCommentID, "the tracked progress comment is unchanged")
 	assert.False(t, postCutoverPhase(trackedPhase(prog)), "no post-cutover phase is recorded without a cutover")
+}
+
+// A deferred-cutover apply that parks at the gate while a freeze of its
+// database is in effect cannot run its cutover without an override. The
+// progress comment says a freeze holds the cutover, and the command in its
+// footer carries the --override placeholder, so the pasted command is the one
+// the freeze lets through.
+func TestE2EDeferredCutoverHeldByAFreezeOffersTheOverride(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:         "org/repo-cutover-frozen",
+		pr:           157,
+		database:     "e2e_cutover_frozen_db",
+		applyState:   state.Apply.Checksumming,
+		deferCutover: true,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	freezeID := engine.NewFreezeID()
+	_, err := st.Freezes().Create(ctx, &storage.EnvironmentFreeze{
+		Identifier:  freezeID,
+		Environment: apply.Environment,
+		Databases:   []string{apply.Database},
+		Kind:        storage.FreezeKindOnDemand,
+		Running:     storage.FreezeRunningContinue,
+		StartsAt:    time.Now().Add(-time.Hour),
+		Reason:      "incident 45",
+		CreatedBy:   "alice",
+		Source:      storage.FreezeSourceManual,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = st.Freezes().Lift(context.WithoutCancel(t.Context()), freezeID, "alice", "test done")
+	})
+
+	h.postAndTrackComment(ctx, "org/repo-cutover-frozen", 157, 12345, apply, state.Comment.Progress, "Checksumming to verify data")
+	progressID := requireCommentCreate(t, capture)
+
+	cfg := h.commentObserverConfig(f.factory, apply.Repository, apply.PullRequest, apply.InstallationID)
+	cfg.ApplyID = apply.ID
+	fake := clock.NewFake(task.CreatedAt)
+	cfg.Clock = fake
+	obs := NewCommentObserver(cfg)
+
+	apply.State = state.Apply.WaitingForCutover
+	task.State = state.Task.WaitingForCutover
+	task.RowsCopied = 1000
+	task.ProgressPercent = 100
+	obs.OnProgress(apply, []*storage.Task{task})
+
+	select {
+	case edited := <-capture.edits:
+		assert.Equal(t, progressID, edited.CommentID, "the gate edits the tracked progress comment")
+		assert.Contains(t, edited.Body, "A freeze holds this cutover. Wait for the freeze to end, or if the cutover can't wait, run it with your reason:\n"+
+			fmt.Sprintf("```\nschemabot cutover %s -e staging --override \"<why it can't wait>\"\n```\n", apply.ApplyIdentifier))
+		assert.NotContains(t, edited.Body, "To proceed with cutover:")
+	case created := <-capture.creates:
+		require.FailNow(t, fmt.Sprintf("reaching the gate must not post a comment; got %d: %s", created.ID, created.Body))
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected the progress comment to move to waiting for cutover")
+	}
+
+	// A freeze approver approves carol's override of this cutover from the
+	// pull request. The gate now lets carol's cutover through, so the next
+	// render offers her the plain command.
+	request, err := st.FreezeOverrides().Create(ctx, &storage.FreezeOverrideRequest{
+		Identifier:  engine.NewFreezeOverrideID(),
+		Environment: apply.Environment,
+		Action:      storage.FreezeOverrideActionCutover,
+		TargetID:    apply.ApplyIdentifier,
+		Database:    apply.Database,
+		Repository:  apply.Repository,
+		PullRequest: apply.PullRequest,
+		PRAuthor:    storage.GitHubIdentity("testuser"),
+		Blockers:    []string{"freeze " + freezeID},
+		Reason:      "fix the index",
+		RequestedBy: storage.GitHubIdentity("carol"),
+		ExpiresAt:   time.Now().Add(time.Hour),
+	})
+	require.NoError(t, err)
+	schemabotDB := openDriftDB(t, e2eSchemabotDSN)
+	t.Cleanup(func() {
+		_, err := schemabotDB.ExecContext(context.WithoutCancel(t.Context()), "DELETE FROM `freeze_override_requests` WHERE `override_identifier` = ?", request.Identifier)
+		assert.NoError(t, err)
+	})
+	_, err = st.FreezeOverrides().Approve(ctx, request.Identifier, storage.GitHubIdentity("dave"))
+	require.NoError(t, err)
+
+	fake.Advance(activeInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	select {
+	case edited := <-capture.edits:
+		assert.Contains(t, edited.Body, "A freeze holds this cutover. Its override is approved, so @carol can run the cutover now:\n"+
+			fmt.Sprintf("```\nschemabot cutover %s -e staging\n```\n", apply.ApplyIdentifier))
+	case created := <-capture.creates:
+		require.FailNow(t, fmt.Sprintf("an approval must not post a comment; got %d: %s", created.ID, created.Body))
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected the progress comment to offer the approved cutover")
+	}
 }
 
 // A deferred-cutover apply that finishes its checksum parks at the gate in

@@ -391,7 +391,7 @@ func TestResolverHomeOnlyReadsTargetWithoutUsableClusterRegion(t *testing.T) {
 			inventory.Request{Target: "orders-dsid"}, attrs)
 		require.Error(t, err, name)
 		assert.Contains(t, err.Error(), `fetch secret "ddl-password" for target "orders-dsid" in account 111111111111, region us-west-2`, name)
-		assert.NotContains(t, err.Error(), "the target's cluster is in", name)
+		assert.NotContains(t, err.Error(), "The target's cluster is in", name)
 	}
 }
 
@@ -460,7 +460,7 @@ func TestResolverSecretMissingFromHomeRegionNamesTheFix(t *testing.T) {
 		inventory.Request{Target: "inventory-dsid"}, accountInRegion("222222222222", "eu-west-1"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `fetch secret "ddl-password" for target "inventory-dsid" in account 222222222222, region us-west-2`)
-	assert.Contains(t, err.Error(), "the target's cluster is in eu-west-1, which is not a reachable region, so its secret is read in us-west-2: replicate the secret to us-west-2, or list eu-west-1 as a reachable region if this data plane can call Secrets Manager there")
+	assert.Contains(t, err.Error(), "The target's cluster is in eu-west-1, which is not a reachable region, so its secret is read in us-west-2: replicate the secret to us-west-2, or list eu-west-1 as a reachable region if this data plane can call Secrets Manager there")
 
 	var notFound *smtypes.ResourceNotFoundException
 	assert.ErrorAs(t, err, &notFound)
@@ -475,7 +475,7 @@ func TestResolverSecretMissingForClusterInOtherPartitionNamesTheFix(t *testing.T
 		inventory.Request{Target: "inventory-dsid"}, accountInRegion("222222222222", "us-gov-west-1"))
 	require.Error(t, err)
 	assert.Equal(t, "us-west-2", fetch.gotRegion)
-	assert.Contains(t, err.Error(), "the target's cluster is in us-gov-west-1, in partition aws-us-gov, whose secrets this data plane's credentials cannot read: serve the target from a data plane in partition aws-us-gov")
+	assert.Contains(t, err.Error(), "The target's cluster is in us-gov-west-1, in partition aws-us-gov, whose secrets this data plane's credentials cannot read: serve the target from a data plane in partition aws-us-gov")
 	assert.NotContains(t, err.Error(), "reachable region")
 	assert.NotContains(t, err.Error(), "replicate")
 }

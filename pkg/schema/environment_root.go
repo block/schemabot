@@ -105,7 +105,7 @@ func refuseSymlinkedIntermediates(configDir, symlinkPath, resolved string, looku
 			return fmt.Errorf("resolve environment schema root symlink %s target %s at %s: %w", symlinkPath, resolved, current, err)
 		}
 		if entry.Kind != EntryDirectory {
-			return fmt.Errorf("environment schema root symlink %s target %s runs through %s, which is not a directory; point the symlink at the real directory", symlinkPath, resolved, current)
+			return fmt.Errorf("environment schema root symlink %s target %s runs through %s, which is not a directory. Point the symlink at the real directory", symlinkPath, resolved, current)
 		}
 	}
 	return nil

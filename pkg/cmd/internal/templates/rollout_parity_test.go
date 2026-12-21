@@ -29,6 +29,8 @@ type parityTarget struct {
 	removed bool
 	// throttleReason names the signal of a throttled target.
 	throttleReason string
+	// namespace is the schema the target keeps orders in.
+	namespace string
 }
 
 // The CLI and the PR comment read a table rolled up across targets the same
@@ -114,7 +116,18 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 		// prHeadline is the PR comment's reading where its wording for the
 		// same rolled-up state is not yet the CLI's; empty means it is.
 		prHeadline string
+		// rows is the table's rows line, checked on both surfaces when set.
+		rows string
 	}{
+		{
+			name: "stopped part-way on every target",
+			targets: []parityTarget{
+				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped, copied: 100, total: 1000},
+				{opState: state.ApplyOperation.Stopped, status: state.Task.Stopped, copied: 300, total: 1000},
+			},
+			headline: "🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 20.00%",
+			rows:     "Rows: 400 / 2,000",
+		},
 		{
 			name: "running on one target and failed on another, before any rows are known",
 			targets: []parityTarget{
@@ -263,8 +276,14 @@ func TestRolledUpTableStatusReadsTheSameInTheCLIAndThePRComment(t *testing.T) {
 					opState: target.opState, status: target.status, rowsCopied: target.copied, rowsTotal: target.total, constraintsRemoved: target.removed,
 				}
 			}
-			cli := tableHeadline(t, renderRollout(t, targetRolloutData(rollout)), cliTableHeadline)
-			pr := tableHeadline(t, renderPRRollout(tc.targets), prTableHeadline)
+			cliOut := renderRollout(t, targetRolloutData(rollout))
+			prOut := renderPRRollout(tc.targets)
+			cli := tableHeadline(t, cliOut, cliTableHeadline)
+			pr := tableHeadline(t, prOut, prTableHeadline)
+			if tc.rows != "" {
+				assert.Equal(t, tc.rows, rowsLine(t, cliOut), "CLI rows")
+				assert.Equal(t, tc.rows, rowsLine(t, prOut), "PR comment rows")
+			}
 			wantPR := tc.headline
 			if tc.prHeadline != "" {
 				wantPR = tc.prHeadline
@@ -310,7 +329,7 @@ func renderCLIRollout(t *testing.T, targets []parityTarget) string {
 		rollout[i] = rolloutTarget{
 			opState: target.opState, status: target.status, rowsCopied: target.copied, rowsTotal: target.total,
 			eta: target.eta, estimatedRows: target.estimatedRows, throttled: target.throttled, throttleReason: target.throttleReason,
-			constraintsRemoved: target.removed,
+			constraintsRemoved: target.removed, namespace: target.namespace,
 		}
 	}
 	return renderRollout(t, targetRolloutData(rollout))
@@ -347,7 +366,7 @@ func prTargetDetail(name string, target parityTarget) *webhooktemplates.ApplySta
 		Database: strings.ReplaceAll(name, "-", "_"), State: applyState, ApplyID: "apply-7f3c", Environment: "production",
 		Engine: storage.EngineSpirit,
 		Tables: []webhooktemplates.TableProgressData{{
-			TableName: "orders", DDL: addRegion, Status: target.status,
+			Namespace: target.namespace, TableName: "orders", DDL: addRegion, Status: target.status,
 			RowsCopied: target.copied, RowsTotal: target.total, ETASeconds: target.eta, EstimatedRows: target.estimatedRows,
 			Throttled: target.throttled, ThrottleReason: target.throttleReason, ConstraintsRemoved: target.removed,
 		}},
@@ -474,9 +493,40 @@ func tableReading(t *testing.T, out string, tableLine *regexp.Regexp) (percent, 
 	t.Helper()
 	line := tableLine.FindStringSubmatch(out)
 	require.NotNil(t, line, "no table line with a bar:\n%s", out)
+	return line[1], rowsLine(t, out)
+}
+
+// rowsLine is a rendered table's rows line.
+func rowsLine(t *testing.T, out string) string {
+	t.Helper()
 	row := rolledRowLine.FindStringSubmatch(out)
 	require.NotNil(t, row, "no rows line:\n%s", out)
-	return line[1], strings.TrimSpace(row[1])
+	return strings.TrimSpace(row[1])
+}
+
+// A database sharded one schema per target keeps `orders` in `orders_0`,
+// `orders_1` and `orders_2`, one on each target, and the rollout adds the same
+// column on every one. That is one table change, so the CLI and the PR comment
+// each read it as one line across the three targets, with the same percent
+// and rows, rather than a line per schema (UX-7).
+func TestSchemaPerTargetRollsUpToOneLineInTheCLIAndThePRComment(t *testing.T) {
+	targets := []parityTarget{
+		{opState: state.ApplyOperation.Completed, status: state.Task.Completed, copied: 1000, total: 1000, namespace: "orders_0"},
+		{opState: state.ApplyOperation.Running, status: state.Task.Running, copied: 600, total: 1000, eta: 120, namespace: "orders_1"},
+		{opState: state.ApplyOperation.Running, status: state.Task.Running, copied: 200, total: 1000, eta: 120, namespace: "orders_2"},
+	}
+	cli := renderCLIRollout(t, targets)
+	pr := renderPRRollout(targets)
+	assert.Len(t, cliTableLine.FindAllString(cli, -1), 1, "%s", cli)
+	assert.Len(t, prTableLine.FindAllString(pr, -1), 1, "%s", pr)
+	assert.NotContains(t, cli, "── orders_", "a line across several schemas sits under none of them:\n%s", cli)
+
+	cliPercent, cliRows := cliTableReading(t, targets)
+	prPercent, prRows := prTableReading(t, targets)
+	assert.Equal(t, "60.00%", cliPercent, "CLI percent")
+	assert.Equal(t, "Rows: 1,800 / 3,000 · ETA: 2m", cliRows, "CLI rows")
+	assert.Equal(t, cliPercent, prPercent, "PR comment percent")
+	assert.Equal(t, cliRows, prRows, "PR comment rows")
 }
 
 // A rollout across six targets runs under a limit of two operations at once:

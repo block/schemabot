@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +17,6 @@ import (
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -101,8 +99,7 @@ func startReplanCommentScenario(t *testing.T, dbName, commenter string, configur
 		logged.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	s.result = setupFakeGitHubForPlan(t, s.mux, map[string]string{"users.sql": replanCommentUsersSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
@@ -348,7 +345,7 @@ func TestE2EMergeGateReplanThatChangesThePlanPostsAPlanComment(t *testing.T) {
 	require.NoError(t, s.svc.Storage().Plans().MarkShown(ctx, []string{narrowed}))
 	s.drain(t, 91000305)
 	widened := receiveComment(t, s.result, "the plan comment of every target in place of a narrowed one")
-	assert.Contains(t, widened, "covered only target `default/orders-replica`; this plan covers every target**")
+	assert.Contains(t, widened, "covered only target `default/orders-replica`. This plan covers every target**")
 
 	// The plan the PR shows ran on a second target with its own plan, which
 	// has since left the rollout. The re-plan's primary statements are the

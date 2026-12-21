@@ -100,15 +100,11 @@ func (s *planCommentStore) ListUnretiredForRepoPR(ctx context.Context, repo stri
 func collectPlanComments(rows *sql.Rows, scope string) ([]*storage.PlanComment, error) {
 	defer utils.CloseAndLog(rows)
 
-	var comments []*storage.PlanComment
-	for rows.Next() {
-		comment, err := scanPlanComment(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan plan comment for %s: %w", scope, err)
-		}
-		comments = append(comments, comment)
+	comments, err := scanRows(rows, scanPlanComment)
+	if err != nil {
+		return nil, fmt.Errorf("read plan comments for %s: %w", scope, err)
 	}
-	return comments, rows.Err()
+	return comments, nil
 }
 
 // MarkMinimized stamps minimized_at after the GitHub minimize call succeeded.

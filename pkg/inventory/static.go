@@ -373,7 +373,7 @@ func validateMySQLSchemaIdentifier(name string) error {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '$':
 		default:
-			return fmt.Errorf("schema name contains unsupported character %q; only [a-zA-Z0-9_$] is allowed", r)
+			return fmt.Errorf("schema name contains unsupported character %q. Only [a-zA-Z0-9_$] is allowed", r)
 		}
 	}
 	return nil
@@ -411,7 +411,7 @@ func validateResolvedStaticTargetDSN(target, databaseType, dsn string) error {
 		return fmt.Errorf("parse MySQL DSN for target %q: %w", target, err)
 	}
 	if cfg.DBName != "" {
-		return fmt.Errorf("target %q MySQL DSN must not include a database name; the request supplies the namespace", target)
+		return fmt.Errorf("target %q MySQL DSN must not include a database name. The request supplies the namespace", target)
 	}
 	return nil
 }

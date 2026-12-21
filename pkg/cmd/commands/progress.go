@@ -21,7 +21,7 @@ var newWatchPoller = newProgressPoller
 type ProgressCmd struct {
 	ControlFlags
 	Watch bool `short:"w" help:"Watch progress until completion" default:"true" negatable:""`
-	JSON  bool `help:"Print one progress snapshot as JSON; never opens the watcher"`
+	JSON  bool `help:"Print one progress snapshot as JSON, without opening the watcher"`
 }
 
 // Run executes the progress command.

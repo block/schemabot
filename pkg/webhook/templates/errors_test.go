@@ -414,7 +414,7 @@ func TestRenderDatabaseNotConfigured(t *testing.T) {
 	assert.Contains(t, body, "*Requested by @hubot at 2026-07-16 18:56:00 UTC*")
 	assert.Contains(t, body, "has no `payments` entry under `databases` in its server configuration")
 	assert.Contains(t, body, "A `schemabot.yaml` declaring `database: payments` is not enough on its own")
-	assert.Contains(t, body, "Check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves, or ask whoever runs SchemaBot to configure the database")
+	assert.Contains(t, body, "Check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves, or add the database to the server config")
 	assert.NotContains(t, body, "was found in this repository")
 }
 
@@ -446,7 +446,7 @@ func TestRenderDatabaseNotRegistered(t *testing.T) {
 			"**Database**: `ledger` | **Schema directory**: `services/ledger/schema` | **Deployment**: `staging`\n")
 		assert.Contains(t, body, "*Requested by @hubot at 2026-07-16 18:56:00 UTC*")
 		assert.Contains(t, body, "The staging SchemaBot deployment has no `ledger` entry under `databases`, and this schema directory is not under any path it expects another deployment to report on.\n\n"+
-			"If `ledger` is new to SchemaBot, ask whoever runs SchemaBot to register it with this schema directory. "+
+			"If `ledger` is new to SchemaBot, register it with this schema directory in the server config. "+
 			"If it is already registered, move the `schemabot.yaml` and its schema files under the schema directory registered for it.")
 		for _, claim := range removedFleetClaims {
 			assert.NotContains(t, body, claim)
@@ -470,7 +470,7 @@ func TestRenderDatabaseNotRegistered(t *testing.T) {
 		assert.Contains(t, body, "The staging SchemaBot deployment has none of these databases under `databases`, and none of these schema directories is under a path it expects another deployment to report on:\n\n"+
 			"- `services/ledger/schema` declares database `ledger`\n"+
 			"- `services/payments/schema` declares database `payments`\n")
-		assert.Contains(t, body, "For each database that is new to SchemaBot, ask whoever runs SchemaBot to register it with its schema directory")
+		assert.Contains(t, body, "For each database that is new to SchemaBot, register it with its schema directory in the server config")
 		assert.Contains(t, body, "For each one already registered, move its `schemabot.yaml` and schema files under the schema directory registered for it")
 		for _, claim := range removedFleetClaims {
 			assert.NotContains(t, body, claim)
@@ -511,7 +511,7 @@ func TestRenderDatabaseRepoNotAllowed(t *testing.T) {
 	assert.Contains(t, body, "configures `payments` to accept schema changes from other repositories only")
 	assert.Contains(t, body, "this repository is not in the database's `allowed_repos`")
 	assert.Contains(t, body, "none was searched")
-	assert.Contains(t, body, "add this repository to the database's `allowed_repos`")
+	assert.Contains(t, body, "Add this repository to the database's `allowed_repos` in the server config")
 	assert.Contains(t, body, "the database name, from `-d` or from `schemabot.yaml`, names the right database")
 	assert.NotContains(t, body, "was found in this repository")
 }
@@ -545,7 +545,7 @@ func TestRenderRepositoryTreeTruncated(t *testing.T) {
 		})
 		assert.Contains(t, body, "## ⚠️ Repository Too Large to Search\n\n**Environment**: `staging`\n\n*Triggered automatically by a pull request update at 2026-07-16 18:56:00 UTC*")
 		assert.Contains(t, body, "for this repository's databases, and those do not bound where every config may live")
-		assert.Contains(t, body, "give each of this repository's databases an `allowed_dirs` entry")
+		assert.Contains(t, body, "Give each of this repository's databases an `allowed_dirs` entry naming its schema directory in the server config")
 		assert.NotContains(t, body, "**Database**")
 		assert.NotContains(t, body, "`-d`")
 	})

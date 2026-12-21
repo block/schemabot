@@ -386,7 +386,7 @@ func (s *pendingDropReplay) requirePendingDropReplayConverged(t *testing.T, clie
 		moved := taskByTable[table].MovedCopies
 		require.Len(t, moved, 1, "the task for %s records the copy its DROP moved", table)
 		assert.Equal(t, table, moved[0].SourceTable)
-		assert.Equal(t, pendingdrops.Database, moved[0].QuarantineSchema)
+		assert.Equal(t, pendingdrops.Database, moved[0].QuarantineNamespace)
 		assert.Contains(t, copies, moved[0].QuarantineTable, "the task for %s names the copy pending drops holds", table)
 		assert.NotEmpty(t, moved[0].DropID, "the copy of %s carries the drop it belongs to", table)
 	}
@@ -518,7 +518,7 @@ func TestLocalClient_ResumeWhileAbandonedRenameQueuedQuarantinesEachTableOnce(t 
 	logs, err := s.stor.ApplyLogs().GetByApply(ctx, s.apply.ID)
 	require.NoError(t, err)
 	assert.Equal(t, 1, countLogMessagesContaining(logs, fmt.Sprintf(
-		"[replay_b_sessions] table `testdb`.`replay_b_sessions` already quarantined as `%s`.`%s` earlier in this schema change; recoverable until the pending drops retention period expires",
+		"[replay_b_sessions] table `testdb`.`replay_b_sessions` already quarantined as `%s`.`%s` earlier in this schema change. It is recoverable until the pending drops retention period expires",
 		pendingdrops.Database, abandonedCopy)),
 		"the apply log must name the pending drops copy of replay_b_sessions exactly once")
 }

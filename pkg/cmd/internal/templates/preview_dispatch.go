@@ -166,8 +166,12 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentPlanManyTables())
 	case PreviewCommentPlanCollationChanges:
 		fmt.Print(webhooktemplates.PreviewCommentPlanCollationChanges())
+	case PreviewCommentPlanAcrossSchemas:
+		fmt.Print(webhooktemplates.PreviewCommentPlanAcrossSchemas())
 	case PreviewCommentPlanBlocked:
 		fmt.Print(webhooktemplates.PreviewCommentPlanBlocked())
+	case PreviewCommentPlanBlockedPrivilege:
+		fmt.Print(webhooktemplates.PreviewCommentPlanBlockedPrivilege())
 	case PreviewCommentPlanBlockedPostgres:
 		fmt.Print(webhooktemplates.PreviewCommentPlanBlockedPostgres())
 	case PreviewCommentPlanDirect:
@@ -320,6 +324,8 @@ func PreviewCLIOutput(previewType PreviewType) {
 		fmt.Print(webhooktemplates.PreviewCommentSummaryStopped())
 	case PreviewCommentSummaryCompletedLarge:
 		fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedLarge())
+	case PreviewCommentSummaryDroppedTable:
+		fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedDroppedTable())
 	case PreviewCommentSummaryVitessVSchema:
 		fmt.Print(webhooktemplates.PreviewCommentSummaryCompletedVitessDDLWithVSchema())
 	case PreviewCommentSummaryVitessVSchemaOnly:

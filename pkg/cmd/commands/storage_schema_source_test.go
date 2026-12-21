@@ -147,14 +147,14 @@ func TestRefuseInsecureRedirect_DowngradeWithTokenInARealChain(t *testing.T) {
 	require.NoError(t, err, "a plan follows the downgrade, without the token")
 	assert.Empty(t, downgrade.Header.Get("Authorization"))
 	assert.Contains(t, stderr, "read from http://api.example over plaintext")
-	assert.Contains(t, stderr, "Warning: not sending the auth token for https://api.example:443 to redirect target http://api.example:80 because the redirect chain has left that origin; the request continues unauthenticated\n")
+	assert.Contains(t, stderr, "Warning: not sending the auth token for https://api.example:443 to redirect target http://api.example:80 because the redirect chain has left that origin. The request continues unauthenticated.\n")
 
 	downgrade = withToken("http://api.example/repos/example/schemabot/contents/pkg")
 	stderr = captureStderr(t, func() {
 		err = refuseInsecureRedirect(true)(downgrade, []*http.Request{first})
 	})
 	require.ErrorContains(t, err, "refusing to converge a release redirected to http://api.example")
-	assert.NotContains(t, stderr, "the request continues unauthenticated", "a refused hop sends nothing, so nothing continues")
+	assert.NotContains(t, stderr, "The request continues unauthenticated", "a refused hop sends nothing, so nothing continues")
 }
 
 // A fetch whose token is withheld from a redirect says so on stderr, naming
@@ -175,7 +175,7 @@ func TestReleaseFetch_WarnsWhenTokenWithheld(t *testing.T) {
 	require.NoError(t, fetchErr)
 	assert.Equal(t, "Warning: not sending the auth token for "+cmdclient.RequestOrigin(sourceURL)+
 		" to redirect target "+cmdclient.RequestOrigin(destinationURL)+
-		" because the redirect chain has left that origin; the request continues unauthenticated\n", stderr)
+		" because the redirect chain has left that origin. The request continues unauthenticated.\n", stderr)
 
 	t.Setenv("GITHUB_TOKEN", "")
 	t.Setenv("GH_TOKEN", "")

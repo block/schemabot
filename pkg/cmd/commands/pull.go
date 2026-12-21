@@ -18,7 +18,7 @@ import (
 type PullCmd struct {
 	Database      string   `short:"d" required:"" help:"Database name from SchemaBot server config"`
 	Environment   string   `short:"e" required:"" help:"Source environment to pull from"`
-	Type          string   `help:"Database type override; resolved from the server's registered config when omitted"`
+	Type          string   `help:"Database type override. Resolved from the server's registered config when omitted"`
 	Namespaces    []string `name:"namespace" help:"Concrete live namespace to pull. Repeat for multiple namespaces. Omit to discover all non-reserved namespaces."`
 	Table         string   `help:"Only show tables whose name contains this string, case-insensitively. For example, --table orders matches orders and orders_archive, but not order_items. Applies in every namespace and output format."`
 	CatalogDetail string   `help:"Structured catalog detail to include" default:"basic" enum:"basic,detailed"`
@@ -223,7 +223,7 @@ func errNoTableMatches(resp *apitypes.PullSchemaResponse, filter string) error {
 	}
 	sort.Strings(available)
 	available = slices.Compact(available)
-	hint := fmt.Sprintf("%d tables available; run without --table to list them", len(available))
+	hint := fmt.Sprintf("%d tables available. Run without --table to list them", len(available))
 	if len(available) <= maxTablesInFilterError {
 		hint = "available tables: " + strings.Join(available, ", ")
 	}

@@ -57,7 +57,7 @@ func refuseActiveSchemaChange(database, environment string, output OutputFormat,
 	applyID := ui.TerminalSafeLine(active.ApplyID)
 	if output == OutputFormatJSON {
 		return &ActiveSchemaChangeError{
-			Summary: fmt.Sprintf("schema change already in progress: %s (%s) holds %s in %s; apply is refused until it finishes. Watch it: %s",
+			Summary: fmt.Sprintf("schema change already in progress: %s (%s) holds %s in %s. The apply is refused until it finishes. Watch it: %s",
 				applyID, strings.ToLower(state.Label(state.NormalizeState(ui.TerminalSafeLine(active.State)))), database, environment,
 				templates.ControlCommand("progress", applyID, environment)),
 		}
@@ -83,7 +83,7 @@ func refuseActiveSchemaChange(database, environment string, output OutputFormat,
 func heldByStateMessage(activeState string) string {
 	msg := "A schema change is active (" + state.Label(state.NormalizeState(ui.TerminalSafeLine(activeState))) + ")"
 	if hold := state.Hold(activeState); hold != "" {
-		return msg + "; " + hold + "."
+		return msg + ". " + ui.CapitalizeFirst(hold) + "."
 	}
 	return msg + "."
 }

@@ -528,7 +528,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 			h.postComment(repo, pr, installationID, templates.RenderUnsupportedOverrideFlag(result.Action))
 		} else {
 			_, err := api.ValidateOverrideReason(result.Override)
-			h.postComment(repo, pr, installationID, templates.RenderInvalidOverrideReason(result.Action, err.Error()))
+			h.postComment(repo, pr, installationID, templates.RenderInvalidOverrideReason(invalidOverrideReasonData(result.Action, err)))
 		}
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unsupported flag"})
 		return
@@ -563,7 +563,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 
 	// A durably dispatched command is queued for the driver, which runs the
 	// core durableIssueCommentCores names for it. The switch below runs the
-	// same commands in a goroutine when durable dispatch is off. A durable
+	// same cores in a goroutine when durable dispatch is off. A durable
 	// command is acknowledged only once the inbox holds it, so a failed write
 	// leaves no reaction on a command SchemaBot never stored, and GitHub's
 	// redelivery of it is acknowledged when its write succeeds.
@@ -583,75 +583,27 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 	case action.Help:
 		h.postComment(repo, pr, installationID, templates.RenderHelpComment())
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "help posted"})
-	case action.Apply:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleApplyCommand(repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "apply started"})
-	case action.ApplyConfirm:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleApplyConfirmCommand(repo, pr, result.Environment, result.Database, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "apply-confirm started"})
-	case action.Unlock:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleUnlockCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "unlock started"})
-	case action.Rollback:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleRollbackCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "rollback started"})
-	case action.RollbackConfirm:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleRollbackConfirmCommand(repo, pr, result.Environment, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "rollback-confirm started"})
-	case action.Stop:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleStopCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "stop started"})
-	case action.Cancel:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleCancelCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "cancel started"})
-	case action.Start:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleStartCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "start started"})
-	case action.Release:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleReleaseCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "release started"})
-	case action.Cutover:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleCutoverCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "cutover started"})
-	case action.Freeze:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleFreezeApproveCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "freeze approve started"})
-	case action.SkipRevert:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleSkipRevertCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "skip-revert started"})
-	case action.Revert:
-		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleRevertCommand(repo, pr, installationID, requestedBy, result)
-		})
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "revert started"})
 	default:
-		h.postComment(repo, pr, installationID, templates.RenderInvalidCommand())
-		h.writeJSON(w, http.StatusOK, map[string]string{"message": "invalid command"})
+		h.runCommandInBackground(w, deliveryID, durableCommand{receivedAt: time.Now(), repo: repo, pr: pr, installationID: installationID, requestedBy: requestedBy, result: result})
 	}
+}
+
+// runCommandInBackground runs the command's core in a goroutine on the request
+// path and answers the webhook at once, or answers an unknown command with the
+// invalid command comment.
+func (h *Handler) runCommandInBackground(w http.ResponseWriter, deliveryID string, c durableCommand) {
+	core, ok := issueCommentCommandCoreFor(c.result.Action)
+	if !ok {
+		h.postComment(c.repo, c.pr, c.installationID, templates.RenderInvalidCommand())
+		h.writeJSON(w, http.StatusOK, map[string]string{"message": "invalid command"})
+		return
+	}
+	h.goSafe(c.repo, c.pr, c.installationID, deliveryID, func() {
+		// The disposition only tells a durable driver whether to retry; a
+		// command run on the request path has no delivery to retry.
+		_, _ = core(context.Background(), h, c)
+	})
+	h.writeJSON(w, http.StatusOK, map[string]string{"message": c.result.Action + " started"})
 }
 
 func commandRequiresTenantTarget(result CommandResult) bool {
@@ -1373,13 +1325,40 @@ type durableCommand struct {
 	result         CommandResult
 }
 
+// issueCommentCommandCore runs one PR comment command. retry reports whether
+// a durable driver should retry the delivery.
+type issueCommentCommandCore func(ctx context.Context, h *Handler, c durableCommand) (retry bool, err error)
+
+// issueCommentCommandCoreFor returns the core that runs a PR comment command
+// on the request path: the durable core when there is one, else the core of a
+// command that always runs on the request path.
+func issueCommentCommandCoreFor(name string) (issueCommentCommandCore, bool) {
+	if core, ok := durableIssueCommentCores[name]; ok {
+		return core, true
+	}
+	core, ok := requestPathIssueCommentCores[name]
+	return core, ok
+}
+
+// requestPathIssueCommentCores maps the control commands that are never
+// queued for a driver to their cores. Each core records the operator's intent
+// durably in storage before it acknowledges it (CO-1).
+var requestPathIssueCommentCores = map[string]issueCommentCommandCore{
+	action.Stop: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.stopCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+	action.Cancel: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.cancelCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	},
+}
+
 // durableIssueCommentCores maps each durably dispatched command to the core
 // the driver runs for it. It is the one list of that command set: the request
 // path enqueues a command when it is here, the driver drives it when it is
 // here, and terminal notification answers it when it is here. A command added
 // to the table is enqueued and driven together, so the request path can never
 // queue a command the driver of the same release would complete unrun.
-var durableIssueCommentCores = map[string]func(ctx context.Context, h *Handler, c durableCommand) (retry bool, err error){
+var durableIssueCommentCores = map[string]issueCommentCommandCore{
 	action.Apply: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
 		return h.applyCommandCore(ctx, c.repo, c.pr, c.result.Environment, c.result.Database, c.installationID, c.requestedBy, c.result)
 	},
@@ -1419,7 +1398,7 @@ var durableIssueCommentCores = map[string]func(ctx context.Context, h *Handler, 
 // release has no core for. The driver reschedules such a delivery without
 // spending an attempt while it is within unchargedRefusalWindow of receipt, so a
 // pod on a newer release can claim it (AV-6).
-var errDurableCommandNotDriven = errors.New("this release does not drive the comment's command; leaving it for a release that does")
+var errDurableCommandNotDriven = errors.New("this release does not drive the comment's command, so it is left for a release that does")
 
 // gateBlocksAFlagThisReleaseDoesNotSupport reports whether the gate refused a
 // flag that this release's parser reads but does not support on the command.
@@ -1478,4 +1457,19 @@ func (h *Handler) settledSummaryAlreadyPosted(ctx context.Context, repo string, 
 	h.logger.Info("apply settled and its summary is on the PR before its initial progress comment; skipping the progress comment so the summary stays the last word",
 		append(current.LogAttrs(), "repo", repo, "pr", pr, "summary_comment_id", summary.GitHubCommentID)...)
 	return true
+}
+
+// invalidOverrideReasonData is what the comment refusing an --override reason
+// says, from the validator's refusal. A refusal it does not know reads as a
+// missing reason, whose fix, a reason in quotes, also fixes the others.
+func invalidOverrideReasonData(command string, err error) templates.InvalidOverrideReasonData {
+	data := templates.InvalidOverrideReasonData{Action: command, Problem: templates.OverrideReasonMissing}
+	var tooLong *api.OverrideReasonTooLongError
+	switch {
+	case errors.As(err, &tooLong):
+		data.Problem, data.Length, data.Limit = templates.OverrideReasonTooLong, tooLong.Length, tooLong.Limit
+	case errors.Is(err, api.ErrOverrideReasonPlaceholder):
+		data.Problem = templates.OverrideReasonPlaceholder
+	}
+	return data
 }
