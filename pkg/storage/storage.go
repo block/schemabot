@@ -212,7 +212,10 @@ type LockStore interface {
 	// one intent can never overwrite an intent another command pinned since.
 	// A lock released since a non-empty observedPendingPlanID was observed
 	// also returns ErrLockIntentChanged and re-creates nothing: the pin the
-	// caller planned against is gone.
+	// caller planned against is gone. A non-zero lock.ID names the row the
+	// caller observed: only that row is re-pinned, and a lock released or
+	// replaced since returns ErrLockIntentChanged and is never re-created,
+	// whatever pin was observed.
 	AcquireIfPendingPlanID(ctx context.Context, lock *Lock, observedPendingPlanID string) error
 
 	// Release releases a lock. Only succeeds if caller is the owner.

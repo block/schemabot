@@ -61,7 +61,7 @@ func TestCheckStoredPlanEnvironment(t *testing.T) {
 
 	err := checkStoredPlanEnvironment(plan, "production")
 	require.Error(t, err)
-	assert.Equal(t, `plan plan_abc was made for environment "staging", not "production"; rerun with -e staging`, err.Error())
+	assert.Equal(t, `plan plan_abc was made for environment "staging", not "production". Rerun with -e staging`, err.Error())
 }
 
 // setHyperlinks pins the terminal hyperlink detection for the test, so

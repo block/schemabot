@@ -180,7 +180,7 @@ func TestRunStrandedReaperPassAnswersRevertPhaseRequestsStrandedOnASettledApply(
 	}{
 		{name: "a revert the completed apply outran fails", applyState: state.Apply.Completed, op: storage.ControlOperationRevert,
 			wantFailed: []storage.ControlOperation{storage.ControlOperationRevert},
-			wantReason: "the schema change completed before the revert could take effect; the change is live on the target"},
+			wantReason: "the schema change completed before the revert could take effect. The change is live on the target"},
 		{name: "a skip-revert on a completed apply completes", applyState: state.Apply.Completed, op: storage.ControlOperationSkipRevert,
 			wantCompleted: []storage.ControlOperation{storage.ControlOperationSkipRevert}},
 		{name: "a revert on a reverted apply completes", applyState: state.Apply.Reverted, op: storage.ControlOperationRevert,

@@ -203,7 +203,7 @@ func (s *Server) RestorePendingDrop(ctx context.Context, req *ternv1.RestorePend
 		}
 		// The raw error can name the server's address, account, or driver
 		// internals, so the caller is told only where to look.
-		return nil, status.Error(codes.Internal, "restore pending drop failed; see data plane logs")
+		return nil, status.Error(codes.Internal, "restore pending drop failed. See data plane logs")
 	}
 	return resp, nil
 }

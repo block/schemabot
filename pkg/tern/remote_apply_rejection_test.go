@@ -27,7 +27,7 @@ func TestRemoteApplyRejectionComposesTheConflictAnOperatorCanActOn(t *testing.T)
 	}
 
 	assert.Equal(t,
-		"Table balance_accounts is held by a schema change (Stopped) on acme/payments#4821; "+
+		"Table balance_accounts is held by a schema change (Stopped) on acme/payments#4821, and "+
 			"it holds the database until it is started or cancelled.",
 		remoteApplyRejectionMessage(resp, "", "remote apply was not accepted"))
 }
@@ -48,7 +48,7 @@ func TestRemoteApplyRejectionPrefersTheConflictOverRemoteProse(t *testing.T) {
 
 	message := remoteApplyRejectionMessage(resp, "", "remote apply was not accepted")
 	assert.Equal(t,
-		"Table balance_accounts is held by a schema change (Running) started by cli:dana@laptop; "+
+		"Table balance_accounts is held by a schema change (Running) started by cli:dana@laptop, and "+
 			"it releases the database when it finishes, unless it parks for cutover first.",
 		message)
 	assert.NotContains(t, message, "10.4.2.11")
@@ -109,7 +109,7 @@ func TestRemoteApplyRejectionCarriesTheHandleWhenNoPullRequestOwnsTheHolder(t *t
 	}
 
 	assert.Equal(t,
-		"Table xfers is held by a schema change (Running) started by cli:dana@laptop; "+
+		"Table xfers is held by a schema change (Running) started by cli:dana@laptop, and "+
 			"it releases the database when it finishes, unless it parks for cutover first. "+
 			"The holding apply is apply-a1b2c3d4e5f67890.",
 		remoteApplyRejectionMessage(resp, "apply-a1b2c3d4e5f67890", "remote apply was not accepted"))
@@ -131,7 +131,7 @@ func TestApplyConflictMessageNarrowsToWhatWasProven(t *testing.T) {
 				Table: "xfers", Shard: "-40", BlockingState: state.Apply.WaitingForCutover,
 				Repository: "acme/payments", PullRequest: 12,
 			},
-			want: "Table xfers shard -40 is held by a schema change (Waiting for cutover) on acme/payments#12; " +
+			want: "Table xfers shard -40 is held by a schema change (Waiting for cutover) on acme/payments#12, and " +
 				"it holds the database until its cutover runs or it is cancelled.",
 		},
 		{
@@ -139,7 +139,7 @@ func TestApplyConflictMessageNarrowsToWhatWasProven(t *testing.T) {
 			conflict: &ternv1.ApplyConflict{
 				Shard: "-40", BlockingState: state.Apply.FailedRetryable,
 			},
-			want: "Shard -40 of this database is held by a schema change (Retrying); " +
+			want: "Shard -40 of this database is held by a schema change (Retrying), and " +
 				"it holds the database until it is retried or cancelled.",
 		},
 		{
@@ -147,7 +147,7 @@ func TestApplyConflictMessageNarrowsToWhatWasProven(t *testing.T) {
 			conflict: &ternv1.ApplyConflict{
 				BlockingState: state.Apply.RevertWindow, Repository: "acme/payments", PullRequest: 12,
 			},
-			want: "This database is held by a schema change (Revert window) on acme/payments#12; " +
+			want: "This database is held by a schema change (Revert window) on acme/payments#12, and " +
 				"it holds the database until it is reverted or skip-reverted.",
 		},
 		{
@@ -163,7 +163,7 @@ func TestApplyConflictMessageNarrowsToWhatWasProven(t *testing.T) {
 				Table: "xfers", BlockingState: state.Apply.Stopped,
 				Repository: "acme/payments", PullRequest: 12, Caller: "webhook:acme/payments#12",
 			},
-			want: "Table xfers is held by a schema change (Stopped) on acme/payments#12; " +
+			want: "Table xfers is held by a schema change (Stopped) on acme/payments#12, and " +
 				"it holds the database until it is started or cancelled.",
 		},
 		{
@@ -173,7 +173,7 @@ func TestApplyConflictMessageNarrowsToWhatWasProven(t *testing.T) {
 				Repository: "acme/payments", PullRequest: 12,
 			},
 			holderApplyID: "apply-a1b2c3d4e5f67890",
-			want: "Table xfers is held by a schema change (Stopped) on acme/payments#12; " +
+			want: "Table xfers is held by a schema change (Stopped) on acme/payments#12, and " +
 				"it holds the database until it is started or cancelled. " +
 				"The holding apply is apply-a1b2c3d4e5f67890.",
 		},

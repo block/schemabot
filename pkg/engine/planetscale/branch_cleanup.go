@@ -136,12 +136,12 @@ func deployRequestNeverDeployed(dr *ps.DeployRequest) bool {
 // deploy whose outcome is unknown and the apply pauses for recovery, so the
 // failed-apply cleanup leaves the deploy request and its branch for the
 // recovery that re-reads them.
-const deployOutcomeUnknownKeepsDeployRequestLog = "deploy outcome is unknown; leaving the deploy request and its branch for the recovery that re-reads the deploy request"
+const deployOutcomeUnknownKeepsDeployRequestLog = "deploy outcome is unknown, so the deploy request and its branch are left for the recovery that re-reads the deploy request"
 
 // deployOutcomeUnknownApplyFailingLog is logged when a drive fails with a
 // deploy whose outcome is unknown and the apply is failing rather than
 // pausing, so no recovery will re-read the deploy request.
-const deployOutcomeUnknownApplyFailingLog = "deploy outcome is unknown and the apply is failing; the deploy request and its branch are left in place because a deploy may be running; " + reconcileDeployOfFailedApply
+const deployOutcomeUnknownApplyFailingLog = "deploy outcome is unknown and the apply is failing. The deploy request and its branch are left in place because a deploy may be running. Next, " + reconcileDeployOfFailedApply
 
 // leaveDeployRequestOfUnknownDeployOutcome logs why the cleanup of a drive
 // whose deploy outcome is unknown (engine.OutcomeUnknownError) leaves the

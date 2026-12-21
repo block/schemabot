@@ -556,24 +556,25 @@ every `/api` request, before any handler runs. It is the top of the funnel:
 write-tier requests this counter has already admitted. Exempt paths (`/livez`,
 `/health`, `/tern-health/*`, `/webhook`) are not counted.
 
-`tier` is `read` or `write` (see [auth.md](../../docs/auth.md#the-two-tier-api-model)
+`tier` is `read`, `control`, or `write` (see [auth.md](../../docs/auth.md#the-two-tier-api-model)
 for how a route is classified), `decision` is `allow` or `deny`, and `reason`
 says why. Allows carry an empty reason on a normally authenticated request;
 the two named allow reasons are the ones an operator should watch:
 
 | Reason | Decision | Meaning |
 |---|---|---|
-| `auth_disabled` | allow | `auth.type` is `none`. A non-zero `tier=write` rate here is unauthenticated mutation. |
+| `auth_disabled` | allow | `auth.type` is `none`. A non-zero `tier=write` or `tier=control` rate here is unauthenticated mutation. |
 | `loopback_source` | allow | A forward-auth request whose trust anchor was satisfied from a loopback address, so the identity headers were caller-supplied. The break-glass path. |
 | `unauthenticated` | deny | No usable credential (OIDC: missing or invalid token; named API tokens: missing token, or one that matches no configured token). |
 | `read_only_token` | deny | Write-tier request with a named API token that is read-only (any token not configured `access: write`). |
-| `not_admin` | deny | Write-tier request whose groups grant no write access: under OIDC no admin team, under forward-auth neither `write_groups` nor any database's `operator_groups`. |
+| `not_admin` | deny | Write-tier request whose groups grant no write access: under OIDC no admin team, under forward-auth neither `write_groups` nor any database's `operator_groups`. Under OIDC a control-tier request is denied with this reason too. |
+| `not_controller` | deny | Forward-auth control-tier request (stop, start, cutover, cancel, release, revert, skip-revert) from a caller in none of `write_groups`, any database's `operator_groups`, or any database's `control_groups`. |
 | `untrusted_proxy` | deny | Forward-auth request that did not arrive through a trusted proxy. |
 | `no_identity` | deny | Trusted proxy, but the user header was empty. |
-| `not_authorized` | deny | Forward-auth read-tier request from a caller in none of `read_groups`, `write_groups`, or `operator_groups` while `read_groups` narrows reads. |
+| `not_authorized` | deny | Forward-auth read-tier request from a caller in none of `read_groups`, `write_groups`, `operator_groups`, or `control_groups` while `read_groups` narrows reads. |
 | `no_service_identity` | deny | Gateway lane: a listed gateway forwarded no caller SPIFFE ID. |
 | `service_not_authorized` | deny | Gateway lane: the forwarded caller is not in `read_service_spiffe`. |
-| `service_caller_write` | deny | Gateway lane: a service caller attempted a write-tier request. |
+| `service_caller_write` | deny | Gateway lane: a service caller attempted a write-tier or control-tier request. |
 
 A rising `deny` rate under one reason is either a probe or a missing grant.
 Every deny is also logged with the subject and path, so a single denied
@@ -601,10 +602,12 @@ Reason values:
 
 | Reason | Meaning |
 |---|---|
-| `scoped_lane_disabled` | No database has `operator_groups` and `freeze.groups` is empty; the decision is the plain admin gate. |
+| `scoped_lane_disabled` | No database has `operator_groups` or `control_groups` and `freeze.groups` is empty; the decision is the plain admin gate. |
 | `target_unresolved` | The stored plan named by the request failed to load or does not exist, so no target database was available to authorize against. |
 | `admin_allow` | Allowed via deployment `write_groups` membership. |
 | `scoped_allow` | Allowed via the target database's `operator_groups` grant. |
+| `control_allow` | A control command allowed via the target database's `control_groups` grant. |
+| `control_identity_unverified` | A control command denied: the caller matched the database's `control_groups`, but the trusted proxy did not verify their identity (the loopback break-glass lane). |
 | `missing_identity` | No authenticated user in the request context. |
 | `not_admin` | Caller is not in `write_groups` (and, for admin-only operations, has no other path). |
 | `not_database_operator` | Caller's groups do not match the target database's `operator_groups`. |

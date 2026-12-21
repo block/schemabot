@@ -320,6 +320,10 @@ func (h *Handler) answerControlExecuteError(ctx context.Context, repo string, pr
 		}
 		return true, wrapped
 	}
+	if expired, ok := errors.AsType[*api.CheckpointExpiredError](err); ok {
+		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, checkpointExpiredMessage(expired, result.Environment, h.deploymentTenant()))
+		return false, nil
+	}
 	if api.ControlOperationErrorCode(err) == apitypes.ErrCodeStoppedAfterStart {
 		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, h.stoppedAfterStartReply(ctx, repo, pr, result))
 		return false, nil
@@ -818,216 +822,184 @@ func (h *Handler) postStartWithdrawnAfterAcknowledgement(ctx context.Context, re
 	}))
 }
 
-// releaseCommandCore runs a release command, which records a durable release
-// latch so a rollout paused after an on_failure=pause failure proceeds. It
-// returns its disposition for a durable driver, as stopCommandCore describes.
-func (h *Handler) releaseCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
-	ctx, cancel := h.commandContext(parent, commandTimeout)
-	defer cancel()
-
-	// A command that already ran is answered with how that run ended, which
-	// may be a release that did not take effect. Its own reply says so; the
-	// refusal comment would quote the failure, whose text is internal.
-	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Release,
-		h.service.ExecuteRelease,
-		func(r *apitypes.ReleaseResponse) bool {
-			return r.Accepted || r.Status == apitypes.ControlStatusAlreadyHandled
-		},
-		func(r *apitypes.ReleaseResponse) string { return r.ErrorMessage })
-	resp := outcome.resp
-	if resp == nil {
-		return outcome.retry, outcome.err
-	}
-	if resp.Status == apitypes.ControlStatusAlreadyHandled {
-		if h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, storage.ControlOperationRelease, result, resp.Accepted) {
-			return false, nil
-		}
-		h.logger.Info("release PR command already ran; answering with its outcome instead of releasing again",
-			"repo", repo,
-			"pr", pr,
-			"apply_id", result.ApplyID,
-			"environment", result.Environment,
-			"requested_by", requestedBy,
-			"comment_id", result.CommentID,
-			"released", resp.Accepted,
-			"apply_state", outcome.apply.State,
-			"error_message", resp.ErrorMessage)
-		// The apply as loaded for this command says whether release still
-		// applies, so the reply offers a retry only when one would be admitted.
-		applyState := state.NormalizeState(outcome.apply.State)
-		h.postComment(repo, pr, installationID, templates.RenderReleaseCommandAlreadyHandled(templates.ReleaseCommandAlreadyHandledData{
-			ApplyID:     result.ApplyID,
-			Environment: result.Environment,
-			RequestedBy: requestedBy,
-			Tenant:      h.deploymentTenant(),
-			Released:    resp.Accepted,
-			ApplyState:  applyState,
-			Terminal:    state.IsTerminalApplyState(applyState),
-			Paused:      state.IsState(applyState, state.Apply.Paused),
-		}))
-		return false, nil
-	}
-
-	h.logger.Info("release PR command accepted",
-		"repo", repo,
-		"pr", pr,
-		"apply_id", result.ApplyID,
-		"environment", result.Environment,
-		"requested_by", requestedBy,
-		"apply_status", resp.Status)
-	h.postControlAcknowledgement(ctx, repo, pr, installationID, outcome.apply, storage.ControlOperationRelease, result, templates.RenderReleaseCommandAccepted(templates.ReleaseCommandAcceptedData{
-		ApplyID:     result.ApplyID,
-		Environment: result.Environment,
-		RequestedBy: requestedBy,
-		Status:      resp.Status,
-	}))
-	return false, nil
+// answeredControlCommand is a control command whose re-send is answered with
+// how its first run ended, in a reply of its own: release, cutover,
+// skip-revert and revert.
+type answeredControlCommand struct {
+	name      string
+	operation storage.ControlOperation
+	execute   func(ctx context.Context, req apitypes.ControlRequest) (*apitypes.ControlResponse, error)
+	// answerAlreadyHandled logs and posts the reply to a command that already
+	// ran, from the apply as loaded for this command.
+	answerAlreadyHandled func(apply *storage.Apply, resp *apitypes.ControlResponse)
+	// acceptedComment renders the acknowledgement of an accepted command.
+	acceptedComment func(resp *apitypes.ControlResponse) string
 }
 
-// cutoverCommandCore runs a cutover command and returns its disposition for a
-// durable driver, as stopCommandCore describes.
-func (h *Handler) cutoverCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
+// runAnsweredControlCommand runs an answered control command and returns its
+// disposition for a durable driver, as stopCommandCore describes. A command
+// that already ran is answered with how that run ended, which may be an
+// operation that did not take effect. Its own reply says so; the refusal
+// comment would quote the failure, whose text is internal.
+func (h *Handler) runAnsweredControlCommand(parent context.Context, c durableCommand, cmd answeredControlCommand) (bool, error) {
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
 
-	// A command that already ran is answered with how that run ended, which
-	// may be a cutover that failed. Its own reply says so; the refusal comment
-	// would quote the failure, whose text is internal.
-	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Cutover,
-		h.service.ExecuteCutover,
-		func(r *apitypes.ControlResponse) bool {
-			return r.Accepted || r.Status == apitypes.ControlStatusAlreadyHandled
-		},
+	outcome := runControlCommand(h, ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result, cmd.name,
+		cmd.execute,
+		acceptedOrAlreadyHandled,
 		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
 	resp := outcome.resp
 	if resp == nil {
 		return outcome.retry, outcome.err
 	}
 	if resp.Status == apitypes.ControlStatusAlreadyHandled {
-		if h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, storage.ControlOperationCutover, result, resp.Accepted) {
-			return false, nil
+		if !h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, cmd.operation, c.result, resp.Accepted) {
+			cmd.answerAlreadyHandled(outcome.apply, resp)
 		}
-		h.logger.Info("cutover PR command already ran; answering with its outcome instead of running the cutover again",
-			"repo", repo,
-			"pr", pr,
-			"apply_id", result.ApplyID,
-			"environment", result.Environment,
-			"requested_by", requestedBy,
-			"comment_id", result.CommentID,
-			"cutover_ran", resp.Accepted,
-			"apply_state", outcome.apply.State,
-			"error_message", resp.ErrorMessage)
-		// The apply as loaded for this command says whether cutover still
-		// applies, so the reply offers a retry only when one would be admitted.
-		applyState := state.NormalizeState(outcome.apply.State)
-		h.postComment(repo, pr, installationID, templates.RenderCutoverCommandAlreadyHandled(templates.CutoverCommandAlreadyHandledData{
-			ApplyID:           result.ApplyID,
-			Environment:       result.Environment,
-			RequestedBy:       requestedBy,
-			Tenant:            h.deploymentTenant(),
-			CutoverRan:        resp.Accepted,
-			ApplyState:        applyState,
-			Terminal:          state.IsTerminalApplyState(applyState),
-			WaitingForCutover: state.IsState(applyState, state.Apply.WaitingForCutover),
-		}))
 		return false, nil
 	}
 
-	h.logger.Info("cutover PR command accepted",
-		"repo", repo,
-		"pr", pr,
-		"apply_id", result.ApplyID,
-		"environment", result.Environment,
-		"requested_by", requestedBy,
+	h.logger.Info(cmd.name+" PR command accepted",
+		"repo", c.repo,
+		"pr", c.pr,
+		"apply_id", c.result.ApplyID,
+		"environment", c.result.Environment,
+		"requested_by", c.requestedBy,
 		"apply_status", resp.Status)
-	h.postControlAcknowledgement(ctx, repo, pr, installationID, outcome.apply, storage.ControlOperationCutover, result, templates.RenderCutoverCommandAccepted(templates.CutoverCommandAcceptedData{
-		ApplyID:     result.ApplyID,
-		Environment: result.Environment,
-		RequestedBy: requestedBy,
-		Status:      resp.Status,
-	}))
+	h.postControlAcknowledgement(ctx, c.repo, c.pr, c.installationID, outcome.apply, cmd.operation, c.result, cmd.acceptedComment(resp))
 	return false, nil
+}
+
+// releaseCommandCore runs a release command, which records a durable release
+// latch so a rollout paused after an on_failure=pause failure proceeds.
+func (h *Handler) releaseCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
+	c := durableCommand{repo: repo, pr: pr, installationID: installationID, requestedBy: requestedBy, result: result}
+	return h.runAnsweredControlCommand(parent, c, answeredControlCommand{
+		name:      action.Release,
+		operation: storage.ControlOperationRelease,
+		execute:   h.service.ExecuteRelease,
+		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) {
+			h.logger.Info("release PR command already ran; answering with its outcome instead of releasing again",
+				"repo", repo,
+				"pr", pr,
+				"apply_id", result.ApplyID,
+				"environment", result.Environment,
+				"requested_by", requestedBy,
+				"comment_id", result.CommentID,
+				"released", resp.Accepted,
+				"apply_state", apply.State,
+				"error_message", resp.ErrorMessage)
+			// The apply says whether release still applies, so the reply
+			// offers a retry only when one would be admitted.
+			applyState := state.NormalizeState(apply.State)
+			h.postComment(repo, pr, installationID, templates.RenderReleaseCommandAlreadyHandled(templates.ReleaseCommandAlreadyHandledData{
+				ApplyID:     result.ApplyID,
+				Environment: result.Environment,
+				RequestedBy: requestedBy,
+				Tenant:      h.deploymentTenant(),
+				Released:    resp.Accepted,
+				ApplyState:  applyState,
+				Terminal:    state.IsTerminalApplyState(applyState),
+				Paused:      state.IsState(applyState, state.Apply.Paused),
+			}))
+		},
+		acceptedComment: func(resp *apitypes.ControlResponse) string {
+			return templates.RenderReleaseCommandAccepted(templates.ReleaseCommandAcceptedData{
+				ApplyID:     result.ApplyID,
+				Environment: result.Environment,
+				RequestedBy: requestedBy,
+				Status:      resp.Status,
+			})
+		},
+	})
+}
+
+// cutoverCommandCore runs a cutover command.
+func (h *Handler) cutoverCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
+	c := durableCommand{repo: repo, pr: pr, installationID: installationID, requestedBy: requestedBy, result: result}
+	return h.runAnsweredControlCommand(parent, c, answeredControlCommand{
+		name:      action.Cutover,
+		operation: storage.ControlOperationCutover,
+		execute:   h.service.ExecuteCutover,
+		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) {
+			h.logger.Info("cutover PR command already ran; answering with its outcome instead of running the cutover again",
+				"repo", repo,
+				"pr", pr,
+				"apply_id", result.ApplyID,
+				"environment", result.Environment,
+				"requested_by", requestedBy,
+				"comment_id", result.CommentID,
+				"cutover_ran", resp.Accepted,
+				"apply_state", apply.State,
+				"error_message", resp.ErrorMessage)
+			// The apply says whether cutover still applies, so the reply
+			// offers a retry only when one would be admitted.
+			applyState := state.NormalizeState(apply.State)
+			h.postComment(repo, pr, installationID, templates.RenderCutoverCommandAlreadyHandled(templates.CutoverCommandAlreadyHandledData{
+				ApplyID:           result.ApplyID,
+				Environment:       result.Environment,
+				RequestedBy:       requestedBy,
+				Tenant:            h.deploymentTenant(),
+				CutoverRan:        resp.Accepted,
+				ApplyState:        applyState,
+				Terminal:          state.IsTerminalApplyState(applyState),
+				WaitingForCutover: state.IsState(applyState, state.Apply.WaitingForCutover),
+			}))
+		},
+		acceptedComment: func(resp *apitypes.ControlResponse) string {
+			return templates.RenderCutoverCommandAccepted(templates.CutoverCommandAcceptedData{
+				ApplyID:     result.ApplyID,
+				Environment: result.Environment,
+				RequestedBy: requestedBy,
+				Status:      resp.Status,
+			})
+		},
+	})
 }
 
 // skipRevertCommandCore runs a skip-revert command, which closes an apply's
-// revert window early. It returns its disposition for a durable driver, as
-// stopCommandCore describes.
+// revert window early.
 func (h *Handler) skipRevertCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
-	ctx, cancel := h.commandContext(parent, commandTimeout)
-	defer cancel()
-
-	// A command that already ran is answered with how that run ended, which
-	// may be a skip-revert that did not take effect. Its own reply says so; the
-	// refusal comment would quote the failure, whose text is internal.
-	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.SkipRevert,
-		h.service.ExecuteSkipRevert,
-		acceptedOrAlreadyHandled,
-		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
-	resp := outcome.resp
-	if resp == nil {
-		return outcome.retry, outcome.err
-	}
-	if resp.Status == apitypes.ControlStatusAlreadyHandled {
-		if h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, storage.ControlOperationSkipRevert, result, resp.Accepted) {
-			return false, nil
-		}
-		h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.SkipRevert, outcome.apply, resp,
-			templates.RenderSkipRevertCommandAlreadyHandled)
-		return false, nil
-	}
-
-	h.logger.Info("skip-revert PR command accepted",
-		"repo", repo,
-		"pr", pr,
-		"apply_id", result.ApplyID,
-		"environment", result.Environment,
-		"requested_by", requestedBy)
-	h.postControlAcknowledgement(ctx, repo, pr, installationID, outcome.apply, storage.ControlOperationSkipRevert, result, templates.RenderSkipRevertCommandAccepted(templates.SkipRevertCommandAcceptedData{
-		ApplyID:     result.ApplyID,
-		Environment: result.Environment,
-		RequestedBy: requestedBy,
-	}))
-	return false, nil
+	c := durableCommand{repo: repo, pr: pr, installationID: installationID, requestedBy: requestedBy, result: result}
+	return h.runAnsweredControlCommand(parent, c, answeredControlCommand{
+		name:      action.SkipRevert,
+		operation: storage.ControlOperationSkipRevert,
+		execute:   h.service.ExecuteSkipRevert,
+		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) {
+			h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.SkipRevert, apply, resp,
+				templates.RenderSkipRevertCommandAlreadyHandled)
+		},
+		acceptedComment: func(*apitypes.ControlResponse) string {
+			return templates.RenderSkipRevertCommandAccepted(templates.SkipRevertCommandAcceptedData{
+				ApplyID:     result.ApplyID,
+				Environment: result.Environment,
+				RequestedBy: requestedBy,
+			})
+		},
+	})
 }
 
 // revertCommandCore runs a revert command, which reverts a completed apply
-// inside its revert window. It returns its disposition for a durable driver,
-// as stopCommandCore describes.
+// inside its revert window.
 func (h *Handler) revertCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
-	ctx, cancel := h.commandContext(parent, commandTimeout)
-	defer cancel()
-
-	// A command that already ran is answered with how that run ended, as
-	// skipRevertCommandCore describes.
-	outcome := runControlCommand(h, ctx, repo, pr, installationID, requestedBy, result, action.Revert,
-		h.service.ExecuteRevert,
-		acceptedOrAlreadyHandled,
-		func(r *apitypes.ControlResponse) string { return r.ErrorMessage })
-	resp := outcome.resp
-	if resp == nil {
-		return outcome.retry, outcome.err
-	}
-	if resp.Status == apitypes.ControlStatusAlreadyHandled {
-		if h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, storage.ControlOperationRevert, result, resp.Accepted) {
-			return false, nil
-		}
-		h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.Revert, outcome.apply, resp,
-			templates.RenderRevertCommandAlreadyHandled)
-		return false, nil
-	}
-
-	h.logger.Info("revert PR command accepted",
-		"repo", repo,
-		"pr", pr,
-		"apply_id", result.ApplyID,
-		"environment", result.Environment,
-		"requested_by", requestedBy)
-	h.postControlAcknowledgement(ctx, repo, pr, installationID, outcome.apply, storage.ControlOperationRevert, result, templates.RenderRevertCommandAccepted(templates.RevertCommandAcceptedData{
-		ApplyID:     result.ApplyID,
-		Environment: result.Environment,
-		RequestedBy: requestedBy,
-	}))
-	return false, nil
+	c := durableCommand{repo: repo, pr: pr, installationID: installationID, requestedBy: requestedBy, result: result}
+	return h.runAnsweredControlCommand(parent, c, answeredControlCommand{
+		name:      action.Revert,
+		operation: storage.ControlOperationRevert,
+		execute:   h.service.ExecuteRevert,
+		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) {
+			h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.Revert, apply, resp,
+				templates.RenderRevertCommandAlreadyHandled)
+		},
+		acceptedComment: func(*apitypes.ControlResponse) string {
+			return templates.RenderRevertCommandAccepted(templates.RevertCommandAcceptedData{
+				ApplyID:     result.ApplyID,
+				Environment: result.Environment,
+				RequestedBy: requestedBy,
+			})
+		},
+	})
 }
 
 // acceptedOrAlreadyHandled reports whether a control response is answered as

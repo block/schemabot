@@ -70,14 +70,14 @@ func NewTokenAuthorizer(tokens []NamedToken, logger *slog.Logger) (*TokenAuthori
 		}
 		names[token.Name] = true
 		if len(token.Value) < minAPITokenLength {
-			return nil, fmt.Errorf("API token %q resolved to %d characters; it needs at least %d", token.Name, len(token.Value), minAPITokenLength)
+			return nil, fmt.Errorf("API token %q resolved to %d characters, but it needs at least %d", token.Name, len(token.Value), minAPITokenLength)
 		}
 		if strings.ContainsFunc(token.Value, unicode.IsSpace) {
 			return nil, fmt.Errorf("API token %q contains whitespace", token.Name)
 		}
 		digest := sha256.Sum256([]byte(token.Value))
 		if other, ok := owners[digest]; ok {
-			return nil, fmt.Errorf("API tokens %q and %q have the same value; give each name its own token", other, token.Name)
+			return nil, fmt.Errorf("API tokens %q and %q have the same value. Give each name its own token", other, token.Name)
 		}
 		owners[digest] = token.Name
 		entries = append(entries, tokenEntry{name: token.Name, digest: digest, readOnly: token.ReadOnly})
@@ -141,16 +141,16 @@ func (a *TokenAuthorizer) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if tier == TierWrite && entry.readOnly {
+		if tier.Mutates() && entry.readOnly {
 			a.logger.Warn("API write refused: the token is read-only",
 				"method", r.Method, "path", r.URL.Path, "token", entry.name)
 			authDecision(r, tier, "deny", "read_only_token")
-			writeAuthError(w, http.StatusForbidden, fmt.Sprintf("API token %q is read-only; this operation needs a token with write access", entry.name))
+			writeAuthError(w, http.StatusForbidden, fmt.Sprintf("API token %q is read-only, and this operation needs a token with write access", entry.name))
 			return
 		}
 
 		authDecision(r, tier, "allow", "")
-		if tier == TierWrite {
+		if tier.Mutates() {
 			a.logger.Info("API write authorized by token",
 				"method", r.Method, "path", r.URL.Path, "token", entry.name)
 		}
