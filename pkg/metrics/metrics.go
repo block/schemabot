@@ -1750,13 +1750,6 @@ func (w *unknownLabelWarnings) observe(key string) (warn, filled bool) {
 	return true, false
 }
 
-// len reports how many label values the set remembers.
-func (w *unknownLabelWarnings) len() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return len(w.seen)
-}
-
 // UnknownWebhookLabel is the value a webhook metric records in place of an
 // event type or action it does not know.
 const UnknownWebhookLabel = "unknown"

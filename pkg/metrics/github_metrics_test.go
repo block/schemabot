@@ -182,7 +182,7 @@ func TestRecordWebhookEventKnownObservedGitHubLabels(t *testing.T) {
 		"pull_request:dequeued:processed": 1,
 	}, got)
 
-	assert.Zero(t, seenUnknownWebhookMetricLabels.len())
+	assert.Zero(t, len(seenUnknownWebhookMetricLabels.seen))
 }
 
 // Unknown event types come from request headers, so the set that keeps each
@@ -205,7 +205,7 @@ func TestUnknownWebhookLabelWarningsStayBounded(t *testing.T) {
 		RecordWebhookEvent(t.Context(), "default", fmt.Sprintf("made_up_event_%d", i), "", "", "invalid_signature")
 	}
 
-	assert.Equal(t, 3, seenUnknownWebhookMetricLabels.len(), "the set stops growing at its limit")
+	assert.Equal(t, 3, len(seenUnknownWebhookMetricLabels.seen), "the set stops growing at its limit")
 	var perValue, limitReached int
 	for line := range strings.Lines(logs.String()) {
 		var entry map[string]any
@@ -235,7 +235,7 @@ func TestWebhookEventTypeLabelFoldsUnknownEvents(t *testing.T) {
 	assert.Equal(t, UnknownWebhookLabel, WebhookEventTypeLabel(""))
 
 	RecordWebhookEvent(t.Context(), "default", WebhookEventTypeLabel("made_up_event"), "", "", "invalid_signature")
-	assert.Zero(t, seenUnknownWebhookMetricLabels.len(), "a folded event type is not remembered")
+	assert.Zero(t, len(seenUnknownWebhookMetricLabels.seen), "a folded event type is not remembered")
 }
 
 func assertMetricAttribute(t *testing.T, attrs attribute.Set, key string, want string) {
