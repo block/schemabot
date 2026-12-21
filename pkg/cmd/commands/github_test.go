@@ -73,7 +73,7 @@ Add this to your SchemaBot server config:
     private-key: "file:/home/ada/.schemabot/credentials/github-app-schemabot-acme-corp/private-key.pem"
     webhook-secret: "file:/home/ada/.schemabot/credentials/github-app-schemabot-acme-corp/webhook-secret"
 
-Lost a credential? Generate a new private key or webhook secret in the App's settings; the App itself stays.
+Lost a credential? Generate a new private key or webhook secret in the App's settings. The App itself stays.
 `, out.String())
 }
 
@@ -109,8 +109,8 @@ Open this URL in your browser to create the App:
 
   http://127.0.0.1:4321/
 
-GitHub created the App. Saving its credentials; don't interrupt.
-Saved. Waiting for you to install the App on GitHub; Ctrl-C skips this step.
+GitHub created the App. Saving its credentials. Don't interrupt.
+Saved. Waiting for you to install the App on GitHub. Ctrl-C skips this step.
 
 Created GitHub App schemabot-acme-corp (ID 123456).
 Saved its credentials to /home/ada/.schemabot/credentials/github-app-schemabot-acme-corp

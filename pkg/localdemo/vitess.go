@@ -170,7 +170,7 @@ func ensureVitess(ctx context.Context, project, version string, progress Progres
 		return Database{}, err
 	}
 	if c.Config.Labels[ownerLabel] != name || c.Config.Labels["com.block.schemabot.engine"] != "vitess" {
-		return Database{}, fmt.Errorf("container %s is not this project's sample; refusing to use it", name)
+		return Database{}, fmt.Errorf("container %s is not this project's sample, so setup does not use it", name)
 	}
 	if c.State.Status == "created" {
 		progress.step("Preparing sample keyspace and tables")
@@ -190,11 +190,11 @@ func ensureVitess(ctx context.Context, project, version string, progress Progres
 				// lets the retry reserve fresh ports instead of restarting the
 				// same bindings that just failed.
 				if _, rmErr := run(ctx, nil, "rm", name); rmErr != nil {
-					return Database{}, fmt.Errorf("start new sample %s: %w; remove it with docker rm %s and retry setup (removing it failed: %w)", name, err, name, rmErr)
+					return Database{}, fmt.Errorf("the sample %s could not start (%w), and removing it failed (%w). Remove it with docker rm %s, then run the same schemabot init --sample command again", name, err, rmErr, name)
 				}
-				return Database{}, fmt.Errorf("start new sample %s: %w; resolve the Docker error and retry setup", name, err)
+				return Database{}, fmt.Errorf("the sample %s could not start (%w). Fix the Docker error, then run the same schemabot init --sample command again", name, err)
 			}
-			return Database{}, fmt.Errorf("start sample %s: %w; if its ports are in use, stop the process holding them and retry docker start %s; keep the container to preserve its saved connection", name, err, name)
+			return Database{}, fmt.Errorf("the sample %s could not start (%w). If its ports are in use, stop the process holding them, then run docker start %s. Keep the container to preserve its saved connection", name, err, name)
 		}
 	}
 	c, err = inspect(ctx, name)
@@ -219,7 +219,7 @@ func ensureVitess(ctx context.Context, project, version string, progress Progres
 	}
 
 	progress.step("Waiting for the cluster to come up")
-	if err := waitForLocalscale(ctx, name, result.APIURL); err != nil {
+	if err := waitForLocalscale(ctx, name, result.APIURL, localscaleStartupTimeout); err != nil {
 		return Database{}, err
 	}
 	// The sample's configuration already advertises each proxy port at its
@@ -477,20 +477,21 @@ const localscaleStartupTimeout = 5 * time.Minute
 // waitForLocalscale blocks until the sample answers its health endpoint. It
 // fails rather than waiting forever, and names the container so the operator
 // can read why it did not come up.
-func waitForLocalscale(ctx context.Context, name, apiURL string) error {
-	readyCtx, cancel := context.WithTimeout(ctx, localscaleStartupTimeout)
+func waitForLocalscale(ctx context.Context, name, apiURL string, wait time.Duration) error {
+	readyCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	var probeErr error
+	var lastErr error
 	for {
-		probeErr = localscaleHealthy(readyCtx, apiURL)
+		probeErr := localscaleHealthy(readyCtx, apiURL)
 		if probeErr == nil {
 			return nil
 		}
+		lastErr = laterCause(readyCtx, lastErr, probeErr)
 		select {
 		case <-readyCtx.Done():
-			return fmt.Errorf("sample %s did not become ready; inspect it with docker logs %s: %w", name, name, probeErr)
+			return notReady(ctx, name, wait, lastErr)
 		case <-ticker.C:
 		}
 	}

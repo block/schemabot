@@ -247,10 +247,11 @@ func previewSeqStoppedOutput() {
 	fmt.Println()
 
 	data := ProgressData{
-		State:     state.Apply.Stopped,
-		Engine:    "Spirit",
-		ApplyID:   "apply-a1b2c3d4e5f6",
-		StartedAt: previewTime.Add(-5 * time.Minute).Format(time.RFC3339),
+		State:       state.Apply.Stopped,
+		Engine:      "Spirit",
+		ApplyID:     "apply-a1b2c3d4e5f6",
+		Environment: "staging",
+		StartedAt:   previewTime.Add(-5 * time.Minute).Format(time.RFC3339),
 		Tables: []TableProgress{
 			{TableName: "users", Dialect: schema.DialectMySQL, DDL: seqDDLs[0].ddl, Status: state.Apply.Completed},
 			{
@@ -266,8 +267,6 @@ func previewSeqStoppedOutput() {
 		},
 	}
 	WriteProgress(data)
-
-	fmt.Print(FormatNextCommand(ResumeLabel, ControlCommand("start", "<apply_id>", "staging")))
 }
 
 func previewSequentialAllOutput() {

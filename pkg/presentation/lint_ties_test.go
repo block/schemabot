@@ -18,7 +18,7 @@ func collationTie(table, collation string) tieFinding {
 	return tieFinding{
 		table:   table,
 		column:  "email",
-		message: "Column \"email\" in table \"" + table + "\" uses collation \"" + collation + "\"; inconsistent across schema",
+		message: "Column \"email\" uses collation \"" + collation + "\" in table \"" + table + "\" and a different collation in other tables",
 		context: map[string]string{
 			"rule":                   "same_name_collation",
 			"current_collation":      collation,

@@ -126,7 +126,7 @@ func (h *Handler) sharedSchemaPeerRequest(ctx context.Context, client *ghclient.
 		return nil, err
 	}
 	if result.HeadSHA != headSHA {
-		return nil, fmt.Errorf("the pull request head moved from %s to %s while its files were read; re-run the plan", headSHA, result.HeadSHA)
+		return nil, fmt.Errorf("the pull request head moved from %s to %s while its files were read. Re-run the plan", headSHA, result.HeadSHA)
 	}
 	if !h.shouldProcessSchemaConfig(ctx, repo, pr, result.HeadSHA, result.Database, result.Type, result.SchemaPath, source) {
 		return nil, h.unownedSchemaConfigError(repo, result.Database, result.Type, result.SchemaPath)

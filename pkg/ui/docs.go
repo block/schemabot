@@ -54,6 +54,11 @@ const (
 	// someone has tried it: their own network, storage, databases and GitHub
 	// App. Rendered at the end of aws create, next to export and destroy.
 	AWSRunForRealDocURL = DocsBaseURL + "aws.md#run-it-for-real"
+
+	// ResumeWindowDocURL explains a stopped MySQL schema change's checkpoint:
+	// what sets the deadline to resume it and how to keep it longer. Linked
+	// from the checkpoint named in a stopped change's deadline to resume.
+	ResumeWindowDocURL = DocsBaseURL + "mysql.md#checkpointing-and-resuming-a-change"
 )
 
 // DocLinks is every documentation link rendered on a user-facing surface. The
@@ -67,6 +72,7 @@ var DocLinks = []string{
 	RenameDocURL,
 	PostgresSchemaFileDocURL,
 	AWSRunForRealDocURL,
+	ResumeWindowDocURL,
 }
 
 // DocRef is the short form a documentation link is displayed as on a terminal:

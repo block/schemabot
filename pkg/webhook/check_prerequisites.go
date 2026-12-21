@@ -43,7 +43,7 @@ func prerequisiteSummary(checks []*storage.Check, base, repo, headSHA string) st
 	}
 	slices.Sort(lines)
 	var summary strings.Builder
-	const omitted = "More prerequisites remain; open the environment checks for all results."
+	const omitted = "More prerequisites remain. Open the environment checks for all results."
 	for _, line := range lines {
 		if summary.Len()+len(line)+len(omitted)+4 > maxCheckRunTextLength/3 {
 			summary.WriteString("\n\n" + omitted)

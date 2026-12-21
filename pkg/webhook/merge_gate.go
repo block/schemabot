@@ -1132,7 +1132,7 @@ func (h *Handler) failStoredCheckClosed(ctx context.Context, req *storage.MergeG
 		"requested_by", req.RequestedBy, "error", cause)
 
 	flipped, err := h.storeMergeGateBlock(ctx, req, check, schemaChangedReplanFailedBlock, fmt.Sprintf(
-		"schema for %s in %s changed (apply %s); re-plan failed — see server logs",
+		"schema for %s in %s changed (apply %s), and re-planning failed. See the server logs",
 		req.DatabaseName, req.Environment, req.ApplyIdentifier))
 	if err != nil {
 		return false, fmt.Errorf("fail stored check closed after re-plan failure: %w", err)
@@ -1164,7 +1164,7 @@ func (h *Handler) deferSiblingReplan(ctx context.Context, client *ghclient.Insta
 		return h.publishMergeGateBlock(ctx, client, req, check)
 	}
 	flipped, err := h.storeMergeGateBlock(ctx, req, check, schemaChangedReplanDeferredBlock, fmt.Sprintf(
-		"schema for %s in %s changed (apply %s); re-run this check to re-plan",
+		"schema for %s in %s changed (apply %s). Re-run this check to re-plan",
 		req.DatabaseName, req.Environment, req.ApplyIdentifier))
 	if err != nil {
 		return fmt.Errorf("defer re-plan past the re-plan cap: %w", err)

@@ -198,7 +198,7 @@ func TestUnmanagedSchemaDirMessageBoundsTheList(t *testing.T) {
 		"- `` db/orders/schema/we`ird.sql `` (database `orders`)\n" +
 		"- and 1 more, in `db/shipping/schema`\n" +
 		"\n" +
-		"Restore the `schemabot.yaml` config for these directories, or ask whoever runs SchemaBot to remove the directory from `allowed_dirs` in the server config to offboard it."
+		"Restore the `schemabot.yaml` config for these directories, or remove the directory from `allowed_dirs` in the server config to offboard it."
 	assert.Equal(t, want, msg)
 	assert.NotContains(t, msg, "db/shipping/schema/parcels.sql", "the file past the bound is counted, not named")
 }
@@ -287,7 +287,7 @@ func TestUnmanagedSchemaDirCheckRunKeepsListAndRemedy(t *testing.T) {
 	summary := (<-checkRuns).Output.Summary
 	assert.Equal(t, h.unmanagedSchemaDirMessage(repo, unmanagedGuardSixFiles), summary)
 	assert.Contains(t, summary, "- `db/billing/schema/invoices.sql` (database `orders`)\n- `db/catalog/schema/items.sql`")
-	assert.Contains(t, summary, "- and 1 more, in `db/shipping/schema`\n\nRestore the `schemabot.yaml` config for these directories, or ask whoever runs SchemaBot to remove the directory from `allowed_dirs` in the server config to offboard it.")
+	assert.Contains(t, summary, "- and 1 more, in `db/shipping/schema`\n\nRestore the `schemabot.yaml` config for these directories, or remove the directory from `allowed_dirs` in the server config to offboard it.")
 	assert.NotContains(t, summary, "&#96;", "the summary keeps its code spans instead of escaping their backticks")
 }
 

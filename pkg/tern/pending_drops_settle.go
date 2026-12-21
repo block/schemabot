@@ -247,7 +247,7 @@ func (s *Server) SettlePendingDrop(ctx context.Context, req *ternv1.SettlePendin
 		}
 		// The raw error can name the server's address, account, or driver
 		// internals, so the caller is told only where to look.
-		return nil, status.Error(codes.Internal, "settle pending drop failed; see data plane logs")
+		return nil, status.Error(codes.Internal, "settle pending drop failed. See data plane logs")
 	}
 	return resp, nil
 }

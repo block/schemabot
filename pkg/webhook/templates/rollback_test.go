@@ -106,9 +106,8 @@ func TestRenderRollbackUnsafeChangesBlocked(t *testing.T) {
 		assert.Contains(t, rendered, "DROP TABLE `audit_log`")
 		assert.Contains(t, rendered, "**⛔ Rollback rejected**: 1 unsafe change detected")
 		assert.Contains(t, rendered, "1. `audit_log`: DROP TABLE removes all data")
-		assert.Contains(t, rendered, "Add `--allow-unsafe` to confirm 1 unsafe change on `audit_log`:\n   ```\n   schemabot rollback-confirm -e staging\n   ```")
-		assert.NotContains(t, rendered, "--allow-unsafe\n```", "consenting to destroy data takes typing the flag, so the pasteable command leaves it out")
-		assert.Contains(t, rendered, "The lock still pins this rollback plan")
+		assert.Contains(t, rendered, "Post this command to confirm 1 unsafe change on `audit_log`:\n   ```\n   schemabot rollback-confirm -e staging --allow-unsafe\n   ```")
+		assert.Contains(t, rendered, "The lock still pins this rollback plan, so the command above confirms the plan shown here.")
 		assert.Contains(t, rendered, "```\nschemabot unlock\n```")
 		assert.NotContains(t, rendered, "schemabot apply")
 	})
@@ -117,7 +116,7 @@ func TestRenderRollbackUnsafeChangesBlocked(t *testing.T) {
 		tenantData := data
 		tenantData.Tenant = "acme"
 		rendered := RenderRollbackUnsafeChangesBlocked(tenantData)
-		assert.Contains(t, fencedCommands(t, rendered), "schemabot rollback-confirm -e staging --tenant acme")
+		assert.Contains(t, fencedCommands(t, rendered), "schemabot rollback-confirm -e staging --tenant acme --allow-unsafe")
 		assert.Contains(t, rendered, "```\nschemabot unlock --tenant acme\n```")
 	})
 
@@ -125,14 +124,14 @@ func TestRenderRollbackUnsafeChangesBlocked(t *testing.T) {
 		deferredData := data
 		deferredData.DeferCutover = true
 		rendered := RenderRollbackUnsafeChangesBlocked(deferredData)
-		assert.Contains(t, fencedCommands(t, rendered), "schemabot rollback-confirm -e staging --defer-cutover")
+		assert.Contains(t, fencedCommands(t, rendered), "schemabot rollback-confirm -e staging --defer-cutover --allow-unsafe")
 	})
 
 	t.Run("discloses direct execution before the re-issue command", func(t *testing.T) {
 		directData := data
 		directData.DirectChanges = []DirectChangeData{{Table: "users", Reason: "the table has ~1,240 rows"}}
 		rendered := RenderRollbackUnsafeChangesBlocked(directData)
-		disclosure := strings.Index(rendered, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit")
+		disclosure := strings.Index(rendered, "⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit")
 		require.GreaterOrEqual(t, disclosure, 0, "the refusal discloses the direct execution the re-issued command confirms")
 		assert.Contains(t, rendered, "`users`: the table has \\~1,240 rows")
 		assert.Less(t, disclosure, strings.Index(rendered, "schemabot rollback-confirm -e staging"), "the disclosure comes before the command that confirms it")

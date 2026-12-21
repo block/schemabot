@@ -96,7 +96,7 @@ func (s *Service) resolveStorageSchemaTarget(deployment, environment string) (*s
 		service := s.localStorageSchemaService()
 		if service == nil {
 			return nil, storageSchemaTargetFault(http.StatusNotImplemented,
-				"this server does not expose its own storage schema: it was built without a storage schema service, so there is no storage it can name; name a deployment to read a data plane's storage instead")
+				"this server does not expose its own storage schema: it was built without a storage schema service, so there is no storage it can name. Name a deployment to read a data plane's storage instead")
 		}
 		return &storageSchemaTarget{service: service}, nil
 	}
@@ -126,7 +126,7 @@ func (s *Service) resolveStorageSchemaTarget(deployment, environment string) (*s
 		// Saying so beats reporting this server's storage under the
 		// deployment's name.
 		return nil, storageSchemaTargetFault(http.StatusInternalServerError,
-			"deployment %q environment %q has a configured data plane endpoint but resolves to an in-process client (%T), so its storage cannot be read remotely; check that no locally configured database shares the name %q",
+			"deployment %q environment %q has a configured data plane endpoint but resolves to an in-process client (%T), so its storage cannot be read remotely. Check that no locally configured database shares the name %q",
 			deployment, environment, client, deployment)
 	}
 	return &storageSchemaTarget{deployment: deployment, environment: environment, service: service}, nil
@@ -290,7 +290,7 @@ func (s *Service) handleStorageSchemaApply(w http.ResponseWriter, r *http.Reques
 			"environment", target.environment,
 			"has_planned", planned != nil,
 			"has_remaining", remaining != nil)
-		s.writeError(w, http.StatusInternalServerError, "storage schema apply returned an incomplete result; check the target's logs for whether it converged")
+		s.writeError(w, http.StatusInternalServerError, "storage schema apply returned an incomplete result. Check the target's logs for whether it converged")
 		return
 	}
 	if s.refuseUnhonoredConvergence(w, target, req.SchemaSource, planned, remaining) {
@@ -380,12 +380,12 @@ func (s *Service) writeStorageSchemaFailure(w http.ResponseWriter, err error, su
 	switch status.Code(err) {
 	case codes.Unimplemented:
 		s.writeError(w, http.StatusNotImplemented,
-			summary+": the answering deployment does not serve storage schema requests; it is running a release that predates them, so upgrade that deployment and retry")
+			summary+". The answering deployment does not serve storage schema requests. It is running a release that predates them, so upgrade that deployment and retry")
 	case codes.Unavailable:
 		s.writeErrorCode(w, http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable,
-			summary+": the answering deployment could not be reached; check that it is healthy and retry")
+			summary+". The answering deployment could not be reached. Check that it is healthy and retry")
 	default:
-		s.writeError(w, http.StatusInternalServerError, summary+"; see the answering deployment's logs")
+		s.writeError(w, http.StatusInternalServerError, summary+". See the answering deployment's logs")
 	}
 }
 
@@ -442,7 +442,7 @@ func (s *Service) refuseUnverifiedNamedSchema(ctx context.Context, w http.Respon
 			"environment", target.environment,
 			"asked_schema_source", req.SchemaSource)
 		s.writeError(w, http.StatusBadGateway,
-			"the target returned no report when asked which schema it would converge, so nothing was converged; see the answering deployment's logs")
+			"the target returned no report when asked which schema it would converge, so nothing was converged. See the answering deployment's logs")
 		return true
 	}
 	return s.refuseUnhonoredSchema(w, target, storageSchemaApplyOperation, req.SchemaSource, report)
@@ -539,7 +539,7 @@ func (s *Service) refuseUnhonoredSchema(w http.ResponseWriter, target *storageSc
 		"answered_schema_source", report.SchemaSource,
 		"answered_version", report.Version)
 	s.writeError(w, http.StatusBadGateway, fmt.Sprintf(
-		"the target answered about %q, not the schema that was asked for; it is running a release that does not accept a named schema and worked from its own embedded files instead. Upgrade that target, or address a release that carries this schema",
+		"the target answered about %q, not the schema that was asked for. It is running a release that does not accept a named schema and worked from its own embedded files instead. Upgrade that target, or address a release that carries this schema",
 		report.SchemaSource))
 	return true
 }
@@ -667,7 +667,7 @@ func validateStorageSchemaSource(files map[string]string, schemaSource string) e
 	case len(files) > 0 && source == "":
 		return fmt.Errorf("schema_files was sent without schema_source: an answer has to say which schema it used, so name the source (a release, a directory) alongside the files")
 	case len(files) == 0 && source != "":
-		return fmt.Errorf("schema_source %q was sent without schema_files: with no files this server's own embedded schema would be used and reported under that name; send the files, or drop schema_source to use the embedded schema", source)
+		return fmt.Errorf("schema_source %q was sent without schema_files: with no files this server's own embedded schema would be used and reported under that name. Send the files, or drop schema_source to use the embedded schema", source)
 	default:
 		return nil
 	}

@@ -58,7 +58,7 @@ const commentFitPasses = 6 + lintFitPasses
 // operator knows the statement shown is incomplete and where to look instead.
 // It is the marker for DDL whose stored plan is not known; DDL from a stored
 // plan names the command that prints that plan instead (planPointer).
-const ddlTruncatedMarker = "_DDL truncated to fit GitHub's comment size limit; the desired schema is in this PR's schema files._\n"
+const ddlTruncatedMarker = "_DDL truncated to fit GitHub's comment size limit. The desired schema is in this PR's schema files._\n"
 
 // planPointer follows a DDL block that was cut to fit the budget when the DDL
 // comes from a stored plan. The schema files hold the desired schema, not the
@@ -69,7 +69,7 @@ const ddlTruncatedMarker = "_DDL truncated to fit GitHub's comment size limit; t
 // because every other schemabot command a comment names is a PR-comment
 // command, and this one is not.
 func planPointer(plan string, ref storedPlanRef, notes []string) string {
-	marker := "_DDL truncated to fit GitHub's comment size limit; the full " + plan + " is available from the CLI with " + ref.listCommand()
+	marker := "_DDL truncated to fit GitHub's comment size limit. The full " + plan + " is available from the CLI with " + ref.listCommand()
 	if len(notes) > 0 {
 		marker += " (" + strings.Join(notes, "; ") + ")"
 	}

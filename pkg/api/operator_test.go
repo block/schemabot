@@ -1832,7 +1832,7 @@ func TestCompletePendingControlRequestsIfApplyResolved(t *testing.T) {
 			wantCompleted: []storage.ControlOperation{storage.ControlOperationRevert}},
 		{op: storage.ControlOperationRevert, applyState: state.Apply.Completed,
 			wantFailed: []storage.ControlOperation{storage.ControlOperationRevert},
-			wantReason: "the schema change completed before the revert could take effect; the change is live on the target"},
+			wantReason: "the schema change completed before the revert could take effect. The change is live on the target"},
 		{op: storage.ControlOperationSkipRevert, applyState: state.Apply.Completed,
 			wantCompleted: []storage.ControlOperation{storage.ControlOperationSkipRevert}},
 		{op: storage.ControlOperationSkipRevert, applyState: state.Apply.Reverted,

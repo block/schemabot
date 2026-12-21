@@ -15,7 +15,11 @@ import (
 // Preserve the cause for diagnostic callers while displaying only safe error
 // categories and server codes, never driver text that may contain credentials.
 type setupConnectionError struct {
+	// message says what failed, and fix what to do about it. The cause's
+	// category or server code goes between them, so the reader meets the
+	// reason before the next step.
 	message string
+	fix     string
 	cause   error
 	// checksConnection marks a failure to establish the connection itself.
 	// Only then does an identified cause replace the caller's line: a
@@ -26,20 +30,29 @@ type setupConnectionError struct {
 
 // connectionCheckError is the error of a step that establishes the
 // connection, so an identified cause names itself and its fix.
-func connectionCheckError(message string, cause error) *setupConnectionError {
-	return &setupConnectionError{message: message, cause: cause, checksConnection: true}
+func connectionCheckError(failure setupConnectionError) *setupConnectionError {
+	failure.checksConnection = true
+	return &failure
 }
 
 // Error names the cause and its fix in one line when the step was the
 // connection check and the cause is one SchemaBot can identify. Every other
-// failure keeps the caller's line, with the error category or server code.
+// failure keeps the caller's line, with the error category or server code in
+// parentheses before the fix.
 func (e *setupConnectionError) Error() string {
 	if e.checksConnection {
 		if failure, ok := identifiedConnectionFailure(e.cause); ok {
 			return failure
 		}
 	}
-	return e.message + ": " + connectionFailureReason(e.cause)
+	text := e.message
+	if e.cause != nil {
+		text += " (" + connectionFailureReason(e.cause) + ")"
+	}
+	if e.fix != "" {
+		text += ". " + e.fix
+	}
+	return text
 }
 func (e *setupConnectionError) Unwrap() error { return e.cause }
 
@@ -77,27 +90,27 @@ func identifiedConnectionFailure(err error) (string, bool) {
 	if errors.As(err, &mysqlError) {
 		switch mysqlError.Number {
 		case mysqlAccessDenied:
-			return "the server denied access for that user and password; check them in the connection string", true
+			return "the server denied access for that user and password. Check them in the connection string", true
 		case mysqlUnknownDatabase:
-			return "that database does not exist on the server; check the database name in the connection string", true
+			return "that database does not exist on the server. Check the database name in the connection string", true
 		}
 		return "", false
 	}
 	if errors.Is(err, mysql.ErrNoTLS) {
-		return "the server does not offer TLS, which the connection's tls setting requires; connect to an endpoint that offers TLS, or change tls in the connection string", true
+		return "the server does not offer TLS, which the connection's tls setting requires. Connect to an endpoint that offers TLS, or change tls in the connection string", true
 	}
 	if requiresTLS(err) && serverRefusedTLS(err) {
-		return "the server does not offer TLS, which the connection's sslmode requires; connect to an endpoint that offers TLS, or change sslmode in the connection string", true
+		return "the server does not offer TLS, which the connection's sslmode requires. Connect to an endpoint that offers TLS, or change sslmode in the connection string", true
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return "the connection check timed out; check the host and port, and that your network can reach the server", true
+		return "the connection check timed out. Check the host and port, and that your network can reach the server", true
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) {
-		return "the server refused the connection; check that the database is running and that the host and port are right", true
+		return "the server refused the connection. Check that the database is running and that the host and port are right", true
 	}
 	var dns *net.DNSError
 	if errors.As(err, &dns) {
-		return "the database hostname could not be resolved; check the host in the connection string and your network connection", true
+		return "the database hostname could not be resolved. Check the host in the connection string and your network connection", true
 	}
 	return "", false
 }
@@ -114,11 +127,11 @@ func identifiedPostgresFailure(err error, code string) (string, bool) {
 	case pgInvalidPassword:
 		// PostgreSQL answers a role that does not exist with this code too,
 		// so the fix names both the user and the password.
-		return fmt.Sprintf("the server rejected the password for %s; check the user name and password in the connection string", user), true
+		return fmt.Sprintf("the server rejected the password for %s. Check the user name and password in the connection string", user), true
 	case pgInvalidAuthorizationSpec:
-		return fmt.Sprintf("the server does not accept %s from this client; check the user name, and that the server's client authentication rules allow it", user), true
+		return fmt.Sprintf("the server does not accept %s from this client. Check the user name, and that the server's client authentication rules allow it", user), true
 	case pgInvalidCatalogName:
-		return fmt.Sprintf("%s does not exist on the server; check the database name in the connection string", database), true
+		return fmt.Sprintf("%s does not exist on the server. Check the database name in the connection string", database), true
 	}
 	return "", false
 }
