@@ -478,21 +478,33 @@ func matchTargetRemedy(environments []string, tenant string) string {
 	return "\n**To clear this:** " + checkstate.MatchTargetRemedy(commands...) + "\n"
 }
 
-// removedSchemaRemedy says what clears the rows of applies that settled after
-// the pull request stopped changing their database, or returns "" when no
-// contribution is one. It is the remedy `checks show` gives each such row.
-func removedSchemaRemedy(checks []*storage.Check, tenant string) string {
+// settledApplyRemedy says what clears the rows a person reconciles once their
+// apply has settled: failed applies, and applies that settled after the pull
+// request stopped changing their database. It returns "" when no contribution
+// is either. The two give one remedy however they mix, so a summary never names
+// two plans for the same environment: a row the pull request no longer changes
+// is cleared by the plan of its environment, the remedy `checks show` gives it,
+// and that plan covers the failed rows too, as failedApplyRemedy does when a
+// failed row's change was rolled back.
+func settledApplyRemedy(checks []*storage.Check, tenant string) string {
+	removed := environmentsOf(checks, awaitsReconciliationAfterRemoval)
+	if len(removed) == 0 {
+		return failedApplyRemedy(checks, tenant)
+	}
+	environments := append(environmentsOf(checks, settledApplyFailure), removed...)
+	slices.Sort(environments)
+	return matchTargetRemedy(environments, tenant)
+}
+
+// environmentsOf lists the environment of each check that matches.
+func environmentsOf(checks []*storage.Check, matches func(*storage.Check) bool) []string {
 	var environments []string
 	for _, c := range checks {
-		if awaitsReconciliationAfterRemoval(c) {
+		if matches(c) {
 			environments = append(environments, c.Environment)
 		}
 	}
-	if len(environments) == 0 {
-		return ""
-	}
-	slices.Sort(environments)
-	return matchTargetRemedy(environments, tenant)
+	return environments
 }
 
 // actionRequiredTally counts what holds an action_required aggregate open, by
@@ -715,11 +727,11 @@ func aggregateSummary(checks []*storage.Check, conclusion string, stopped stoppe
 		summary = buildAggregateTable(checks, stopped, progress)
 	case checkConclusionFailure:
 		title = failedAggregateTitle(checks)
-		remedy := failedApplyRemedy(checks, tenant) + blockedPlanRemedy(checks)
+		remedy := settledApplyRemedy(checks, tenant) + blockedPlanRemedy(checks)
 		summary = buildAggregateTableWithin(checks, stopped, progress, len(remedy)) + remedy
 	case checkConclusionActionRequired:
 		title = tallyActionRequired(checks, stopped).title()
-		remedy := removedSchemaRemedy(checks, tenant)
+		remedy := settledApplyRemedy(checks, tenant)
 		summary = buildAggregateTableWithin(checks, stopped, progress, len(remedy)) + remedy
 	default:
 		// in_progress — conclusion is empty
@@ -756,7 +768,8 @@ func aggregateSummary(checks []*storage.Check, conclusion string, stopped stoppe
 		default:
 			title = "Apply in progress"
 		}
-		summary = buildAggregateTable(checks, stopped, progress)
+		remedy := settledApplyRemedy(checks, tenant)
+		summary = buildAggregateTableWithin(checks, stopped, progress, len(remedy)) + remedy
 	}
 	return title, summary
 }

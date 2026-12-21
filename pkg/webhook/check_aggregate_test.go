@@ -876,3 +876,42 @@ func TestAggregateSummaryNamesTheReconciliationARemovedSchemaChangeOwes(t *testi
 	assert.Contains(t, summary, "1 alter")
 	assert.Contains(t, summary, remedy)
 }
+
+// A PR's apply created a table in staging, then a push removed the change from
+// the PR, and another database's row keeps the aggregate from settling on
+// reconciliation alone: its plan failed, its apply failed in production, or
+// its apply is still running. The summary still ends with the plan that clears
+// the removed change, named once, and covers the failed apply with it.
+func TestAggregateSummaryNamesTheReconciliationBesideOtherBlockers(t *testing.T) {
+	removed := &storage.Check{DatabaseName: "orders", DatabaseType: "mysql", Environment: "staging", ApplyID: 9,
+		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, HasChanges: true,
+		BlockingReason: schemaRemovedAfterApplyBlock.blockingReason, ErrorMessage: schemaRemovedAfterApplyBlock.message}
+	failedPlan := &storage.Check{DatabaseName: "users", DatabaseType: "mysql", Environment: "staging",
+		Status: checkStatusCompleted, Conclusion: checkConclusionFailure, ErrorMessage: "plan failed"}
+	failedApply := &storage.Check{DatabaseName: "users", DatabaseType: "mysql", Environment: "production", ApplyID: 10,
+		Status: checkStatusCompleted, Conclusion: checkConclusionFailure, HasChanges: true, ErrorMessage: "apply failed"}
+	running := &storage.Check{DatabaseName: "users", DatabaseType: "mysql", Environment: "staging", ApplyID: 11,
+		Status: checkStatusInProgress, HasChanges: true}
+	stagingOnly := "**To clear this:** " + checkstate.MatchTargetRemedy(checkstate.PlanEnvironmentCommand("staging", ""))
+	bothEnvironments := "**To clear this:** " + checkstate.MatchTargetRemedy(
+		checkstate.PlanEnvironmentCommand("production", ""), checkstate.PlanEnvironmentCommand("staging", ""))
+
+	for _, tc := range []struct {
+		name       string
+		checks     []*storage.Check
+		conclusion string
+		remedy     string
+	}{
+		{name: "failed plan", checks: []*storage.Check{removed, failedPlan}, conclusion: checkConclusionFailure, remedy: stagingOnly},
+		{name: "failed apply", checks: []*storage.Check{removed, failedApply}, conclusion: checkConclusionFailure, remedy: bothEnvironments},
+		{name: "running apply", checks: []*storage.Check{removed, running}, conclusion: "", remedy: stagingOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conclusion, _ := computeAggregate(tc.checks, nil)
+			require.Equal(t, tc.conclusion, conclusion)
+			_, summary := aggregateSummary(tc.checks, conclusion, nil, nil, "")
+			assert.Contains(t, summary, tc.remedy)
+			assert.Equal(t, 1, strings.Count(summary, "**To clear this:**"), "one remedy covers every blocked row")
+		})
+	}
+}
