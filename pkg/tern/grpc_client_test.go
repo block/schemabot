@@ -1129,6 +1129,8 @@ type mockApplyOperationStore struct {
 	ops          map[int64]*storage.ApplyOperation
 	saveErr      error
 	savedResumes []*storage.EngineResumeState
+	// progressSaves counts SaveProgressMetadata writes.
+	progressSaves int
 	// operationIDWriteErr fails any SaveExternalID that carries a remote
 	// operation id, standing in for a pod that dies before that id reaches
 	// storage.
@@ -1391,6 +1393,67 @@ func TestGRPCClientMirrorsRemoteDisplayMetadata(t *testing.T) {
 		assert.Empty(t, blob, "a failed operation load returns the unchanged lastBlob")
 		assert.Empty(t, ops.savedResumes, "no write when the context can't be preserved")
 	})
+}
+
+func (m *mockApplyOperationStore) SaveProgressMetadata(_ context.Context, operationID int64, metadata map[string]string) error {
+	if m.saveErr != nil {
+		return m.saveErr
+	}
+	op, ok := m.ops[operationID]
+	if !ok {
+		return storage.ErrApplyOperationNotFound
+	}
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		return fmt.Errorf("encode progress metadata for apply_operation %d: %w", operationID, err)
+	}
+	op.ProgressMetadata = string(encoded)
+	m.progressSaves++
+	return nil
+}
+
+// A stopped remote change reports how long it can wait and still resume, and
+// the data plane stores that window where only its own surfaces see it. The
+// control plane copies it onto its own operation so the PR comment and the CLI
+// show the deadline, keeps the progress fields already there, skips the write
+// when a later poll reports the same window, and removes the window once the
+// remote change runs again.
+func TestGRPCClientMirrorsRemoteResumeWindow(t *testing.T) {
+	ops := &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		7: {ID: 7, ApplyID: 100, ProgressMetadata: `{"phase":"copy"}`},
+	}}
+	client := &GRPCClient{storage: &mockStorage{operations: ops}}
+	apply := &storage.Apply{ID: 100, ApplyIdentifier: "apply-x", Engine: storage.EngineSpirit}
+	scope := applyTaskScope{applyOperationID: 7, operation: ops.ops[7], multiOperation: true}
+	var last remoteResumeWindowMirror
+	stored := func() map[string]string {
+		md, err := ops.ops[7].ParseProgressMetadata()
+		require.NoError(t, err)
+		return md
+	}
+
+	stopped := &ternv1.ProgressResponse{State: ternv1.State_STATE_STOPPED, Metadata: map[string]string{
+		apitypes.ResumeWindowMetadataKey: "open",
+		apitypes.ResumeByMetadataKey:     "2099-06-20T12:00:00Z",
+		"remote_only":                    "kept on the data plane",
+	}}
+	client.mirrorRemoteResumeWindow(t.Context(), apply, scope, stopped, &last)
+	assert.Equal(t, map[string]string{
+		"phase":                          "copy",
+		apitypes.ResumeWindowMetadataKey: "open",
+		apitypes.ResumeByMetadataKey:     "2099-06-20T12:00:00Z",
+	}, stored())
+
+	client.mirrorRemoteResumeWindow(t.Context(), apply, scope, stopped, &last)
+	assert.Equal(t, 1, ops.progressSaves, "a poll reporting the same window does not write again")
+
+	running := &ternv1.ProgressResponse{State: ternv1.State_STATE_RUNNING, Metadata: map[string]string{
+		apitypes.ResumeWindowMetadataKey: "open",
+		apitypes.ResumeByMetadataKey:     "2099-06-20T12:00:00Z",
+	}}
+	client.mirrorRemoteResumeWindow(t.Context(), apply, scope, running, &last)
+	assert.Equal(t, map[string]string{"phase": "copy"}, stored(), "a running change has no window to resume within")
+	assert.Equal(t, 2, ops.progressSaves)
 }
 
 func (m *mockStorage) Applies() storage.ApplyStore {
@@ -8899,7 +8962,7 @@ func TestGRPCClient_ProcessPendingRevert(t *testing.T) {
 	}{
 		{applyState: state.Apply.Reverted, wantStatus: storage.ControlRequestCompleted},
 		{applyState: state.Apply.Completed, wantStatus: storage.ControlRequestFailed,
-			wantError: "the schema change completed before the revert could take effect; the change is live on the target"},
+			wantError: "the schema change completed before the revert could take effect. The change is live on the target"},
 		{applyState: state.Apply.Failed, wantStatus: storage.ControlRequestFailed,
 			wantError: "the schema change reached Failed before the revert could take effect"},
 		{applyState: state.Apply.Reverting, wantStatus: storage.ControlRequestPending},
@@ -10711,11 +10774,12 @@ func TestClearObserverIfCurrent(t *testing.T) {
 	client.observers[1] = newReg
 	assert.False(t, client.clearObserverIfCurrent(1, oldReg),
 		"a replaced observer must not clear its replacement")
-	assert.Same(t, newObs, client.getObserver(1), "the replacement stays registered")
+	require.NotNil(t, client.currentRegistration(1), "the replacement stays registered")
+	assert.Same(t, newObs, client.currentRegistration(1).observer)
 
 	assert.True(t, client.clearObserverIfCurrent(1, newReg),
 		"the current observer clears itself")
-	assert.Nil(t, client.getObserver(1))
+	assert.Nil(t, client.currentRegistration(1))
 }
 
 // A superseded observer never publishes again — the new apply owner's observer
@@ -10741,7 +10805,7 @@ func TestObserverPollStopsForSupersededObserver(t *testing.T) {
 	client.SetObserver(applyID, obs)
 
 	require.Eventually(t, func() bool {
-		return client.getObserver(applyID) == nil
+		return client.currentRegistration(applyID) == nil
 	}, 5*time.Second, 10*time.Millisecond,
 		"the poll loop must unregister a superseded observer and stop")
 	assert.Zero(t, obs.progressCalls.Load(), "a superseded observer receives no further progress callbacks")
@@ -11059,7 +11123,7 @@ func TestObserverPollKeepsAnObserverRegisteredDuringTerminal(t *testing.T) {
 				"the resumed apply's observer must receive progress")
 
 			applies.setState(state.Apply.Completed)
-			require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+			require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.currentRegistration(applyID) == nil },
 				5*time.Second, 10*time.Millisecond,
 				"the resumed apply's observer must receive its terminal update and then be cleared")
 			assert.Equal(t, int32(1), stopped.terminal.Load(), "the stopped observer's terminal update runs once")
@@ -11123,13 +11187,14 @@ func TestObserverPollHoldsTheStopBackFromAnObserverRegisteredWhileStopped(t *tes
 
 	waitForTicks(t, applies, 5)
 	assert.Equal(t, int32(0), resumed.terminal.Load(), "the resumed observer must not receive the earlier stop")
-	assert.Same(t, resumed, client.getObserver(applyID), "the resumed observer must stay registered")
+	require.NotNil(t, client.currentRegistration(applyID), "the resumed observer must stay registered")
+	assert.Same(t, resumed, client.currentRegistration(applyID).observer)
 
 	applies.setState(state.Apply.Running)
 	require.Eventually(t, func() bool { return resumed.progress.Load() > 0 },
 		5*time.Second, 10*time.Millisecond, "the resumed apply's observer must receive progress")
 	applies.setState(state.Apply.Completed)
-	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.currentRegistration(applyID) == nil },
 		5*time.Second, 10*time.Millisecond, "the resumed apply's observer must receive its terminal update and then be cleared")
 	assert.Equal(t, int32(1), stopped.terminal.Load())
 }
@@ -11151,7 +11216,7 @@ func TestObserverPollDeliversASecondStopAfterTheApplyResumes(t *testing.T) {
 		5*time.Second, 10*time.Millisecond, "the resumed apply's observer must receive progress")
 
 	applies.setState(state.Apply.Stopped)
-	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.currentRegistration(applyID) == nil },
 		5*time.Second, 10*time.Millisecond, "the second stop must reach the resumed observer before the grace ends")
 	// Clearing the observer ends the poll, so nothing can deliver it again.
 	assert.Equal(t, int32(1), stopped.terminal.Load())
@@ -11170,7 +11235,7 @@ func TestObserverPollDeliversTheStopOnceTheHandoffGracePasses(t *testing.T) {
 	client.SetObserver(applyID, resumed)
 	close(stopped.release)
 
-	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.currentRegistration(applyID) == nil },
 		5*time.Second, 10*time.Millisecond, "the observer of a start that never resumed must receive the stop and be cleared")
 }
 
@@ -11191,7 +11256,7 @@ func TestObserverPollKeepsAReplacementWhenTheTerminalUpdatePanics(t *testing.T) 
 	require.Eventually(t, func() bool { return resumed.progress.Load() > 0 },
 		5*time.Second, 10*time.Millisecond, "the replacement must be polled after the panic")
 	applies.setState(state.Apply.Completed)
-	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.getObserver(applyID) == nil },
+	require.Eventually(t, func() bool { return resumed.terminal.Load() == 1 && client.currentRegistration(applyID) == nil },
 		5*time.Second, 10*time.Millisecond)
 }
 
@@ -11205,7 +11270,7 @@ func TestObserverPollTreatsAReattachedObserverAsTheSameRegistration(t *testing.T
 	client.SetObserver(applyID, stopped)
 	close(stopped.release)
 
-	require.Eventually(t, func() bool { return client.getObserver(applyID) == nil },
+	require.Eventually(t, func() bool { return client.currentRegistration(applyID) == nil },
 		5*time.Second, 10*time.Millisecond, "the observer is cleared after its terminal update")
 	waitForTicks(t, applies, 0)
 	assert.Equal(t, int32(1), stopped.terminal.Load())

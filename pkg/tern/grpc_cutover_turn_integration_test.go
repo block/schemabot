@@ -584,7 +584,7 @@ func TestGRPCClient_DeferredCutoverSetFailedByTheDataPlaneAfterAcceptingFails(t 
 	require.NoError(t, err)
 	require.NotNil(t, settled)
 	assert.Equal(t, storage.ControlRequestFailed, settled.Status)
-	assert.Equal(t, "cutover reached 0 of the 2 operations it was sent for; engine refused the cutover", settled.ErrorMessage)
+	assert.Equal(t, "cutover reached 0 of the 2 operations it was sent for (engine refused the cutover)", settled.ErrorMessage)
 	assert.Equal(t, pending.Revision, settled.Revision, "the failure settles the command that was sent")
 }
 
@@ -598,7 +598,7 @@ func TestGRPCClient_DeferredCutoverSetRefusedByTheDataPlaneFails(t *testing.T) {
 	}
 	_, dsn := setupMySQLContainer(t)
 	stor := createControlPlaneStorage(t, dsn)
-	server := &capturingTernServer{cutoverAccepted: false, cutoverMessage: "a cutover of apply remote-eu for operation 41 is still pending; this cutover for operation 42 was not queued"}
+	server := &capturingTernServer{cutoverAccepted: false, cutoverMessage: "a cutover of apply remote-eu for operation 41 is still pending. This cutover for operation 42 was not queued"}
 	client, cleanup := testCapturingGRPCClient(t, server)
 	defer cleanup()
 	client.storage = stor
@@ -726,7 +726,7 @@ func TestGRPCClient_DeferredCutoverSetShareUnansweredForTheWindowSettlesAsUnconf
 	settled, err := stor.ControlRequests().GetByOperation(t.Context(), apply.ID, storage.ControlOperationCutover)
 	require.NoError(t, err)
 	assert.Equal(t, storage.ControlRequestFailed, settled.Status)
-	assert.Equal(t, "cutover reached 0 of the 2 operations it was sent for; "+remoteCutoverOutcomeUnconfirmedMessage, settled.ErrorMessage)
+	assert.Equal(t, "cutover reached 0 of the 2 operations it was sent for ("+remoteCutoverOutcomeUnconfirmedMessage+")", settled.ErrorMessage)
 	logs, err := stor.ApplyLogs().List(t.Context(), storage.ApplyLogFilter{ApplyID: apply.ID})
 	require.NoError(t, err)
 	var messages []string

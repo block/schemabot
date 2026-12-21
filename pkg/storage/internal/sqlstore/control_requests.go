@@ -85,15 +85,8 @@ func (s *controlRequestStore) listStrandedPending(ctx context.Context, limit int
 	}
 	defer utils.CloseAndLog(rows)
 
-	var stranded []*storage.ApplyControlRequest
-	for rows.Next() {
-		req, err := scanControlRequest(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan stranded control request: %w", err)
-		}
-		stranded = append(stranded, req)
-	}
-	if err := rows.Err(); err != nil {
+	stranded, err := scanRows(rows, scanControlRequest)
+	if err != nil {
 		return nil, fmt.Errorf("read stranded control requests: %w", err)
 	}
 	if len(stranded) == 0 {
@@ -835,15 +828,8 @@ func (s *controlRequestStore) ListPending(ctx context.Context, applyID int64) ([
 	}
 	defer utils.CloseAndLog(rows)
 
-	var requests []*storage.ApplyControlRequest
-	for rows.Next() {
-		req, err := scanControlRequest(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan pending control request for apply %d: %w", applyID, err)
-		}
-		requests = append(requests, req)
-	}
-	if err := rows.Err(); err != nil {
+	requests, err := scanRows(rows, scanControlRequest)
+	if err != nil {
 		return nil, fmt.Errorf("read pending control requests for apply %d: %w", applyID, err)
 	}
 	return requests, nil
@@ -1002,15 +988,8 @@ func (s *controlRequestStore) ListSettled(ctx context.Context, applyID int64) ([
 	}
 	defer utils.CloseAndLog(rows)
 
-	var requests []*storage.ApplyControlRequest
-	for rows.Next() {
-		req, err := scanControlRequest(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan settled control request for apply %d: %w", applyID, err)
-		}
-		requests = append(requests, req)
-	}
-	if err := rows.Err(); err != nil {
+	requests, err := scanRows(rows, scanControlRequest)
+	if err != nil {
 		return nil, fmt.Errorf("read settled control requests for apply %d: %w", applyID, err)
 	}
 	return requests, nil
@@ -1028,15 +1007,8 @@ func (s *controlRequestStore) ListByApply(ctx context.Context, applyID int64) ([
 	}
 	defer utils.CloseAndLog(rows)
 
-	var requests []*storage.ApplyControlRequest
-	for rows.Next() {
-		req, err := scanControlRequest(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan control request for apply %d: %w", applyID, err)
-		}
-		requests = append(requests, req)
-	}
-	if err := rows.Err(); err != nil {
+	requests, err := scanRows(rows, scanControlRequest)
+	if err != nil {
 		return nil, fmt.Errorf("read control requests for apply %d: %w", applyID, err)
 	}
 	return requests, nil

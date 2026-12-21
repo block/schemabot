@@ -6,10 +6,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -86,11 +85,7 @@ func TestMinimizeCommentUsesEnterpriseGraphQLPath(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(&http.Client{Transport: newGitHubRateLimitTransport(http.DefaultTransport)})
-	client.DisableRateLimitCheck = true
-	baseURL, err := url.Parse(server.URL + "/api/v3/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newGitHubClient(t, gh.WithTransport(newGitHubRateLimitTransport(http.DefaultTransport)), gh.WithDisableRateLimitCheck(), gh.WithURLs(new(server.URL+"/api/v3/"), nil))
 
 	mux.HandleFunc("POST /api/graphql", func(w http.ResponseWriter, _ *http.Request) {
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{

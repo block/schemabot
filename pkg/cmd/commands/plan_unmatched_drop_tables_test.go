@@ -136,7 +136,8 @@ func TestPlanCmd_SaysWhichDropTablesEntryNamesNoTable(t *testing.T) {
 }
 
 // `schemabot plan` of a frozen database says, before anyone applies, that
-// the apply would be refused now, and names a scheduled freeze with when it
+// the apply would be refused now, names the database the freeze covers rather
+// than the whole environment, and names a scheduled freeze with when it
 // starts, as the PR plan comment does. The CLI talks to the server's own plan
 // endpoint, so the output shows what the server actually returns.
 func TestPlanCmd_NamesTheFreezes(t *testing.T) {
@@ -151,7 +152,7 @@ func TestPlanCmd_NamesTheFreezes(t *testing.T) {
 	startsAt := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
 	endsAt := startsAt.Add(24 * time.Hour)
 	store := planOnlyStorage{freezes: []*storage.EnvironmentFreeze{
-		{Identifier: "freeze-0000000000000001", Environment: "staging", Kind: storage.FreezeKindOnDemand,
+		{Identifier: "freeze-0000000000000001", Environment: "staging", Databases: []string{"testdb"}, Kind: storage.FreezeKindOnDemand,
 			StartsAt: time.Now().Add(-time.Hour), Reason: "incident 42"},
 		{Identifier: "freeze-0000000000000002", Environment: "staging", Databases: []string{"testdb"}, Kind: storage.FreezeKindPlanned,
 			StartsAt: startsAt, EndsAt: &endsAt, Reason: "launch week"},
@@ -174,11 +175,11 @@ func TestPlanCmd_NamesTheFreezes(t *testing.T) {
 	require.NoError(t, runErr, out)
 
 	assert.Contains(t, out, "DROP TABLE `_jobs_old`", out)
-	assert.Contains(t, out, "❄️ staging is frozen, so applying this plan would be refused now.\n"+
-		"   freeze-0000000000000001  incident 42  (until lifted)\n"+
+	assert.Contains(t, out, "❄️ Database testdb in staging is frozen, so applying this plan would be refused now.\n"+
+		"   freeze-0000000000000001  incident 42  (database testdb, until lifted)\n"+
 		`Wait for the freeze to end before you apply. If this change can't wait, apply with --override "<reason>": as the server's override policy says, SchemaBot lets it through on your reason, or asks a freeze approver to approve it first.`+"\n", out)
 	assert.Contains(t, out, "❄️ A freeze is scheduled in staging.", out)
-	assert.Contains(t, out, "   freeze-0000000000000002  launch week  (starts "+startsAt.Format(time.RFC3339)+", until "+endsAt.Format(time.RFC3339)+")", out)
+	assert.Contains(t, out, "   freeze-0000000000000002  launch week  (database testdb, starts "+startsAt.Format(time.RFC3339)+", until "+endsAt.Format(time.RFC3339)+")", out)
 	assert.NotContains(t, out, "another database", "a freeze of another database is not named")
 }
 
