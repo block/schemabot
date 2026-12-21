@@ -3,6 +3,7 @@ package metrics
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -109,9 +110,9 @@ func TestRecordUnregisteredRepositoryWebhook(t *testing.T) {
 // App. The warning has no repo field, because the counter records no
 // repository.
 func TestRecordUnregisteredRepositoryWebhookWarnsOnceWithoutRepo(t *testing.T) {
-	seenUnknownWebhookMetricLabels = sync.Map{}
+	seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxUnknownWebhookMetricLabelWarnings)
 	t.Cleanup(func() {
-		seenUnknownWebhookMetricLabels = sync.Map{}
+		seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxUnknownWebhookMetricLabelWarnings)
 	})
 
 	var logs bytes.Buffer
@@ -138,9 +139,9 @@ func TestRecordUnregisteredRepositoryWebhookWarnsOnceWithoutRepo(t *testing.T) {
 }
 
 func TestRecordWebhookEventKnownObservedGitHubLabels(t *testing.T) {
-	seenUnknownWebhookMetricLabels = sync.Map{}
+	seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxUnknownWebhookMetricLabelWarnings)
 	t.Cleanup(func() {
-		seenUnknownWebhookMetricLabels = sync.Map{}
+		seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxUnknownWebhookMetricLabelWarnings)
 	})
 
 	reader := metric.NewManualReader()
@@ -181,12 +182,60 @@ func TestRecordWebhookEventKnownObservedGitHubLabels(t *testing.T) {
 		"pull_request:dequeued:processed": 1,
 	}, got)
 
-	var unknownLabels int
-	seenUnknownWebhookMetricLabels.Range(func(_, _ any) bool {
-		unknownLabels++
-		return true
+	assert.Zero(t, seenUnknownWebhookMetricLabels.len())
+}
+
+// Unknown event types come from request headers, so the set that keeps each
+// one to a single warning stops growing at its limit. Past the limit the
+// values are still counted under "unknown", the limit is logged once, and no
+// value gets a warning of its own.
+func TestUnknownWebhookLabelWarningsStayBounded(t *testing.T) {
+	seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(3)
+	t.Cleanup(func() {
+		seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxUnknownWebhookMetricLabelWarnings)
 	})
-	assert.Zero(t, unknownLabels)
+	var logs bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(previousLogger)
+	})
+
+	for i := range 10 {
+		RecordWebhookEvent(t.Context(), "default", fmt.Sprintf("made_up_event_%d", i), "", "", "invalid_signature")
+	}
+
+	assert.Equal(t, 3, seenUnknownWebhookMetricLabels.len(), "the set stops growing at its limit")
+	var perValue, limitReached int
+	for line := range strings.Lines(logs.String()) {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		switch entry["msg"] {
+		case "webhook metric label normalized to unknown":
+			perValue++
+		case "webhook metric labels normalized to unknown reached the warning limit; later values are folded without a warning":
+			limitReached++
+		}
+	}
+	assert.Equal(t, 3, perValue, "only the values the set remembers get a warning")
+	assert.Equal(t, 1, limitReached, "reaching the limit is logged once")
+}
+
+// The event type of a request whose origin is not proven is folded before it
+// is recorded, so the value that request chose is neither remembered nor
+// logged.
+func TestWebhookEventTypeLabelFoldsUnknownEvents(t *testing.T) {
+	seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxUnknownWebhookMetricLabelWarnings)
+	t.Cleanup(func() {
+		seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxUnknownWebhookMetricLabelWarnings)
+	})
+
+	assert.Equal(t, "pull_request", WebhookEventTypeLabel("pull_request"))
+	assert.Equal(t, UnknownWebhookLabel, WebhookEventTypeLabel("made_up_event"))
+	assert.Equal(t, UnknownWebhookLabel, WebhookEventTypeLabel(""))
+
+	RecordWebhookEvent(t.Context(), "default", WebhookEventTypeLabel("made_up_event"), "", "", "invalid_signature")
+	assert.Zero(t, seenUnknownWebhookMetricLabels.len(), "a folded event type is not remembered")
 }
 
 func assertMetricAttribute(t *testing.T, attrs attribute.Set, key string, want string) {

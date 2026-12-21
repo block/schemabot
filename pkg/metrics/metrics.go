@@ -1709,8 +1709,72 @@ const (
 
 var (
 	seenUnknownGitHubMetricLabels  sync.Map
-	seenUnknownWebhookMetricLabels sync.Map
+	seenUnknownWebhookMetricLabels = newUnknownLabelWarnings(maxUnknownWebhookMetricLabelWarnings)
 )
+
+// maxUnknownWebhookMetricLabelWarnings bounds how many distinct folded webhook
+// label values are remembered so each is warned about once. The values come
+// from request headers and payloads, so without a bound every new value would
+// be kept for the life of the process.
+const maxUnknownWebhookMetricLabelWarnings = 256
+
+// unknownLabelWarnings remembers the label values already warned about, up to
+// a fixed number of them. Once it is full it remembers nothing more, and every
+// further value is folded without a warning.
+type unknownLabelWarnings struct {
+	mu   sync.Mutex
+	max  int
+	seen map[string]struct{}
+	full bool
+}
+
+func newUnknownLabelWarnings(maxEntries int) *unknownLabelWarnings {
+	return &unknownLabelWarnings{max: maxEntries, seen: make(map[string]struct{})}
+}
+
+// observe reports whether key is new and gets a warning. When the set is
+// already full it reports false, and filled is true only for the first key
+// it turns away, so the warning that the limit was reached is logged once.
+func (w *unknownLabelWarnings) observe(key string) (warn, filled bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.seen[key]; ok {
+		return false, false
+	}
+	if len(w.seen) >= w.max {
+		filled = !w.full
+		w.full = true
+		return false, filled
+	}
+	w.seen[key] = struct{}{}
+	return true, false
+}
+
+// len reports how many label values the set remembers.
+func (w *unknownLabelWarnings) len() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.seen)
+}
+
+// UnknownWebhookLabel is the value a webhook metric records in place of an
+// event type or action it does not know.
+const UnknownWebhookLabel = "unknown"
+
+// maxLoggedUnknownLabelBytes is how much of a folded label value the warning
+// logs. The value can come from a request header of any length.
+const maxLoggedUnknownLabelBytes = 64
+
+// WebhookEventTypeLabel returns eventType when it is an event type the
+// webhook metrics know, and UnknownWebhookLabel otherwise. Callers recording
+// a request whose origin is not proven pass the event type through it, so a
+// header value an unsigned request chose is never remembered or logged.
+func WebhookEventTypeLabel(eventType string) string {
+	if knownWebhookEvents[eventType] {
+		return eventType
+	}
+	return UnknownWebhookLabel
+}
 
 // GitHubRequestSample describes a GitHub API request attempt observed by
 // SchemaBot — one sample per attempt, whether it produced an HTTP response or
@@ -1973,13 +2037,13 @@ func RecordWebhookEvent(ctx context.Context, appName, eventType, action, repo, s
 }
 
 func webhookEventAttributes(appName, eventType, action, repo, status string) []attribute.KeyValue {
-	if !knownWebhookEvents[eventType] {
+	if eventType != UnknownWebhookLabel && !knownWebhookEvents[eventType] {
 		logUnknownWebhookMetricLabel("schemabot.webhook.events_total", "event_type", eventType, appName, repo, status)
-		eventType = "unknown"
+		eventType = UnknownWebhookLabel
 	}
-	if !knownWebhookActions[action] {
+	if action != UnknownWebhookLabel && !knownWebhookActions[action] {
 		logUnknownWebhookMetricLabel("schemabot.webhook.events_total", "action", action, appName, repo, status)
-		action = "unknown"
+		action = UnknownWebhookLabel
 	}
 	if appName == "" {
 		appName = "default"
@@ -2005,10 +2069,22 @@ func webhookEventAttributes(appName, eventType, action, repo, status string) []a
 // be empty for instruments that do not carry one, so the event_status log field
 // only ever holds real statuses. repo is empty when the instrument records no
 // repository, and the repo log field is then left out rather than logged empty.
+//
+// It remembers at most maxUnknownWebhookMetricLabelWarnings tuples. Past that
+// it logs once that the limit was reached, and folds every later value without
+// a warning.
 func logUnknownWebhookMetricLabel(metric, label, value, appName, repo, status string) {
 	key := metric + "\x00" + label + "\x00" + value + "\x00" + appName + "\x00" + repo + "\x00" + status
-	if _, loaded := seenUnknownWebhookMetricLabels.LoadOrStore(key, struct{}{}); loaded {
+	warn, filled := seenUnknownWebhookMetricLabels.observe(key)
+	if filled {
+		slog.Warn("webhook metric labels normalized to unknown reached the warning limit; later values are folded without a warning",
+			"limit", maxUnknownWebhookMetricLabelWarnings, "metric", metric, "label", label)
+	}
+	if !warn {
 		return
+	}
+	if len(value) > maxLoggedUnknownLabelBytes {
+		value = value[:maxLoggedUnknownLabelBytes]
 	}
 	attrs := []any{
 		"metric", metric,
@@ -2036,11 +2112,11 @@ func logUnknownWebhookMetricLabel(metric, label, value, appName, repo, status st
 func RecordUnregisteredRepositoryWebhook(ctx context.Context, appName, eventType, action string) {
 	if !knownWebhookEvents[eventType] {
 		logUnknownWebhookMetricLabel("schemabot.webhook.unregistered_repository_ignored_total", "event_type", eventType, appName, "", "ignored")
-		eventType = "unknown"
+		eventType = UnknownWebhookLabel
 	}
 	if !knownWebhookActions[action] {
 		logUnknownWebhookMetricLabel("schemabot.webhook.unregistered_repository_ignored_total", "action", action, appName, "", "ignored")
-		action = "unknown"
+		action = UnknownWebhookLabel
 	}
 	if appName == "" {
 		appName = "default"

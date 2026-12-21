@@ -19,6 +19,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/metrics"
 )
 
 // signWebhookBody returns the GitHub-style "sha256=<hex>" signature header
@@ -391,4 +392,28 @@ func TestFactoryForRepo_MultiAppResolution(t *testing.T) {
 	// Unknown repo in multi-App mode must fail closed.
 	_, err = h.factoryForRepo("unknown/repo")
 	require.Error(t, err)
+}
+
+// A request whose signature does not verify chose its own event header, so the
+// rejection counts it under "unknown" rather than under the value it sent, and
+// the rejection log keeps only the start of a long header.
+func TestDispatch_UnsignedRequestEventHeaderIsFolded(t *testing.T) {
+	reader := newDispatchMetricsReader(t)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	h, _ := newMultiAppTestHandlerWithLogger(t, logger)
+
+	madeUpEvent := strings.Repeat("made_up_event_", 20)
+	req := newPingRequest(t, 1001, []byte("not-the-secret"), "org-a/repo-x")
+	req.Header.Set("X-GitHub-Event", madeUpEvent)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusUnauthorized, rr.Code)
+
+	points := collectCounterPoints(t, reader, "schemabot.webhook.events_total")
+	require.Len(t, points, 1, "the rejection must record exactly one webhook event")
+	assertStringAttr(t, points[0].Attributes, "event_type", metrics.UnknownWebhookLabel)
+
+	record := findLogRecord(t, logs.Bytes(), "webhook rejected")
+	assert.Equal(t, madeUpEvent[:maxUnverifiedHeaderLogBytes], record["event"])
 }

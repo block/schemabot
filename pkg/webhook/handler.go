@@ -1521,6 +1521,22 @@ func (h *Handler) releaseSummaryClaim(ctx context.Context, apply *storage.Apply)
 	}
 }
 
+// maxUnverifiedHeaderLogBytes is how much of a header value from a request
+// whose signature has not been verified is logged. GitHub's event names and
+// delivery IDs are far shorter, so the cut only trims values GitHub did not
+// send.
+const maxUnverifiedHeaderLogBytes = 64
+
+// unverifiedHeaderForLog cuts a header value from a request whose origin is
+// not proven to maxUnverifiedHeaderLogBytes, so a rejected request cannot make
+// one log line as large as its headers.
+func unverifiedHeaderForLog(value string) string {
+	if len(value) <= maxUnverifiedHeaderLogBytes {
+		return value
+	}
+	return value[:maxUnverifiedHeaderLogBytes]
+}
+
 // ServeHTTP handles incoming webhook requests.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Read body for signature validation
@@ -1530,15 +1546,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			h.logger.Warn("webhook rejected: request body too large",
-				"delivery_id", r.Header.Get(headerDeliveryID),
-				"event", r.Header.Get("X-GitHub-Event"),
+				"delivery_id", unverifiedHeaderForLog(r.Header.Get(headerDeliveryID)),
+				"event", unverifiedHeaderForLog(r.Header.Get("X-GitHub-Event")),
 				"limit_bytes", maxBytesErr.Limit)
 			h.writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return
 		}
 		h.logger.Warn("webhook rejected: failed to read request body",
-			"delivery_id", r.Header.Get(headerDeliveryID),
-			"event", r.Header.Get("X-GitHub-Event"),
+			"delivery_id", unverifiedHeaderForLog(r.Header.Get(headerDeliveryID)),
+			"event", unverifiedHeaderForLog(r.Header.Get("X-GitHub-Event")),
 			"error", err)
 		h.writeError(w, http.StatusBadRequest, "failed to read request body")
 		return
@@ -1546,17 +1562,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Resolve the signing App and verify HMAC. Failures here are recorded
 	// against an unattributed event so the rejection still shows up in the
-	// metrics counter with a clear status.
-	eventType := r.Header.Get("X-GitHub-Event")
+	// metrics counter with a clear status. Nothing proves where a rejected
+	// request came from, so its event header is folded to a known event type
+	// before it reaches the metrics and cut short before it reaches the log.
 	appName, appID, authStatus, ok := h.authenticateWebhook(r, body)
 	if !ok {
+		eventType := r.Header.Get("X-GitHub-Event")
 		h.logger.Warn("webhook rejected",
 			"auth_status", authStatus,
 			"app_name", appName,
 			"app_id", appID,
-			"delivery_id", r.Header.Get(headerDeliveryID),
-			"event", eventType)
-		metrics.RecordWebhookEvent(r.Context(), metricAppName(appName), eventType, "", "", authStatus)
+			"delivery_id", unverifiedHeaderForLog(r.Header.Get(headerDeliveryID)),
+			"event", unverifiedHeaderForLog(eventType))
+		metrics.RecordWebhookEvent(r.Context(), metricAppName(appName), metrics.WebhookEventTypeLabel(eventType), "", "", authStatus)
 		h.writeError(w, http.StatusUnauthorized, "invalid webhook dispatch")
 		return
 	}
