@@ -93,7 +93,7 @@ run `schemabot checks show <owner/repo> <pr>` instead. The server explains
 this case with the following message.
 
 ```text
-this instance publishes one check for every environment, so there is no environment to narrow to; omit the environment
+this instance publishes one check for every environment, so there is no environment to narrow to. Omit the environment
 ```
 
 The [disposition](cli.md#dispositions) in the last column explains what
