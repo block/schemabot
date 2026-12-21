@@ -79,6 +79,38 @@ func (h *Handler) refusePRNotReadyToApply(repo string, pr int, installationID in
 	return false
 }
 
+// enforceTrustedForkApply refuses an apply or apply-confirm command, named by
+// commandName, on a PR from a fork whose author the repository does not trust
+// (AZ-16). The PR's schema files come from someone who cannot write to the
+// repository, so SchemaBot runs them against a database only after the change
+// is pushed to a branch of the repository, or when the author is an owner,
+// member, or collaborator.
+//
+// A PR fetch failure stops the command (fail closed) and is returned as an
+// error, not a block, so a durable driver may re-drive it. blocked is true
+// only for a verified untrusted fork. suppressRetryComments silences the
+// fetch-failure comment on durable attempts; the refusal always comments
+// because it is the command's answer.
+func (h *Handler) enforceTrustedForkApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, database, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
+	prInfo, err := client.FetchPullRequest(ctx, repo, pr)
+	if err != nil {
+		h.logger.Error("failed to fetch the PR for the fork apply gate; stopping the command",
+			"repo", repo, "pr", pr, "environment", environment, "database", database, "command", commandName, "requested_by", requestedBy, "error", err)
+		if !suppressRetryComments {
+			h.postCommandError(repo, pr, installationID, commandName, environment, requestedBy, "Could not verify where the pull request comes from, so the apply was blocked. Retry, and see server logs if it persists.")
+		}
+		return false, fmt.Errorf("fork apply gate fetch PR %s#%d: %w", repo, pr, err)
+	}
+	if autoPlanAuthorTrusted(prInfo) {
+		return false, nil
+	}
+	h.logger.Warn("apply command refused: the PR comes from a fork whose author is not an owner, member, or collaborator of the repository",
+		"repo", repo, "pr", pr, "environment", environment, "database", database, "command", commandName, "requested_by", requestedBy,
+		"author", prInfo.User, "author_association", prInfo.AuthorAssociation, "head_repo", prInfo.HeadRepo)
+	h.postComment(repo, pr, installationID, templates.RenderApplyBlockedForkPR(environment, requestedBy, forkPRData(prInfo)))
+	return true, nil
+}
+
 // enforceRollbackPRNotMerged refuses a rollback or rollback-confirm command
 // from a merged PR. The merge put the change on the base branch, so a rollback
 // from the PR would leave the next plan proposing the change again; the

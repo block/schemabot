@@ -1063,7 +1063,7 @@ func TestPlanForResolvedDatabaseBlocksUnauthorizedActor(t *testing.T) {
 	})
 	h := actorAuthTestHandler(cfg, installClient)
 
-	blocked := h.planForResolvedDatabaseBlocked(t.Context(), "octocat/hello-world", 1, 12345, "mona", "orders", "")
+	blocked := h.planForResolvedDatabaseBlocked(t.Context(), nil, "octocat/hello-world", 1, 12345, "mona", trustedCommenter, "orders", "")
 
 	assert.True(t, blocked)
 	body := requireComment(t, comments, "unauthorized plan comment")
@@ -1086,7 +1086,7 @@ func TestPlanForResolvedDatabaseAllowsDatabaseOperator(t *testing.T) {
 	})
 	h := actorAuthTestHandler(cfg, installClient)
 
-	blocked := h.planForResolvedDatabaseBlocked(t.Context(), "octocat/hello-world", 1, 12345, "mona", "orders", "")
+	blocked := h.planForResolvedDatabaseBlocked(t.Context(), nil, "octocat/hello-world", 1, 12345, "mona", trustedCommenter, "orders", "")
 
 	assert.False(t, blocked)
 	select {
@@ -1166,7 +1166,7 @@ func TestPlanGateAndPlanCommentShareTeamReads(t *testing.T) {
 	h := actorAuthTestHandler(whoCanApplyCostTestConfig(), installClient)
 	delivery := ghclient.WithPRInfoCache(t.Context())
 
-	require.False(t, h.planForResolvedDatabaseBlocked(delivery, "octocat/hello-world", 1, 12345, "mona", "orders", ""))
+	require.False(t, h.planForResolvedDatabaseBlocked(delivery, nil, "octocat/hello-world", 1, 12345, "mona", trustedCommenter, "orders", ""))
 	assert.Nil(t, h.applyAuthorizationForPlanComment(delivery, installClient, "octocat/hello-world", 1, "orders", "mona"))
 
 	assert.Equal(t, map[string]int{
@@ -1342,7 +1342,7 @@ func TestPlanForResolvedDatabaseUngatedWhenAuthorizationDisabled(t *testing.T) {
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	h := actorAuthTestHandler(actorAuthTestConfig(false), installClient)
 
-	blocked := h.planForResolvedDatabaseBlocked(t.Context(), "octocat/hello-world", 1, 12345, "mona", "orders", "")
+	blocked := h.planForResolvedDatabaseBlocked(t.Context(), nil, "octocat/hello-world", 1, 12345, "mona", trustedCommenter, "orders", "")
 
 	assert.False(t, blocked)
 }
@@ -1359,7 +1359,7 @@ func TestPlanForResolvedDatabaseSkipsGateForUnconfiguredDatabase(t *testing.T) {
 	})
 	h := actorAuthTestHandler(cfg, installClient)
 
-	blocked := h.planForResolvedDatabaseBlocked(t.Context(), "octocat/hello-world", 1, 12345, "mona", "someone-elses-db", "")
+	blocked := h.planForResolvedDatabaseBlocked(t.Context(), nil, "octocat/hello-world", 1, 12345, "mona", trustedCommenter, "someone-elses-db", "")
 
 	assert.False(t, blocked)
 }
@@ -1379,7 +1379,7 @@ func TestHandleMultiEnvPlanBlocksUnauthorizedActorAfterDiscovery(t *testing.T) {
 	})
 	h := actorAuthStorageTestHandler(cfg, &emptyStorage{}, installClient)
 
-	h.handleMultiEnvPlan("octocat/hello-world", 1, "orders", "", 12345, "mona", false, 0, true, 0, nil, prSchemaAdmission{})
+	h.handleMultiEnvPlan("octocat/hello-world", 1, "orders", "", 12345, "mona", trustedCommenter, false, 0, true, 0, nil, prSchemaAdmission{})
 
 	body := requireComment(t, comments, "unauthorized plan comment")
 	assert.Contains(t, body, "SchemaBot Command Not Authorized")
@@ -1464,7 +1464,7 @@ func registerApplyDiscoveryEndpointsDeclaring(t *testing.T, mux *http.ServeMux, 
 			"state": "open",
 			"head":  map[string]any{"sha": "abc123", "ref": "feature-branch"},
 			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
-			"user":  map[string]any{"login": "testuser"},
+			"user":  map[string]any{"login": "testuser"}, "author_association": "MEMBER",
 		}))
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {

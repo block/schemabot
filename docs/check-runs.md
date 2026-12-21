@@ -517,6 +517,13 @@ Filter to environments this deployment is allowed to process
         |        v
         |   aggregate completed/failure
         |
+        +-- PR from a fork whose author the repository does not trust
+        |        |
+        |        v
+        |   per-db completed/action_required, aggregate completed/failure,
+        |   "Plan Not Generated" comment
+        |   (no plan runs until a maintainer comments `schemabot plan`)
+        |
         v
 Run plan for each affected environment/database
         |
@@ -858,7 +865,7 @@ Run output remains human-readable and may change.
 | `managed_dir_missing_config` | Aggregate row | The PR changes schema files under a directory SchemaBot manages, but no `schemabot.yaml` resolves for them, for example because the PR removed the config and kept the schema changes. Restore the config, or remove the schema changes. |
 | `review_time_deployment_drift` | Per-database row | A deployment's live schema differs from the reviewed plan, or could not be confirmed to match it. Reconcile the deployment, then plan again once the deployments match. |
 | `schema_changed_replan_failed` | Per-database row | Another apply changed this database's live schema after the PR's plan, and the merge gate could not re-plan the PR against the new schema. Re-run the check or push a commit to re-plan. The re-plan error is in the server logs. |
-| `schema_changed_replan_deferred` | Per-database row | Another apply changed this database's live schema after the PR's plan, and the merge gate blocked the check instead of re-planning it. One apply re-plans at most 10 sibling PRs: those that could still merge first, most recently updated first. Re-run the check or push a commit to re-plan. |
+| `schema_changed_replan_deferred` | Per-database row | Another apply changed this database's live schema after the PR's plan, and the merge gate blocked the check instead of re-planning it. One apply re-plans at most 10 sibling PRs: those that could still merge first, most recently updated first. Re-run the check or push a commit to re-plan. For a PR from a fork by an outside author, the merge gate never re-plans, and only a `schemabot plan` comment from an owner, member, or collaborator releases the block. |
 
 Generic plan and apply errors can still publish `completed` / `failure` without
 a stable `blocking_reason` when the error is not one of the explicit classes
@@ -1161,6 +1168,55 @@ the plans those targets still need. It offers `schemabot apply` for them, unless
 a PR apply would refuse one of those plans whatever its flags (see
 [Apply requested](#apply-requested) below); the comment then says why in place of
 the apply command.
+
+### PR from a fork by an outside author
+
+SchemaBot plans a PR on its own only when the repository trusts its author: the
+PR comes from a branch in the repository itself, or its author is an owner,
+member, or collaborator of the repository. A PR from a fork by anyone else
+changes managed schema files that no one with access to the repository has
+looked at yet, so SchemaBot does not plan it against the databases on its own.
+
+For each database and environment the PR touches that has no plan result for
+the commit yet, SchemaBot stores a pending `action_required` row, fails the
+aggregate check with "Plan not generated", and posts a comment that names the
+fork and its author and says how to plan it
+([preview](../TEMPLATES.md#plan-not-generated-pr-from-a-fork)). Any passing row
+from an earlier commit is invalidated, so the check never passes for a commit
+no plan has seen (MG-1, MG-2). An owner, member, or collaborator reads the
+change and comments `schemabot plan`. That plan replaces the pending rows, and
+the aggregate check follows its result. A late or repeated event for the same
+commit leaves that result standing. A plan comment from anyone else, the PR's
+author included, is refused whether or not PR command authorization is on
+([preview](../TEMPLATES.md#plan-blocked-pr-from-a-fork)). When PR command
+authorization is on, the plan is subject to it as well. The pending rows come
+back on every new commit to the fork, so each commit needs its own
+`schemabot plan`. The comment posts once for each commit whose push changes
+schema files. A check re-run or a repeated event for the same commit does not
+post it again while every held aggregate check still shows the hold. Once a
+plan for one environment updates the aggregate checks, a repeated event can
+post it again. With allowed environments configured, the hold fails only the
+aggregate checks of environments that still wait for a plan. A pending row
+shows "Plan not generated" in its database's Change column of the aggregate
+check. A row that already blocked keeps its own summary there. A commit whose
+plan results all stand already, perhaps since blocked by the merge gate, gets
+no pending rows, and its aggregate check shows what is stored.
+
+SchemaBot never applies such a PR. An apply or apply-confirm comment on it is
+refused, and the refusal says to push the change to a branch of the repository and apply from a
+PR opened from that branch
+([preview](../TEMPLATES.md#apply-blocked-pr-from-a-fork)).
+
+SchemaBot re-plans a PR on its own in two other cases: after an apply settles
+on a PR whose head moved while it ran, and when another PR's apply changes a
+database's live schema under this PR's plan. A PR from a fork by an outside
+author gets neither. After the apply, the row recorded for the apply's commit
+keeps the check blocking. When the live schema changes, the check blocks with
+`schema_changed_replan_deferred` and asks an owner, member, or collaborator for
+`schemabot plan`.
+
+A PR from a fork that touches no managed schema files still gets a passing
+check, as below.
 
 ### PR touches no managed schema files
 
