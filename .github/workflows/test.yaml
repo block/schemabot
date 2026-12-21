@@ -41,7 +41,7 @@ jobs:
         if: github.event_name == 'pull_request'
         id: filter
         continue-on-error: true
-        uses: dorny/paths-filter@d1c1ffe0248fe513906c8e24db8ea791d46f8590 # dorny/paths-filter@v3.0.3
+        uses: dorny/paths-filter@v3.0.3
         with:
           # The action's default quantifier ORs the patterns, and '**'
           # matches every file, so without 'every' this filter reports
@@ -104,16 +104,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -156,7 +156,7 @@ jobs:
       # race-enabled unit tests then overrun their job timeout.
       - name: "Save Go cache"
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/save@v4
+        uses: actions/cache/save@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -170,16 +170,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -266,16 +266,16 @@ jobs:
           # added package is picked up here without touching this file.
           - shard: per-package
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -417,7 +417,7 @@ jobs:
       # job fails as an unusable tree rather than discovering nothing. The
       # filter is spelled out, rather than left to the action's default for
       # a sparse checkout, so the clone stays blobless across action bumps.
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
           sparse-checkout: pkg/localscale
@@ -494,16 +494,16 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.localscale-matrix.outputs.shards) }}
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -547,16 +547,16 @@ jobs:
     # first.
     timeout-minutes: 16
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -588,7 +588,7 @@ jobs:
           fi
       - name: "Upload container logs on failure"
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4.6.2
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: e2e-mysql-logs
           path: e2e-logs/
@@ -606,16 +606,16 @@ jobs:
     # the runner cancelling the job first.
     timeout-minutes: 14
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -653,7 +653,7 @@ jobs:
           fi
       - name: "Upload container logs on failure"
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4.6.2
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: e2e-grpc-logs
           path: e2e-logs/
@@ -681,16 +681,16 @@ jobs:
           - shard: targets
             run: TestGRPCMultiDeploy_(TargetsRolloutThroughCLI)$$
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -728,7 +728,7 @@ jobs:
           fi
       - name: "Upload container logs on failure"
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4.6.2
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: e2e-grpc-md-logs-shard-${{ matrix.shard }}
           path: e2e-logs/
@@ -748,7 +748,7 @@ jobs:
     steps:
       # Sparse and blobless for the reasons given on the LocalScale Matrix job;
       # the sparse path must cover what the discovery step below greps.
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
           sparse-checkout: e2e/local
@@ -819,16 +819,16 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.e2e-vitess-matrix.outputs.shards) }}
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -857,7 +857,7 @@ jobs:
           tail -n 200 e2e-logs/containers.log || true
       - name: "Upload container logs on failure"
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4.6.2
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: e2e-vitess-logs-shard-${{ matrix.shard }}
           path: e2e-logs/
@@ -881,16 +881,16 @@ jobs:
     # unusually slow setup can still push it out.
     timeout-minutes: 17
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -902,14 +902,14 @@ jobs:
       # The pinned minikube version decides both, so it alone keys the cache.
       - name: "Restore minikube cache"
         id: minikube-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/.minikube/cache/kic
             ~/.minikube/cache/preloaded-tarball
           key: minikube-${{ env.MINIKUBE_VERSION }}-${{ runner.os }}-${{ runner.arch }}
       - name: "Start minikube"
-        uses: medyagh/setup-minikube@d8c0eb871f6f455542491d86a574477bd3894533 # medyagh/setup-minikube@v0.0.18
+        uses: medyagh/setup-minikube@v0.0.18
         with:
           driver: docker
           # The e2e scripts build images through `minikube docker-env`, which
@@ -924,7 +924,7 @@ jobs:
           wait: apiserver,system_pods,default_sa,node_ready
       - name: "Save minikube cache"
         if: steps.minikube-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/save@v4
+        uses: actions/cache/save@v4.3.0
         with:
           path: |
             ~/.minikube/cache/kic
@@ -978,16 +978,16 @@ jobs:
     # slow setup can still push it out.
     timeout-minutes: 18
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -999,14 +999,14 @@ jobs:
       # The pinned minikube version decides both, so it alone keys the cache.
       - name: "Restore minikube cache"
         id: minikube-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/.minikube/cache/kic
             ~/.minikube/cache/preloaded-tarball
           key: minikube-${{ env.MINIKUBE_VERSION }}-${{ runner.os }}-${{ runner.arch }}
       - name: "Start minikube"
-        uses: medyagh/setup-minikube@d8c0eb871f6f455542491d86a574477bd3894533 # medyagh/setup-minikube@v0.0.18
+        uses: medyagh/setup-minikube@v0.0.18
         with:
           driver: docker
           # The e2e scripts build images through `minikube docker-env`, which
@@ -1021,7 +1021,7 @@ jobs:
           wait: apiserver,system_pods,default_sa,node_ready
       - name: "Save minikube cache"
         if: steps.minikube-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/save@v4
+        uses: actions/cache/save@v4.3.0
         with:
           path: |
             ~/.minikube/cache/kic
@@ -1066,7 +1066,7 @@ jobs:
     steps:
       # Sparse and blobless for the reasons given on the LocalScale Matrix job;
       # the sparse path must cover what the discovery step below greps.
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
           sparse-checkout: e2e/k8s
@@ -1127,16 +1127,16 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.e2e-k8s-multi-target-matrix.outputs.shards) }}
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -1148,14 +1148,14 @@ jobs:
       # The pinned minikube version decides both, so it alone keys the cache.
       - name: "Restore minikube cache"
         id: minikube-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/.minikube/cache/kic
             ~/.minikube/cache/preloaded-tarball
           key: minikube-${{ env.MINIKUBE_VERSION }}-${{ runner.os }}-${{ runner.arch }}
       - name: "Start minikube"
-        uses: medyagh/setup-minikube@d8c0eb871f6f455542491d86a574477bd3894533 # medyagh/setup-minikube@v0.0.18
+        uses: medyagh/setup-minikube@v0.0.18
         with:
           driver: docker
           # The e2e scripts build images through `minikube docker-env`, which
@@ -1172,7 +1172,7 @@ jobs:
           wait: apiserver,system_pods,default_sa,node_ready
       - name: "Save minikube cache"
         if: steps.minikube-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/save@v4
+        uses: actions/cache/save@v4.3.0
         with:
           path: |
             ~/.minikube/cache/kic
@@ -1220,16 +1220,16 @@ jobs:
     # per shard of every keyspace the stack declares before the suite can start.
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # actions/checkout@v6
+      - uses: actions/checkout@v6.0.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # actions/setup-go@v6.1
+        uses: actions/setup-go@v6.1.0
         with:
           go-version-file: go.mod
           cache: false
       - name: "Restore Go cache"
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/go/pkg/mod
@@ -1252,14 +1252,14 @@ jobs:
       # The pinned minikube version decides both, so it alone keys the cache.
       - name: "Restore minikube cache"
         id: minikube-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/restore@v4
+        uses: actions/cache/restore@v4.3.0
         with:
           path: |
             ~/.minikube/cache/kic
             ~/.minikube/cache/preloaded-tarball
           key: minikube-${{ env.MINIKUBE_VERSION }}-${{ runner.os }}-${{ runner.arch }}
       - name: "Start minikube"
-        uses: medyagh/setup-minikube@d8c0eb871f6f455542491d86a574477bd3894533 # medyagh/setup-minikube@v0.0.18
+        uses: medyagh/setup-minikube@v0.0.18
         with:
           driver: docker
           # The e2e scripts build images through `minikube docker-env`, which
@@ -1274,7 +1274,7 @@ jobs:
           wait: apiserver,system_pods,default_sa,node_ready
       - name: "Save minikube cache"
         if: steps.minikube-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache/save@v4
+        uses: actions/cache/save@v4.3.0
         with:
           path: |
             ~/.minikube/cache/kic
