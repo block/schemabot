@@ -851,7 +851,7 @@ Run output remains human-readable and may change.
 
 | `blocking_reason` | Stored on | Meaning |
 | --- | --- | --- |
-| `schema_removed_after_apply_started` | Per-database row | A newer commit removed schema changes after an apply or rollback had already started. The check stays blocked until an operator reconciles the live schema and PR state. When the apply completed for the same PR, SchemaBot plans the database itself and passes the row if that plan finds nothing to do. |
+| `schema_removed_after_apply_started` | Per-database row | A newer commit removed schema changes after an apply or rollback had already started. The check stays blocked until an operator reconciles the live schema and PR state. When the apply completed for the same PR, SchemaBot plans the database itself, and a `schemabot plan` comment plans it again. Either passes the row if the plan finds nothing to do. |
 | `rollback_completed` | Per-database row | A rollback succeeded, so the target environment no longer contains the PR's desired schema. |
 | `github_schema_config_discovery_unavailable` | Aggregate row | SchemaBot knew the PR head SHA, but GitHub was unavailable while SchemaBot inspected changed files or repository contents. |
 | `schema_config_discovery_timed_out` | Aggregate row | SchemaBot knew the PR head SHA, but inspecting changed files or repository contents took longer than the run allows. GitHub answered; the inspection did not finish in time. A retry re-runs it. |

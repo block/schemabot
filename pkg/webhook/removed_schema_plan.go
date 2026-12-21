@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
@@ -78,14 +79,34 @@ func (h *Handler) planRemovedSchemaRows(installationID int64, rows []removedSche
 		}
 		ctx, cancel := aggregateFoldContext()
 		defer cancel()
-		client, err := h.clientForRepo(first.repo, installationID)
-		if err != nil {
-			h.logger.Error("cannot create a GitHub client to fold the aggregate after settling a removed-schema check, so the Check Run keeps its last state",
-				append(first.logAttrs(), "error", err)...)
-			return
-		}
-		h.updateAggregateCheck(ctx, client, first.repo, first.pr, first.headSHA)
+		h.foldAggregatesForRemovedSchemaRows(ctx, installationID, rows)
 	})
+}
+
+// foldAggregatesForRemovedSchemaRows folds the aggregate once for each head the
+// rows were blocked on, so a row a plan settled shows on its Check Run.
+func (h *Handler) foldAggregatesForRemovedSchemaRows(ctx context.Context, installationID int64, rows []removedSchemaRow) {
+	first := rows[0]
+	client, err := h.clientForRepo(first.repo, installationID)
+	if err != nil {
+		h.logger.Error("cannot create a GitHub client to fold the aggregate after settling a removed-schema check, so the Check Run keeps its last state",
+			append(first.logAttrs(), "error", err)...)
+		return
+	}
+	for _, headSHA := range removedSchemaHeads(rows) {
+		h.updateAggregateCheck(ctx, client, first.repo, first.pr, headSHA)
+	}
+}
+
+// removedSchemaHeads lists, once each, the heads the rows were blocked on.
+func removedSchemaHeads(rows []removedSchemaRow) []string {
+	var heads []string
+	for _, row := range rows {
+		if !slices.Contains(heads, row.headSHA) {
+			heads = append(heads, row.headSHA)
+		}
+	}
+	return heads
 }
 
 // settleRemovedSchemaRowIfTargetMatches plans row's database at its head and

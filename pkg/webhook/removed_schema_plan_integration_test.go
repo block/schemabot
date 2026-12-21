@@ -14,6 +14,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 const removedSchemaUsersDDL = "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
@@ -165,20 +166,20 @@ func TestE2ERemovedSchemaPassesWhenPlanFindsTargetMatches(t *testing.T) {
 	assert.False(t, check.HasChanges)
 	assert.Empty(t, check.ChangeSummary)
 	waitForStoredAggregate(t, s.svc, "octocat/hello-world", 1, checkStatusCompleted, checkConclusionSuccess)
-	for _, run := range capturedCheckRuns(s.flow.checkRuns) {
+	for _, run := range received(s.flow.checkRuns) {
 		assert.NotEqual(t, checkConclusionActionRequired, run.Conclusion,
 			"the Check Run on %s must go straight to the plan's answer, never to the block the plan lifts", run.HeadSHA)
 	}
 }
 
-// capturedCheckRuns returns every Check Run write the fake GitHub has recorded
-// so far, without waiting for more.
-func capturedCheckRuns(runs chan checkRunCapture) []checkRunCapture {
-	var out []checkRunCapture
+// received returns every value the fake GitHub has recorded on ch so far,
+// without waiting for more.
+func received[T any](ch chan T) []T {
+	var out []T
 	for {
 		select {
-		case run := <-runs:
-			out = append(out, run)
+		case v := <-ch:
+			out = append(out, v)
 		default:
 			return out
 		}
@@ -297,4 +298,63 @@ func TestE2ERemovedSchemaLeavesSiblingPullRequestBlocked(t *testing.T) {
 	assert.Equal(t, checkConclusionSuccess, s.row(t, 1).Conclusion)
 	s.requireReconciliationOwed(t, 2, siblingApplyID)
 	assert.Equal(t, "siblingsha", s.row(t, 2).HeadSHA)
+}
+
+// planCommand runs what a `schemabot plan -e staging` comment runs on a pull
+// request whose head changes no SchemaBot file, and waits for its work.
+func (s *removedSchemaScenario) planCommand(t *testing.T) {
+	t.Helper()
+	client, err := s.h.clientForRepo("octocat/hello-world", 0)
+	require.NoError(t, err)
+	handled, err := s.h.handleNoManagedSchemaChangesForCommand(t.Context(), client, "octocat/hello-world", 1, 0,
+		action.Plan, "staging", "", "octocat")
+	require.NoError(t, err)
+	require.True(t, handled)
+	s.h.DrainInProcessWebhookWork(t.Context())
+}
+
+// ordersTableDDL is a table staging holds and the head never declares.
+const ordersTableDDL = "CREATE TABLE `orders` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+
+// A push removed a change whose apply completed, and staging still had a table
+// the head does not declare, so SchemaBot's own plan kept the block. Someone
+// drops that table and comments `schemabot plan`. The comment plans the
+// database, finds staging now matches the head, and passes the row instead of
+// answering with the reconciliation comment.
+func TestE2ERemovedSchemaPlanCommandPassesOnceTargetMatches(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_command_matches")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	seedTargetTable(t, s.dbName, ordersTableDDL)
+	applyID := s.seedApply(t, 1, state.Apply.Completed)
+	s.h.cleanupStaleChecks("octocat/hello-world", 1, "abc123", 0, nil)
+	s.requireReconciliationOwed(t, 1, applyID)
+
+	seedTargetTable(t, s.dbName, "DROP TABLE `orders`")
+	s.planCommand(t)
+
+	check := s.row(t, 1)
+	assert.Equal(t, checkConclusionSuccess, check.Conclusion)
+	assert.Empty(t, check.BlockingReason)
+	assert.Zero(t, check.ApplyID)
+	waitForStoredAggregate(t, s.svc, "octocat/hello-world", 1, checkStatusCompleted, checkConclusionSuccess)
+	for _, comment := range received(s.flow.comments) {
+		assert.NotContains(t, comment, "Schema Change Reconciliation Required")
+	}
+}
+
+// The same comment while staging still holds the extra table keeps the block
+// and answers with the reconciliation the pull request still owes.
+func TestE2ERemovedSchemaPlanCommandKeepsBlockWhileTargetDiffers(t *testing.T) {
+	s := newRemovedSchemaScenario(t, "removed_schema_plan_command_differs")
+	seedTargetTable(t, s.dbName, removedSchemaUsersDDL)
+	seedTargetTable(t, s.dbName, ordersTableDDL)
+	applyID := s.seedApply(t, 1, state.Apply.Completed)
+	s.h.cleanupStaleChecks("octocat/hello-world", 1, "abc123", 0, nil)
+
+	s.planCommand(t)
+
+	s.requireReconciliationOwed(t, 1, applyID)
+	comments := received(s.flow.comments)
+	require.Len(t, comments, 1)
+	assert.Contains(t, comments[0], "Schema Change Reconciliation Required")
 }
