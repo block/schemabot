@@ -139,20 +139,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.acknowledgeCommandActPoint(repo, pr, installationID, result)
 	}
 
-	if blocked, gateErr := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply command ready-to-apply gate %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		return false, nil
-	}
-
-	if blocked, gateErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, schemaResult.Database, schemaResult.Type, environment, action.Apply, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply command actor authorization gate %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		return false, nil
-	}
-
-	if blocked, gateErr := h.enforceTrustedForkApply(ctx, client, repo, pr, installationID, action.Apply, environment, schemaResult.Database, requestedBy, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply command fork gate %s#%d: %w", repo, pr, gateErr)
+	if blocked, gateErr := h.enforcePRMayApply(ctx, client, repo, pr, installationID, action.Apply, environment, schemaResult.Database, schemaResult.Type, requestedBy, result.SuppressRetryComments); gateErr != nil {
+		return true, fmt.Errorf("apply command admission gates %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		return false, nil
 	}
@@ -1019,7 +1007,7 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 	h.logger.Info("apply stopped before anything ran because the PR closed while it was planned; its check state is not stored, the lock is released, and the PR's current state decides the answer",
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID)
 	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, "PR closed before the apply check state was stored")
-	blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, suppressRetryComments)
+	_, blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, suppressRetryComments)
 	if err != nil {
 		return true, fmt.Errorf("apply command answer for a PR closed during planning %s#%d: %w", repo, pr, err)
 	}
@@ -1158,23 +1146,11 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 		return true, fmt.Errorf("apply-confirm command attach server environments %s#%d: %w", repo, pr, err)
 	}
 
-	if blocked, gateErr := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.ApplyConfirm, environment, requestedBy, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply-confirm command ready-to-apply gate %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		return false, nil
-	}
-
-	if blocked, gateErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, schemaResult.Database, schemaResult.Type, environment, action.ApplyConfirm, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply-confirm command actor authorization gate %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		return false, nil
-	}
-
-	// The apply that took the lock passed this gate already. Checking again
-	// covers an author whose access was removed between apply and
-	// apply-confirm.
-	if blocked, gateErr := h.enforceTrustedForkApply(ctx, client, repo, pr, installationID, action.ApplyConfirm, environment, schemaResult.Database, requestedBy, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply-confirm command fork gate %s#%d: %w", repo, pr, gateErr)
+	// The apply that took the lock passed these gates already. Checking again
+	// covers a PR closed or turned back to a draft, and an author or
+	// commenter whose access was removed, between apply and apply-confirm.
+	if blocked, gateErr := h.enforcePRMayApply(ctx, client, repo, pr, installationID, action.ApplyConfirm, environment, schemaResult.Database, schemaResult.Type, requestedBy, result.SuppressRetryComments); gateErr != nil {
+		return true, fmt.Errorf("apply-confirm command admission gates %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		return false, nil
 	}

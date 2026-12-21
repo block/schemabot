@@ -11,22 +11,17 @@ import (
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// enforcePRReadyToApply rejects apply-family commands on closed PRs, merged or
-// not, and on draft PRs.
-// An abandoned PR's schema changes can never merge, so applying them would
-// push schema to the target database from code with no path to the base
-// branch; a merged PR's timeline is no longer the driving surface for new
-// applies. In both cases the PR's close-time lock cleanup has already run, so
-// a lock acquired by the apply would be orphaned until a manual unlock. The
-// rejection copy distinguishes the two so the operator gets recovery guidance
-// that is actually possible (a merged PR cannot be reopened). A draft PR is
-// open, but its author has not yet said it is ready for review, so its schema
-// changes are not ready to run against a database either; the author marks it
-// ready and runs the command again. Rollback and
-// unlock stay available on PRs closed without merging: they are the recovery
-// paths for an apply that ran while the PR was open. Rollback is refused on a
-// merged PR (see enforceRollbackPRNotMerged), and unlock stays available there
-// so a lock the merge left behind can still be released.
+// enforcePRReadyToApply refuses an apply-family command when GitHub reports
+// the PR closed, merged or not, or a draft (api.PullRequest.NotReadyToApply).
+// A closed PR's close-time lock cleanup has already run, so a lock the apply
+// took would be orphaned until a manual unlock. The refusal tells a merged PR
+// from an abandoned one, so its recovery guidance is actually possible (a
+// merged PR cannot be reopened); a draft's author marks it ready and runs the
+// command again. Rollback and unlock stay available on PRs closed without
+// merging: they are the recovery paths for an apply that ran while the PR was
+// open. Rollback is refused on a merged PR (see enforceRollbackPRNotMerged),
+// and unlock stays available there so a lock the merge left behind can still
+// be released.
 //
 // A PR fetch failure stops the command (fail closed) and is returned as an
 // error, not a block: the PR state could not be verified, so the outcome is
@@ -40,8 +35,8 @@ import (
 // discovery earlier in the same delivery may have cached the PR as open, and a
 // close, or a conversion to draft, landing between discovery and this gate
 // must still block the apply.
-func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
-	prInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
+func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, requestedBy string, suppressRetryComments bool) (prInfo *ghclient.PullRequestInfo, blocked bool, err error) {
+	prInfo, err = client.FetchPullRequestNoCache(ctx, repo, pr)
 	if err != nil {
 		h.logger.Error("failed to fetch PR state for the closed- and draft-PR apply gate; stopping the command",
 			"repo", repo, "pr", pr, "environment", environment, "command", commandName, "error", err)
@@ -51,9 +46,9 @@ func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.In
 		if !suppressRetryComments {
 			h.postCommandError(repo, pr, installationID, commandName, environment, requestedBy, "Could not verify the pull request state, so the command was blocked. Retry, and see server logs if it persists.")
 		}
-		return false, fmt.Errorf("ready-to-apply gate fetch PR %s#%d: %w", repo, pr, err)
+		return nil, false, fmt.Errorf("ready-to-apply gate fetch PR %s#%d: %w", repo, pr, err)
 	}
-	return h.refusePRNotReadyToApply(repo, pr, installationID, prInfo, commandName, environment, requestedBy), nil
+	return prInfo, h.refusePRNotReadyToApply(repo, pr, installationID, prInfo, commandName, environment, requestedBy), nil
 }
 
 // refusePRNotReadyToApply answers an apply from a PR that GitHub reports closed
@@ -63,46 +58,47 @@ func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.In
 // (AZ-15): a PR closed or turned back to a draft while the re-plan ran must
 // not start the apply.
 func (h *Handler) refusePRNotReadyToApply(repo string, pr int, installationID int64, prInfo *ghclient.PullRequestInfo, commandName, environment, requestedBy string) bool {
-	if prInfo.IsClosed() {
-		h.logger.Info("apply command rejected: PR is closed",
-			"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy, "merged", prInfo.Merged)
-		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedClosedPR(environment, requestedBy, prInfo.Merged))
-		return true
-	}
-	if prInfo.Draft {
-		h.logger.Info("apply command rejected: PR is a draft",
-			"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy)
+	notReady := pullRequestFacts(prInfo).NotReadyToApply()
+	switch notReady {
+	case api.PRReady:
+		return false
+	case api.PRDraft:
 		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedDraftPR(environment, requestedBy))
-		return true
+	default:
+		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedClosedPR(environment, requestedBy, notReady == api.PRMerged))
 	}
-	return false
+	h.logger.Info("apply command rejected: PR is not open and ready for review",
+		"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy, "pr_state", string(notReady))
+	return true
 }
 
-// enforceTrustedForkApply refuses an apply or apply-confirm command, named by
-// commandName, on a PR from a fork whose author the repository does not trust
-// (AZ-16). The PR's schema files come from someone who cannot write to the
-// repository, so SchemaBot runs them against a database only after the change
-// is pushed to a branch of the repository, or when the author is an owner,
-// member, or collaborator.
+// enforcePRMayApply runs, in order, the gates every apply and apply-confirm
+// command passes before anything is planned: the PR is open and ready for
+// review (AZ-15), the commenter may run the command, and the PR comes from a
+// source the repository trusts (AZ-16). It reads the PR fresh from GitHub
+// once, so a close or a conversion to draft that lands after discovery still
+// blocks the command.
 //
-// A PR fetch failure stops the command (fail closed) and is returned as an
-// error, not a block, so a durable driver may re-drive it. blocked is true
-// only for a verified untrusted fork. suppressRetryComments silences the
-// fetch-failure comment on durable attempts; the refusal always comments
-// because it is the command's answer.
-func (h *Handler) enforceTrustedForkApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, database, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
-	prInfo, err := client.FetchPullRequest(ctx, repo, pr)
+// A failure to verify any gate stops the command and is returned as an error,
+// not a block, so a durable driver may re-drive it. blocked is true only when
+// a gate refused and answered the command. suppressRetryComments silences the
+// verification-failure comments on durable attempts; refusals always comment
+// because they are the command's answer.
+func (h *Handler) enforcePRMayApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, database, dbType, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
+	prInfo, blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, commandName, environment, requestedBy, suppressRetryComments)
+	if err != nil || blocked {
+		return blocked, err
+	}
+	blocked, err = h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, commandName, suppressRetryComments)
 	if err != nil {
-		h.logger.Error("failed to fetch the PR for the fork apply gate; stopping the command",
-			"repo", repo, "pr", pr, "environment", environment, "database", database, "command", commandName, "requested_by", requestedBy, "error", err)
-		if !suppressRetryComments {
-			h.postCommandError(repo, pr, installationID, commandName, environment, requestedBy, "Could not verify where the pull request comes from, so the apply was blocked. Retry, and see server logs if it persists.")
-		}
-		return false, fmt.Errorf("fork apply gate fetch PR %s#%d: %w", repo, pr, err)
+		return false, fmt.Errorf("actor authorization gate: %w", err)
 	}
-	if autoPlanAuthorTrusted(prInfo) {
-		return false, nil
+	if blocked || pullRequestFacts(prInfo).FromTrustedSource() {
+		return blocked, nil
 	}
+	// The PR's schema files come from someone who cannot write to the
+	// repository, so SchemaBot runs them against a database only after the
+	// change is pushed to a branch of the repository.
 	h.logger.Warn("apply command refused: the PR comes from a fork whose author is not an owner, member, or collaborator of the repository",
 		"repo", repo, "pr", pr, "environment", environment, "database", database, "command", commandName, "requested_by", requestedBy,
 		"author", prInfo.User, "author_association", prInfo.AuthorAssociation, "head_repo", prInfo.HeadRepo)

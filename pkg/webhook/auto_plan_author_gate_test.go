@@ -21,7 +21,7 @@ const trustedCommenter = "MEMBER"
 // whoever wrote it, and a PR from a fork only when GitHub reports its author as
 // an owner, member, or collaborator. A fork that has been deleted has no head
 // repository, so only its author's association can make it trusted.
-func TestAutoPlanAuthorTrusted(t *testing.T) {
+func TestPRFromTrustedSource(t *testing.T) {
 	const repo = "octocat/hello-world"
 	cases := []struct {
 		name        string
@@ -45,7 +45,7 @@ func TestAutoPlanAuthorTrusted(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			info := &ghclient.PullRequestInfo{HeadRepo: tc.headRepo, BaseRepo: repo, AuthorAssociation: tc.association}
-			assert.Equal(t, tc.want, autoPlanAuthorTrusted(info))
+			assert.Equal(t, tc.want, pullRequestFacts(info).FromTrustedSource())
 		})
 	}
 }
