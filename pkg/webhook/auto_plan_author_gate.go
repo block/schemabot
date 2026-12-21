@@ -47,9 +47,8 @@ const (
 )
 
 // untrustedForkPendingSummary is the summary of the pending rows a skipped
-// auto-plan leaves. The aggregate shows it in each database's Change column,
-// and it marks a row this gate already held, so a redelivery or a later push
-// does not post the PR comment again.
+// auto-plan leaves, which the aggregate shows in each database's Change
+// column. It is display text only: nothing decides on it.
 const untrustedForkPendingSummary = "Plan not generated"
 
 // forkPRData is what the fork PR comments say about where a PR comes from.
@@ -66,9 +65,11 @@ func forkPRData(info *ghclient.PullRequestInfo) templates.ForkPRData {
 // MG-2). A row that already holds a result at this head is left alone: a plan
 // someone asked for wrote it, and a late or redelivered event for the same
 // head must not take it back, and when every row holds one the stored state
-// is folded instead. A PR comment and the failing aggregate then tell the
-// reader why no plan ran and how to start one. The plan comments an
-// earlier head left are retired, since this head has no automatic plan.
+// is folded instead. The failing aggregate and a PR comment then tell the
+// reader why no plan ran and how to start one. The comment is posted once per
+// commit, after the aggregate, so a re-run, a backfill, a redelivery, or a
+// retry for the same commit does not repeat it. The plan comments an earlier
+// head left are retired, since this head has no automatic plan.
 //
 // It returns an error when the pending rows could not be stored or the
 // failing aggregate could not be posted, so a durable delivery retries rather
@@ -84,13 +85,13 @@ func (h *Handler) holdAutoPlanForUntrustedAuthor(ctx context.Context, client *gh
 		h.logger.Info("auto-plan skipped for a fork PR from an outside author; this deployment publishes no checks or comments for the repository", logAttrs...)
 		return nil
 	}
-	held, err := h.markUnplannedDatabasesPending(ctx, repo, pr, headSHA, configs)
+	pending, err := h.markUnplannedDatabasesPending(ctx, repo, pr, headSHA, configs)
 	if err != nil {
 		h.logger.Error("could not store pending check state for an auto-plan skipped for its author; the delivery will retry",
 			append(logAttrs, "error", err)...)
 		return fmt.Errorf("store pending check state for %s#%d at %s: %w", repo, pr, headSHA, err)
 	}
-	if held.pending == 0 {
+	if pending == 0 {
 		// Every row holds a result a requested plan wrote, perhaps blocked
 		// since by the merge gate. Fold it, so a check re-run or the merge
 		// gate's catch-up delivery publishes what is stored (MG-1).
@@ -111,10 +112,14 @@ func (h *Handler) holdAutoPlanForUntrustedAuthor(ctx context.Context, client *gh
 	})
 	h.retireStalePlanCommentsForPR(ctx, client, repo, pr, headSHA)
 
-	// The comment goes out before the failing aggregate. A retry after a
-	// failed aggregate post finds every row already held and does not post
-	// it, so posting it after the aggregate would lose it.
-	h.postAutoPlanNotRunComment(repo, pr, installationID, info, held, shouldPostComment, logAttrs)
+	// Read before posting: the failing aggregate this delivery posts is
+	// stored at this head, and is what tells a later delivery for the same
+	// commit that its comment already went out.
+	alreadyPosted, err := h.forkHoldPublishedAtHead(ctx, repo, pr, headSHA)
+	if err != nil {
+		h.logger.Error("could not read the stored aggregate for a skipped auto-plan; the delivery will retry", append(logAttrs, "error", err)...)
+		return fmt.Errorf("read stored aggregate for %s#%d at %s: %w", repo, pr, headSHA, err)
+	}
 
 	// The failing aggregate stores no blocking reason. The pending rows
 	// already keep every fold from passing, and a plan someone comments
@@ -125,16 +130,35 @@ func (h *Handler) holdAutoPlanForUntrustedAuthor(ctx context.Context, client *gh
 		h.logger.Error("auto-plan skip could not post its failing aggregate; the pending check state still blocks merge and the delivery will retry", logAttrs...)
 		return fmt.Errorf("post failing aggregate for skipped auto-plan on %s#%d at %s", repo, pr, headSHA)
 	}
+	if alreadyPosted {
+		h.logger.Info("fork PR comment not posted: an earlier delivery for this commit already posted it", logAttrs...)
+		return nil
+	}
+	h.postAutoPlanNotRunComment(repo, pr, installationID, info, shouldPostComment, logAttrs)
 	return nil
 }
 
-// postAutoPlanNotRunComment posts the Plan Not Generated comment, once until
-// a plan runs.
-func (h *Handler) postAutoPlanNotRunComment(repo string, pr int, installationID int64, info *ghclient.PullRequestInfo, held heldPlans, shouldPostComment func() bool, logAttrs []any) {
-	if held.alreadyHeld == held.pending {
-		h.logger.Info("fork PR comment not posted: an earlier delivery already held every database, and no plan has run since", logAttrs...)
-		return
+// forkHoldPublishedAtHead reports whether every aggregate already holds a
+// failing Check Run posted for headSHA with no stored block, which is what
+// the hold leaves once its aggregate is posted. A plan or a fold at the head
+// replaces it.
+func (h *Handler) forkHoldPublishedAtHead(ctx context.Context, repo string, pr int, headSHA string) (bool, error) {
+	for _, target := range h.aggregateCheckTargetsForRepo(repo) {
+		stored, err := h.service.Storage().Checks().Get(ctx, repo, pr, target.environment, aggregateSentinel, aggregateSentinel)
+		if err != nil {
+			return false, fmt.Errorf("read stored aggregate %q: %w", target.name, err)
+		}
+		if stored == nil || stored.HeadSHA != headSHA || stored.CheckRunID == 0 ||
+			stored.Conclusion != checkConclusionFailure || stored.BlockingReason != "" {
+			return false, nil
+		}
 	}
+	return true, nil
+}
+
+// postAutoPlanNotRunComment posts the Plan Not Generated comment when the
+// push changed schema files.
+func (h *Handler) postAutoPlanNotRunComment(repo string, pr int, installationID int64, info *ghclient.PullRequestInfo, shouldPostComment func() bool, logAttrs []any) {
 	if !shouldPostComment() {
 		h.logger.Info("fork PR comment suppressed by comment cadence: the push changed no schema files", logAttrs...)
 		return
@@ -142,25 +166,19 @@ func (h *Handler) postAutoPlanNotRunComment(repo string, pr int, installationID 
 	h.postComment(repo, pr, installationID, templates.RenderAutoPlanNotRunForFork(forkPRData(info)))
 }
 
-// heldPlans counts the rows a skipped auto-plan left waiting for a plan.
-type heldPlans struct {
-	// pending is how many rows wait for a plan at this head.
-	pending int
-	// alreadyHeld is how many of them this gate had already held, at this
-	// head or an earlier one, with no plan since. MarkPlanPending leaves a
-	// row that already blocks as it is, head included, so the row's summary
-	// is the marker rather than its head.
-	alreadyHeld int
-}
-
 // markUnplannedDatabasesPending stores a pending row for every database and
-// environment the PR changes that has no plan result at headSHA.
-func (h *Handler) markUnplannedDatabasesPending(ctx context.Context, repo string, pr int, headSHA string, configs []ghclient.DiscoveredConfig) (heldPlans, error) {
-	var held heldPlans
+// environment the PR changes that has no plan result at headSHA, and returns
+// how many rows wait for a plan.
+func (h *Handler) markUnplannedDatabasesPending(ctx context.Context, repo string, pr int, headSHA string, configs []ghclient.DiscoveredConfig) (int, error) {
+	planned, err := h.plannedAtHead(ctx, repo, pr, headSHA)
+	if err != nil {
+		return 0, err
+	}
+	pending := 0
 	for _, cfg := range configs {
 		environments, err := h.configuredDatabaseEnvironments(cfg.Config.Database)
 		if err != nil {
-			return held, err
+			return pending, err
 		}
 		dbType := string(cfg.Config.GetType())
 		for _, env := range environments {
@@ -169,32 +187,57 @@ func (h *Handler) markUnplannedDatabasesPending(ctx context.Context, repo string
 			}
 			row, err := h.service.Storage().Checks().Get(ctx, repo, pr, env, dbType, cfg.Config.Database)
 			if err != nil {
-				return held, fmt.Errorf("read stored check state for %s in %s: %w", cfg.Config.Database, env, err)
+				return pending, fmt.Errorf("read stored check state for %s in %s: %w", cfg.Config.Database, env, err)
 			}
-			if hasPlanResultAtHead(row, headSHA) {
+			if hasPlanResultAtHead(row, headSHA, planned[plannedSlot{env, dbType, cfg.Config.Database}]) {
 				continue
-			}
-			if row != nil && row.ChangeSummary == untrustedForkPendingSummary {
-				held.alreadyHeld++
 			}
 			if err := h.service.Storage().Checks().MarkPlanPending(ctx, &storage.Check{
 				Repository: repo, PullRequest: pr, HeadSHA: headSHA, Environment: env,
 				DatabaseType: dbType, DatabaseName: cfg.Config.Database,
 				ChangeSummary: untrustedForkPendingSummary,
 			}); err != nil {
-				return held, err
+				return pending, err
 			}
-			held.pending++
+			pending++
 		}
 	}
-	return held, nil
+	return pending, nil
 }
 
-// hasPlanResultAtHead reports whether stored check state already holds a
-// plan's result for headSHA, rather than a placeholder that waits for a plan.
-func hasPlanResultAtHead(row *storage.Check, headSHA string) bool {
-	return row != nil && row.HeadSHA == headSHA &&
-		row.ChangeSummary != storage.PlanPendingSummary && row.ChangeSummary != untrustedForkPendingSummary
+// plannedSlot names one database in one environment.
+type plannedSlot struct{ environment, databaseType, database string }
+
+// plannedAtHead returns the databases a stored plan covers at headSHA.
+func (h *Handler) plannedAtHead(ctx context.Context, repo string, pr int, headSHA string) (map[plannedSlot]bool, error) {
+	plans, err := h.service.Storage().Plans().GetByPR(ctx, repo, pr)
+	if err != nil {
+		return nil, fmt.Errorf("read stored plans for %s#%d: %w", repo, pr, err)
+	}
+	planned := make(map[plannedSlot]bool)
+	for _, plan := range plans {
+		if plan.HeadSHA == headSHA {
+			planned[plannedSlot{plan.Environment, plan.DatabaseType, plan.Database}] = true
+		}
+	}
+	return planned, nil
+}
+
+// hasPlanResultAtHead reports whether stored check state holds a plan's
+// result for headSHA, rather than a placeholder that waits for a plan. A
+// placeholder is a completed action_required row with no block, and no plan
+// is stored for it at the head. Any other row at the head is a plan's result,
+// or a block written over one.
+func hasPlanResultAtHead(row *storage.Check, headSHA string, plannedAtHead bool) bool {
+	if row == nil || row.HeadSHA != headSHA {
+		return false
+	}
+	return plannedAtHead || !awaitsPlan(row)
+}
+
+// awaitsPlan reports whether a row has the shape MarkPlanPending writes.
+func awaitsPlan(row *storage.Check) bool {
+	return row.Status == checkStatusCompleted && row.Conclusion == checkConclusionActionRequired && row.BlockingReason == ""
 }
 
 // enforceTrustedForkPlan refuses a plan command on a PR from a fork whose

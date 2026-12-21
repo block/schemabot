@@ -851,15 +851,16 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		// A PR the gate would not re-plan anyway still gets the words that
 		// name its way out: a fork PR from an outside author is re-planned
 		// only by someone commenting the plan command (AZ-16). Both blocks keep
-		// the sibling from merging, so when the PR cannot be read the general
-		// block stands in rather than retrying the request for wording alone.
+		// the sibling from merging, so when the PR cannot be read it gets the
+		// plan comment wording, which holds for any PR, rather than retrying
+		// the request for wording alone.
 		trusted, err := h.siblingAuthorTrusted(prCtx, client, req, check)
 		if err != nil {
-			h.logger.Warn("merge gate could not read a sibling PR's author past the re-plan cap; blocking it with the general deferred re-plan wording",
+			h.logger.Warn("merge gate could not read a sibling PR's author past the re-plan cap; blocking it with the plan comment wording, which holds for any PR",
 				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
 				"check_head_sha", check.HeadSHA, "environment", req.Environment,
 				"database_type", req.DatabaseType, "database", req.DatabaseName, "error", err)
-			return h.deferSiblingReplan(prCtx, client, req, check)
+			return h.deferUntrustedForkReplan(prCtx, client, req, check)
 		}
 		if !trusted {
 			return h.deferUntrustedForkReplan(prCtx, client, req, check)
@@ -1207,8 +1208,9 @@ func (h *Handler) deferSiblingReplan(ctx context.Context, client *ghclient.Insta
 
 // siblingAuthorTrusted reports whether the merge gate may re-plan a sibling PR
 // on its own: SchemaBot plans a PR without being asked only when the
-// repository trusts its author (AZ-16). A GitHub failure is uncertainty and
-// keeps the request retryable rather than re-planning or blocking on a guess.
+// repository trusts its author (AZ-16). A GitHub failure returns an error and
+// never a guess. A caller about to re-plan keeps the request retryable, and a
+// caller that blocks either way blocks with wording that holds for any PR.
 func (h *Handler) siblingAuthorTrusted(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, check *storage.Check) (bool, error) {
 	prInfo, err := client.FetchPullRequest(ctx, check.Repository, check.PullRequest)
 	if err != nil {

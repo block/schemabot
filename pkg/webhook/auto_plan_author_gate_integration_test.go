@@ -114,10 +114,10 @@ func TestE2EAutoPlanHoldsTheGateForAForkPRFromAnOutsideAuthor(t *testing.T) {
 }
 
 // A fork PR delivery that stores its pending check state but cannot post the
-// failing Check Run is retried. The Plan Not Generated comment went out on
-// the first attempt, and the retry posts the Check Run without a second
-// comment.
-func TestE2EAutoPlanHoldRetryAfterAFailedCheckRunKeepsOneComment(t *testing.T) {
+// failing Check Run is retried. The retry posts the Check Run and the Plan
+// Not Generated comment, and a later re-run for the same commit posts neither
+// a second comment nor anything that passes.
+func TestE2EAutoPlanHoldRetryAfterAFailedCheckRunPostsOneComment(t *testing.T) {
 	const repo = "octocat/hello-world"
 	dbName := "webhook_autoplan_fork_check_retry"
 	f := setupForkAutoPlan(t, dbName, "NONE")
@@ -127,14 +127,57 @@ func TestE2EAutoPlanHoldRetryAfterAFailedCheckRunKeepsOneComment(t *testing.T) {
 	f.result.FailCheckRunWrites.Store(true)
 	_, err = f.h.dispatchAutoPlanForPR(t.Context(), client, repo, 1, "abc123", 12345, "pull_request", "opened", "", "delivery-first", autoPlanOptions{})
 	require.Error(t, err, "a delivery that could not post its failing Check Run must be retried")
-	nextCommentContaining(t, f.result.comments, "Plan Not Generated")
+	assertNoCommentContaining(t, f.result.comments, "Plan Not Generated")
 
 	f.result.FailCheckRunWrites.Store(false)
 	_, err = f.h.dispatchAutoPlanForPR(t.Context(), client, repo, 1, "abc123", 12345, "pull_request", "opened", "", "delivery-first", autoPlanOptions{})
 	require.NoError(t, err)
 	held := nextAggregateCheckRun(t, f.result.checkRuns)
 	assert.Equal(t, checkConclusionFailure, held.Conclusion)
+	nextCommentContaining(t, f.result.comments, "Plan Not Generated")
+
+	_, err = f.h.dispatchAutoPlanForPR(t.Context(), client, repo, 1, "abc123", 12345, "check_run", "rerequested", "", "delivery-rerun", autoPlanOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, checkConclusionFailure, nextAggregateCheckRun(t, f.result.checkRuns).Conclusion)
 	assertNoCommentContaining(t, f.result.comments, "Plan Not Generated")
+}
+
+// A fork PR whose database row already blocks from an earlier commit, here a
+// requested plan that failed, gets a new commit. The new commit's first
+// delivery posts the Plan Not Generated comment, and its re-runs do not post
+// it again. The failed plan's row is left as it is.
+func TestE2EAutoPlanHoldPostsOneCommentPerCommitOverAnEarlierBlock(t *testing.T) {
+	const repo = "octocat/hello-world"
+	dbName := "webhook_autoplan_fork_earlier_block"
+	f := setupForkAutoPlan(t, dbName, "NONE")
+	client, err := f.h.clientForRepo(repo, 12345)
+	require.NoError(t, err)
+
+	require.NoError(t, f.svc.Storage().Checks().Upsert(t.Context(), &storage.Check{
+		Repository: repo, PullRequest: 1, HeadSHA: "abc123", Environment: "staging",
+		DatabaseType: "mysql", DatabaseName: dbName, HasChanges: true,
+		Status: checkStatusCompleted, Conclusion: checkConclusionFailure, ChangeSummary: "plan failed",
+	}))
+
+	const newHead = "fed456"
+	f.result.MovedHeadSHA.Store(new(newHead))
+	registerFreshBaseComparison(t, f.mux, newHead)
+	for i, delivery := range []string{"delivery-push", "delivery-rerun", "delivery-backfill"} {
+		_, err = f.h.dispatchAutoPlanForPR(t.Context(), client, repo, 1, newHead, 12345, "pull_request", "opened", "", delivery, autoPlanOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, checkConclusionFailure, nextAggregateCheckRun(t, f.result.checkRuns).Conclusion)
+		if i == 0 {
+			nextCommentContaining(t, f.result.comments, "Plan Not Generated")
+		} else {
+			assertNoCommentContaining(t, f.result.comments, "Plan Not Generated")
+		}
+	}
+
+	row, err := f.svc.Storage().Checks().Get(t.Context(), repo, 1, "staging", "mysql", dbName)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	assert.Equal(t, "abc123", row.HeadSHA, "a row that already blocks keeps its head")
+	assert.Equal(t, checkConclusionFailure, row.Conclusion)
 }
 
 // An apply comment on a PR from a fork whose author is not an owner, member,
@@ -293,7 +336,7 @@ func nextAggregateCheckRun(t *testing.T, checkRuns <-chan checkRunCapture) check
 // way out, so it never passes on a plan of a schema that no longer exists.
 func TestE2EMergeGateBlocksAForkPRFromAnOutsideAuthorInsteadOfReplanning(t *testing.T) {
 	dbName := "webhook_mergegate_fork_gate"
-	svc, h, gateReq := setupMergeGateForkSibling(t, dbName)
+	svc, h, gateReq, _ := setupMergeGateForkSibling(t, dbName)
 	applyIdentifier := gateReq.ApplyIdentifier
 
 	h.drainMergeGateRequests(t.Context(), mergeGateTestLeaseOwner)
@@ -331,7 +374,7 @@ func TestE2EMergeGateBlocksAForkPRFromAnOutsideAuthorInsteadOfReplanning(t *test
 // plan it either.
 func TestE2EMergeGateBlocksAForkPRPastTheReplanCapWithThePlanCommand(t *testing.T) {
 	dbName := "webhook_mergegate_fork_overcap"
-	svc, h, gateReq := setupMergeGateForkSibling(t, dbName)
+	svc, h, gateReq, _ := setupMergeGateForkSibling(t, dbName)
 
 	check, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
 	require.NoError(t, err)
@@ -347,10 +390,33 @@ func TestE2EMergeGateBlocksAForkPRPastTheReplanCapWithThePlanCommand(t *testing.
 	assert.NotContains(t, blocked.ChangeSummary, "Re-run this check")
 }
 
+// The merge gate blocks a sibling PR past its re-plan cap and cannot read the
+// PR's author. It stores the block with the plan comment wording, which holds
+// whoever opened the PR, rather than telling a fork PR to re-run a check that
+// would not re-plan it, and queues the Check Run update it could not make.
+func TestE2EMergeGateBlocksPastTheReplanCapWithThePlanCommandWhenTheAuthorCannotBeRead(t *testing.T) {
+	dbName := "webhook_mergegate_author_unread"
+	svc, h, gateReq, github := setupMergeGateForkSibling(t, dbName)
+
+	check, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
+	require.NoError(t, err)
+	require.NotNil(t, check)
+	github.FailPRReadsAfterFirstFetch.Store(true)
+	err = h.refreshPRPlanForTarget(t.Context(), gateReq, check, false, false, nil)
+	require.ErrorIs(t, err, errCheckRunCatchUpQueued, "the stored block stands and its Check Run update is queued")
+
+	blocked, err := svc.Storage().Checks().Get(t.Context(), "octocat/hello-world", 1, "staging", "mysql", dbName)
+	require.NoError(t, err)
+	require.NotNil(t, blocked)
+	assert.Equal(t, untrustedForkReplanDeferredBlock.blockingReason, blocked.BlockingReason)
+	assert.Equal(t, untrustedForkReplanDeferredBlock.message, blocked.ErrorMessage)
+	assert.NotContains(t, blocked.ChangeSummary, "Re-run this check")
+}
+
 // setupMergeGateForkSibling serves PR #1 as a PR from a fork by an outside
 // author that holds a plan for dbName, and records a merge gate request for an
 // apply on another PR that changed the database's live schema.
-func setupMergeGateForkSibling(t *testing.T, dbName string) (*api.Service, *Handler, *storage.MergeGateRequest) {
+func setupMergeGateForkSibling(t *testing.T, dbName string) (*api.Service, *Handler, *storage.MergeGateRequest, *planFlowResult) {
 	t.Helper()
 	clearMergeGateRequests(t)
 	svc := setupE2EService(t, dbName)
@@ -382,7 +448,7 @@ func setupMergeGateForkSibling(t *testing.T, dbName string) (*api.Service, *Hand
 		ChangeKey:       "2",
 		RequestedBy:     "cli:tester@host",
 	})
-	return svc, h, gateReq
+	return svc, h, gateReq, result
 }
 
 // setupForkAutoPlan serves PR #1 as a PR from the fork stranger/hello-world
