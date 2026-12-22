@@ -225,7 +225,7 @@ func runControlCommand[R any](
 	// apart: an evaluation failure (authErr) may clear on a later attempt and
 	// its comment is withheld under a durable driver, while a block on the
 	// merits is the command's answer.
-	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, apply.Database, apply.DatabaseType, result.Environment, actionName, result.SuppressRetryComments)
+	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, apply.Database, apply.DatabaseType, result.Environment, actionName, result)
 	if authErr != nil {
 		return controlOutcome[R]{retry: true, err: fmt.Errorf("%s command actor authorization gate %s#%d apply %s: %w", actionName, repo, pr, result.ApplyID, authErr)}
 	}

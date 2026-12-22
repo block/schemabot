@@ -168,7 +168,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		}
 		return true, fmt.Errorf("rollback command actor authorization client %s#%d: %w", repo, pr, err)
 	}
-	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, action.Rollback, result.SuppressRetryComments)
+	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, action.Rollback, result)
 	if authErr != nil {
 		return true, fmt.Errorf("rollback command actor authorization gate %s#%d database %s: %w", repo, pr, database, authErr)
 	}
@@ -1179,7 +1179,7 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	// authorized admin/operator before any lock is released or acted on. The
 	// database comes from the lock-pinned rollback plan instead of current PR
 	// files so confirmation follows the reviewed rollback artifact.
-	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, action.RollbackConfirm, result.SuppressRetryComments)
+	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, action.RollbackConfirm, result)
 	if authErr != nil {
 		return true, fmt.Errorf("rollback-confirm command actor authorization gate %s#%d database %s: %w", repo, pr, database, authErr)
 	}

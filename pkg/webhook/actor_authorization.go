@@ -81,6 +81,15 @@ func (h *Handler) renderPRCommandNotAuthorized(repo, reason string, data templat
 	return templates.RenderPRCommandNotAuthorized(data)
 }
 
+// enforcePRCommandActorAuthorization decides whether requestedBy may run
+// commandName and answers the command when they may not. cmd is the command
+// being run, so a durable attempt can tell the gate to withhold its
+// retryable-failure comment and to report a refusal GitHub would not take.
+//
+// A refusal on the merits is the command's terminal answer, so it posts
+// through postTerminalAnswer: blocked is true, and err wraps errAnswerNotPosted
+// when a durable attempt could not post it and a later attempt may. A caller
+// that sees a non-nil err returns it as retryable whatever blocked says.
 func (h *Handler) enforcePRCommandActorAuthorization(
 	ctx context.Context,
 	client *ghclient.InstallationClient,
@@ -92,8 +101,9 @@ func (h *Handler) enforcePRCommandActorAuthorization(
 	databaseType string,
 	environment string,
 	commandName string,
-	suppressRetryComments bool,
+	cmd CommandResult,
 ) (blocked bool, err error) {
+	suppressRetryComments := cmd.SuppressRetryComments
 	result, err := h.authorizePRCommandActor(ctx, client, requestedBy, repo, database)
 	status := actorAuthorizationMetricStatus(result, err)
 	metrics.RecordPRCommandActorAuthorization(ctx, metricActionKey(commandName), database, environment, repo, status, result.Reason)
@@ -132,26 +142,26 @@ func (h *Handler) enforcePRCommandActorAuthorization(
 				"database_type", databaseType, "environment", environment,
 				"command", commandName, "requested_by", requestedBy,
 				"reason", result.Reason)
-			h.postComment(repo, pr, installationID, templates.RenderPRCommandDatabaseNotConfigured(templates.ActorAuthorizationCommentData{
+			_, postErr := h.postTerminalAnswer(repo, pr, installationID, cmd, templates.RenderPRCommandDatabaseNotConfigured(templates.ActorAuthorizationCommentData{
 				RequestedBy: requestedBy,
 				CommandName: commandName,
 				Database:    database,
 				Environment: environment,
 			}))
-			return true, nil
+			return true, postErr
 		}
 		h.logger.Warn("PR command blocked by actor authorization",
 			"repo", repo, "pr", pr, "database", database,
 			"database_type", databaseType, "environment", environment,
 			"command", commandName, "requested_by", requestedBy,
 			"reason", result.Reason)
-		h.postComment(repo, pr, installationID, h.renderPRCommandNotAuthorized(repo, result.Reason, templates.ActorAuthorizationCommentData{
+		_, postErr := h.postTerminalAnswer(repo, pr, installationID, cmd, h.renderPRCommandNotAuthorized(repo, result.Reason, templates.ActorAuthorizationCommentData{
 			RequestedBy: requestedBy,
 			CommandName: commandName,
 			Database:    database,
 			Environment: environment,
 		}))
-		return true, nil
+		return true, postErr
 	}
 	if result.Reason == api.ActorAuthReasonDisabled {
 		h.logger.Debug("skipping PR command actor authorization because it is disabled",

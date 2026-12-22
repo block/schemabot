@@ -139,7 +139,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.acknowledgeCommandActPoint(repo, pr, installationID, result)
 	}
 
-	if blocked, gateErr := h.enforcePRMayApply(ctx, client, repo, pr, installationID, action.Apply, environment, schemaResult.Database, schemaResult.Type, requestedBy, result.SuppressRetryComments); gateErr != nil {
+	if blocked, gateErr := h.enforcePRMayApply(ctx, client, repo, pr, installationID, action.Apply, environment, schemaResult.Database, schemaResult.Type, requestedBy, result); gateErr != nil {
 		return true, fmt.Errorf("apply command admission gates %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		return false, nil
@@ -1149,7 +1149,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	// The apply that took the lock passed these gates already. Checking again
 	// covers a PR closed or turned back to a draft, and an author or
 	// commenter whose access was removed, between apply and apply-confirm.
-	if blocked, gateErr := h.enforcePRMayApply(ctx, client, repo, pr, installationID, action.ApplyConfirm, environment, schemaResult.Database, schemaResult.Type, requestedBy, result.SuppressRetryComments); gateErr != nil {
+	if blocked, gateErr := h.enforcePRMayApply(ctx, client, repo, pr, installationID, action.ApplyConfirm, environment, schemaResult.Database, schemaResult.Type, requestedBy, result); gateErr != nil {
 		return true, fmt.Errorf("apply-confirm command admission gates %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		return false, nil
@@ -1674,7 +1674,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 		return true, fmt.Errorf("unlock command actor authorization client %s#%d: %w", repo, pr, err)
 	}
 	for _, lock := range locks {
-		blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, lock.DatabaseName, lock.DatabaseType, "", action.Unlock, result.SuppressRetryComments)
+		blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, lock.DatabaseName, lock.DatabaseType, "", action.Unlock, result)
 		if authErr != nil {
 			return true, fmt.Errorf("unlock command actor authorization gate %s#%d database %s: %w", repo, pr, lock.DatabaseName, authErr)
 		}
