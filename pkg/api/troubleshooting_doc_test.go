@@ -28,7 +28,6 @@ func TestTroubleshootingDocMatchesCode(t *testing.T) {
 	t.Run("quoted durations", func(t *testing.T) {
 		for _, want := range []string{
 			"the lease expires after about " + minutes(t, storage.ApplyLeaseStaleAfter) + ".",
-			"`updated_at` is more than " + minutes(t, storage.ApplyLeaseStaleAfter) + " old.",
 			"writes no task progress to storage for " + minutes(t, storage.ApplyDriveStallAfter) + ",",
 		} {
 			assert.Truef(t, strings.Contains(doc, want), "docs/troubleshooting.md must contain %q", want)
@@ -44,7 +43,10 @@ func TestTroubleshootingDocMatchesCode(t *testing.T) {
 		for _, want := range []string{
 			unknown, unscoped.Error(), unreachable, apitypes.ErrCodeSchemaRefused,
 			(&CheckpointExpiredError{}).Error(),
-			state.Label(state.Apply.WaitingForCutover), state.Label(state.Apply.Stopped),
+			state.Label(state.Apply.Paused), state.Label(state.Apply.WaitingForDeploy),
+			state.Label(state.Apply.RevertWindow), state.Label(state.Apply.WaitingForCutover),
+			state.Label(state.Apply.Stopped), string(storage.ControlRequestPending),
+			string(storage.ControlRequestCompleted), string(storage.ControlRequestFailed),
 			state.Label(state.Apply.FailedRetryable), state.Apply.FailedRetryable,
 			strings.TrimSpace(ui.ThrottledSuffix(true)), "throttled=true",
 			"⏳ Cancel requested", "⏹️  Schema change stopped", "Checkpoint saved.",

@@ -76,8 +76,11 @@ and requires the database name even for a single database.
 schemabot pull -d <database> -e <environment>
 ```
 
-- If you see the expected tables, SchemaBot can read the target. For a plan
-  that still fails, [read the refusal](cli.md#understand-a-refusal).
+- If the expected tables appear, SchemaBot could read the schema. When
+  targets share a schema, `pull` reads only the primary. If the plan
+  names another target, check the connection from the service that runs
+  changes there. For a [plan refusal](cli.md#understand-a-refusal), follow
+  the instructions in the error.
 - If you see `SchemaBot could not reach the deployment that serves it.`,
   check the [gRPC address](configuration.md#grpc-mode) for that deployment
   and environment. Verify that the control plane can reach it.
@@ -270,14 +273,29 @@ A **driver** is a worker that runs an apply or one part of it and handles
 its commands. A **lease** is the driver's temporary claim on that work.
 The driver renews it while it runs.
 
-- **After a restart**, a clean shutdown releases the work at once. After a
-  crash, the lease expires after about 1 minute. Allow one more driver poll
-  for another worker to take over.
+- **After a restart**, a driver that shuts down cleanly can hand back its
+  work right away. If it crashes or cannot finish shutting down,
+  the lease expires after about 1 minute. Allow another driver poll for
+  a worker to take over.
 - **Pending** means the apply is waiting for a driver. If many applies stay
   pending in `schemabot status -e <environment>`, check that
   [drivers are running and have capacity](configuration.md#drivers).
-- **Stopped** waits for you to [resume or cancel](#act-on-it-gentlest-first).
-  **Retrying** (`failed_retryable`) means SchemaBot retries automatically. See the [retry budget](apply-lifecycle.md#the-retry-budget).
+- **Stopped** preserves the copy for a possible resume. If you requested a
+  [cancel](#cancel-requested) or a start, check that request before sending
+  another command. Otherwise, [resume or cancel](#act-on-it-gentlest-first).
+- **Retrying** (`failed_retryable`) means SchemaBot retries automatically.
+  See the [retry budget](apply-lifecycle.md#the-retry-budget).
+- **Paused** can mean a deployment failed and the rollout policy holds
+  later deployments. Review the failure. Run
+  `schemabot release <apply-id> -e <environment>` only if you intend to
+  continue to those deployments despite the failure.
+- **Waiting for deploy** on Vitess can mean the owner used `--defer-deploy`.
+  [Review the deploy request](cli.md#manage-planetscale-deploy-requests).
+  When the owner is ready to deploy, run
+  `schemabot start <apply-id> -e <environment>`.
+- **Revert window** means the Vitess change has landed. Leave the
+  [window](vitess.md#the-revert-window) open if you may need to undo it.
+  SchemaBot closes it automatically when time runs out.
 - **Waiting for cutover** can mean the owner deferred the swap. Check the
   PR before you [run the cutover](#act-on-it-gentlest-first). If SchemaBot
   refuses it, see [When a deferred cutover can no longer run](apply-lifecycle.md#when-a-deferred-cutover-can-no-longer-run).
@@ -293,13 +311,15 @@ The driver renews it while it runs.
 ### Which part is stuck
 
 In local mode, skip to [What to do, in order](#what-to-do-in-order).
-With a remote data plane, compare the control plane's state with the
-[engine log](#watch-it) for the same deployment.
+With a remote data plane, compare each operation with its own
+[engine log](#watch-it). One target can finish while the rest of the
+rollout keeps the apply running. Check every target before deciding
+which service to investigate.
 
 | What you see | Where to look |
 |---|---|
-| The engine finished or cancelled the change, but `schemabot status <apply-id> -e <environment>` still shows `Running` | Control plane. Look for `operator: claimed apply` followed by `operator: failed to resume apply` over and over in the server logs. |
-| The operation stays active and keeps its lease, but the engine log goes quiet and progress stops | Data plane. Other applies may stay pending because each stuck operation keeps a driver busy. |
+| Every target finished or cancelled the change, but `schemabot status <apply-id> -e <environment>` still shows `Running` | Check the control plane for `operator: claimed apply` followed by `operator: failed to resume apply` over and over in the server logs. |
+| The operation stays active and keeps its lease, but the engine log goes quiet and progress stops | Check the data plane. Other applies may stay pending because each stuck operation keeps a driver busy. |
 
 For operations with table tasks, SchemaBot checks for updates to those tasks.
 If the driver renews its lease but writes no task progress to storage for
@@ -327,8 +347,24 @@ To watch it end:
   schemabot progress apply-example-81 -e staging
 ```
 
-If the apply still shows `Running`, [check for normal waits](#check-that-it-is-not-just-slow-or-paused)
-before you restart anything.
+A cancel can still be pending when the apply shows `Stopped`. Check the
+request before sending another command.
+
+```bash
+schemabot status <apply-id> -e <environment> --json
+```
+
+In `control_requests`, find the entry whose `operation` is `cancel`.
+Use the same steps for `start` if you requested a resume.
+
+- `pending` means the request still needs a response. Wait a few minutes
+  and check again.
+- `completed` means the request took effect. Check the apply's current state.
+- If the request shows `failed`, read `error_message` before deciding what
+  to do next.
+
+If the entry is missing or stays pending, [save the evidence](#if-the-apply-still-wont-end)
+and [check for normal waits](#check-that-it-is-not-just-slow-or-paused).
 
 ### What to do, in order
 
@@ -343,114 +379,57 @@ it. With a remote data plane, save the [engine log](#watch-it) too.
 
    If you see [Cancel requested](#cancel-requested), give the driver time to act.
    Run `schemabot status <apply-id> -e <environment>` a few minutes later.
-   If it shows `Stopped`, [choose what to do with the copy](#act-on-it-gentlest-first).
-   If it has ended, skip to [the PR check](#clear-the-pr-check-afterwards).
-   Continue only if the request still has no effect and the waits above
-   don't explain it.
-2. **If the data plane is stuck, restart its pods.** Wait for another
-   worker to claim the work. If it gets stuck on the same operation,
-   further restarts won't help. Skip this step if the control plane
-   already passes the apply between workers.
-3. **If it is still stuck, [end it in storage](#end-a-stuck-apply-in-storage).**
-   Use this last resort only when no driver acts on the request.
-4. **[Clear the PR check](#clear-the-pr-check-afterwards)** once the apply ends.
+   If you requested a stop and the copy shows `Stopped`, [check the resume
+   deadline](#stop-and-resume-a-mysql-copy). If you requested a cancel,
+   [check its outcome](#cancel-requested). Once the apply ends, skip to
+   [the PR check](#once-the-apply-ends). Continue only if the
+   request still has no effect and the waits above don't explain it.
+2. **If the data plane is stuck, have its operator restart the affected
+   service.** Skip this step in local mode or if the control plane is
+   already passing the apply between workers. Wait for another worker to
+   claim the work. If it stalls on the same operation, stop restarting it.
+3. **If the apply still won't end, [save the evidence](#if-the-apply-still-wont-end).**
+   Keep the database lock in place.
+4. Once the apply ends, [check the lock and refresh the PR check](#once-the-apply-ends).
 
-### End a stuck apply in storage
+### If the apply still won't end
 
-**You need direct read and write access to SchemaBot's internal storage
-database.** If you only have access through the CLI or PR comments, stop
-here. Never run this SQL on the database whose schema you are changing.
+**Stop here before starting another apply or releasing the lock.** Save
+the [status and logs](#what-to-do-in-order) and run
+`schemabot status <apply-id> -e <environment> --json`. Include the apply
+ID, environment, affected targets and the last command you sent when you
+share the results with the operator who runs this SchemaBot server.
 
-A manual edit can leave the apply, its operations, its table tasks and its
-pending requests in different states. Read the whole procedure before you
-write.
+**If you operate SchemaBot**, check each target directly.
+A [Vitess deploy request](vitess.md#failure-and-recovery) or a [PostgreSQL index
+build](postgresql.md#if-schemabot-restarts-mid-build) can keep running
+after a driver disappears. An expired lease alone cannot confirm
+that the work has ended.
 
-**Pick the storage.** In local mode there is only one. Otherwise use the
-storage of [the side that is stuck](#which-part-is-stuck).
+In the JSON output, match each entry in `operations` to its deployment
+and target. Check `control_requests` for pending commands. If you need
+to inspect SchemaBot's internal storage database, use read-only access.
+For a remote data plane, use the operation's `external_id` to find the
+apply there.
 
-- For local or control plane storage, use the apply ID from the CLI.
-- For remote data plane storage, run
-  `schemabot status <apply-id> -e <environment> --json`. Find the matching
-  deployment in `operations` and use its `external_id` for `<apply-id>` in
-  the first query. If you can't identify the remote apply, stop.
+**Do not edit storage to mark an apply cancelled.** Changing the record
+cannot stop work in the target database.
 
-**Read the rows first.** Use the first query's numeric `id` for `<id>`
-in the other queries. Record the IDs, states and lease tokens from this
-storage database. The two sides assign their own row IDs.
-
-```sql
-SELECT id, state, lease_owner, lease_token, updated_at
-  FROM applies WHERE apply_identifier = '<apply-id>';
-SELECT id, deployment, state, lease_owner, lease_token, updated_at
-  FROM apply_operations WHERE apply_id = <id>;
-SELECT id, apply_operation_id, table_name, state
-  FROM tasks WHERE apply_id = <id>;
-SELECT id, operation, status
-  FROM apply_control_requests WHERE apply_id = <id>;
-```
-
-**Before you write, check three things.**
-
-- **No driver holds the rows you will change.** On the apply and on each
-  operation, `lease_owner` is empty or `updated_at` is more than 1 minute
-  old. If a worker claims the work, stop. Read the rows again and retry
-  only once the lease has gone stale.
-- **You know the end state of each row.** On a stuck control plane, use
-  the state the data plane already reached. On a stuck data plane, use
-  `cancelled`. End only the stuck operation. Choose its tasks by
-  `apply_operation_id`. Leave completed tasks alone.
-- **You can predict how many rows each update will change.** If you can't,
-  stop and check which rows belong to this operation.
-
-**Write the end state.** Update tasks first, then operations, then the
-apply, then its pending requests. Match each ID and state to the values
-you read. For the operation and apply, use each row's own lease token.
-The example changes `running` rows to `cancelled`.
-
-```sql
-UPDATE tasks
-   SET state = 'cancelled', completed_at = NOW(), updated_at = NOW()
- WHERE id = <task-id> AND apply_id = <id> AND state = 'running';
-
-UPDATE apply_operations
-   SET state = 'cancelled', completed_at = NOW(), updated_at = NOW(),
-       lease_owner = '', lease_token = '', lease_acquired_at = NULL
- WHERE id = <operation-id> AND apply_id = <id> AND state = 'running'
-   AND lease_token = '<lease token you read>';
-
-UPDATE applies
-   SET state = 'cancelled', completed_at = NOW(), updated_at = NOW(),
-       lease_owner = '', lease_token = '', lease_acquired_at = NULL
- WHERE id = <id> AND state = 'running'
-   AND lease_token = '<lease token you read>';
-
-UPDATE apply_control_requests
-   SET status = 'completed', completed_at = NOW(), updated_at = NOW()
- WHERE apply_id = <id> AND status = 'pending';
-```
-
-Check the row count after each update. If it differs from your prediction,
-stop. Read the rows again and start from the new state.
-
-- **Confirm the recovery.** Run `schemabot status <apply-id> -e <environment>`
-  with the original CLI ID. After a data plane edit, allow one poll for
-  the control plane to pick up the new state. Confirm that the apply
-  has ended. Run `schemabot status -e <environment>` to check that other
-  pending applies can start.
-- **Leave the database lock alone in storage.** For a PR, keep the lock
-  until the PR merges or closes. If you need to abandon the work, follow
-  [the lock release steps](locks.md#abandoning-a-change) before commenting
-  `schemabot unlock` on the PR. For a CLI-owned lock, the holder runs
-  `schemabot unlock -d <database> -t <type>` once the change is done.
-
-[Open a bug report](https://github.com/block/schemabot/issues/new?template=bug-report.md).
-Include your SchemaBot version, engine, saved status and logs, relevant
-server log lines and the rows you changed. Remove credentials, lease
+If the apply remains stuck or the engine and SchemaBot disagree,
+[open a bug report](https://github.com/block/schemabot/issues/new?template=bug-report.md).
+Include the SchemaBot version, the engine, the outcome on each target
+and relevant excerpts from the saved status and logs. Remove credentials,
 tokens, hostnames and other sensitive details before posting.
 
-### Clear the PR check afterwards
+### Once the apply ends
 
-Once the apply ends, comment `schemabot plan -e <environment>` on the PR.
+For a CLI-owned lock, the holder runs
+`schemabot unlock -d <database> -t <type>` once the change is done.
+For a PR, keep the [database lock](locks.md) until the PR merges or closes.
+To abandon the work, follow the [lock release steps](locks.md#abandoning-a-change)
+before commenting `schemabot unlock` on the PR.
+
+To refresh the check, comment `schemabot plan -e <environment>` on the PR.
 If the PR changes several databases, add `-d <database>` to plan only this
 one. Without a comment, the [reconciler](webhook-recovery.md#the-reconciler)
 checks for [stale checks](check-runs.md#stale-in-progress-check) on its next pass.
@@ -488,8 +467,9 @@ blocked PR, [inspect its check](#find-out-why-a-pr-is-blocked).
 
 1. **Recreate missing checks.** Wait for the API rate limit to reset if
    necessary. Even a dry run uses GitHub requests. As an administrator,
-   start with the first environment in your rollout. Set `--last` to cover
-   the outage. The example uses `2h`. If one check covers all
+   start with the first environment in your rollout. The example scans PRs
+   updated in the last `2h`. Count back to the start of the outage each
+   time you run it. Omit `--last` to scan all open PRs. If one check covers all
    environments, omit `-e <environment>` from the backfill commands.
 
    ```bash
@@ -506,15 +486,18 @@ blocked PR, [inspect its check](#find-out-why-a-pr-is-blocked).
    |---|---|
    | A deferred PR that changes schema | Run the command the report prints, such as `schemabot checks backfill acme/store -e staging --plan --pr 418,431`. Each plan reads the affected databases. |
    | An existing check stays `in_progress` | [Inspect the PR](#find-out-why-a-pr-is-blocked). Backfill leaves existing checks alone. A running apply can still own the check. |
-   | No missing checks and no unfinished checks to investigate | Stop for this environment. Repeat the sweep for the next one. |
+   | No findings | Verify the affected PRs on their latest commits. Repeat the sweep for the next environment. |
 
    A [backfill](cli.md#recover-missing-github-checks) can exit nonzero
-   because findings remain. Read the report and repeat the dry run to
-   confirm recovery.
+   because findings remain. Repeat the dry run after the fix. The report
+   omits unfinished checks younger than `--stuck-after`, so even an empty
+   report can miss a check that blocks a merge. [Inspect each affected
+   PR](#find-out-why-a-pr-is-blocked) and verify its required checks on
+   GitHub.
 2. **Treat disabling a required check as a last resort.** Consider it only
    if stuck checks still block urgent work or many PRs. Record each
    repository and the original ruleset or branch protection setting.
    Keep schema PRs out of the merge queue while the check is off. Otherwise
    a PR can merge before the database matches it. Restore the requirement
-   in every affected repository as soon as backfill succeeds. Verify that
+   in every affected repository as soon as the affected checks report again. Verify that
    GitHub requires the check again.
