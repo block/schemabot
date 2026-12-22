@@ -380,6 +380,7 @@ func TestServiceRegisterEngineSuppliesLocalClientEngine(t *testing.T) {
 	_, err := service.TernClient("customdb", "staging")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no engine registered")
+	assert.ErrorIs(t, err, errTernClientConfig, "no retry builds a client until an engine is registered")
 
 	require.NoError(t, service.RegisterEngine("strata", func(tern.LocalConfig, *slog.Logger) (engine.Engine, error) {
 		return &fakeRegisteredEngine{}, nil

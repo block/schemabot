@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-github/v86/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -56,10 +56,8 @@ func fakeGitHubWithHook(t *testing.T, code string, hook func()) (*github.Client,
 		assert.NoError(t, json.NewEncoder(w).Encode(testAppConfig()))
 	}))
 	t.Cleanup(srv.Close)
-	client := github.NewClient(srv.Client())
-	base, err := url.Parse(srv.URL + "/")
+	client, err := github.NewClient(github.WithHTTPClient(srv.Client()), github.WithURLs(new(srv.URL+"/"), nil))
 	require.NoError(t, err)
-	client.BaseURL = base
 	return client, &calls
 }
 
@@ -328,7 +326,7 @@ func TestRunFailsWhenGitHubRefusesCode(t *testing.T) {
 			return nil
 		},
 	})
-	require.ErrorContains(t, err, "delete it from your GitHub App settings and run this again")
+	require.ErrorContains(t, err, "Delete it from your GitHub App settings and run this again")
 	assert.NotContains(t, err.Error(), "expired-code", "the error never prints the one-time code")
 	_, statErr := os.Stat(filepath.Join(root, "github-app-schemabot-acme"))
 	assert.ErrorIs(t, statErr, os.ErrNotExist)
@@ -508,10 +506,8 @@ func TestRunConfirmsTheInstallWithGitHub(t *testing.T) {
 		api(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	client := github.NewClient(srv.Client())
-	base, err := url.Parse(srv.URL + "/")
+	client, err := github.NewClient(github.WithHTTPClient(srv.Client()), github.WithURLs(new(srv.URL+"/"), nil))
 	require.NoError(t, err)
-	client.BaseURL = base
 
 	ctx, cancel := context.WithTimeout(t.Context(), flowDeadline)
 	defer cancel()

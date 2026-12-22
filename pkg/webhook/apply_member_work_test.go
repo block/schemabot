@@ -20,48 +20,6 @@ import (
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// A PR apply runs the other targets' plans only when the rollout passed its
-// contract, a target other than the primary has work, and the comment
-// renders every target's plan. Anything else refuses, since the apply would
-// otherwise run statements its comment never showed.
-func TestRolloutRunsMemberWork(t *testing.T) {
-	pending := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 2, members: 3, others: 2, names: []string{"payments-002", "payments-003"}}}
-	targetPlans := func() *templates.DeploymentDriftData {
-		return &templates.DeploymentDriftData{
-			Computed: true, Clean: true, Independent: true,
-			Plans: []templates.DeploymentPlanGroup{
-				{Members: []string{"primary/payments-001"}, Primary: true},
-				{Members: []string{"primary/payments-002", "primary/payments-003"}, Changes: []templates.KeyspaceChangeData{{
-					Keyspace:   "payments",
-					Statements: []string{"ALTER TABLE `orders` ADD COLUMN `region` varchar(16)"},
-				}}},
-			},
-		}
-	}
-
-	assert.True(t, rolloutRunsMemberWork(pending, targetPlans()))
-
-	blocked := pending
-	blocked.state = driftBlocked
-	assert.False(t, rolloutRunsMemberWork(blocked, targetPlans()), "a blocked rollout never runs")
-
-	converged := reviewDriftOutcome{state: driftClean, work: memberWork{members: 3}}
-	assert.False(t, rolloutRunsMemberWork(converged, targetPlans()), "a rollout with no work left has nothing to run")
-
-	reviewedOnly := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 1, members: 3, names: []string{"payments-001"}}}
-	assert.False(t, rolloutRunsMemberWork(reviewedOnly, targetPlans()), "work on the primary target alone runs the primary target's plan")
-
-	assert.False(t, rolloutRunsMemberWork(pending, nil), "no preview means the comment showed no target's plan")
-
-	mirrored := targetPlans()
-	mirrored.Independent = false
-	assert.False(t, rolloutRunsMemberWork(pending, mirrored), "mirrored targets render the primary target's plan alone")
-
-	diverged := targetPlans()
-	diverged.Clean = false
-	assert.False(t, rolloutRunsMemberWork(pending, diverged), "a diverged rollout renders no target plans")
-}
-
 // Confirming an apply covers the work its comment showed. A member planned
 // again at confirm whose work differs from the confirmed round's, by any field
 // an operator reads, is not covered, and the difference names the part of the
@@ -200,8 +158,8 @@ func TestMemberWorkOfCarriesAnotherTargetsDiscardedCopy(t *testing.T) {
 
 	primary := &apitypes.PlanResponse{}
 	outcome := reviewDriftOutcome{state: driftClean, work: got}
-	assert.Equal(t, 1, rolloutDiscardedCopies(primary, outcome, true), "the apply runs the member's plan, so its copy needs consent")
-	assert.Equal(t, 0, rolloutDiscardedCopies(primary, outcome, false), "an apply that runs only the primary plan discards nothing on the member")
+	assert.Len(t, rolloutDisclosedCopies(primary, outcome, true), 1, "the apply runs the member's plan, so its copy needs consent")
+	assert.Empty(t, rolloutDisclosedCopies(primary, outcome, false), "an apply that runs only the primary plan discards nothing on the member")
 
 	rollup.Entries[1].ExistingCopies = nil
 	assert.Empty(t, memberWorkOf(&rollup).discarded, "a member that reported a clean target discards nothing")
@@ -461,17 +419,6 @@ func TestChangedPrimaryIsRefusedBeforeMemberPlansAreRead(t *testing.T) {
 	require.ErrorContains(t, err, "member plan listing unavailable", "an unchanged primary still needs the member plans to decide")
 }
 
-// When the primary target has work too, the refusal counts every target that
-// needs the change, the primary included, and says the comment showed only
-// that target's plan.
-func TestPendingRolloutMessageNamesTheTargetsThatNeedTheChange(t *testing.T) {
-	outcome := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 2, members: 2, others: 1, names: []string{"eu", "us"}, primary: "eu"}}
-
-	assert.Equal(t,
-		"Targets `eu`, `us` need this change. The comment this apply acts on showed only the plan of target `eu`, so nothing was applied. Run apply again for this environment to review and confirm each target's own plan.",
-		pendingRolloutMessage(outcome, false, "eu"))
-}
-
 // Every refusal of a pending rollout names the target the apply's own plan
 // was planned against, as the plan comment names it. The comment never calls
 // a target "the primary", so neither does the refusal.
@@ -489,10 +436,6 @@ func TestPendingRolloutMessageNamesThePrimaryTarget(t *testing.T) {
 		"converged, rollout blocked": {
 			outcome: reviewDriftOutcome{state: driftBlocked, summary: "deployment us could not be diffed", work: pending}, converged: true,
 			want: "Target `eu` already has this schema, but SchemaBot could not confirm that the other targets do (deployment us could not be diffed)",
-		},
-		"primary with work": {
-			outcome: reviewDriftOutcome{state: driftClean, work: pending},
-			want:    "The comment this apply acts on showed only the plan of target `eu`",
 		},
 	}
 	for name, tc := range cases {
@@ -577,70 +520,6 @@ func TestUnconfirmedWorkMessageNamesTheTargetWhosePlanChanged(t *testing.T) {
 	assert.NotContains(t, message, "primary")
 }
 
-// An apply that does not run the other targets' plans runs the primary plan
-// alone, so the primary plan alone decides whether --defer-cutover has anything
-// to defer, and no other target's plan is read. The handler has no storage, so
-// reading one would fail the test.
-func TestDeferCutoverHasNothingToDefer_PrimaryPlanDecidesWhenNoOtherTargetRuns(t *testing.T) {
-	h := &Handler{}
-	direct := &apitypes.PlanResponse{PlanID: "plan-1", Changes: []*apitypes.SchemaChangeResponse{{
-		Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ExecutionMode: "direct"}},
-	}}}
-	engine := &apitypes.PlanResponse{PlanID: "plan-2", Changes: []*apitypes.SchemaChangeResponse{{
-		Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders"}},
-	}}}
-
-	nothingToDefer, err := h.deferCutoverHasNothingToDefer(t.Context(), direct, "staging", false)
-	require.NoError(t, err)
-	assert.True(t, nothingToDefer, "a primary plan of direct changes has no cutover to defer")
-
-	nothingToDefer, err = h.deferCutoverHasNothingToDefer(t.Context(), engine, "staging", false)
-	require.NoError(t, err)
-	assert.False(t, nothingToDefer, "a primary plan with an engine-driven change has a cutover to defer")
-}
-
-// --defer-cutover has a cutover to defer when any target the apply runs
-// carries an engine-driven change, whichever target that is. A target already
-// at the desired schema runs nothing, so it decides nothing either way.
-func TestRolloutAllChangesDirect(t *testing.T) {
-	directPrimary := &apitypes.PlanResponse{Changes: []*apitypes.SchemaChangeResponse{{
-		Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ExecutionMode: "direct"}},
-	}}}
-	enginePrimary := &apitypes.PlanResponse{Changes: []*apitypes.SchemaChangeResponse{{
-		Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders"}},
-	}}}
-	convergedPrimary := &apitypes.PlanResponse{}
-	plan := func(mode string) *storage.Plan {
-		return &storage.Plan{Namespaces: map[string]*storage.NamespacePlanData{
-			"orders": {Tables: []storage.TableChange{{Table: "orders", Operation: "alter", ExecutionMode: mode}}},
-		}}
-	}
-	converged := &storage.Plan{Namespaces: map[string]*storage.NamespacePlanData{"orders": {}}}
-
-	tests := []struct {
-		name    string
-		primary *apitypes.PlanResponse
-		members map[string]*storage.Plan
-		want    bool
-	}{
-		{name: "the primary target alone runs direct changes", primary: directPrimary, want: true},
-		{name: "the primary target is converged and another target runs only direct changes",
-			primary: convergedPrimary, members: map[string]*storage.Plan{"us": plan("direct"), "eu": converged}, want: true},
-		{name: "the primary target runs direct changes and another target runs an engine change",
-			primary: directPrimary, members: map[string]*storage.Plan{"us": plan("")}, want: false},
-		{name: "another target runs direct changes and the primary target runs an engine change",
-			primary: enginePrimary, members: map[string]*storage.Plan{"us": plan("direct")}, want: false},
-		{name: "every target runs only direct changes",
-			primary: directPrimary, members: map[string]*storage.Plan{"us": plan("direct")}, want: true},
-		{name: "no target has work", primary: convergedPrimary, members: map[string]*storage.Plan{"us": converged}, want: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, rolloutAllChangesDirect(tt.primary, tt.members))
-		})
-	}
-}
-
 // An apply that could not verify the other targets' plans tells the operator
 // how to recover from the state the rejection left: an automatic apply
 // released its lock, so the apply command starts over, while apply-confirm
@@ -650,7 +529,7 @@ func TestUnverifiedMemberWorkMessage(t *testing.T) {
 		"SchemaBot could not verify the other targets' plans, so nothing was applied. Run apply again, and see server logs if it persists.",
 		unverifiedMemberWorkMessage("the other targets' plans", "staging", true))
 	assert.Equal(t,
-		"SchemaBot could not verify the other targets' plans, so nothing was applied. The pending confirmation is preserved; re-run `schemabot apply-confirm -e staging` with the same flags, and see server logs if it persists.",
+		"SchemaBot could not verify the other targets' plans, so nothing was applied. The pending confirmation is preserved. Re-run `schemabot apply-confirm -e staging` with the same flags, and see server logs if it persists.",
 		unverifiedMemberWorkMessage("the other targets' plans", "staging", false))
 }
 

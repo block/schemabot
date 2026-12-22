@@ -230,6 +230,16 @@ func checkBlockedByRemovedSchemaAfterApply(c *storage.Check) bool {
 	return c.BlockingReason == schemaRemovedAfterApplyBlock.blockingReason
 }
 
+// awaitsReconciliationAfterRemoval reports whether c is the row of an apply
+// that settled after the pull request stopped changing its database. Nothing
+// is pending on it: the apply ran, and the target waits for the pull request
+// and the target to be made to agree.
+func awaitsReconciliationAfterRemoval(c *storage.Check) bool {
+	return c.Status == checkStatusCompleted &&
+		c.Conclusion == checkConclusionActionRequired &&
+		checkBlockedByRemovedSchemaAfterApply(c)
+}
+
 func checkBlocksPassingAggregate(c *storage.Check) bool {
 	if isAggregateCheck(c) {
 		return false
@@ -431,19 +441,13 @@ func failedApplyRemedy(checks []*storage.Check, tenant string) string {
 		return cmp.Or(cmp.Compare(a.environment, b.environment), cmp.Compare(a.database, b.database))
 	})
 	if matchTarget {
-		// A pull request that stopped changing a database has no schema files
-		// for a plan to find that database by, so the plan names each
-		// environment instead. It plans every database the pull request still
-		// changes there, so it covers the other failed rows too. Environments
-		// are few, so the list needs no budget.
-		var commands []string
-		for _, t := range failed {
-			command := checkstate.PlanEnvironmentCommand(t.environment, tenant)
-			if !slices.Contains(commands, command) {
-				commands = append(commands, command)
-			}
+		// It plans every database the pull request still changes in each
+		// environment, so it covers the other failed rows too.
+		environments := make([]string, len(failed))
+		for i, t := range failed {
+			environments[i] = t.environment
 		}
-		return "\n**To clear this:** " + checkstate.MatchTargetRemedy(commands...) + "\n"
+		return matchTargetRemedy(environments, slices.ContainsFunc(checks, reapplicableFailure), tenant)
 	}
 	var commands []string
 	size := 0
@@ -456,6 +460,190 @@ func failedApplyRemedy(checks []*storage.Check, tenant string) string {
 		size += len(command)
 	}
 	return "\n**To clear this:** " + checkstate.ReconciliationRemedy(commands...) + otherFailedDatabases(len(failed)-len(commands)) + "\n"
+}
+
+// matchTargetRemedy says what clears the rows of the given environments whose
+// change the pull request should match rather than apply again. A pull
+// request that stopped changing a database has no schema files for a plan to
+// find that database by, so the plan names each environment instead.
+// Environments are few, so the list needs no budget. When reapplicable, a
+// failed apply among the rows still has its change in the pull request, so the
+// remedy adds that such an apply can also be planned and applied again.
+func matchTargetRemedy(environments []string, reapplicable bool, tenant string) string {
+	var commands []string
+	for _, environment := range environments {
+		command := checkstate.PlanEnvironmentCommand(environment, tenant)
+		if !slices.Contains(commands, command) {
+			commands = append(commands, command)
+		}
+	}
+	remedy := checkstate.MatchTargetRemedy(commands...)
+	if reapplicable {
+		remedy += " A failed apply whose change is still in the pull request can be planned and applied again instead."
+	}
+	return "\n**To clear this:** " + remedy + "\n"
+}
+
+// reapplicableFailure reports whether c is a failed apply whose change the
+// pull request still carries, so applying it again is a remedy.
+func reapplicableFailure(c *storage.Check) bool {
+	return settledApplyFailure(c) && !checkstate.ReapplyIsNotTheRemedy(c.BlockingReason)
+}
+
+// settledApplyRemedy says what clears the rows a person reconciles once their
+// apply has settled: failed applies, and applies that settled after the pull
+// request stopped changing their database. It returns "" when no contribution
+// is either. The two give one remedy however they mix, so a summary never names
+// two plans for the same environment: a row the pull request no longer changes
+// is cleared by the plan of its environment, the remedy `checks show` gives it,
+// and that plan covers the failed rows too, as failedApplyRemedy does when a
+// failed row's change was rolled back.
+func settledApplyRemedy(checks []*storage.Check, tenant string) string {
+	removed := environmentsOf(checks, awaitsReconciliationAfterRemoval)
+	if len(removed) == 0 {
+		return failedApplyRemedy(checks, tenant)
+	}
+	environments := append(environmentsOf(checks, settledApplyFailure), removed...)
+	slices.Sort(environments)
+	return matchTargetRemedy(environments, slices.ContainsFunc(checks, reapplicableFailure), tenant)
+}
+
+// environmentsOf lists the environment of each check that matches.
+func environmentsOf(checks []*storage.Check, matches func(*storage.Check) bool) []string {
+	var environments []string
+	for _, c := range checks {
+		if matches(c) {
+			environments = append(environments, c.Environment)
+		}
+	}
+	return environments
+}
+
+// actionRequiredTally counts what holds an action_required aggregate open, by
+// what each blocking row waits on.
+type actionRequiredTally struct {
+	pending         int
+	unresolved      int
+	tenantApplies   int
+	stoppedApplies  int
+	replans         int
+	reconciliations int
+	pendingCheck    *storage.Check
+}
+
+func tallyActionRequired(checks []*storage.Check, stopped stoppedApplyIDs) actionRequiredTally {
+	var t actionRequiredTally
+	for _, c := range checks {
+		if c.Status == checkStatusInProgress && stopped.holds(c) {
+			t.stoppedApplies++
+			continue
+		}
+		if c.Conclusion != checkConclusionActionRequired {
+			continue
+		}
+		if needsReplanForChangedSchema(c) {
+			t.replans++
+			continue
+		}
+		if awaitsReconciliationAfterRemoval(c) {
+			t.reconciliations++
+			continue
+		}
+		t.pending++
+		t.pendingCheck = c
+		switch {
+		case isUnresolvedParticipantCheck(c):
+			t.unresolved++
+		case isParticipantCheck(c):
+			t.tenantApplies++
+		}
+	}
+	return t
+}
+
+// title names what the aggregate waits on, leading with the blocker an
+// operator acts on first and naming the others after it.
+func (t actionRequiredTally) title() string {
+	title := t.leadingBlocker()
+	appliesWait := t.pending > 0 || t.stoppedApplies > 0
+	if t.pending > 0 && t.stoppedApplies > 0 {
+		title = fmt.Sprintf("%s (%d stopped)", title, t.stoppedApplies)
+	}
+	if t.replans > 0 && appliesWait {
+		title += ", re-plan needed"
+	}
+	if t.reconciliations > 0 && (appliesWait || t.replans > 0) {
+		title += ", reconciliation needed"
+	}
+	return title
+}
+
+func (t actionRequiredTally) leadingBlocker() string {
+	switch {
+	case t.pending == 0 && t.stoppedApplies == 0 && t.replans == 0 && t.reconciliations > 0:
+		// Every blocking row is an apply that already ran on a database
+		// the pull request no longer changes. Nothing is pending; the
+		// pull request and the target have to be made to agree.
+		return reconciliationTitle(t.reconciliations)
+	case t.pending == 0 && t.stoppedApplies == 0 && t.replans > 0:
+		// Every blocking row is a plan the live schema has outgrown. The
+		// PR waits on a re-plan, not on an apply.
+		return replanNeededCheckText
+	case t.pending == 0 && t.stoppedApplies > 0:
+		// Every row holding the aggregate is a stopped apply, so the PR
+		// is waiting on an operator to start or cancel, not on work.
+		return stoppedAppliesTitle(t.stoppedApplies)
+	}
+	return t.pendingTitle()
+}
+
+func (t actionRequiredTally) pendingTitle() string {
+	switch {
+	case t.pending > 0 && t.unresolved == t.pending:
+		// Every blocking row is a participant whose Check Run could not be
+		// read; no apply is actually pending, the participants are silent.
+		if t.pending == 1 {
+			return "1 participant deployment has not reported"
+		}
+		return fmt.Sprintf("%d participant deployments have not reported", t.pending)
+	case t.unresolved > 0:
+		// Real pending applies alongside participants whose Check Runs
+		// could not be read. Surface both: an unread participant is not a
+		// pending apply, and folding it into the apply count would hide
+		// the reporting gap an operator needs to investigate.
+		applies := t.pending - t.unresolved
+		appliesPart := fmt.Sprintf("%d applies pending", applies)
+		if applies == 1 {
+			appliesPart = "1 apply pending"
+		}
+		unresolvedPart := fmt.Sprintf("%d participants have not reported", t.unresolved)
+		if t.unresolved == 1 {
+			unresolvedPart = "1 participant has not reported"
+		}
+		return appliesPart + ", " + unresolvedPart
+	case t.pending > 0 && t.tenantApplies == t.pending:
+		// Every blocking row is a tenant deployment's folded check — say
+		// so, since "apply pending" alone reads as this deployment's own
+		// work when the pending applies belong to the tenants.
+		if t.pending == 1 {
+			return "1 tenant apply pending"
+		}
+		return fmt.Sprintf("%d tenant applies pending", t.pending)
+	case t.tenantApplies > 0:
+		return fmt.Sprintf("%d applies pending (%d tenant)", t.pending, t.tenantApplies)
+	case t.pending == 1:
+		return "1 apply pending" + rolloutTargetsPhrase(t.pendingCheck)
+	}
+	return fmt.Sprintf("%d applies pending", t.pending)
+}
+
+// reconciliationTitle names the databases whose applies settled after the
+// pull request stopped changing them.
+func reconciliationTitle(n int) string {
+	if n == 1 {
+		return "1 database needs reconciliation"
+	}
+	return fmt.Sprintf("%d databases need reconciliation", n)
 }
 
 // otherFailedDatabases points at the failed databases the remedy had no room
@@ -551,91 +739,12 @@ func aggregateSummary(checks []*storage.Check, conclusion string, stopped stoppe
 		summary = buildAggregateTable(checks, stopped, progress)
 	case checkConclusionFailure:
 		title = failedAggregateTitle(checks)
-		remedy := failedApplyRemedy(checks, tenant) + blockedPlanRemedy(checks)
+		remedy := settledApplyRemedy(checks, tenant) + blockedPlanRemedy(checks)
 		summary = buildAggregateTableWithin(checks, stopped, progress, len(remedy)) + remedy
 	case checkConclusionActionRequired:
-		pending := 0
-		unresolved := 0
-		tenantApplies := 0
-		stoppedApplies := 0
-		replans := 0
-		var pendingCheck *storage.Check
-		for _, c := range checks {
-			if c.Status == checkStatusInProgress && stopped.holds(c) {
-				stoppedApplies++
-				continue
-			}
-			if c.Conclusion != checkConclusionActionRequired {
-				continue
-			}
-			if needsReplanForChangedSchema(c) {
-				replans++
-				continue
-			}
-			pending++
-			pendingCheck = c
-			switch {
-			case isUnresolvedParticipantCheck(c):
-				unresolved++
-			case isParticipantCheck(c):
-				tenantApplies++
-			}
-		}
-		switch {
-		case pending == 0 && stoppedApplies == 0 && replans > 0:
-			// Every blocking row is a plan the live schema has outgrown. The
-			// PR waits on a re-plan, not on an apply.
-			title = replanNeededCheckText
-		case pending == 0 && stoppedApplies > 0:
-			// Every row holding the aggregate is a stopped apply, so the PR
-			// is waiting on an operator to start or cancel, not on work.
-			title = stoppedAppliesTitle(stoppedApplies)
-		case pending > 0 && unresolved == pending:
-			// Every blocking row is a participant whose Check Run could not be
-			// read; no apply is actually pending, the participants are silent.
-			if pending == 1 {
-				title = "1 participant deployment has not reported"
-			} else {
-				title = fmt.Sprintf("%d participant deployments have not reported", pending)
-			}
-		case unresolved > 0:
-			// Real pending applies alongside participants whose Check Runs
-			// could not be read. Surface both: an unread participant is not a
-			// pending apply, and folding it into the apply count would hide
-			// the reporting gap an operator needs to investigate.
-			applies := pending - unresolved
-			appliesPart := fmt.Sprintf("%d applies pending", applies)
-			if applies == 1 {
-				appliesPart = "1 apply pending"
-			}
-			unresolvedPart := fmt.Sprintf("%d participants have not reported", unresolved)
-			if unresolved == 1 {
-				unresolvedPart = "1 participant has not reported"
-			}
-			title = appliesPart + ", " + unresolvedPart
-		case pending > 0 && tenantApplies == pending:
-			// Every blocking row is a tenant deployment's folded check — say
-			// so, since "apply pending" alone reads as this deployment's own
-			// work when the pending applies belong to the tenants.
-			if pending == 1 {
-				title = "1 tenant apply pending"
-			} else {
-				title = fmt.Sprintf("%d tenant applies pending", pending)
-			}
-		case tenantApplies > 0:
-			title = fmt.Sprintf("%d applies pending (%d tenant)", pending, tenantApplies)
-		case pending == 1:
-			title = "1 apply pending" + rolloutTargetsPhrase(pendingCheck)
-		default:
-			title = fmt.Sprintf("%d applies pending", pending)
-		}
-		if pending > 0 && stoppedApplies > 0 {
-			title = fmt.Sprintf("%s (%d stopped)", title, stoppedApplies)
-		}
-		if replans > 0 && (pending > 0 || stoppedApplies > 0) {
-			title += ", re-plan needed"
-		}
-		summary = buildAggregateTable(checks, stopped, progress)
+		title = tallyActionRequired(checks, stopped).title()
+		remedy := settledApplyRemedy(checks, tenant)
+		summary = buildAggregateTableWithin(checks, stopped, progress, len(remedy)) + remedy
 	default:
 		// in_progress — conclusion is empty
 		inProgress := 0
@@ -671,7 +780,8 @@ func aggregateSummary(checks []*storage.Check, conclusion string, stopped stoppe
 		default:
 			title = "Apply in progress"
 		}
-		summary = buildAggregateTable(checks, stopped, progress)
+		remedy := settledApplyRemedy(checks, tenant)
+		summary = buildAggregateTableWithin(checks, stopped, progress, len(remedy)) + remedy
 	}
 	return title, summary
 }
@@ -787,11 +897,18 @@ func buildAggregateTableWithin(checks []*storage.Check, stopped stoppedApplyIDs,
 	return sb.String()
 }
 
+// reconciliationNeededLabel is the Status cell of an apply's row whose
+// database the pull request no longer changes.
+const reconciliationNeededLabel = "Needs reconciliation"
+
 // changeSummaryLabel returns the per-database change summary for the aggregate
 // check's Change column, or an em dash when no summary was recorded (aggregate
-// rows, or rows recorded before the summary was stored).
+// rows, or rows recorded before the summary was stored) or when the pull
+// request no longer changes the database. The summary such a row keeps is the
+// settled apply's, and beside the Status cell it would read as work still to
+// run.
 func changeSummaryLabel(c *storage.Check) string {
-	if c.ChangeSummary == "" {
+	if c.ChangeSummary == "" || awaitsReconciliationAfterRemoval(c) {
 		return "—"
 	}
 	return c.ChangeSummary
@@ -901,6 +1018,9 @@ func checkStatusLabel(c *storage.Check, stopped stoppedApplyIDs, progress rollou
 	}
 	if blockedPlan(c) {
 		return "Blocked"
+	}
+	if awaitsReconciliationAfterRemoval(c) {
+		return reconciliationNeededLabel
 	}
 	if needsReplanForChangedSchema(c) {
 		return "Re-plan needed"

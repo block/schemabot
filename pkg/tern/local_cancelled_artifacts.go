@@ -925,7 +925,7 @@ func (c *LocalClient) logSkippedArtifactRelease(ctx context.Context, apply *stor
 		c.logger.Warn("schema change artifact release stopped part-way; the rest was left on the target",
 			append(apply.LogAttrs(), "namespace", stopped.namespace, "outcome", kind.outcome, "reason", reason, "error", err)...)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
-			fmt.Sprintf("Reclaiming the %s schema change's artifacts stopped in %s because %s. The entries before this one name what was reclaimed; everything else was left on the target", kind.outcome, stopped.namespace, reason), "", "")
+			fmt.Sprintf("Reclaiming the %s schema change's artifacts stopped in %s because %s. The entries before this one name what was reclaimed. Everything else was left on the target", kind.outcome, stopped.namespace, reason), "", "")
 		return
 	}
 

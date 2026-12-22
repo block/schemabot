@@ -134,7 +134,7 @@ func TestE2EPlanCommandRecordsPlanPosition(t *testing.T) {
 	m := newMergeGateSkipHarness(t, "webhook_order_plancmd", "webhook_order_plancmd")
 	req := m.recordPlanOrderRequest(t, 91000301)
 
-	m.handler.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", m.dbName, "", nil, "", 12345, "", "alice", 0)
+	m.handler.handlePlanCommand(httptest.NewRecorder(), "octocat/hello-world", 1, "staging", m.dbName, "", nil, "", 12345, "", "alice", trustedCommenter, 0)
 
 	after := m.storedCheck(t)
 	assert.NotEqual(t, m.seeded.ChangeSummary, after.ChangeSummary, "the plan command stored a new result")
@@ -147,7 +147,7 @@ func TestE2EAutoPlanRecordsPlanPosition(t *testing.T) {
 	m := newMergeGateSkipHarness(t, "webhook_order_autoplan", "webhook_order_autoplan")
 	req := m.recordPlanOrderRequest(t, 91000302)
 
-	m.handler.handleMultiEnvPlan("octocat/hello-world", 1, m.dbName, "", 12345, "hubot", true, 0, true, 0, nil, prSchemaAdmission{})
+	m.handler.handleMultiEnvPlan("octocat/hello-world", 1, m.dbName, "", 12345, "hubot", "", true, 0, true, 0, nil, prSchemaAdmission{})
 
 	after := m.storedCheck(t)
 	assert.NotEqual(t, m.seeded.ChangeSummary, after.ChangeSummary, "the auto-plan stored a new result")

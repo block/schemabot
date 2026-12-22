@@ -54,38 +54,10 @@ type CLIFinder struct {
 func (f *CLIFinder) FindOrBuild(t *testing.T, moduleDir, pkg string, prebuiltPaths ...string) string {
 	t.Helper()
 
+	// The binary is shared by every test in the process, so its build must not
+	// be cancelled when the first test that asked for it ends.
 	f.once.Do(func() {
-		// Try pre-built binaries first.
-		for _, p := range prebuiltPaths {
-			if _, err := os.Stat(p); err != nil {
-				continue
-			}
-			if exec.CommandContext(context.Background(), p, "--help").Run() == nil { //nolint:gosec,usetesting // paths are test-controlled; no *testing.T in sync.Once
-				f.binary = p
-				log.Printf("Using pre-built binary: %s", p)
-				return
-			}
-		}
-
-		// Fall back to go build.
-		binDir, err := os.MkdirTemp("", "schemabot-e2e-cli-*") //nolint:usetesting // shared across tests via sync.Once
-		if err != nil {
-			f.buildErr = fmt.Errorf("create temp dir: %w", err)
-			return
-		}
-		f.binary = filepath.Join(binDir, "schemabot")
-
-		log.Printf("Building CLI binary to %s...", f.binary)
-		cmd := exec.CommandContext(context.Background(), "go", "build", "-o", f.binary, pkg) //nolint:usetesting // shared across tests via sync.Once
-		cmd.Dir = moduleDir
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-
-		if err := cmd.Run(); err != nil {
-			f.buildErr = fmt.Errorf("build schemabot CLI: %w: %s", err, stderr.String())
-			return
-		}
-		log.Printf("CLI binary built successfully")
+		f.binary, f.buildErr = findOrBuild(context.WithoutCancel(t.Context()), moduleDir, pkg, prebuiltPaths)
 	})
 
 	if f.buildErr != nil {
@@ -244,4 +216,32 @@ func RunCLIWithErrorInDirTimeout(t *testing.T, binPath, dir string, timeout time
 
 	err := cmd.Run()
 	return stdout.String() + stderr.String(), err
+}
+
+func findOrBuild(ctx context.Context, moduleDir, pkg string, prebuiltPaths []string) (string, error) {
+	for _, p := range prebuiltPaths {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		if exec.CommandContext(ctx, p, "--help").Run() == nil {
+			log.Printf("Using pre-built binary: %s", p)
+			return p, nil
+		}
+	}
+
+	binDir, err := os.MkdirTemp("", "schemabot-e2e-cli-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp dir: %w", err)
+	}
+	binary := filepath.Join(binDir, "schemabot")
+	log.Printf("Building CLI binary to %s...", binary)
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", binary, pkg)
+	cmd.Dir = moduleDir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("build schemabot CLI: %w: %s", err, stderr.String())
+	}
+	log.Printf("CLI binary built successfully")
+	return binary, nil
 }

@@ -129,7 +129,7 @@ func (t *mysqlTarget) Seed(ctx context.Context, table, source string, rows int64
 			return fmt.Errorf("find the next seed batch in %s.%s after id %d: %w", t.database, source, lastID, err)
 		}
 		if !maxID.Valid {
-			return fmt.Errorf("seed table %s.%s has only %d rows; the run needs %d", t.database, source, copied, needed)
+			return fmt.Errorf("seed table %s.%s has only %d rows, but the run needs %d", t.database, source, copied, needed)
 		}
 		res, err := t.db.ExecContext(ctx,
 			"INSERT INTO "+t.qualified(table)+" (payload, created_at) SELECT payload, created_at FROM "+t.qualified(source)+" WHERE id > ? AND id <= ?",

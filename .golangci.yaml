@@ -28,7 +28,63 @@ linters:
               desc: 'import github.com/block/mysql instead (registered as driver name "block-mysql"). Two MySQL drivers in one binary define two field-identical but distinct *mysql.MySQLError types, and errors.As against one returns false for the other, so a classifier keeps compiling and silently stops recognizing deadlocks. Read codes through pkg/mysqlerr.'
             - pkg: github.com/go-mysql/hotswap-dsn-driver
               desc: 'use mysqlconn.OpenReloadable, which reloads credentials per pool on block/mysql. That driver embeds upstream go-sql-driver/mysql and cannot be pointed at the fork.'
-    # Tests use testify (see AGENTS.md). Setting forbid replaces forbidigo's
+        # GitHub is one code host adapter. The decisions every code host needs
+        # (planning, apply admission, merge gate state, storage) stay out of
+        # the GitHub packages so a second adapter reuses them instead of
+        # copying them. Only the adapter and its wiring may import GitHub
+        # code. The three pkg/api files are existing exceptions to move out.
+        code-host-neutral:
+          files:
+            - $all
+            - '!$test'
+            - '!**/pkg/github/**'
+            - '!**/pkg/githubmanifest/**'
+            - '!**/pkg/webhook/**'
+            - '!**/pkg/serve/**'
+            - '!**/pkg/cmd/**'
+            - '!**/pkg/livee2e/**'
+            - '!**/cmd/**'
+            - '!**/e2e/**'
+            - '!**/integration/**'
+            - '!**/pkg/api/check_environments.go'
+            - '!**/pkg/api/checks_inspect.go'
+            - '!**/pkg/api/webhook_ops_handlers.go'
+          # A deny entry matches every import path it prefixes, so
+          # pkg/github also denies pkg/githubmanifest, which is GitHub code too.
+          deny:
+            - pkg: github.com/google/go-github
+              desc: 'GitHub code belongs in the GitHub adapter (pkg/github, pkg/webhook). Return a decision from here and let the adapter render and post it.'
+            - pkg: github.com/gofri/go-github-ratelimit
+              desc: 'GitHub code belongs in the GitHub adapter (pkg/github, pkg/webhook).'
+            - pkg: github.com/block/schemabot/pkg/github
+              desc: 'GitHub code belongs in the GitHub adapter. Return a decision from here and let pkg/webhook render and post it.'
+            - pkg: github.com/block/schemabot/pkg/webhook
+              desc: 'pkg/webhook is the GitHub adapter. Move the shared decision out of it instead of importing it.'
+        # The engine interface, the tern proto and the API types are shared by
+        # every engine, so they carry no engine-specific types or calls.
+        # Engine-specific data travels in their generic Metadata maps.
+        # drop_tables.go is an existing exception to move into the engines.
+        # The glob covers only the top-level pkg/engine package on purpose:
+        # its subpackages are the engines.
+        engine-neutral:
+          files:
+            - '**/pkg/engine/*.go'
+            - '**/pkg/apitypes/**'
+            - '**/pkg/proto/**'
+            - '!$test'
+            - '!**/pkg/engine/drop_tables.go'
+          deny:
+            - pkg: github.com/block/schemabot/pkg/engine/
+              desc: 'engine implementations import the engine interface, never the reverse. Put the engine-specific logic in the engine package and expose it through the interface.'
+            - pkg: github.com/block/spirit
+              desc: 'Spirit is one engine. Keep Spirit calls in pkg/engine/spirit and pass engine-specific data through Metadata.'
+            - pkg: github.com/block/pg-sprite
+              desc: 'pg-sprite is one engine. Keep its calls in pkg/engine/postgres and pass engine-specific data through Metadata.'
+            - pkg: vitess.io/vitess
+              desc: 'Vitess is one engine. Keep its calls in pkg/engine/planetscale and pass engine-specific data through Metadata.'
+            - pkg: github.com/planetscale
+              desc: 'PlanetScale is one engine. Keep its calls in pkg/engine/planetscale and pass engine-specific data through Metadata.'
+    # Tests use testify (see .agents/rules/go-tests.md). Setting forbid replaces forbidigo's
     # default fmt.Print* patterns, so only the calls listed here are banned.
     # analyze-types matches a call by the type it is made on, not by the name
     # of the variable, so a helper's tb.Fatal and a subtest's sub.Fatalf are
@@ -39,6 +95,12 @@ linters:
         - pattern: ^testing\.(T|TB|B|F)\.Fatalf?$
           pkg: ^testing$
           msg: 'use testify instead: require.NoError, require.Equal and the like for a check, or require.FailNow(t, msg) to stop the test with a message.'
+        - pattern: ^sql\.Open(DB)?$
+          pkg: ^database/sql$
+          msg: 'open SchemaBot-managed connections with mysqlconn.Open or postgresconn.Open, which normalize the DSN and require TLS for RDS targets. Then call db.PingContext.'
+        - pattern: ^stdlib\.OpenDB(FromPool)?$
+          pkg: ^github\.com/jackc/pgx/v5/stdlib$
+          msg: 'open SchemaBot-managed connections with mysqlconn.Open or postgresconn.Open, which normalize the DSN and require TLS for RDS targets. Then call db.PingContext.'
     errcheck:
       exclude-functions:
         - (io.Closer).Close          # bodyclose linter handles HTTP resp.Body; other Close() checked by closeandlog analyzer
@@ -60,6 +122,15 @@ linters:
         linters:
           - forbidigo
         text: use testify instead
+      # Raw sql.Open stays allowed where connections are opened on purpose
+      # without mysqlconn or postgresconn: the two connection packages
+      # themselves, local test infrastructure, the PlanetScale engine, which
+      # manages its own mTLS config, and the PostgreSQL drop lock, which
+      # reuses the settings of a pool postgresconn already opened.
+      - path: ^pkg/(mysqlconn|postgresconn|localscale|testutil|engine/planetscale)/|^pkg/engine/postgres/table_drop\.go$|_test\.go$|^(e2e|integration)/
+        linters:
+          - forbidigo
+        text: mysqlconn.Open or postgresconn.Open
 formatters:
   enable:
     - gofmt

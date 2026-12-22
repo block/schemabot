@@ -12,7 +12,7 @@ import (
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/gofri/go-github-ratelimit/v2/github_ratelimit/github_primary_ratelimit"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -73,7 +73,7 @@ func freezeApproveTestRequest() *storage.FreezeOverrideRequest {
 }
 
 // freezeApproveTestHandler is a handler whose freeze approvers are the
-// acme/freeze-approvers team, with dave as its one member unless teamStatus
+// octocat/freeze-approvers team, with dave as its one member unless teamStatus
 // says the team cannot be read.
 func freezeApproveTestHandler(t *testing.T, overrides storage.FreezeOverrideStore, teamStatus int) (*Handler, chan string) {
 	t.Helper()
@@ -89,9 +89,9 @@ func freezeApproveTestHandlerPosting(t *testing.T, overrides storage.FreezeOverr
 	t.Helper()
 	client, mux := setupGitHubServer(t)
 	comments := postComments(mux)
-	handleTeamMembers(t, mux, "acme", "freeze-approvers", teamStatus, "dave")
+	handleTeamMembers(t, mux, "octocat", "freeze-approvers", teamStatus, "dave")
 	h := unlockTestHandler(t, &freezeApproveStorage{overrides: overrides}, ghclient.NewInstallationClient(client, testLogger()))
-	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
+	h.service.Config().Freeze.GitHubTeams = []string{"octocat/freeze-approvers"}
 	return h, comments
 }
 
@@ -211,13 +211,46 @@ func TestFreezeApproveCommandCoreTransientFailuresAreRetryable(t *testing.T) {
 	}
 }
 
+// A server serving repositories of two organizations lists approver teams of
+// both. On a PR of one organization only that organization's teams decide the
+// approval: the other organization's team is never read, so an approver in the
+// PR's organization approves, and a server whose every team belongs to another
+// organization says approval is not configured for the PR's repository.
+func TestFreezeApproveCommandCoreReadsOnlyThePROrganizationsTeams(t *testing.T) {
+	cases := map[string]struct {
+		teams   []string
+		comment string
+	}{
+		"a team of the PR's organization approves": {
+			teams:   []string{"acme/release-managers", "octocat/freeze-approvers"},
+			comment: "@dave approved `ovr-1a2b3c`",
+		},
+		"only another organization's team approves nobody": {
+			teams:   []string{"acme/release-managers"},
+			comment: "Approval from a pull request is not configured for this repository: `freeze.github_teams` lists no team of its organization.",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h, comments := freezeApproveTestHandler(t, &freezeApproveOverrideStore{request: freezeApproveTestRequest()}, http.StatusOK)
+			h.service.Config().Freeze.GitHubTeams = tc.teams
+
+			retry, err := h.freezeApproveCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "dave", freezeApproveCommandResult(true))
+
+			require.NoError(t, err, "the acme team has no route on the fake GitHub, so reading it would fail the command")
+			assert.False(t, retry)
+			assert.Contains(t, requireComment(t, comments, "freeze approve answer"), tc.comment)
+		})
+	}
+}
+
 // A GitHub App resolution failure while reading the approver teams reproduces
 // on every attempt and leaves no client to post with, so the core returns it
 // without asking for a re-drive.
 func TestFreezeApproveCommandCoreAppResolutionFailureIsRecordedWithoutRedrive(t *testing.T) {
 	st := &freezeApproveStorage{overrides: &freezeApproveOverrideStore{request: freezeApproveTestRequest()}}
 	h := actorAuthClientSetTestHandler(t, st, ghclient.NewSingleClientSet("unrelated-app", &fakeClientFactory{}))
-	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
+	h.service.Config().Freeze.GitHubTeams = []string{"octocat/freeze-approvers"}
 
 	retry, err := h.freezeApproveCommandCore(t.Context(), "octocat/hello-world", 1, 12345, "dave", freezeApproveCommandResult(true))
 
@@ -452,7 +485,7 @@ func TestPostTerminalAnswerDispositionByPostFailure(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			client := gh.NewClient(&http.Client{Transport: refusingTransport{err: tc.postErr}})
+			client := newGitHubClient(t, gh.WithTransport(refusingTransport{err: tc.postErr}))
 			logger := testLogger()
 			h := &Handler{
 				ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClient(client, logger)}),

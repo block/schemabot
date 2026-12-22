@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
@@ -185,8 +186,8 @@ func TestWritePlanSummaryWithVSchema_MatchesThePlainSummaryLine(t *testing.T) {
 }
 
 // Six keyspaces add the same table and the engine finalizes each. The finalize
-// is part of the DDL's work, so they collapse like any keyspaces with identical
-// DDL. Keyspaces whose only work is a finalize keep a line each instead.
+// is part of the DDL's work, so they fold like any keyspaces with identical
+// DDL. Keyspaces whose only work is a finalize fold the same way.
 func TestWriteNamespaceChangesCollapsesFinalizedKeyspacesWithTheSameDDL(t *testing.T) {
 	changes := []DDLChange{{ChangeType: "create", TableName: "refunds", DDL: "CREATE TABLE `refunds` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"}}
 	var withDDL, finalizeOnly []NamespaceChange
@@ -196,12 +197,13 @@ func TestWriteNamespaceChangesCollapsesFinalizedKeyspacesWithTheSameDDL(t *testi
 	}
 
 	collapsed := ansi.Strip(captureStdout(t, func() { WriteNamespaceChanges(withDDL, false, "payments", schema.DialectMySQL) }))
-	assert.Contains(t, collapsed, "... and 3 more keyspaces with identical changes")
+	assert.Contains(t, collapsed, "── 6 keyspaces ──", "%s", collapsed)
 	assert.Equal(t, 1, strings.Count(collapsed, "+ refunds"), "%s", collapsed)
 	assert.NotContains(t, collapsed, "Finalized by the engine")
 
 	listed := ansi.Strip(captureStdout(t, func() { WriteNamespaceChanges(finalizeOnly, false, "payments", schema.DialectMySQL) }))
-	assert.Equal(t, 6, strings.Count(listed, "~ Finalized by the engine once every shard's DDL has landed"), "%s", listed)
+	assert.Contains(t, listed, "── 6 keyspaces ──", "%s", listed)
+	assert.Equal(t, 1, strings.Count(listed, "~ Finalized by the engine once every shard's DDL has landed"), "%s", listed)
 }
 
 // A PostgreSQL set of new objects is one change stored under its first table,
@@ -214,6 +216,22 @@ func TestDDLSummaryParts_CountsEachObjectOfANewObjectSet(t *testing.T) {
 		{ChangeType: "CREATE", Namespace: "public", TableName: "notes", DDL: "CREATE TABLE notes (id bigint)"},
 	}
 	require.Equal(t, []string{"3 tables to create", "1 type to create"}, ddlSummaryParts(changes, 0))
+}
+
+// Only a PostgreSQL plan holds a set of new objects, so the summary reads a
+// change it knows runs on the MySQL family as one table without parsing it.
+// A change whose dialect is unknown is parsed, as before.
+func TestDDLSummaryParts_ParsesForASetOnlyWhenTheChangeCanHoldOne(t *testing.T) {
+	const set = "CREATE TYPE order_status AS ENUM ('new'); " +
+		"CREATE TABLE orders (id bigint, status order_status); CREATE TABLE refunds (id bigint)"
+	for dialect, want := range map[schema.Dialect][]string{
+		schema.DialectMySQL:    {"1 table to create"},
+		schema.DialectPostgres: {"2 tables to create", "1 type to create"},
+		"":                     {"2 tables to create", "1 type to create"},
+	} {
+		changes := []DDLChange{{ChangeType: "CREATE", Namespace: "public", TableName: "orders", DDL: set, Dialect: dialect}}
+		assert.Equal(t, want, ddlSummaryParts(changes, 0), "dialect %q", dialect)
+	}
 }
 
 // A PostgreSQL set of new objects, stored as one create under its first
@@ -349,13 +367,13 @@ func TestPlanOutputDropsTerminalEscapesFromSchemaFiles(t *testing.T) {
 		},
 		"a lint finding's table": {
 			render: func() {
-				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders" + schemaFileAttack, Message: "has no primary key"}})
+				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders" + schemaFileAttack, Message: "has no primary key"}}, presentation.NamespaceScope{})
 			},
 			want: "  • orders" + schemaFileAttackCleaned + ": has no primary key\n",
 		},
 		"a lint finding's message": {
 			render: func() {
-				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders", Message: "column \"x" + schemaFileAttack + "\" is unused"}})
+				WriteLintViolations([]apitypes.LintViolationResponse{{Table: "orders", Message: "column \"x" + schemaFileAttack + "\" is unused"}}, presentation.NamespaceScope{})
 			},
 			want: "  • orders: column \"x" + schemaFileAttackCleaned + "\" is unused\n",
 		},

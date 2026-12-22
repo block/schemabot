@@ -1713,7 +1713,10 @@ type ControlResumeValidator interface {
 type ControlResult struct {
 	// Accepted reports whether the engine took the operation on. False is a
 	// terminal refusal of this request, with Message as the reason: callers
-	// resolve the request as refused and do not send it again. An engine that
+	// resolve the request as refused and do not send it again. The one
+	// exception is the drive's own automatic cutover, which no operator
+	// request waits on: it counts a refusal as a failed attempt and sends the
+	// cutover again up to its consecutive-failure bound. An engine that
 	// cannot act yet but expects to once its backend catches up must return a
 	// NotReadyError instead, which callers send again on a later tick.
 	Accepted bool
@@ -1721,6 +1724,12 @@ type ControlResult struct {
 	// false it is the reason shown to the operator.
 	Message     string
 	ResumeState *ResumeState
+	// Metadata carries display fields the operation produced, in the same
+	// form as ProgressResult.Metadata. A stop that took effect reports here
+	// how long the stopped change can wait and still resume (see
+	// apitypes.ParseResumeWindow); the caller persists it on the apply
+	// operation, since the engine is no longer polled once the change stops.
+	Metadata map[string]string
 }
 
 // EncodeResumeState serializes a ResumeState to JSON for storage in Task.EngineMigrationID.
