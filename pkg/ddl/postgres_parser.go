@@ -527,7 +527,7 @@ func (postgresStatementParser) CostScalesWithTableSize(stmt string) (bool, error
 // scale, so a new or exotic command over-reports size context rather than
 // hiding it on an expensive change.
 func alterCmdScalesWithTableSize(cmd *pgproto.AlterTableCmd) bool {
-	switch cmd.GetSubtype() { //nolint:exhaustive
+	switch cmd.GetSubtype() {
 	case pgproto.AlterTableType_AT_DropColumn, pgproto.AlterTableType_AT_ColumnDefault,
 		pgproto.AlterTableType_AT_DropNotNull, pgproto.AlterTableType_AT_DropConstraint:
 		return false
@@ -535,7 +535,7 @@ func alterCmdScalesWithTableSize(cmd *pgproto.AlterTableCmd) bool {
 		return addColumnScalesWithTableSize(cmd.GetDef().GetColumnDef())
 	case pgproto.AlterTableType_AT_AddConstraint:
 		constraint := cmd.GetDef().GetConstraint()
-		switch constraint.GetContype() { //nolint:exhaustive
+		switch constraint.GetContype() {
 		case pgproto.ConstrType_CONSTR_PRIMARY, pgproto.ConstrType_CONSTR_UNIQUE,
 			pgproto.ConstrType_CONSTR_EXCLUSION:
 			// Index-backed constraints build their index regardless of NOT VALID.

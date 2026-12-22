@@ -371,6 +371,17 @@ func watchForShutdownSignal(ctx context.Context) (context.Context, <-chan os.Sig
 // server is stopped from under them.
 const grpcDrainTimeout = 10 * time.Second
 
+// serverReadHeaderTimeout bounds how long the HTTP and metrics servers wait
+// for a request's headers, so a client that opens a connection and sends its
+// headers slowly cannot hold the connection for the whole read timeout.
+const serverReadHeaderTimeout = 10 * time.Second
+
+// serverMaxHeaderBytes caps the size of a request's headers on the HTTP and
+// metrics servers. Webhook deliveries, API calls, and metric scrapes all send
+// headers far smaller than this. Without it net/http accepts up to 1 MiB of
+// headers on every request.
+const serverMaxHeaderBytes = 64 << 10
+
 // stopGRPCServer ends the gRPC server, letting in-flight RPCs finish within
 // drainTimeout and stopping them once it is spent.
 //
@@ -592,19 +603,23 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	srv.Start(backgroundCtx)
 
 	server := &http.Server{
-		Handler:      srv.Handler(),
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    serverMaxHeaderBytes,
 	}
 
 	metricsMux := http.NewServeMux()
 	metricsMux.Handle("GET /metrics", srv.MetricsHandler())
 	metricsServer := &http.Server{
-		Handler:      metricsMux,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Handler:           metricsMux,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    serverMaxHeaderBytes,
 	}
 
 	// Each Serve closes its listener when it returns, so the run waits for both

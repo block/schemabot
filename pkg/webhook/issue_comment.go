@@ -31,7 +31,10 @@ type webhookPayload struct {
 		ID        int64     `json:"id"`
 		Body      string    `json:"body"`
 		CreatedAt time.Time `json:"created_at"`
-		User      *struct {
+		// AuthorAssociation is how GitHub relates the commenter to the
+		// repository, such as OWNER, MEMBER, COLLABORATOR, or NONE.
+		AuthorAssociation string `json:"author_association"`
+		User              *struct {
 			Login string `json:"login"`
 			Type  string `json:"type"`
 		} `json:"user"`
@@ -334,7 +337,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 				h.acknowledgeCommand(repo, pr, installationID, deliveryID, result.CommentID)
 			}
 			h.goSafe(repo, pr, installationID, deliveryID, func() {
-				h.handleMultiEnvPlan(repo, pr, result.Database, result.Tenant, installationID, requestedBy, false, 0, true, result.CommentID, nil, admission)
+				h.handleMultiEnvPlan(repo, pr, result.Database, result.Tenant, installationID, requestedBy, payload.Comment.AuthorAssociation, false, 0, true, result.CommentID, nil, admission)
 			})
 			h.writeJSON(w, http.StatusOK, map[string]string{"message": "multi-env plan started"})
 			return
@@ -579,7 +582,7 @@ func (h *Handler) handleIssueComment(ctx context.Context, metricApp string, w ht
 
 	switch result.Action {
 	case action.Plan:
-		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Shards, result.Tenant, installationID, deliveryID, requestedBy, result.CommentID)
+		h.handlePlanCommand(w, repo, pr, result.Environment, result.Database, result.Target, result.Shards, result.Tenant, installationID, deliveryID, requestedBy, payload.Comment.AuthorAssociation, result.CommentID)
 	case action.Help:
 		h.postComment(repo, pr, installationID, templates.RenderHelpComment())
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "help posted"})

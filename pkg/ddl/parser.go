@@ -441,7 +441,7 @@ func (tidbStatementParser) CostScalesWithTableSize(stmt string) (bool, error) {
 // resolves it against the table's CHECK, FOREIGN KEY and UNIQUE constraints,
 // and dropping any of the three is a metadata change.
 func alterSpecScalesWithTableSize(spec *ast.AlterTableSpec) bool {
-	switch spec.Tp { //nolint:exhaustive
+	switch spec.Tp {
 	case ast.AlterTableRenameColumn, ast.AlterTableRenameTable,
 		ast.AlterTableRenameIndex, ast.AlterTableAlterColumn, ast.AlterTableDropIndex,
 		ast.AlterTableDropForeignKey, ast.AlterTableDropCheck,
@@ -462,7 +462,7 @@ func alterSpecScalesWithTableSize(spec *ast.AlterTableSpec) bool {
 		// for every existing row.
 		for _, col := range spec.NewColumns {
 			for _, opt := range col.Options {
-				switch opt.Tp { //nolint:exhaustive
+				switch opt.Tp {
 				case ast.ColumnOptionPrimaryKey, ast.ColumnOptionUniqKey:
 					return true
 				case ast.ColumnOptionGenerated:
