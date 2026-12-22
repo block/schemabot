@@ -3264,14 +3264,9 @@ ALTER TABLE `products`
 
 ❄️ **Upcoming freeze in `staging`.** An apply that starts before the freeze keeps running through it. During the freeze, the `apply`, `start` and `cutover` commands need `--override`.
 
-<details>
-<summary>1 upcoming freeze, starting 2026-12-19T00:00:00Z</summary>
-
 | Freeze | Scope | Starts | Holds | Reason |
 | :-- | :-- | :-- | :-- | :-- |
 | `freeze-8c41d2e9a7f03b56` | Whole environment | 2026-12-19T00:00:00Z | until 2026-12-26T00:00:00Z | Holiday code freeze |
-
-</details>
 
 
 ---

@@ -80,8 +80,7 @@ func writeInEffectFreezes(sb *strings.Builder, environment string, notice *PlanF
 
 // writeUpcomingFreezes writes the freezes that will cover environment's
 // change once they start. Nothing refuses the apply yet, so the notice
-// follows the plan rather than leading it, and its table is collapsed under
-// a line that says when the first one starts.
+// follows the plan rather than leading it, just above the apply command.
 func writeUpcomingFreezes(sb *strings.Builder, environment string, notice *PlanFreezeNotice) {
 	if notice == nil || len(notice.Scheduled) == 0 {
 		return
@@ -89,25 +88,7 @@ func writeUpcomingFreezes(sb *strings.Builder, environment string, notice *PlanF
 	count := len(notice.Scheduled)
 	fmt.Fprintf(sb, "\n%s **%s in %s.** %s\n\n", glyph.Frozen, presentation.ScheduledFreezesHeading(count), ui.CodeSpan(environment),
 		presentation.ScheduledFreezesAdvice(count, notice.OffersOverride(), func(c string) string { return "`" + c + "`" }))
-	fmt.Fprintf(sb, "<details>\n<summary>%s</summary>\n\n", upcomingFreezesSummary(notice.Scheduled))
 	writeScheduledFreezes(sb, notice.Scheduled)
-	sb.WriteString("</details>\n\n")
-}
-
-// upcomingFreezesSummary counts the upcoming freezes and says when the first
-// one starts, so the reader learns the deadline without opening the table.
-func upcomingFreezesSummary(freezes []ScheduledFreeze) string {
-	first := freezes[0].StartsAt
-	for _, freeze := range freezes[1:] {
-		if freeze.StartsAt.Before(first) {
-			first = freeze.StartsAt
-		}
-	}
-	starts := first.UTC().Format(time.RFC3339)
-	if len(freezes) == 1 {
-		return "1 upcoming freeze, starting " + starts
-	}
-	return fmt.Sprintf("%d upcoming freezes, the first starting %s", len(freezes), starts)
 }
 
 // writeInEffectFreezesIfApplyOffered and writeUpcomingFreezesIfApplyOffered

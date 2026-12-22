@@ -94,8 +94,7 @@ func TestRenderPlanCommentShowsAScheduledFreezeWithNoOverride(t *testing.T) {
 }
 
 // An upcoming freeze refuses nothing yet, so the plan leads and the notice
-// follows its summary, just above the apply command. The freeze's table is
-// collapsed under a line that says when it starts.
+// follows its summary, just above the apply command.
 func TestRenderPlanCommentPutsAnUpcomingFreezeBelowThePlan(t *testing.T) {
 	out := RenderPlanComment(frozenPlan("production", &PlanFreezeNotice{
 		Scheduled: []ScheduledFreeze{{
@@ -110,20 +109,7 @@ func TestRenderPlanCommentPutsAnUpcomingFreezeBelowThePlan(t *testing.T) {
 	assert.Less(t, strings.Index(out, "CREATE TABLE"), notice, "the DDL leads the notice")
 	assert.Less(t, strings.Index(out, "📋 **Plan**"), notice, "the plan summary leads the notice")
 	assert.Less(t, notice, strings.Index(out, "▶️ **To apply**"), "the notice sits above the apply command")
-	assert.Contains(t, out, "<details>\n<summary>1 upcoming freeze, starting 2026-12-01T00:00:00Z</summary>\n\n| Freeze | Scope | Starts | Holds | Reason |")
-}
-
-// With several upcoming freezes, the collapsed table's summary counts them
-// and names the earliest start, whatever order they arrive in.
-func TestRenderPlanCommentNamesTheFirstUpcomingFreezeStart(t *testing.T) {
-	out := RenderPlanComment(frozenPlan("staging", &PlanFreezeNotice{
-		Scheduled: []ScheduledFreeze{
-			{ID: "freeze-later", StartsAt: time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)},
-			{ID: "freeze-sooner", StartsAt: time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)},
-		},
-	}))
-
-	assert.Contains(t, out, "<summary>2 upcoming freezes, the first starting 2026-12-10T08:00:00Z</summary>")
+	assert.Contains(t, out, "`--override`.\n\n| Freeze | Scope | Starts | Holds | Reason |", "the table follows the notice, not collapsed")
 }
 
 // Freezes in effect and scheduled are both shown, each counted beyond the
