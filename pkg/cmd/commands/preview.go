@@ -129,7 +129,6 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewCommentApplyFailed,
 		templates.PreviewCommentApplyFailedBeforeRowCopy,
 		templates.PreviewCommentApplyRetrying,
-		templates.PreviewCommentApplyRunningDegraded,
 		templates.PreviewCommentApplyRemoteRetryablePause,
 		templates.PreviewCommentApplyStopped,
 		templates.PreviewCommentApplyWaitingCutover, templates.PreviewCommentApplyWaitingCutoverAutomatic,

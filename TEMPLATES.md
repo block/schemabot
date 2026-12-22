@@ -8677,57 +8677,6 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 </details>
 
 <details>
-<summary><a name="middle-table-running-a-deployment-failed"></a><strong>Middle Table Running (A Deployment Failed)</strong></summary>
-
-
-## Schema Change Status — Staging
-
-**Database**: `testapp` | **Apply ID**: `apply-a1b2c3d4e5f6`
-
-*Applied by @jackjackbits at 2026-03-15 14:22:00 UTC*
-
-**Status**: In Progress (degraded)
-
-📊 1/3 complete · 1 running (30.00%) · 1 queued
-
-**Schema `testapp`**
-
-**`users`**: 🟦🟦🟦🟦🟦🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 30.00%
-
-```sql
-ALTER TABLE `users`
-    ADD INDEX `idx_email` (`email`);
-```
-- Rows: 439,870 / 1,466,232 · ~391 MB · ETA: 5m 40s
-
-**`products`**: ⏳ Queued
-
-```sql
-ALTER TABLE `products`
-    ADD INDEX `idx_price` (`price_cents`);
-```
-- Rows: ~612k · ~157 MB
-
-**`orders`**: 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 ✅ Complete
-
-```sql
-ALTER TABLE `orders`
-    ADD INDEX `idx_user_id` (`user_id`);
-```
-
-
----
-
-To stop this schema change:
-```
-schemabot stop apply-a1b2c3d4e5f6 -e staging
-```
-
-_Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
-
-</details>
-
-<details>
 <summary><a name="middle-table-retrying-remote-dataplane-pause"></a><strong>Middle Table Retrying (Remote Data-plane Pause)</strong></summary>
 
 
@@ -14394,7 +14343,7 @@ schemabot apply -e production
 
 *Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
-**Status**: In Progress · 0 of 1 change applied
+**Status**: In Progress (degraded) · 0 of 1 change applied
 
 **Shards**: 3 failed, 4 running table copy, 9 halted
 

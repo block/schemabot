@@ -460,7 +460,7 @@ func FormatProgressState(s string) string {
 	case "idle":
 		return "Idle"
 	case state.Apply.Running, state.Apply.RunningDegraded:
-		return ANSICyan() + "🔄 " + presentation.WithDegradedQualifier(s, "Running") + ANSIReset()
+		return ANSICyan() + "🔄 " + state.WithDegradedQualifier(s, "Running") + ANSIReset()
 	case state.Apply.CatchingUp:
 		return ANSICyan() + "⏩ Catching up" + ANSIReset()
 	case state.Apply.Checksumming:
