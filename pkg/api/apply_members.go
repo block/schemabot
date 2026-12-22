@@ -160,12 +160,14 @@ func (s *Service) PRApplyMemberRefusal(ctx context.Context, planID, environment 
 		if !plan.HasWork() {
 			continue
 		}
-		reason := MemberWorkThePrimaryPlanCannotRun(primary, plan)
+		var cannotRun string
 		if primaryConverged {
-			reason = MemberWorkAConvergedPrimaryPlanCannotRun(plan)
+			cannotRun = MemberWorkAConvergedPrimaryPlanCannotRun(plan)
+		} else {
+			cannotRun = MemberWorkThePrimaryPlanCannotRun(primary, plan)
 		}
-		if reason != "" {
-			return member, "its plan " + reason, nil
+		if cannotRun != "" {
+			return member, "its plan " + cannotRun, nil
 		}
 	}
 	return "", "", nil

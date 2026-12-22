@@ -351,6 +351,8 @@ func pendingRolloutMessage(outcome reviewDriftOutcome, primaryTargetConverged bo
 	case outcome.blocks():
 		return fmt.Sprintf("SchemaBot could not confirm the plan of every target (%s), so nothing was applied. The schema check stays failing until every target is confirmed.", outcome.summary)
 	default:
+		// Only api.RolloutPending reaches here, and DecideRollout returns it
+		// for a converged primary target alone.
 		return fmt.Sprintf("Target %s already has this schema, but %s. The comment this apply acts on did not show those plans, so nothing was applied. Run apply again for this environment to review and confirm each target's own plan.", ui.CodeSpan(primary), outcome.work.pendingTargets())
 	}
 }
