@@ -323,6 +323,7 @@ jobs:
             postgres:16 \
             postgres:17 \
             ministackorg/ministack:1.5.10 \
+            edoburu/pgbouncer:v1.25.2-p0 \
             testcontainers/ryuk:0.14.0
       - name: "Pre-pull Supabase PostgreSQL"
         if: matrix.shard == 'pkg/engine'
