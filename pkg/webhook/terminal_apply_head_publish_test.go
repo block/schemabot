@@ -69,10 +69,11 @@ func TestRefreshChecksForTerminalApplyPublishesOnPRHead(t *testing.T) {
 	mux.HandleFunc("GET /repos/"+repo+"/pulls/21", func(w http.ResponseWriter, _ *http.Request) {
 		prFetches.Add(1)
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
-			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User:  &gh.User{Login: new("testuser")},
-			State: new("closed"),
+			AuthorAssociation: new("MEMBER"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
+			State:             new("closed"),
 		})
 	})
 

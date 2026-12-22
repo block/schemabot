@@ -403,6 +403,10 @@ func MergeGateBlockingReasons() []string {
 // so an apply finishing after stale cleanup recorded it cannot write it away.
 const SchemaRemovedAfterApplyStartedBlockingReason = "schema_removed_after_apply_started"
 
+// PlanPendingSummary is the Check.ChangeSummary MarkPlanPending stores on a
+// row that waits for a fresh plan, when the caller names no summary of its own.
+const PlanPendingSummary = "Waiting for a fresh plan"
+
 type Check struct {
 	// ID is the unique identifier (BIGINT AUTO_INCREMENT).
 	ID int64
