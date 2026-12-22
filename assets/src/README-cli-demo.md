@@ -25,19 +25,19 @@ readers can copy commands and read output without watching an animation.
 From the repository root, generate the output with the current templates:
 
 ```sh
-go run ./pkg/cmd/docdemo/main.go > assets/src/cli-demo.json
+go test ./pkg/cmd/docdemo -run TestCLIDemos -count=1 -args -docdemo.out "$PWD/assets/src/cli-demo.json"
 ```
 
 The throttle scenario enables the production terminal hyperlink helper, matching
 the labeled links in `list-plans` and `status`. Plain output prints the full URL.
 
-The generator writes a JSON array of scenarios to that file. It uses a
+The test writes a JSON array of scenarios to that file. It uses a
 loopback-only HTTP fixture to feed typed progress responses through
 the real API client and interactive model. It does not connect to a database
 or an external service. The fixture verifies the Enter, Esc, and stop handlers,
 including the target of control requests and disabled controls during cutover.
-The apply confirmation text comes from the command source. The Go file has an
-`ignore` build tag so it is only compiled when explicitly run.
+The apply confirmation text comes from the command source. Without
+`-docdemo.out`, the unit tests run the same scenarios and check them.
 
 With Playwright, its Chromium browser (or local Chrome), and ImageMagick
 available, render the GIFs:

@@ -31,13 +31,13 @@ const followFetchLimit = 500
 type LogsCmd struct {
 	ApplyIDArg  string `arg:"" optional:"" help:"Apply ID (positional)" name:"apply_id"`
 	Database    string `short:"d" help:"Database name (required unless apply_id provided)"`
-	Environment string `short:"e" help:"Target environment (required unless apply_id provided; an apply_id is found without it)"`
+	Environment string `short:"e" help:"Target environment. Required unless you pass an apply_id"`
 	ApplyID     string `short:"a" help:"Apply ID (e.g., apply_abc123)" name:"apply-id"`
-	Limit       int    `short:"n" help:"Show the newest N log entries" default:"50"`
+	Limit       int    `short:"n" help:"Show the newest N log entries, up to 999" default:"50"`
 	Follow      bool   `short:"f" help:"Print the newest N entries, then poll for new ones until interrupted"`
 	Deployment  string `help:"Read logs from the selected data-plane deployment"`
 	Target      string `help:"Show only one target's entries, plus the entries about the whole apply"`
-	Shard       string `help:"Show only one shard's entries of a sharded apply, plus the entries about the whole apply; with --target, that target's shard. Join a shard that starts with - to the flag: --shard=-80"`
+	Shard       string `help:"Show only one shard's entries of a sharded apply, plus the entries about the whole apply. With --target, it shows that target's shard. Join a shard that starts with - to the flag: --shard=-80"`
 	JSON        bool   `help:"Output as JSON"`
 }
 
@@ -61,7 +61,7 @@ func (cmd *LogsCmd) Run(ctx context.Context, g *Globals) error {
 		return fmt.Errorf("--deployment requires an explicit apply_id")
 	}
 	if cmd.JSON && cmd.Follow {
-		return fmt.Errorf("--json is incompatible with --follow: the tail renders human-readable lines; run without --follow for a JSON snapshot")
+		return fmt.Errorf("--json is incompatible with --follow, because the tail renders human-readable lines. Run without --follow for a JSON snapshot")
 	}
 
 	ep, err := resolveEndpoint(g.Endpoint, g.Profile)
@@ -198,19 +198,28 @@ func showLogs(ctx context.Context, endpoint, database, environment, applyID stri
 // printLogTruncationNotice reports that the window shown starts partway through
 // the apply's history. Entries print oldest to newest, so the notice leads: an
 // operator reading a full window with no signal takes it for the whole
-// lifecycle, and during triage that is exactly the wrong conclusion.
+// lifecycle, and during triage that is exactly the wrong conclusion. A window
+// already at the server's maximum cannot be widened, so the notice then points
+// at a narrower read instead of a larger -n.
 func printLogTruncationNotice(truncated bool, shown int) {
 	if !truncated {
 		return
 	}
-	fmt.Printf("%sShowing the newest %d entries; older entries exist. Raise -n for a wider window.%s\n", templates.ANSIDim(), shown, templates.ANSIReset())
+	fmt.Printf("%s%s%s\n", templates.ANSIDim(), logTruncationNotice(shown), templates.ANSIReset())
+}
+
+func logTruncationNotice(shown int) string {
+	if shown >= apitypes.MaxLogWindow {
+		return fmt.Sprintf("Showing the newest %d entries. Older entries exist. The server returns at most %d entries. Narrow the read with --target or --shard to see older entries for one target.", shown, apitypes.MaxLogWindow)
+	}
+	return fmt.Sprintf("Showing the newest %d entries. Older entries exist. Raise -n for a wider window.", shown)
 }
 
 // printFollowGapNotice reports a tail that fell behind: a poll's window filled
 // entirely with entries newer than the last one printed, so entries arriving
 // between polls may have been pushed past the window without being shown.
 func printFollowGapNotice() {
-	fmt.Printf("%sPossible gap: the poll window filled with new entries; entries between polls may have been skipped.%s\n", templates.ANSIDim(), templates.ANSIReset())
+	fmt.Printf("%sPossible gap: the poll window filled with new entries. Entries between polls may have been skipped.%s\n", templates.ANSIDim(), templates.ANSIReset())
 }
 
 // followLogs prints the newest initialLimit entries, then polls for new ones
@@ -607,7 +616,7 @@ func followFailureOutcome(err error, failures int, pacing followPacing) (time.Du
 		return 0, fmt.Errorf("stopped following logs: %w", err)
 	}
 	if failures >= maxConsecutiveProgressFailures {
-		return 0, authored(fmt.Sprintf("stopped following logs after %d consecutive failed polls; following logs does not affect the apply; run the same logs command again to keep following", failures), err)
+		return 0, authored(fmt.Sprintf("stopped following logs after %d consecutive failed polls. Following logs does not affect the apply. Run the same logs command again to keep following", failures), err)
 	}
 	wait := pacing.retryWait(err, failures)
 	fmt.Fprintf(os.Stderr, "Warning: failed to fetch logs (attempt %d/%d), retrying in %s: %s\n",

@@ -9,13 +9,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/block/spirit/pkg/utils"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -96,12 +95,7 @@ func TestE2EFirstApplyToBlankDatabaseThroughNonceEdit(t *testing.T) {
 // with prFiles as the PR's changed files, and returns a handler wired to it.
 func newFirstApplyRepo(t *testing.T, svc *api.Service, dbName string, schemaFiles map[string]string, schemabotConfig string, prFiles []*gh.CommitFile) (*Handler, *planFlowResult) {
 	t.Helper()
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	result := setupFakeGitHubForPlanWithPRFiles(t, mux, schemaFiles, schemabotConfig, dbName, prFiles)
 	for name := range schemaFiles {

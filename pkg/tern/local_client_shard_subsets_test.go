@@ -123,11 +123,11 @@ func TestPlanNarrowedOutsideTheChangingShardsIsRefusedBeforeItIsStored(t *testin
 	}{
 		"a shard the plan does not change": {
 			narrowTo: []string{"-80", "c0-"},
-			want:     "this plan does not change shards c0-; name only shards the plan changes",
+			want:     "this plan does not change shards c0-. Name only shards the plan changes",
 		},
 		"every shard the plan changes": {
 			narrowTo: []string{"80-c0", "-80"},
-			want:     "this plan changes only shards -80, 80-c0, so narrowing it to them leaves no shard for later; plan it without naming shards",
+			want:     "this plan changes only shards -80, 80-c0, so narrowing it to them leaves no shard for later. Plan it without naming shards",
 		},
 	}
 	for name, tc := range cases {
@@ -159,9 +159,9 @@ func TestRefuseDispatchOutsideShardNarrowing(t *testing.T) {
 		want  string
 	}{
 		"a named shard":    {scope: dispatchScope{shard: "-80"}},
-		"another shard":    {scope: dispatchScope{shard: "80-"}, want: "plan plan-canary is narrowed to shards -80, not shard 80-; refusing to run a shard the plan leaves for later"},
-		"the whole target": {scope: dispatchScope{}, want: "plan plan-canary is narrowed to shards -80, so it runs one shard at a time; refusing a dispatch that would run the whole target"},
-		"the finalizer":    {scope: dispatchScope{finalizer: true, finalizerNamespace: "app"}, want: "plan plan-canary is narrowed to shards -80, so its namespace finalizer waits until every shard has the change; refusing the finalizer dispatch"},
+		"another shard":    {scope: dispatchScope{shard: "80-"}, want: "plan plan-canary is narrowed to shards -80, not shard 80-, so SchemaBot will not run a shard the plan leaves for later"},
+		"the whole target": {scope: dispatchScope{}, want: "plan plan-canary is narrowed to shards -80, so it runs one shard at a time, and SchemaBot will not dispatch work that would run the whole target"},
+		"the finalizer":    {scope: dispatchScope{finalizer: true, finalizerNamespace: "app"}, want: "plan plan-canary is narrowed to shards -80, so its namespace finalizer waits until every shard has the change, and SchemaBot will not dispatch the finalizer"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

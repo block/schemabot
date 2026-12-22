@@ -148,7 +148,7 @@ func destinations(tables []TableMove, now time.Time, candidate func(table TableM
 				break
 			}
 			if attempt >= maxAttempts {
-				return nil, fmt.Errorf("no unique quarantine name for %s.%s after %d candidates; last candidate %q",
+				return nil, fmt.Errorf("no unique quarantine name for %s.%s after %d candidates (last candidate %q)",
 					table.SchemaName, table.TableName, attempt, name)
 			}
 			name = candidate(table, attempt)

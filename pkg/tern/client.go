@@ -41,6 +41,12 @@ var ErrApplyLeasePresumedLost = errors.New("apply lease presumed lost after hear
 // itself once the drives have returned.
 var ErrOperatorShutdown = errors.New("operator is shutting down")
 
+// ErrEngineNotRegistered marks a local client whose database type has no
+// usable engine: no factory is registered for it, or the factory is nil or
+// builds a nil engine. Every attempt fails the same way until the embedder
+// registers one, so a caller must not treat it as a failure a retry can clear.
+var ErrEngineNotRegistered = errors.New("no engine registered for database type")
+
 type operatorShutdownKey struct{}
 
 // NewOperatorContext returns the context an operator runs its drives under and

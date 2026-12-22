@@ -133,8 +133,8 @@ func TestRenderPlanComment_CollationChangeUnknown(t *testing.T) {
 }
 
 // Columns of one table making the same move share a line, which lists a
-// bounded number of them so a converted wide table stays readable; tables
-// carry their keyspace when more than one keyspace changes collations.
+// bounded number of them so a converted wide table stays readable. A table
+// names its schema when more than one schema changes collations.
 func TestRenderPlanComment_CollationChangesGroupAndQualify(t *testing.T) {
 	var wide []CollationChangeData
 	for _, column := range []string{"c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"} {
@@ -153,8 +153,29 @@ func TestRenderPlanComment_CollationChangesGroupAndQualify(t *testing.T) {
 	))
 
 	section := collationSection(t, out)
-	assert.Contains(t, section, "- `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`, `c8` and 2 more on `commerce.notes`: `latin1_swedish_ci` → `utf8mb4_0900_ai_ci`\n")
-	assert.Contains(t, section, "- `memo` on `billing.notes`: `utf8mb4_general_ci` → `utf8mb4_bin`\n")
+	assert.Contains(t, section, "- `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`, `c8` and 2 more on `notes` in schema `commerce`: `latin1_swedish_ci` → `utf8mb4_0900_ai_ci`\n")
+	assert.Contains(t, section, "- `memo` on `notes` in schema `billing`: `utf8mb4_general_ci` → `utf8mb4_bin`\n")
+}
+
+// The same collation move on the same table in several schemas is one line
+// naming them, and every schema of the plan making it reads as all of them.
+func TestRenderPlanComment_CollationChangesFoldAcrossSchemas(t *testing.T) {
+	move := CollationChangeData{
+		Table: "notes", Column: "memo", From: "utf8mb4_general_ci", To: "utf8mb4_bin",
+		Case: engine.ComparisonBecomesSensitive, TrailingSpaces: engine.ComparisonUnchanged,
+	}
+	other := move
+	other.To = "utf8mb4_0900_ai_ci"
+	other.Case = engine.ComparisonUnchanged
+
+	everywhere := collationSection(t, RenderPlanComment(collationPlanData(
+		collationKeyspace("app_1", move), collationKeyspace("app_2", move), collationKeyspace("app_3", move))))
+	assert.Contains(t, everywhere, "- `memo` on `notes` in all 3 schemas: `utf8mb4_general_ci` → `utf8mb4_bin`\n")
+
+	split := collationSection(t, RenderPlanComment(collationPlanData(
+		collationKeyspace("app_1", move), collationKeyspace("app_2", other), collationKeyspace("app_3", move))))
+	assert.Contains(t, split, "- `memo` on `notes` in schemas `app_1`, `app_3`: `utf8mb4_general_ci` → `utf8mb4_bin`\n")
+	assert.Contains(t, split, "- `memo` on `notes` in schema `app_2`: `utf8mb4_general_ci` → `utf8mb4_0900_ai_ci`\n")
 }
 
 // A table that converts many unique columns at once lists a bounded number of
@@ -274,4 +295,49 @@ func TestCollationChangesRenderOnEveryPlanComment(t *testing.T) {
 	blocked := plan("staging")
 	blocked.BlockedChanges = []BlockedChangeData{{Table: "notes", Reason: "unsupported statement"}}
 	assert.Contains(t, collationSection(t, RenderBlockedChangesApplyRejected(*blocked)), line, "apply rejected")
+}
+
+// A collation move made in too many schemas to name inline, though not in
+// all of them, counts them on its line and lists them collapsed beneath it,
+// so the reader can still find which schemas compare values differently.
+func TestRenderPlanComment_CollationFoldListsSomeOfManySchemas(t *testing.T) {
+	move := CollationChangeData{
+		Table: "notes", Column: "memo", From: "utf8mb4_general_ci", To: "utf8mb4_bin",
+		Case: engine.ComparisonBecomesSensitive, TrailingSpaces: engine.ComparisonUnchanged,
+	}
+	other := move
+	other.To = "utf8mb4_0900_ai_ci"
+	var keyspaces []KeyspaceChangeData
+	for i := range 12 {
+		change := move
+		if i >= 9 {
+			change = other
+		}
+		keyspaces = append(keyspaces, collationKeyspace(fmt.Sprintf("app_%02d", i+1), change))
+	}
+	out := RenderPlanComment(collationPlanData(keyspaces...))
+
+	assert.Contains(t, out, "- `memo` on `notes` in 9 of 12 schemas: `utf8mb4_general_ci` → `utf8mb4_bin`\n")
+	assert.Contains(t, out, "  <details>\n  <summary>Schema names</summary>\n\n  ```\n  app_01  app_02")
+	assert.Contains(t, out, "app_09\n", "the grid names the ninth schema")
+	assert.NotContains(t, out, "app_10  ", "the grid leaves out the schemas making another move")
+}
+
+// Two schemas whose unique indexes differ only in how a space splits their
+// names are different index sets, so their collation lines stay apart and
+// each keeps its own collision warning.
+func TestRenderPlanComment_CollationFoldKeepsDistinctUniqueIndexes(t *testing.T) {
+	move := CollationChangeData{
+		Table: "notes", Column: "body", From: "utf8mb4_general_ci", To: "utf8mb4_bin",
+		Case: engine.ComparisonBecomesSensitive, TrailingSpaces: engine.ComparisonUnchanged,
+	}
+	one, two := move, move
+	one.UniqueIndexes = []string{"uk_body uk_extra"}
+	two.UniqueIndexes = []string{"uk_body", "uk_extra"}
+	out := RenderPlanComment(collationPlanData(collationKeyspace("app_1", one), collationKeyspace("app_2", two)))
+
+	assert.Contains(t, out, "- `body` on `notes` in schema `app_1`: ")
+	assert.Contains(t, out, "- `body` on `notes` in schema `app_2`: ")
+	assert.Contains(t, out, "is in unique index `uk_body uk_extra`: ")
+	assert.Contains(t, out, "is in unique indexes `uk_body`, `uk_extra`: ")
 }

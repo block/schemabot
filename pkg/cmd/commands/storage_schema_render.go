@@ -162,7 +162,7 @@ func writeStorageSchemaBody(report *apitypes.StorageSchemaReport, isApply bool, 
 			severity = glyph.Refused
 		}
 		templates.WriteChangeNotice(severity,
-			"Needs manual remediation; nothing converges until these are resolved:",
+			"Needs manual remediation. Nothing converges until these are resolved:",
 			storageSchemaNotices(report.Manual))
 	}
 
@@ -255,7 +255,7 @@ func outputStorageSchemaConvergence(planned, remaining *apitypes.StorageSchemaRe
 		// Nothing ran and something is still outstanding, so the convergence
 		// refused the whole set — a ✓ over a run that changed nothing reads as
 		// a success an operator has to disprove from the sections below it.
-		fmt.Printf("%s Ran no statements against %s; the storage schema is unchanged.\n\n", glyph.Refused, database)
+		fmt.Printf("%s Ran no statements against %s. The storage schema is unchanged.\n\n", glyph.Refused, database)
 	} else {
 		fmt.Printf("✓ Ran %d %s against %s.\n\n", applied, ui.Pluralize("statement", applied), database)
 	}
@@ -273,7 +273,7 @@ func outputStorageSchemaConvergence(planned, remaining *apitypes.StorageSchemaRe
 	// finished and waits for nothing.
 	writeStorageConvergenceInFlight(remaining, false)
 	return writeStorageSchemaBody(remaining, true, rerun, []string{
-		"These were not run. A destructive statement is refused unless --allow-unsafe is passed; a manual remediation blocks everything else until it is resolved.",
+		"These were not run. A destructive statement is refused unless --allow-unsafe is passed. A manual remediation blocks everything else until it is resolved.",
 	})
 }
 

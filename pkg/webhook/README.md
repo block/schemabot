@@ -170,8 +170,10 @@ See [Check Runs](../../docs/check-runs.md) for the current lifecycle, `apply_id`
 ## Command Syntax
 
 ```text
-schemabot <command> [args] [-e <environment>] [-d <database>] [--defer-cutover] [--allow-unsafe] [--skip-revert] [--enable-revert] [--override "<reason>"]
+schemabot <command> [args] [-e <environment>] [-d <database>] [-t <tenant>] [--target <target>] [--shard <shards>] [--defer-cutover] [--allow-unsafe] [--skip-revert] [--force] [--override "<reason>"]
 ```
+
+Each command accepts the flags its entry in `commandSpecs` (`commands.go`) declares, plus the shared `--tenant`/`-t` routing flag, which every command accepts. `CommandFlags()` lists every flag the parser recognizes. On a deployment configured with a tenant, a work command that omits `--tenant` is ignored unless the deployment fans unscoped commands out across the repos it shares.
 
 | Command | `-e` required | Description |
 |---|---|---|
@@ -179,19 +181,21 @@ schemabot <command> [args] [-e <environment>] [-d <database>] [--defer-cutover] 
 | `apply` | Yes | Lock and apply after safety rechecks |
 | `apply-confirm` | Yes | Confirm a downgraded locked plan |
 | `unlock` | No | Discard locked plans |
-| `cancel` | Yes | Cancel in-progress apply |
-| `cutover` | Yes | Complete deferred cutover |
-| `revert` | Yes | Revert (within revert window) |
-| `skip-revert` | Yes | Make changes permanent |
+| `stop [apply-id]` | Yes | Pause an apply, keeping the work done so far |
+| `start [apply-id]` | Yes | Resume a stopped apply |
+| `cancel [apply-id]` | Yes | Cancel in-progress apply |
+| `cutover [apply-id]` | Yes | Complete deferred cutover |
+| `release [apply-id]` | Yes | Let a multi-deployment rollout continue after it paused on a failure |
+| `revert [apply-id]` | Yes | Revert (within revert window) |
+| `skip-revert [apply-id]` | Yes | Make changes permanent |
 | `rollback <apply-id>` | Yes | Generate rollback plan |
 | `rollback-confirm` | Yes | Execute rollback |
 | `freeze approve <ovr-id>` | No (the request names it) | Approve a freeze override request from the pull request it was made on |
 | `fix-lint` | No | Auto-fix lint warnings |
 | `help` | No | Show command reference |
 
-PR comments for `stop`, `cutover`, `revert`, and `skip-revert` are parsed so
-SchemaBot can return a clear "not yet available" response. Use the CLI for
-those operator controls today.
+The control commands (`stop`, `start`, `cancel`, `cutover`, `release`, `revert`,
+and `skip-revert`) are handled from a PR comment too, not only from the CLI.
 
 ### Freeze override
 
@@ -202,8 +206,8 @@ SchemaBot records an override request for the commenter and the pull request's
 author, and the comment names it. The reason is trimmed, must not be blank, and
 is at most 500 characters. `apply-confirm` takes it because an apply that must
 discard an unfinished copy stops for that confirmation before the freeze gate
-runs. A refused `apply-confirm` releases the pending confirmation, so the
-comment tells the commenter to run `apply` again and then `apply-confirm`.
+runs. A refused `apply-confirm` keeps the pending confirmation, so the
+comment tells the commenter to run the same command again.
 `rollback` and `revert` do not take the flag, and rollbacks skip the freeze
 gate.
 
@@ -212,7 +216,7 @@ commenter and the author, and only a pull request approves it: the API route
 refuses it, since a GitHub login cannot be matched to an API subject. The
 command that approves it is `schemabot freeze approve <ovr-id>`, commented on
 that pull request by a member of a `freeze.github_teams` team
-(`handleFreezeApproveCommand`). It takes no `-e` and does not plan or check
+(`freezeApproveCommandCore`). It takes no `-e` and does not plan or check
 anything; the delivery's signature is the only authorization it needs, since
 approvers are their own list and not the admins and operators of PR commands.
 `api.Service.ApprovePullRequestOverride` decides it: the ID's shape, the team
@@ -247,8 +251,8 @@ Schema request errors are mapped to specific GitHub comment templates:
 | `ErrMultipleConfigs` | "Multiple Databases Detected" | Use `-d <database>` |
 | `DatabaseNotFoundError` | "Database Not Found" | Check database name; on a repository too large to search in full, the comment lists the configured directories that were searched |
 | `DatabaseNotFoundError` (`RepositoryNotAccepted`) | "Database Not Available to This Repository" | Add the repository to the database's `allowed_repos` if it should manage the database |
-| `api.DatabaseNotConfiguredError` | "Database Not Configured" | Ask an operator to configure the database on the server |
-| `ErrConfigDiscoveryTruncated` | "Repository Too Large to Search" | Ask an operator to bound the database's config location with `allowed_dirs` |
+| `api.DatabaseNotConfiguredError` | "Database Not Configured" | Add the database to the server config |
+| `ErrConfigDiscoveryTruncated` | "Repository Too Large to Search" | Bound the database's config location with `allowed_dirs` in the server config |
 | Other | "Plan Failed" | Check error details |
 
 ## Not Implemented In Webhooks

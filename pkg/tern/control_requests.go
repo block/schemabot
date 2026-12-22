@@ -321,7 +321,7 @@ func revertPhaseRequestTookEffect(op storage.ControlOperation, applyState string
 func revertPhaseOutrunReason(op storage.ControlOperation, applyState string) string {
 	command := op.Command()
 	if state.IsState(applyState, state.Apply.Completed) {
-		return fmt.Sprintf("the schema change completed before the %s could take effect; the change is live on the target", command)
+		return fmt.Sprintf("the schema change completed before the %s could take effect. The change is live on the target", command)
 	}
 	info, known := state.LookupApply(state.NormalizeState(applyState))
 	if !known {
@@ -332,7 +332,7 @@ func revertPhaseOutrunReason(op storage.ControlOperation, applyState string) str
 
 // cutoverSupersededByStopMessage answers a cutover that was still pending when
 // a stop took effect.
-const cutoverSupersededByStopMessage = "cutover request was superseded by stop; start the schema change and run cutover again once it is waiting for cutover"
+const cutoverSupersededByStopMessage = "cutover request was superseded by stop. Start the schema change and run cutover again once it is waiting for cutover"
 
 // SettlePendingCutoverAfterStop answers the apply's pending cutover once a stop
 // has taken effect. A stop halts the copy the cutover was queued against, and a
@@ -642,15 +642,7 @@ func workRowsForMemberOutcomes(ops []*storage.ApplyOperation) []presentation.Ope
 		if op == nil || op.OperationKind == storage.ApplyOperationKindGroupFinalizer {
 			continue
 		}
-		rows = append(rows, presentation.Operation{
-			Deployment:   op.Deployment,
-			Target:       op.Target,
-			State:        op.State,
-			OperationKey: op.OperationKey,
-			Work:         op.OperationKind == storage.ApplyOperationKindWork,
-			NeverStarted: op.StartedAt == nil,
-			RolloutStep:  op.RolloutStep,
-		})
+		rows = append(rows, presentation.StoredOperation(op, false))
 	}
 	return rows
 }
@@ -700,7 +692,7 @@ func cancelOutrunReason(applyState string) string {
 		// still has one to deliver.
 		return ""
 	case state.IsState(applyState, state.Apply.Completed):
-		return "the schema change completed before the cancel could take effect; the change is live on the target"
+		return "the schema change completed before the cancel could take effect. The change is live on the target"
 	default:
 		// The operator's own name for the state, not SchemaBot's stored token:
 		// most states store as a snake_case identifier that reads as internal
@@ -802,10 +794,9 @@ func failPendingControlRequests(ctx context.Context, store storage.Storage, appl
 // only while its row still carries the revision the caller evaluated, so a
 // drive that decided on one command never settles a later command re-armed on
 // the same row. A row that has moved on is left to the drive evaluating the
-// command it now carries. remoteIDs are the remote applies a failure message
-// may name, kept out of the operator-facing text.
-func settlePendingControlRequestRevision(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string, remoteIDs ...string) error {
-	_, err := settleControlRequestRevisionIfCurrent(ctx, store, logger, apply, controlReq, status, errorMessage, remoteIDs...)
+// command it now carries.
+func settlePendingControlRequestRevision(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string) error {
+	_, err := settleControlRequestRevisionIfCurrent(ctx, store, logger, apply, controlReq, status, errorMessage)
 	return err
 }
 
@@ -980,7 +971,7 @@ const cutoverOutcomeUnknownWindow = 5 * time.Minute
 // cutoverOutcomeUnconfirmedMessage answers a cutover request whose outcome was
 // still unknown when the window closed. It does not claim the cutover failed:
 // the restored apply state is outranked by any cutover state progress reports.
-var cutoverOutcomeUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the cutover: the database had not confirmed it %d minutes after it was sent. The schema change's progress shows whether it ran; if it is still waiting for cutover, run cutover again.", int(cutoverOutcomeUnknownWindow.Minutes()))
+var cutoverOutcomeUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the cutover: the database had not confirmed it %d minutes after it was sent. The schema change's progress shows whether it ran. If it is still waiting for cutover, run cutover again.", int(cutoverOutcomeUnknownWindow.Minutes()))
 
 // cutoverOutcomeStillUnknown reports whether a send of a cutover request left
 // its outcome unknown. The engine says so for the send that lost its answer

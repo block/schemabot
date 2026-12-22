@@ -25,7 +25,7 @@ const bareMessage = "use utils.CloseAndLog(x) instead of bare defer x.Close() (e
 // Only flags when Close() returns error — void-returning Close methods are fine.
 var Analyzer = &analysis.Analyzer{
 	Name:     "closeandlog",
-	Doc:      "flags Close() calls that discard errors; use utils.CloseAndLog instead",
+	Doc:      "flags Close() calls that discard errors. Use utils.CloseAndLog instead",
 	Requires: []*analysis.Analyzer{inspect.Analyzer},
 	Run:      run,
 }

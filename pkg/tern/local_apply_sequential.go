@@ -356,7 +356,7 @@ func (c *LocalClient) runEngineTask(ctx context.Context, apply *storage.Apply, t
 		if wait.start.IsZero() {
 			wait.start, wait.lastLog = time.Now(), time.Now()
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
-				fmt.Sprintf("Table %s is held by another run of a schema change; waiting for it to let go before starting", presentation.TaskReasonName(task)), "", "")
+				fmt.Sprintf("Table %s is held by another run of a schema change. Waiting for it to let go before starting", presentation.TaskReasonName(task)), "", "")
 		}
 		if action := c.waitOutHeldTarget(ctx, logger, apply, plan, task, tasks, &wait); action != taskStartAgain {
 			return action
@@ -402,7 +402,7 @@ func (c *LocalClient) waitOutHeldTarget(ctx context.Context, logger *slog.Logger
 			logger.Error("the target could not be re-planned after another run held the table; this driver exits without starting the task, leaving the apply for a later drive",
 				append(task.LogAttrs(), "consecutive_failures", verifyFailures, "error", err)...)
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventInfo, storage.LogSourceSchemaBot,
-				fmt.Sprintf("Table %s could not be checked after another run of a schema change released it; the task was not started. See server logs.", presentation.TaskReasonName(task)), "", "")
+				fmt.Sprintf("Table %s could not be checked after another run of a schema change released it. The task was not started. See server logs.", presentation.TaskReasonName(task)), "", "")
 			return taskAbort
 		}
 		logger.Warn("could not re-plan the target after another run held the table; the task is not started, and the drive checks again after its next wait",
@@ -896,6 +896,18 @@ type atomicPollState struct {
 	// stops re-attempting it and surfaces skipping_revert while the engine
 	// finalizes. A failed or refused attempt leaves it unset.
 	revertSkipped bool
+
+	// unstoredRevertSkipAt is when the engine accepted a skip-revert whose
+	// revert_skipped_at write has not landed yet. A non-zero value makes every
+	// progress tick retry that write with this timestamp until it succeeds, so a
+	// driver that claims the apply later reads the skip from storage instead of
+	// asking the engine for it again.
+	unstoredRevertSkipAt time.Time
+
+	// unstoredRevertSkipEscalated is set once a revert_skipped_at write that
+	// keeps failing has been recorded on the timeline, so the escalation lands
+	// there once.
+	unstoredRevertSkipEscalated bool
 
 	// revertTriggered is set once this drive has seen that the engine accepted
 	// an operator revert, either by carrying the revert out itself or by
@@ -1531,7 +1543,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 					c.logger.Error("task progress could not be persisted; this driver halts the engine and exits, leaving the apply for a later drive",
 						append(attrs, "consecutive_write_failures", progressWriteFailures, "value_rejected", errors.Is(err, storage.ErrValueRejected), "error", err)...)
 					c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventInfo, storage.LogSourceSchemaBot,
-						fmt.Sprintf("Progress for table %s could not be recorded; the drive stopped the schema change and handed the apply back. See server logs.", task.TableName), "", "")
+						fmt.Sprintf("Progress for table %s could not be recorded. The drive stopped the schema change and handed the apply back. See server logs.", task.TableName), "", "")
 					return taskAbort
 				}
 				c.logger.Warn("failed to persist task progress; the drive retries the write at the next poll",
@@ -1760,7 +1772,7 @@ func (c *LocalClient) settleLostRevertPhaseTask(ctx context.Context, apply *stor
 	c.logger.Warn("engine reports no active schema change for a revert-phase task; marking it retryable because the target schema cannot settle a revert",
 		append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "engine_state", engineState)...)
 	previous := *task
-	task.ErrorMessage = fmt.Sprintf("engine reports no active schema change while table %s was in its revert phase; a fresh claim will re-drive it", task.TableName)
+	task.ErrorMessage = fmt.Sprintf("engine reports no active schema change while table %s was in its revert phase. A fresh claim will re-drive it", task.TableName)
 	task.CompletedAt = nil
 	if err := c.persistTaskStateTransition(ctx, task, 0, state.Task.FailedRetryable, ""); err != nil {
 		*task = previous
@@ -1800,13 +1812,13 @@ func (c *LocalClient) settleLostVerifiedTask(ctx context.Context, apply *storage
 		c.logger.Warn("engine reports no active schema change and the target re-plan does not cover this task's shard; marking the task retryable for a fresh claim to re-drive",
 			append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "engine_state", engineState)...)
 		targetState = state.Task.FailedRetryable
-		task.ErrorMessage = fmt.Sprintf("engine reports no active schema change for table %s and the target could not be verified for shard %s; a fresh claim will re-drive it", task.TableName, task.Shard)
+		task.ErrorMessage = fmt.Sprintf("engine reports no active schema change for table %s and the target could not be verified for shard %s. A fresh claim will re-drive it", task.TableName, task.Shard)
 		task.CompletedAt = nil
 	case replanNeedsChange:
 		c.logger.Warn("engine reports no active schema change but the target still needs it; marking the task retryable for a fresh claim to re-drive",
 			append(task.LogAttrs(), "apply_id", apply.ApplyIdentifier, "engine_state", engineState)...)
 		targetState = state.Task.FailedRetryable
-		task.ErrorMessage = fmt.Sprintf("engine reports no active schema change for table %s but the target still needs the change; a fresh claim will re-drive it", task.TableName)
+		task.ErrorMessage = fmt.Sprintf("engine reports no active schema change for table %s but the target still needs the change. A fresh claim will re-drive it", task.TableName)
 		task.CompletedAt = nil
 	default:
 		// Every verdict names the state it settles to; one that does not must

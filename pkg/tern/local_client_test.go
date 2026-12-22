@@ -616,6 +616,10 @@ type snapshotApplyStore struct {
 	storage.ApplyStore
 	stored storage.Apply
 	err    error
+	// failRevertSkippedWrites is how many of the next SetRevertSkipped calls
+	// fail before the write lands, and revertSkippedWrites counts every call.
+	failRevertSkippedWrites int
+	revertSkippedWrites     int
 }
 
 func (s *snapshotApplyStore) Get(context.Context, int64) (*storage.Apply, error) {
@@ -649,6 +653,11 @@ func (s *snapshotApplyStore) Update(_ context.Context, apply *storage.Apply) err
 }
 
 func (s *snapshotApplyStore) SetRevertSkipped(_ context.Context, _ int64, at time.Time) error {
+	s.revertSkippedWrites++
+	if s.failRevertSkippedWrites > 0 {
+		s.failRevertSkippedWrites--
+		return errors.New("storage unavailable")
+	}
 	if s.err != nil {
 		return s.err
 	}
@@ -1054,6 +1063,14 @@ func (s *exactProgressApplyOperationStore) ListByApply(context.Context, int64) (
 		return nil, s.err
 	}
 	return s.ops, nil
+}
+
+// CutoverBlocker reports that no earlier member holds the operation's cutover.
+func (s *exactProgressApplyOperationStore) CutoverBlocker(context.Context, int64) (*storage.ApplyOperation, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return nil, nil
 }
 
 func (s *exactProgressApplyOperationStore) FailedSiblingHaltingOperation(_ context.Context, applyID, operationID int64) (*storage.ApplyOperation, error) {
@@ -2604,7 +2621,7 @@ func TestLocalClient_PendingControlStaysPendingWhileTheEngineHasNotSettled(t *te
 			eng := &unsettledControlEngine{
 				fakeControlEngine: fakeEngine,
 				unsettled:         1,
-				err:               &engine.NotSettledError{Err: fmt.Errorf("%s on database testdb tables [users]: the runner has not returned within the 2m0s settle ceiling; send the %s again once it has", name, name)},
+				err:               &engine.NotSettledError{Err: fmt.Errorf("%s on database testdb tables [users]: the runner has not returned within the 2m0s settle ceiling. Send the %s again once it has", name, name)},
 			}
 			logs := &mockApplyLogStore{}
 			client := &LocalClient{
@@ -2726,10 +2743,10 @@ func TestLocalClient_ProcessPendingCancelSettlesCompletedEngineChange(t *testing
 	require.NotNil(t, settled)
 	assert.Equal(t, storage.ControlRequestFailed, settled.Status,
 		"the change landed, so the cancel did not take effect and must resolve as a rejection the PR comment can surface")
-	assert.Equal(t, "the schema change completed before the cancel could take effect; the change is live on the target",
+	assert.Equal(t, "the schema change completed before the cancel could take effect. The change is live on the target",
 		settled.ErrorMessage)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel arrived after the schema change completed on the engine; apply recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
-	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel did not take effect: the schema change completed before the cancel could take effect; the change is live on the target (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel arrived after the schema change completed on the engine, so the apply is recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel did not take effect: the schema change completed before the cancel could take effect. The change is live on the target (caller: github:alice)"))
 }
 
 // The stop counterpart: a pending stop consumed after the engine's schema
@@ -2792,7 +2809,7 @@ func TestLocalClient_ProcessPendingStopSettlesCompletedEngineChange(t *testing.T
 	controlReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
 	require.NoError(t, err)
 	assert.Nil(t, controlReq, "the durable stop request must complete so the operator stops re-running the stop")
-	assert.True(t, hasLogMessageContaining(logs.logs, "Stop arrived after the schema change completed on the engine; apply recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Stop arrived after the schema change completed on the engine, so the apply is recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
 }
 
 // Settling a completed-on-engine control operation is only real once the
@@ -3654,25 +3671,26 @@ func TestLocalClient_ProcessPendingCutoverRestoreFailureKeepsRequestPending(t *t
 // A drive re-sends a still-pending cutover and finds the apply already stored
 // as cutting_over by the drive that first sent it. When the engine refuses the
 // re-send, the apply returns to the state its tasks derive, so the operator can
-// command cutover again instead of being told one is in progress. Tasks
-// already cutting over are a state the progress sync settles, so nothing is
-// written for them.
+// command cutover again instead of being told one is in progress. A task
+// already cutting over beside one still waiting is a state the progress sync
+// settles, so nothing is written for it. The waiting task is what makes the
+// drive send the cutover again at all.
 func TestLocalClient_RefusedResentCutoverRestoresStateFromTasks(t *testing.T) {
 	tests := []struct {
 		name        string
-		taskState   string
+		taskStates  []string
 		wantState   string
 		wantUpdates int
 	}{
 		{
 			name:        "task parked at waiting_for_cutover",
-			taskState:   state.Task.WaitingForCutover,
+			taskStates:  []string{state.Task.WaitingForCutover},
 			wantState:   state.Apply.WaitingForCutover,
 			wantUpdates: 1,
 		},
 		{
-			name:        "task already cutting over in the engine",
-			taskState:   state.Task.CuttingOver,
+			name:        "one task already cutting over in the engine and one still waiting",
+			taskStates:  []string{state.Task.CuttingOver, state.Task.WaitingForCutover},
 			wantState:   state.Apply.CuttingOver,
 			wantUpdates: 0,
 		},
@@ -3683,7 +3701,15 @@ func TestLocalClient_RefusedResentCutoverRestoresStateFromTasks(t *testing.T) {
 			client, apply, applies, tasks, controlRequests := newLocalParkedCutoverClient(eng)
 			apply.State = state.Apply.CuttingOver
 			applies.apply.State = state.Apply.CuttingOver
-			tasks.tasks[0].State = tt.taskState
+			template := *tasks.tasks[0]
+			tasks.tasks = nil
+			for i, taskState := range tt.taskStates {
+				task := template
+				task.ID += int64(i)
+				task.TaskIdentifier = fmt.Sprintf("%s-%d", template.TaskIdentifier, i)
+				task.State = taskState
+				tasks.tasks = append(tasks.tasks, &task)
+			}
 
 			err := client.processPendingCutoverControlRequest(t.Context(), apply, tasks.tasks)
 			require.Error(t, err)
@@ -3962,6 +3988,107 @@ func TestLocalClient_TakeBoundCutoverRequestKeepsRequestPendingWhenOutcomeUnknow
 	assert.Equal(t, cutoverOutcomeUnconfirmedMessage, fx.controlRequests.requests[0].ErrorMessage)
 	assert.Equal(t, 3, fx.engine.cutoverCount)
 	assert.True(t, hasLogMessageContaining(fx.logs.logs, cutoverOutcomeUnconfirmedMessage), "settling the request closes the timeline's unknown-outcome entry")
+}
+
+// The engine took an earlier send of the cutover, but the write that completes
+// the request failed, so the next tick finds the task cutting over and the
+// request still pending. The drive completes the request without sending the
+// cutover again. An engine that answers a second send with an error would
+// otherwise fail the request and record "Cutover failed" while its cutover
+// runs. This holds for an unbound request and for one bound to the drive's
+// operation.
+func TestLocalClient_ProcessPendingCutoverControlRequestCompletesARequestWhoseCutoverIsRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		operationID int64
+	}{
+		{name: "unbound", operationID: 0},
+		{name: "bound to the drive's operation", operationID: 77},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newUnknownCutoverFixture(t, tc.operationID)
+			fx.apply.State = state.Apply.CuttingOver
+			fx.task.State = state.Task.CuttingOver
+			fx.engine.cutoverErr = errors.New("start cutover: the schema change is already cutting over")
+
+			require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.task}))
+			assert.Equal(t, 0, fx.engine.cutoverCount, "a cutover the engine is already running is not sent again")
+			require.Len(t, fx.controlRequests.requests, 1)
+			assert.Equal(t, storage.ControlRequestCompleted, fx.controlRequests.requests[0].Status)
+			assert.Empty(t, fx.controlRequests.requests[0].ErrorMessage)
+			assert.Equal(t, state.Apply.CuttingOver, fx.apply.State, "the apply stays cutting_over while the engine runs the cutover")
+			assert.False(t, hasLogMessageContaining(fx.logs.logs, "Cutover failed"), "a running cutover must not record a failure in the timeline")
+		})
+		t.Run(tc.name+": re-armed after the read", func(t *testing.T) {
+			fx := newUnknownCutoverFixture(t, tc.operationID)
+			fx.apply.State = state.Apply.CuttingOver
+			fx.task.State = state.Task.CuttingOver
+			fx.client.storage.(*exactProgressStorage).controlRequests = &reArmAfterReadControlRequestStore{testControlRequestStore: fx.controlRequests}
+
+			require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.task}))
+			require.Len(t, fx.controlRequests.requests, 1)
+			assert.Equal(t, storage.ControlRequestPending, fx.controlRequests.requests[0].Status, "a newer command re-armed on the row is left for the drive that reads it (CO-6)")
+		})
+		t.Run(tc.name+": after a send whose answer was lost", func(t *testing.T) {
+			fx := newUnknownCutoverFixture(t, tc.operationID)
+			tasks := []*storage.Task{fx.task}
+			require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, tasks))
+			require.NotNil(t, fx.pending(t), "the lost answer keeps the request pending")
+			fx.task.State = state.Task.CuttingOver
+
+			require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, tasks))
+			assert.Nil(t, fx.pending(t))
+			assert.Equal(t, 1, fx.engine.cutoverCount, "the cutover is not sent a second time")
+			last := fx.logs.logs[len(fx.logs.logs)-1].Message
+			assert.Equal(t, "Cutover confirmed: the schema change is cutting over", last, "the timeline does not end on a resend that never happens")
+		})
+	}
+}
+
+// A pending unbound cutover request beside a task the engine is cutting over
+// waits while the apply is recovering, and completes even with a stop
+// pending: the cutover is running, so the request is answered with what
+// happened rather than failed as superseded by the stop (CO-4).
+func TestLocalClient_RunningCutoverRequestWaitsForRecoveryAndIsNotSupersededByAStop(t *testing.T) {
+	t.Run("recovering", func(t *testing.T) {
+		fx := newUnknownCutoverFixture(t, 0)
+		fx.apply.State = state.Apply.Recovering
+		fx.task.State = state.Task.CuttingOver
+
+		require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.task}))
+		assert.NotNil(t, fx.pending(t), "the request waits for recovery to finish")
+		assert.Equal(t, 0, fx.engine.cutoverCount)
+	})
+	t.Run("stop pending", func(t *testing.T) {
+		fx := newUnknownCutoverFixture(t, 0)
+		fx.apply.State = state.Apply.CuttingOver
+		fx.task.State = state.Task.CuttingOver
+		fx.controlRequests.requests = append(fx.controlRequests.requests, &storage.ApplyControlRequest{
+			ID: 2, ApplyID: fx.apply.ID, Operation: storage.ControlOperationStop, Status: storage.ControlRequestPending, RequestedBy: "cli:bob",
+		})
+
+		require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.task}))
+		assert.Equal(t, storage.ControlRequestCompleted, fx.controlRequests.requests[0].Status)
+		assert.Equal(t, storage.ControlRequestPending, fx.controlRequests.requests[1].Status, "the stop is left for the stop path")
+		assert.Equal(t, 0, fx.engine.cutoverCount)
+	})
+}
+
+// reArmAfterReadControlRequestStore re-arms the request row for a newer
+// command right after the first pending read hands it out, standing in for an
+// operator's command accepted between a drive's read and its write.
+type reArmAfterReadControlRequestStore struct {
+	*testControlRequestStore
+	reArmed bool
+}
+
+func (s *reArmAfterReadControlRequestStore) GetPending(ctx context.Context, applyID int64, operation storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	req, err := s.testControlRequestStore.GetPending(ctx, applyID, operation)
+	if err == nil && req != nil && !s.reArmed {
+		s.reArmed = true
+		s.requests[0].Revision++
+	}
+	return req, err
 }
 
 // secondReadFailsTaskStore answers the first task read and fails every later
@@ -4326,6 +4453,84 @@ func TestLocalClient_AutoTriggerCutoverPausesApplyAfterRepeatedHardRejections(t 
 			assert.Equal(t, tc.wantTask, task.State)
 			assert.Contains(t, apply.ErrorMessage, fmt.Sprintf("cutover failed after %d consecutive attempts", maxConsecutiveCutoverFailures))
 			assert.Contains(t, task.ErrorMessage, "403 cutover not permitted")
+		})
+	}
+}
+
+// The engine answers the drive's cutover without taking it on, with no error:
+// Spirit does this when the running change was not started with
+// defer_cutover. The engine is not cutting over, so each answer counts toward
+// the consecutive-failure bound, and the apply settles failed_retryable with
+// the engine's reason once the bound is reached, instead of the drive
+// re-sending the cutover on every tick forever.
+func TestLocalClient_AutoTriggerCutoverCountsRefusalsTowardTheBound(t *testing.T) {
+	cases := []struct {
+		name        string
+		fake        *fakeControlEngine
+		wantMessage string
+	}{
+		{
+			name:        "refused with a reason",
+			fake:        &fakeControlEngine{cutoverResult: &engine.ControlResult{Accepted: false, Message: "schema change was not started with defer_cutover"}},
+			wantMessage: "cutover not accepted: schema change was not started with defer_cutover",
+		},
+		{
+			name:        "refused without a reason",
+			fake:        &fakeControlEngine{cutoverResult: &engine.ControlResult{Accepted: false}},
+			wantMessage: "cutover not accepted",
+		},
+		{
+			name:        "no answer",
+			fake:        &fakeControlEngine{cutoverNoResult: true},
+			wantMessage: "cutover not accepted: no response from engine",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			apply := &storage.Apply{
+				ID:              135,
+				ApplyIdentifier: "apply-auto-cutover-refused",
+				Database:        "testdb",
+				DatabaseType:    storage.DatabaseTypeMySQL,
+				Environment:     "staging",
+				State:           state.Apply.WaitingForCutover,
+			}
+			task := &storage.Task{
+				ID:             467,
+				ApplyID:        apply.ID,
+				TaskIdentifier: "task-auto-cutover-refused",
+				Database:       "testdb",
+				DatabaseType:   storage.DatabaseTypeMySQL,
+				TableName:      "users",
+				State:          state.Task.WaitingForCutover,
+			}
+			client := &LocalClient{
+				config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+				storage: &exactProgressStorage{
+					applies: &exactProgressApplyStore{apply: apply},
+					tasks:   &exactProgressTaskStore{tasks: []*storage.Task{task}},
+					logs:    &mockApplyLogStore{},
+				},
+				spiritEngine: tc.fake,
+				logger:       slog.Default(),
+			}
+			controlReq := &engine.ControlRequest{Database: apply.Database}
+			pollState := &atomicPollState{}
+			now := time.Now()
+
+			for i := 1; i < maxConsecutiveCutoverFailures; i++ {
+				require.False(t, client.autoTriggerCutover(t.Context(), tc.fake, apply, []*storage.Task{task}, controlReq, pollState, now),
+					"the drive keeps trying below the consecutive-failure bound (attempt %d)", i)
+				assert.Equal(t, i, pollState.consecutiveCutoverFailures, "a refusal must count as a failed attempt")
+			}
+
+			require.True(t, client.autoTriggerCutover(t.Context(), tc.fake, apply, []*storage.Task{task}, controlReq, pollState, now),
+				"the drive owner must exit once the bound is reached")
+			assert.Equal(t, maxConsecutiveCutoverFailures, tc.fake.cutoverCount)
+			assert.Equal(t, state.Apply.FailedRetryable, apply.State)
+			assert.Equal(t, state.Task.FailedRetryable, task.State)
+			assert.Contains(t, apply.ErrorMessage, fmt.Sprintf("cutover failed after %d consecutive attempts", maxConsecutiveCutoverFailures))
+			assert.Contains(t, apply.ErrorMessage, tc.wantMessage)
 		})
 	}
 }
@@ -5479,6 +5684,111 @@ func TestHandleAtomicProgressTickRetriesRejectedAutoSkipRevert(t *testing.T) {
 	}
 }
 
+// The engine accepts a skip-revert, and the write that records it on the apply
+// fails. The engine has still closed the window, so the drive does not send the
+// skip again and the apply shows skipping_revert. The write is retried at the
+// next progress tick with the time the engine accepted the skip, so a driver
+// that claims the apply later reads the skip from storage instead of asking
+// the engine for it again. The skip is announced on the timeline once.
+func TestHandleAtomicProgressTickRetriesFailedRevertSkippedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options storage.ApplyOptions
+		queued  bool
+	}{
+		{
+			name: "revert window expired",
+		},
+		{
+			name:    "skip-revert option",
+			options: storage.ApplyOptions{SkipRevert: true},
+		},
+		{
+			name:   "queued operator skip-revert",
+			queued: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRevertWindowTickFixture(tc.options)
+			if tc.queued {
+				f.ps.stateEnteredAt = time.Now() // the window is still open, so only the queued request skips
+				f.recordControlRequest(storage.ControlOperationSkipRevert, storage.ControlRequestPending)
+			}
+			f.applies.failRevertSkippedWrites = 1
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount)
+			assert.True(t, f.ps.revertSkipped, "the engine accepted the skip, so the drive treats it as done")
+			assert.Equal(t, state.Apply.SkippingRevert, f.apply.State)
+			assert.Nil(t, f.applies.stored.RevertSkippedAt, "the failed write left nothing stored")
+			acceptedAt := f.ps.unstoredRevertSkipAt
+			require.False(t, acceptedAt.IsZero(), "the drive remembers that the accepted skip is not stored")
+			if tc.queued {
+				assert.Equal(t, storage.ControlRequestCompleted, f.controlRequestStatus(t, storage.ControlOperationSkipRevert),
+					"the engine accepted the skip, so the request completes")
+			}
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount, "the drive does not send the accepted skip again")
+			assert.Equal(t, 2, f.applies.revertSkippedWrites, "the next tick retries the write")
+			require.NotNil(t, f.applies.stored.RevertSkippedAt, "the retried write lands")
+			assert.True(t, acceptedAt.Equal(*f.applies.stored.RevertSkippedAt), "the stored time is when the engine accepted the skip")
+			assert.True(t, f.ps.unstoredRevertSkipAt.IsZero(), "a stored skip is not retried")
+
+			assert.False(t, f.tick(t))
+			assert.Equal(t, 1, f.eng.skipRevertCount)
+			assert.Equal(t, 2, f.applies.revertSkippedWrites, "a stored skip is not written again")
+			assert.Equal(t, 1, f.eventTypeCount(storage.LogEventSkipRevertTriggered), "the accepted skip is announced once")
+		})
+	}
+}
+
+// A write of the accepted skip that keeps failing is retried at every tick, and
+// the drive still never sends the skip to the engine again.
+func TestHandleAtomicProgressTickKeepsRetryingFailedRevertSkippedWrite(t *testing.T) {
+	f := newRevertWindowTickFixture(storage.ApplyOptions{})
+	f.applies.failRevertSkippedWrites = 3
+
+	for range 3 {
+		assert.False(t, f.tick(t))
+		assert.Nil(t, f.applies.stored.RevertSkippedAt)
+	}
+	assert.Equal(t, 3, f.applies.revertSkippedWrites, "one write at the skip and one retry per later tick")
+	assert.False(t, f.ps.unstoredRevertSkipAt.IsZero())
+
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 4, f.applies.revertSkippedWrites)
+	assert.NotNil(t, f.applies.stored.RevertSkippedAt)
+	assert.Equal(t, 1, f.eng.skipRevertCount, "the engine is asked for the skip once")
+}
+
+// A revert_skipped_at write that keeps failing stays at Warn while the failure
+// is recent. Once it has outlived the escalation window the apply timeline
+// records it once, the retries keep going, and a write that lands still
+// records the skip with the time the engine accepted it.
+func TestHandleAtomicProgressTickEscalatesPersistentRevertSkippedWriteFailure(t *testing.T) {
+	f := newRevertWindowTickFixture(storage.ApplyOptions{})
+	f.applies.failRevertSkippedWrites = 4
+
+	assert.False(t, f.tick(t))
+	require.False(t, f.ps.unstoredRevertSkipAt.IsZero())
+	assert.False(t, f.tick(t))
+	assert.Zero(t, f.eventTypeCount(storage.LogEventError), "a recent write failure is not escalated")
+
+	acceptedAt := time.Now().Add(-autoSkipRevertEscalationAfter)
+	f.ps.unstoredRevertSkipAt = acceptedAt
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 1, f.eventTypeCount(storage.LogEventError), "the persisting write failure lands on the timeline")
+	assert.False(t, f.tick(t))
+	assert.Equal(t, 1, f.eventTypeCount(storage.LogEventError), "the timeline records the escalation once")
+
+	assert.False(t, f.tick(t))
+	require.NotNil(t, f.applies.stored.RevertSkippedAt)
+	assert.True(t, f.applies.stored.RevertSkippedAt.Equal(acceptedAt), "the landed write keeps the time the engine accepted the skip")
+	assert.True(t, f.ps.unstoredRevertSkipAt.IsZero())
+	assert.Equal(t, 1, f.eng.skipRevertCount, "the engine is asked for the skip once")
+}
+
 // While the engine keeps rejecting the automatic skip of an expired revert
 // window, the window is still open, so an operator's revert queued in the
 // meantime is carried out on the next tick instead of being stranded behind a
@@ -5529,7 +5839,7 @@ func revertWindowRefusals(operation string) []struct {
 // autoSkipRevertRefusedEvent is the apply timeline's record of an automatic
 // skip-revert the engine refused for the given reason.
 func autoSkipRevertRefusedEvent(reason string) string {
-	return fmt.Sprintf("The engine refused to close the revert window: %s. SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", reason)
+	return fmt.Sprintf("The engine refused to close the revert window (%s). SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", reason)
 }
 
 // A drive that holds an apply remembers that the engine refused the automatic

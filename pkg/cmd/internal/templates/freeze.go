@@ -8,6 +8,8 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -37,6 +39,31 @@ func freezeScope(f apitypes.Freeze) string {
 	return strings.Join(parts, "; ")
 }
 
+// frozenClause says what the freezes cover, as the start of a sentence
+// (ui.FrozenClause), the same words the PR comment uses.
+func frozenClause(environment string, scopes []ui.FreezeScope) string {
+	return ui.FrozenClause(environment, scopes, ui.TerminalSafeLine)
+}
+
+// freezeScopes lists what each freeze covers, in order.
+func freezeScopes(freezes []apitypes.Freeze) []ui.FreezeScope {
+	scopes := make([]ui.FreezeScope, 0, len(freezes))
+	for _, f := range freezes {
+		scopes = append(scopes, ui.FreezeScope{Deployments: f.Deployments, Databases: f.Databases})
+	}
+	return scopes
+}
+
+// scopedUntil is how long a freeze holds, after what it covers when that is
+// less than the whole environment, so a refusal of freezes that cover
+// different parts names each one's.
+func scopedUntil(scope ui.FreezeScope, until string) string {
+	if scope.WholeEnvironment() {
+		return until
+	}
+	return ui.FreezeScopeText(scope, ui.TerminalSafeLine) + ", " + until
+}
+
 // freezeUntil is the end of a freeze's window; one with no end lasts until
 // someone lifts it.
 func freezeUntil(f apitypes.Freeze) string {
@@ -47,6 +74,23 @@ func freezeUntil(f apitypes.Freeze) string {
 // opened: it never held anything.
 func cancelledBeforeStart(f apitypes.Freeze) bool {
 	return f.LiftedAt != nil && f.LiftedAt.Before(f.StartsAt)
+}
+
+// freezeState is the word after a freeze's kind that says where it stands:
+// cancelled, lifted, in effect or ended. A freeze that has not started yet
+// has none.
+func freezeState(f apitypes.Freeze) string {
+	switch {
+	case cancelledBeforeStart(f):
+		return ", cancelled"
+	case f.LiftedAt != nil:
+		return ", lifted"
+	case f.InEffect:
+		return ", in effect"
+	case f.Ended:
+		return ", ended"
+	}
+	return ""
 }
 
 // freezeWindowEnd is where a freeze's window actually ended: when it was
@@ -62,11 +106,24 @@ func freezeWindowEnd(f apitypes.Freeze) string {
 	return freezeUntil(f)
 }
 
+// quotedFreezeReason is a freeze reason quoted beside a change the freeze
+// holds, cut where the pull request comment cuts it.
+func quotedFreezeReason(reason string) string {
+	return ui.ClampLine(reason, ui.MaxQuotedFreezeReason)
+}
+
+// recordedFreezeReason is a reason on a freeze's own record, the reason it
+// was set with or lifted with. Storage caps both at FreezeReasonMax, and the
+// cut keeps a reason stored before that cap to the same length on one line.
+func recordedFreezeReason(reason string) string {
+	return ui.ClampLine(reason, storage.FreezeReasonMax)
+}
+
 // freezeLifted says who lifted a freeze, when, and why.
 func freezeLifted(f apitypes.Freeze) string {
 	lifted := fmt.Sprintf("by %s at %s", ui.TerminalSafeLine(f.LiftedBy), freezeTime(*f.LiftedAt))
 	if f.LiftReason != "" {
-		lifted += ": " + ui.TerminalSafeLine(f.LiftReason)
+		lifted += ": " + recordedFreezeReason(f.LiftReason)
 	}
 	return lifted
 }
@@ -79,7 +136,7 @@ func WriteFreezeCreated(f apitypes.Freeze) {
 	}
 	fmt.Printf("%s %s created: %s %s (%s, %s) by %s. Reason: %s\n", glyph.Attention,
 		ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Environment), state,
-		freezeKind(f.Kind), freezeUntil(f), ui.TerminalSafeLine(f.CreatedBy), ui.TerminalSafeLine(f.Reason))
+		freezeKind(f.Kind), freezeUntil(f), ui.TerminalSafeLine(f.CreatedBy), recordedFreezeReason(f.Reason))
 	fmt.Printf("   Scope:           %s\n", freezeScope(f))
 	fmt.Printf("   Starts:          %s\n", freezeTime(f.StartsAt))
 	fmt.Printf("   Running applies: %s\n", freezeRunning(f))
@@ -95,7 +152,7 @@ func freezeRunning(f apitypes.Freeze) string {
 		return policy
 	}
 	if !f.InEffect {
-		return policy + " (applies running when it starts are not stopped; use 'schemabot stop')"
+		return policy + ". Once it starts, an apply already running stops only at its next checkpoint. Run 'schemabot stop' to stop one now."
 	}
 	return policy
 }
@@ -119,7 +176,7 @@ func writeFreezeStopSweep(sweep *apitypes.FreezeStopSweep) {
 		fmt.Printf("   Stop requested:  %s\n", ui.TerminalSafeLine(strings.Join(sweep.Stopped, ", ")))
 		fmt.Printf("                    Confirm each one has stopped with '%s'.\n", cliname.Command("status", "<apply-id>"))
 	case len(sweep.NotStopped) == 0:
-		fmt.Println("   Stop requested:  none; no schema change in scope was pending or running")
+		fmt.Println("   Stop requested:  none. No schema change in scope was pending or running.")
 	default:
 		fmt.Println("   Stop requested:  none")
 	}
@@ -148,13 +205,15 @@ func WriteFreezeLifted(f apitypes.Freeze) {
 // of JSON sees why the retry needs a reason and what it overrides.
 func FrozenRetrySummary(environment string, freezes []apitypes.Freeze) string {
 	var held []string
+	var inEffect []apitypes.Freeze
 	for _, f := range freezes {
 		if f.InEffect {
-			held = append(held, fmt.Sprintf("%s (%s)", ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Reason)))
+			held = append(held, fmt.Sprintf("%s (%s)", ui.TerminalSafeLine(f.ID), quotedFreezeReason(f.Reason)))
+			inEffect = append(inEffect, f)
 		}
 	}
-	return fmt.Sprintf("%s is frozen by %s. Replace the --override placeholder with why this change can't wait.",
-		ui.TerminalSafeLine(environment), strings.Join(held, ", "))
+	return fmt.Sprintf("%s by %s. Replace the --override placeholder with why this change can't wait.",
+		frozenClause(environment, freezeScopes(inEffect)), strings.Join(held, ", "))
 }
 
 // WriteFreezeOverrideUsed says an apply ran through a freeze on an override,
@@ -165,27 +224,18 @@ func WriteFreezeOverrideUsed(overrideID, environment string) {
 		return
 	}
 	id := ui.TerminalSafeLine(overrideID)
-	fmt.Printf("%s %s is frozen; override %s let this change through. See it with '%s'.\n",
+	fmt.Printf("%s %s is frozen, but override %s let this change through. See it with '%s'.\n",
 		glyph.Frozen, ui.TerminalSafeLine(environment), id, cliname.Command("freeze", "override", id))
 }
 
 // writeFreezeRows prints one freeze under a heading. detail adds the fields
 // a listing leaves out.
 func writeFreezeRows(f apitypes.Freeze, heading string, detail bool) {
-	status := ""
-	switch {
-	case cancelledBeforeStart(f):
-		status = ", cancelled"
-	case f.LiftedAt != nil:
-		status = ", lifted"
-	case f.InEffect:
-		status = ", in effect"
-	}
-	fmt.Printf("%s%s  %s (%s%s)\n", heading, ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Environment), freezeKind(f.Kind), status)
+	fmt.Printf("%s%s  %s (%s%s)\n", heading, ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Environment), freezeKind(f.Kind), freezeState(f))
 	row := func(label, value string) { fmt.Printf("     %-10s %s\n", label+":", value) }
 	row("Scope", freezeScope(f))
 	row("Window", freezeTime(f.StartsAt)+" "+freezeWindowEnd(f))
-	row("Reason", ui.TerminalSafeLine(f.Reason))
+	row("Reason", recordedFreezeReason(f.Reason))
 	row("By", ui.TerminalSafeLine(f.CreatedBy))
 	switch {
 	case cancelledBeforeStart(f):
@@ -291,9 +341,13 @@ func ChangeGateRefusedText(d ChangeGateRefusedData) []string {
 	if d.Operation == "cutover" {
 		outcome = "This cutover did not start."
 	}
-	lines := []string{fmt.Sprintf("%s %s is frozen. %s", glyph.Frozen, ui.TerminalSafeLine(d.Environment), outcome)}
+	scopes := make([]ui.FreezeScope, 0, len(d.Blockers))
 	for _, b := range d.Blockers {
-		lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(b.ID), ui.TerminalSafeLine(b.Reason), ui.FreezeUntil(b.EndsAt)))
+		scopes = append(scopes, ui.FreezeScope{Deployments: b.Deployments, Databases: b.Databases})
+	}
+	lines := []string{fmt.Sprintf("%s %s. %s", glyph.Frozen, frozenClause(d.Environment, scopes), outcome)}
+	for i, b := range d.Blockers {
+		lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(b.ID), quotedFreezeReason(b.Reason), scopedUntil(scopes[i], ui.FreezeUntil(b.EndsAt))))
 	}
 	switch {
 	case d.OverrideRequest != nil:
@@ -340,7 +394,7 @@ func StoppedByFreezeText(freeze *apitypes.FreezeStopRef, applyID, environment st
 	}
 	text := "Stopped by freeze " + ui.TerminalSafeLine(freeze.ID)
 	if freeze.Reason != "" {
-		text += " (" + ui.TerminalSafeLine(freeze.Reason) + ")"
+		text += " (" + quotedFreezeReason(freeze.Reason) + ")"
 	}
 	start := cliname.Command("start", ui.TerminalSafeLine(applyID), "-e", ui.TerminalSafeLine(environment))
 	if freeze.Ended {
@@ -373,9 +427,10 @@ func PlanFreezesText(environment string, freezes []apitypes.Freeze) []string {
 	env := ui.TerminalSafeLine(environment)
 	var lines []string
 	if len(inEffect) > 0 {
-		lines = append(lines, fmt.Sprintf("%s %s is frozen, so applying this plan would be refused now.", glyph.Frozen, env))
-		for _, f := range inEffect {
-			lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Reason), freezeUntil(f)))
+		scopes := freezeScopes(inEffect)
+		lines = append(lines, fmt.Sprintf("%s %s, so applying this plan would be refused now.", glyph.Frozen, frozenClause(environment, scopes)))
+		for i, f := range inEffect {
+			lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(f.ID), quotedFreezeReason(f.Reason), scopedUntil(scopes[i], freezeUntil(f))))
 		}
 		subject := "the freeze"
 		if len(inEffect) > 1 {
@@ -391,13 +446,12 @@ func PlanFreezesText(environment string, freezes []apitypes.Freeze) []string {
 		if len(lines) > 0 {
 			lines = append(lines, "")
 		}
-		subject := "A freeze is scheduled"
-		if len(scheduled) > 1 {
-			subject = "Freezes are scheduled"
-		}
-		lines = append(lines, fmt.Sprintf("%s %s in %s. Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a start or cutover the change still needs.", glyph.Frozen, subject, env))
+		// The CLI offers --override under every policy, as the refusal does.
+		lines = append(lines, fmt.Sprintf("%s %s in %s. %s", glyph.Frozen, presentation.ScheduledFreezesHeading(len(scheduled)), env,
+			presentation.ScheduledFreezesAdvice(len(scheduled), true, func(c string) string { return c })))
 		for _, f := range scheduled {
-			lines = append(lines, fmt.Sprintf("   %s  %s  (starts %s, %s)", ui.TerminalSafeLine(f.ID), ui.TerminalSafeLine(f.Reason), freezeTime(f.StartsAt), freezeUntil(f)))
+			lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(f.ID), quotedFreezeReason(f.Reason),
+				scopedUntil(ui.FreezeScope{Deployments: f.Deployments, Databases: f.Databases}, "starts "+freezeTime(f.StartsAt)+", "+freezeUntil(f))))
 		}
 	}
 	return lines

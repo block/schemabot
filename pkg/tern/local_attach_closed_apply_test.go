@@ -36,13 +36,13 @@ func TestRefuseAttachToTerminalApplyReportsTheStoredState(t *testing.T) {
 	resp := client.refuseAttachToTerminalApply(t.Context(), req, apply, state.Apply.Cancelled, "payments-002")
 	assert.False(t, resp.Accepted)
 	assert.Equal(t, state.Apply.Cancelled, resp.ClosedApplyState)
-	assert.Equal(t, "apply apply-1 for this idempotency key is terminal (cancelled); operation payments-002 cannot attach", resp.ErrorMessage)
+	assert.Equal(t, "apply apply-1 for this idempotency key is terminal (cancelled). Operation payments-002 cannot attach", resp.ErrorMessage)
 	assert.NotContains(t, resp.ErrorMessage, state.Apply.RunningDegraded)
 
 	unknown := client.refuseAttachToTerminalApply(t.Context(), req, apply, "", "payments-002")
 	assert.False(t, unknown.Accepted)
 	assert.Empty(t, unknown.ClosedApplyState, "a refusal without a stored state names none")
-	assert.Equal(t, "apply apply-1 for this idempotency key is no longer active; operation payments-002 cannot attach", unknown.ErrorMessage)
+	assert.Equal(t, "apply apply-1 for this idempotency key is no longer active. Operation payments-002 cannot attach", unknown.ErrorMessage)
 }
 
 // A concurrent dispatch of the same operation attached it, and the apply
