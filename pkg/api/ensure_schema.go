@@ -1301,7 +1301,7 @@ func convergenceStopReason(ctx context.Context, budget time.Duration, ddlCount i
 		"database", storageSchemaNamespace,
 		"ddl_count", ddlCount,
 	)
-	return fmt.Errorf("storage schema convergence stopped (%d change(s) planned); statements that had already finished are still applied, so plan the storage schema again to see what is left: %w",
+	return fmt.Errorf("storage schema convergence stopped with %d change(s) planned (%w). Statements that had already finished are still applied, so plan the storage schema again to see what is left",
 		ddlCount, ctx.Err())
 }
 
@@ -1321,7 +1321,7 @@ func ensureSchemaTimeoutError(ctx context.Context, budget time.Duration, ddlCoun
 		"timeout", budget,
 		"ddl_count", ddlCount,
 	)
-	return fmt.Errorf("storage schema change did not complete within %s (%d change(s)); the database may be throttling the online DDL: %w",
+	return fmt.Errorf("storage schema change did not complete within %s (%d change(s), %w). The database may be throttling the online DDL",
 		budget, ddlCount, ctx.Err())
 }
 
@@ -1382,9 +1382,9 @@ type refusedStorageChange struct {
 // warning to log, and its structured attributes. The DDL is what did not run,
 // so it narrows to the withheld clauses on a statement that was split.
 func (r refusedStorageChange) refusalTelemetry() (message string, attrs []any) {
-	message = "refusing destructive storage-schema change; the statement will not run and startup continues — set storage.allow_destructive_schema_changes: true to allow it"
+	message = "refusing destructive storage-schema change. The statement will not run and startup continues — set storage.allow_destructive_schema_changes: true to allow it"
 	if r.partial {
-		message = "withholding the destructive clauses of a storage-schema change; the statement's additions ran and its removals did not — set storage.allow_destructive_schema_changes: true to run them"
+		message = "withholding the destructive clauses of a storage-schema change. The statement's additions ran and its removals did not — set storage.allow_destructive_schema_changes: true to run them"
 	}
 	attrs = []any{
 		"database", storageSchemaNamespace,
@@ -1717,7 +1717,7 @@ func acquireMySQLEnsureSchemaLock(ctx context.Context, dsn string, logger *slog.
 			// taken. Nothing ran, and saying so is the whole answer: the run
 			// they stopped changed nothing, and the one they were queued
 			// behind is still going.
-			return nil, fmt.Errorf("stopped while waiting for advisory lock %q; this run changed nothing, and the convergence it was queued behind is still running: %w", ensureSchemaLockName, err)
+			return nil, fmt.Errorf("stopped while waiting for advisory lock %q (%w). This run changed nothing, and the convergence it was queued behind is still running", ensureSchemaLockName, err)
 		}
 		return nil, fmt.Errorf("acquire advisory lock: %w", err)
 	}

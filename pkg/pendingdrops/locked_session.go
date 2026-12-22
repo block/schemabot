@@ -20,6 +20,10 @@ import (
 // it to exit. A variable so tests can make the kill fail.
 var killLockedSession = dbconn.KillSessionAndWait
 
+// afterCancel arms a function to run once a context ends. A variable so tests
+// can hold the function back, as the runtime may until after stop runs.
+var afterCancel = context.AfterFunc
+
 // serverClockLayout is how serverClock asks the server to write its clock.
 const serverClockLayout = "2006-01-02 15:04:05.000"
 
@@ -96,7 +100,8 @@ func (s *lockedSession) QueryContext(ctx context.Context, query string, args ...
 }
 
 // killOnCancel kills the session if ctx ends before the returned stop is
-// called, and stop waits for a kill already under way to finish. A query that
+// called. Stop waits for a kill already under way to finish, and kills the
+// session itself when ctx has ended but the kill has not started. A query that
 // opens a table waits for its metadata lock, for instance behind a queued
 // RENAME, and MySQL keeps it waiting after the Go MySQL driver closes the
 // socket of a cancelled query. Without the kill, a caller that gave up would
@@ -105,17 +110,26 @@ func (s *lockedSession) QueryContext(ctx context.Context, query string, args ...
 // races a query finishing ends the session all the same: the caller's context
 // has ended, so its next statement fails instead of running without the lock.
 func (s *lockedSession) killOnCancel(ctx context.Context) (stop func()) {
-	killed := make(chan struct{})
-	stopKill := context.AfterFunc(ctx, func() {
-		defer close(killed)
+	kill := func() {
 		if err := s.kill(ctx, ctx.Err()); err != nil {
 			s.logger.Error("pending drops: a cancelled query may still hold the cleanup lock, because its session could not be confirmed stopped",
 				"pid", s.connID, "error", err)
 		}
+	}
+	killed := make(chan struct{})
+	stopKill := afterCancel(ctx, func() {
+		defer close(killed)
+		kill()
 	})
 	return func() {
-		if !stopKill() {
+		switch {
+		case !stopKill():
 			<-killed
+		case ctx.Err() != nil:
+			// ctx ends before its after-funcs start, so the Go MySQL driver
+			// can return the cancelled query and stop can run in between.
+			// The session still has to end.
+			kill()
 		}
 	}
 }

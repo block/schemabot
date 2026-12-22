@@ -49,6 +49,9 @@ type WatchModel struct {
 	// lastProgress is the latest progress answer, which a cutover request
 	// starts its watch from.
 	lastProgress *apitypes.ProgressResponse
+	// cutoverRequests counts the cutovers Enter has asked for, so an answer
+	// that arrives after a later request is told apart from that request's.
+	cutoverRequests int
 
 	// State from API
 	state      string
@@ -148,6 +151,8 @@ type progressMsg struct {
 type cutoverResultMsg struct {
 	success bool
 	err     error
+	// request is the cutoverRequests count of the Enter press this answers.
+	request int
 }
 
 type deployResultMsg struct {
@@ -272,7 +277,8 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// the polled state now tells whether a cutover is underway. A later
 			// return to waiting is a new cutover for Enter to ask for.
 			m.cutoverTriggered = false
-		} else if m.cutoverTriggered && m.cutover != nil && msg.progress != nil {
+		}
+		if m.cutover != nil && msg.progress != nil {
 			m = m.followRequestedCutover(msg.progress)
 		}
 		if !state.IsState(m.state, state.Apply.Pending) {
@@ -346,18 +352,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case cutoverResultMsg:
-		if lines, ok := m.changeGateLines("cutover", msg.err); ok {
-			m.changeGateAnswer = lines
-		} else if msg.err != nil {
-			m.errorMsg = controlErrorText(msg.err)
-		}
-		if msg.err != nil {
-			// After any error the polled state says whether the cutover began,
-			// and Enter can ask for it again, which the server answers as
-			// already in progress when it did.
-			m.cutoverTriggered = false
-		}
-		// Continue polling - next tick will fetch updated state
+		return m.handleCutoverResult(msg), nil
 
 	case deployResultMsg:
 		if lines, ok := m.changeGateLines("start", msg.err); ok {
@@ -392,6 +387,34 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// handleCutoverResult records the answer to a cutover request. Polling
+// continues either way, and the next tick fetches the updated state.
+func (m WatchModel) handleCutoverResult(msg cutoverResultMsg) WatchModel {
+	if msg.request != m.cutoverRequests {
+		// The answer to an earlier Enter arrived after a later one asked
+		// for the next cutover, so it says nothing about that request.
+		return m
+	}
+	if lines, ok := m.changeGateLines("cutover", msg.err); ok {
+		m.changeGateAnswer = lines
+	} else if msg.err != nil {
+		m.errorMsg = controlErrorText(msg.err)
+		if state.IsState(m.state, state.Apply.WaitingForCutover) {
+			// The waiting views do not show errorMsg, and the next poll
+			// clears it, so the footer keeps the error until Enter or a
+			// state change.
+			m.changeGateAnswer = []string{cutoverRequestFailed("✗ The cutover request failed", m.errorMsg) + ". Press Enter to try again."}
+		}
+	}
+	if msg.err != nil {
+		// After any error the polled state says whether the cutover began,
+		// and Enter can ask for it again, which the server answers as
+		// already in progress when it did.
+		m.cutoverTriggered = false
+	}
+	return m
+}
+
 // controlErrorText is the error a refused start, cutover, stop, cancel or
 // skip-revert shows in the watch. The text is the server's, and the view prints
 // it inside one styled line, so its control runes are removed and its line
@@ -401,23 +424,28 @@ func controlErrorText(err error) string {
 	return ui.TerminalSafeInline(err.Error())
 }
 
-// followRequestedCutover reads one poll of an apply still waiting for cutover
-// after this watcher asked for one. The watcher takes keys again once the
-// requested cutover has run, even when it ran between two polls, or once the
-// apply refused it, whose reason the footer then shows.
+// followRequestedCutover reads one poll after this watcher asked for a cutover,
+// whatever state the apply is in, so a poll that lands while the apply is
+// stored as cutting over still records the request. The watcher takes keys
+// again once the requested cutover has run, even when it ran between two polls,
+// or once the apply refused it, whose reason the footer then shows. Either
+// outcome ends the following.
 func (m WatchModel) followRequestedCutover(progress *apitypes.ProgressResponse) WatchModel {
 	m.cutover.observe(progress)
-	if req := m.cutover.refusal(progress); req != nil {
-		text := "✗ The cutover did not run"
-		if reason := strings.TrimRight(ui.TerminalSafeInline(req.ErrorMessage), ". "); reason != "" {
-			text += ": " + reason
+	// A failed request is a refusal only once the apply is back to waiting
+	// for cutover. The next turn can also be a deployment's review gate, so
+	// it is checked in every state.
+	if state.IsState(progress.State, state.Apply.WaitingForCutover) {
+		if req := m.cutover.refusal(progress); req != nil {
+			m.changeGateAnswer = []string{cutoverRequestFailed("✗ The cutover request failed", ui.TerminalSafeInline(req.ErrorMessage)) + ". Press Enter to try again."}
+			m.cutoverTriggered = false
+			m.cutover = nil
+			return m
 		}
-		m.changeGateAnswer = []string{text + ". Press Enter to try again."}
-		m.cutoverTriggered = false
-		return m
 	}
 	if m.cutover.nextTurnWaiting(progress) {
 		m.cutoverTriggered = false
+		m.cutover = nil
 	}
 	return m
 }
@@ -455,7 +483,8 @@ func (m WatchModel) handleEnterKey() (tea.Model, tea.Cmd) {
 		m.cutoverTriggered = true
 		m.changeGateAnswer = nil
 		m.cutover = newCutoverWatch(m.lastProgress)
-		return m, m.triggerCutover()
+		m.cutoverRequests++
+		return m, m.triggerCutover(m.cutoverRequests)
 	}
 	// Trigger skip-revert if in revert window
 	if state.IsState(m.state, state.Apply.RevertWindow) && !m.skipRevertTriggered {

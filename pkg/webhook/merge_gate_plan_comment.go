@@ -130,7 +130,7 @@ func (h *Handler) replanChangedShownPlan(ctx context.Context, repo string, pr in
 
 	shown := lastShownPlanOfTarget(prPlans, current)
 	if shown == nil {
-		if !roundHasWork(now) {
+		if !api.RoundHasWork(now) {
 			h.logger.Info("merge gate posted no plan comment for the re-planned sibling PR: it shows no plan for the environment and the re-plan has nothing to apply",
 				attrs...)
 			return replanComparison{current: current}
@@ -149,7 +149,7 @@ func (h *Handler) replanChangedShownPlan(ctx context.Context, repo string, pr in
 		h.logger.Info("merge gate posting the re-planned sibling PR's plan comment: its plan comment for the environment shows a plan narrowed to one target",
 			append(attrs, "shown_narrowed_to", shown.NarrowedTo)...)
 		posting.cause = &templates.PausedApplyCauseData{
-			Heading: fmt.Sprintf("This PR's plan at %s covered only target %s; this plan covers every target", planTime(shown), ui.CodeSpan(shown.NarrowedTo)),
+			Heading: fmt.Sprintf("This PR's plan at %s covered only target %s. This plan covers every target", planTime(shown), ui.CodeSpan(shown.NarrowedTo)),
 		}
 		return posting
 	}
@@ -157,7 +157,7 @@ func (h *Handler) replanChangedShownPlan(ctx context.Context, repo string, pr in
 		h.logger.Info("merge gate posting the re-planned sibling PR's plan comment: its plan comment for the environment shows a plan narrowed to some shards",
 			append(attrs, "shown_narrowed_to_shards", shown.NarrowedToShards)...)
 		posting.cause = &templates.PausedApplyCauseData{
-			Heading: fmt.Sprintf("This PR's plan at %s covered only %s; this plan covers every shard", planTime(shown), ui.ShardList(shown.NarrowedToShards)),
+			Heading: fmt.Sprintf("This PR's plan at %s covered only %s. This plan covers every shard", planTime(shown), ui.ShardList(shown.NarrowedToShards)),
 		}
 		return posting
 	}
@@ -199,16 +199,6 @@ func replanChangedCause(shown, current *storage.Plan, changed []changedRoundTarg
 // planTime is when the plan was made, as a comment shows it.
 func planTime(plan *storage.Plan) string {
 	return ui.FormatUTCMinute(plan.CreatedAt)
-}
-
-// roundHasWork reports whether any target's plan in the round has work.
-func roundHasWork(round map[string]*storage.Plan) bool {
-	for _, plan := range round {
-		if plan.HasWork() {
-			return true
-		}
-	}
-	return false
 }
 
 // lastShownPlanOfTarget returns, of the plans, the one whose comment began

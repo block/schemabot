@@ -272,7 +272,7 @@ func TestCancelRequiresAutoApproveInJSON(t *testing.T) {
 	var runErr error
 	out := captureOutput(t, func() { runErr = cmd.Run(&Globals{Endpoint: server.URL}) })
 
-	require.EqualError(t, runErr, "cancel --json cannot ask for confirmation; pass --auto-approve to cancel apply "+controlTestApplyID+" permanently")
+	require.EqualError(t, runErr, "cancel --json cannot ask for confirmation. Pass --auto-approve to cancel apply "+controlTestApplyID+" permanently")
 	assert.Empty(t, out)
 	assert.Empty(t, *requests)
 }
@@ -404,10 +404,10 @@ func TestUnlockRefusesAnotherOwnersLockInJSON(t *testing.T) {
 		wantCode string
 	}{
 		{"without --force", UnlockCmd{Database: "games", Type: "mysql"},
-			"the lock on games (mysql) is held by " + otherOwner + ", so it was not released; only its owner can release it, or use --force",
+			"the lock on games (mysql) is held by " + otherOwner + ", so it was not released. Only its owner can release it, unless you pass --force",
 			apitypes.ErrCodeLockNotOwned},
 		{"--force without --auto-approve", UnlockCmd{Database: "games", Type: "mysql", Force: true},
-			"the lock on games (mysql) is held by " + otherOwner + " and --json cannot ask for confirmation, so it was not released; add -y to release it without asking", ""},
+			"the lock on games (mysql) is held by " + otherOwner + " and --json cannot ask for confirmation, so it was not released. Add -y to release it without asking", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := unlockJSONServer(t, "mysql", otherOwner)

@@ -32,6 +32,8 @@ const (
 )
 
 const (
+	// pgBouncerImage is pre-pulled by the integration job in
+	// .github/workflows/test.yaml, so parallel tests never race to pull it.
 	pgBouncerImage         = "edoburu/pgbouncer:v1.25.2-p0"
 	pgBouncerPort          = "6432"
 	pgBouncerUpstreamAlias = "upstream-postgres"

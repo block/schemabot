@@ -47,7 +47,7 @@ func TestPlanAndApplyCmdsRefuseAnEmptyShardName(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, cli.Plan.Shards, "", "kong keeps the empty name for the command to refuse")
 
-	want := "--shard lists an empty shard name; separate shard names with single commas, as in --shard=-80,80-c0"
+	want := "--shard lists an empty shard name. Separate shard names with single commas, as in --shard=-80,80-c0"
 	plan := PlanCmd{SchemaDir: writeTestSchemaDir(t), Environment: "production", Shards: cli.Plan.Shards}
 	assert.EqualError(t, plan.Run(&Globals{Endpoint: "http://unreachable.invalid"}), want)
 
@@ -118,7 +118,7 @@ func TestPlanCmd_ShardsRequireEnvironment(t *testing.T) {
 	cmd := PlanCmd{SchemaDir: writeTestSchemaDir(t), Shards: []string{"-80"}}
 	err := cmd.Run(&Globals{Endpoint: "http://unreachable.invalid"})
 	require.Error(t, err)
-	assert.Equal(t, "--shard names shards of one environment's target; pass -e with it", err.Error())
+	assert.Equal(t, "--shard names shards of one environment's target. Pass -e with it", err.Error())
 }
 
 // shardNarrowedPlan is a plan the server narrowed to shard -80.
@@ -161,7 +161,7 @@ func TestApplyCmd_ShardsNarrowPlanAndApply(t *testing.T) {
 	assert.Equal(t, []string{"-80"}, recorded.planReq.Shards)
 	assert.Empty(t, recorded.planReq.Target)
 	assert.Equal(t, "plan-canary", recorded.applyReq.PlanID)
-	assert.Equal(t, 1, strings.Count(out, "Shards: -80 (an apply of this plan runs on these shards alone; apply again without --shard to finish)"),
+	assert.Equal(t, 1, strings.Count(out, "Shards: -80. An apply of this plan runs on these shards alone. Apply again without --shard to finish."),
 		"the narrowing is disclosed once:\n%s", out)
 }
 

@@ -603,7 +603,7 @@ func TestScopedLockReacquireIsPerOperatorGroup(t *testing.T) {
 
 		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 		assert.Contains(t, rec.Body.String(), `lock_acquire on database \"payments\": your identity is not verified`)
-		assert.Contains(t, rec.Body.String(), "this request took no lock")
+		assert.Contains(t, rec.Body.String(), "This request took no lock")
 		assert.Contains(t, rec.Body.String(), "schema-admins", "the refusal names the write groups that can take the lock")
 		assert.Contains(t, rec.Body.String(), "ask a member of a deployment write group to run the command for you")
 		assert.Nil(t, locks.lock, "a refused acquire takes no lock")
@@ -620,7 +620,7 @@ func TestScopedLockReacquireIsPerOperatorGroup(t *testing.T) {
 
 		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 		assert.Contains(t, rec.Body.String(), `lock_acquire on database \"payments\": your identity is not verified`)
-		assert.Contains(t, rec.Body.String(), "this request took no lock")
+		assert.Contains(t, rec.Body.String(), "This request took no lock")
 		assertUnchanged(t, locks, held)
 	})
 
@@ -652,7 +652,7 @@ func TestScopedLockReacquireIsPerOperatorGroup(t *testing.T) {
 
 		assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 		assert.Contains(t, rec.Body.String(), "was acquired but could not be read back, so it is not reported held")
-		assert.Contains(t, rec.Body.String(), `the lock may be held under owner \"`+owner+`\"`)
+		assert.Contains(t, rec.Body.String(), `The lock may be held under owner \"`+owner+`\"`)
 		assert.Contains(t, rec.Body.String(), "release it under that owner")
 		assert.NotContains(t, rec.Body.String(), `"lock":`, "a lock that could not be read back is not reported held")
 		require.NotNil(t, locks.lock, "the created lock is left held")
@@ -737,9 +737,14 @@ type rowIDLockStore struct {
 	storage.LockStore
 	insertedID int64
 	storedID   int64
+	// held refuses every acquire, as when another owner holds the lock.
+	held bool
 }
 
 func (s *rowIDLockStore) Acquire(_ context.Context, lock *storage.Lock) error {
+	if s.held {
+		return storage.ErrLockHeld
+	}
 	lock.ID = s.insertedID
 	return nil
 }
@@ -780,6 +785,23 @@ func TestLockAcquireReportsWhetherItCreatedTheLock(t *testing.T) {
 			assert.Equal(t, tc.created, resp.Created)
 		})
 	}
+}
+
+// alice's acquire finds the lock bob holds. The refusal carries the code
+// database_locked and the lock that refused it, so a client branches on the
+// code and names the holder without parsing the message.
+func TestLockAcquireRefusedByAHeldLockNamesTheCodeAndTheHolder(t *testing.T) {
+	body := `{"database":"payments","database_type":"mysql","owner":"cli:alice@laptop"}`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/locks/acquire", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	newLockTestServer(&rowIDLockStore{storedID: 7, held: true}).ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	var resp LockConflictResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, apitypes.ErrCodeDatabaseLocked, resp.ErrorCode)
+	require.NotNil(t, resp.CurrentLock)
+	assert.Equal(t, LockInfo{ID: 7, Database: "payments", DatabaseType: "mysql", Owner: "cli:bob@laptop"}, *resp.CurrentLock)
 }
 
 // A lock request body holds one JSON value. Anything after it but white space

@@ -407,7 +407,7 @@ databases:
         target: orders-staging
         table_owner: app_owner
 `)
-		require.ErrorContains(t, err, `database "orders" environment "staging" sets table_owner without a local dsn; set table_owner on the target instead`)
+		require.ErrorContains(t, err, `database "orders" environment "staging" sets table_owner without a local dsn. Set table_owner on the target instead`)
 	})
 }
 
@@ -438,17 +438,6 @@ tern_deployments:
   default:
     staging: "localhost:9090"
 default_tern_deployment: default
-`,
-		},
-		{
-			name: "repo deployment routing",
-			content: `
-tern_deployments:
-  default:
-    staging: "localhost:9090"
-repos:
-  org/repo:
-    default_tern_deployment: default
 `,
 		},
 		{
@@ -3460,7 +3449,7 @@ func TestServerConfig_ValidateDatabaseDSNFromByType(t *testing.T) {
 			env: EnvironmentConfig{DSNFrom: dsnFrom(func(c *DSNFromConfig) {
 				c.ConfigPaths.Database = "connections.primary.database"
 			})},
-			wantErr: `database "orders" environment "staging" dsn_from config_paths.database is not supported for postgres databases; use config_paths.dbname`,
+			wantErr: `database "orders" environment "staging" dsn_from config_paths.database is not supported for postgres databases. Use config_paths.dbname`,
 		},
 		{
 			name:         "mysql with dsn_from validates",
@@ -3473,7 +3462,7 @@ func TestServerConfig_ValidateDatabaseDSNFromByType(t *testing.T) {
 			env: EnvironmentConfig{DSNFrom: dsnFrom(func(c *DSNFromConfig) {
 				c.ConfigPaths.DBName = "connections.primary.dbname"
 			})},
-			wantErr: `database "orders" environment "staging" dsn_from config_paths.dbname is only supported for postgres databases; use config_paths.database`,
+			wantErr: `database "orders" environment "staging" dsn_from config_paths.dbname is only supported for postgres databases. Use config_paths.database`,
 		},
 		{
 			name:         "postgres with dsn validates",
@@ -3518,7 +3507,7 @@ func TestDSNFromConfig_ValidateRejectsUnassembledDatabaseType(t *testing.T) {
 	}).Validate(`database "orders" environment "staging"`, "oracle")
 
 	require.Error(t, err)
-	assert.Equal(t, `database "orders" environment "staging" dsn_from is not supported with database type "oracle"; use dsn`, err.Error())
+	assert.Equal(t, `database "orders" environment "staging" dsn_from is not supported with database type "oracle". Use dsn`, err.Error())
 }
 
 // A PostgreSQL database's dsn_from assembles a libpq URL through the same
@@ -3764,7 +3753,7 @@ func TestServerConfig_StorageSchemaDSN(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				cfg := ServerConfig{Storage: StorageConfig{DSN: "rw:pw@tcp(storage:3306)/schemabot", SchemaDSN: schemaDSN}}
 				_, err := cfg.StorageSchemaDSN()
-				require.ErrorContains(t, err, "both must name the same storage database")
+				require.ErrorContains(t, err, "Both must name the same storage database")
 				assert.NotContains(t, err.Error(), "pw", "the refusal must not echo credentials")
 			})
 		}
@@ -3803,7 +3792,7 @@ func TestServerConfig_StorageSchemaDSN(t *testing.T) {
 
 		matchesRewrite := ServerConfig{Storage: StorageConfig{DSN: "file:" + dsnFile, SchemaDSN: "ddl:pw@tcp(storage:3306)/other"}}
 		_, err = matchesRewrite.StorageSchemaDSNFor(poolDSN)
-		require.EqualError(t, err, "storage.schema_dsn names storage:3306/other but storage.dsn names storage:3306/schemabot; both must name the same storage database")
+		require.EqualError(t, err, "storage.schema_dsn names storage:3306/other but storage.dsn names storage:3306/schemabot. Both must name the same storage database")
 	})
 
 	t.Run("is rejected with dsn_from", func(t *testing.T) {
@@ -3816,7 +3805,7 @@ func TestServerConfig_StorageSchemaDSN(t *testing.T) {
 			SchemaDSN: "ddl:pw@tcp(storage:3306)/schemabot",
 		}
 		require.EqualError(t, storageConfig.validateLocalDSNConfig("storage"),
-			"storage cannot configure schema_dsn with dsn_from; set dsn instead of dsn_from to use schema_dsn")
+			"storage cannot configure schema_dsn with dsn_from. Set dsn instead of dsn_from to use schema_dsn")
 	})
 
 	t.Run("is rejected for PostgreSQL storage", func(t *testing.T) {
@@ -5745,8 +5734,8 @@ func TestStorageRetentionConfig(t *testing.T) {
 		}{
 			{"zero", "0s", "storage_retention.apply_logs must be positive"},
 			{"negative", "-1h", "storage_retention.apply_logs must be positive"},
-			{"below a microsecond", "999ns", "set storage_retention.apply_logs to at least 24h0m0s"},
-			{"just below the missing-summary lookback", "23h59m59s", "set storage_retention.apply_logs to at least 24h0m0s"},
+			{"below a microsecond", "999ns", "Set storage_retention.apply_logs to at least 24h0m0s"},
+			{"just below the missing-summary lookback", "23h59m59s", "Set storage_retention.apply_logs to at least 24h0m0s"},
 			{"unparseable", "ninety days", "storage_retention.apply_logs"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
