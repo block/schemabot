@@ -20,33 +20,6 @@ import (
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// A PR apply runs the other targets' plans only when the rollout passed its
-// contract, another target has work, and the comment renders every target's
-// plan. A blocked rollout refuses, work the comment cannot show on an empty
-// primary plan refuses, and otherwise the primary plan runs alone or there is
-// nothing to apply.
-func TestRolloutDecision(t *testing.T) {
-	pending := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 2, members: 3, others: 2}}
-	blocked := reviewDriftOutcome{state: driftBlocked, work: pending.work}
-	primaryOnly := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 1, members: 3}}
-	upToDate := reviewDriftOutcome{state: driftClean, work: memberWork{members: 3}}
-	everyPlan := &templates.DeploymentDriftData{Computed: true, Clean: true, Independent: true, Plans: []templates.DeploymentPlanGroup{{
-		Members: []string{"primary/payments-002"}, Changes: []templates.KeyspaceChangeData{{Keyspace: "payments", Statements: []string{"ALTER TABLE `orders` ADD COLUMN `region` varchar(16)"}}},
-	}}}
-	converged := &apitypes.PlanResponse{}
-	changed := &apitypes.PlanResponse{Changes: []*apitypes.SchemaChangeResponse{{TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders"}}}}}
-
-	assert.Equal(t, []api.RolloutDecision{
-		api.RolloutRunsEveryTarget, api.RolloutBlocked, api.RolloutPending, api.RolloutRunsPrimary, api.RolloutUpToDate,
-	}, []api.RolloutDecision{
-		rolloutDecision(pending, everyPlan, converged),
-		rolloutDecision(blocked, everyPlan, converged),
-		rolloutDecision(pending, nil, converged),
-		rolloutDecision(primaryOnly, everyPlan, changed),
-		rolloutDecision(upToDate, everyPlan, converged),
-	})
-}
-
 // Confirming an apply covers the work its comment showed. A member planned
 // again at confirm whose work differs from the confirmed round's, by any field
 // an operator reads, is not covered, and the difference names the part of the

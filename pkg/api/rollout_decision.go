@@ -4,9 +4,9 @@ package api
 type RolloutDecision int
 
 const (
-	RolloutRunsEveryTarget RolloutDecision = iota // run the other targets' plans with the primary plan
-	RolloutBlocked                                // refuse: a target diverged or could not be planned
+	RolloutBlocked         RolloutDecision = iota // refuse: a target diverged or could not be planned; the zero value
 	RolloutPending                                // refuse: the comment cannot show the work left on other targets
+	RolloutRunsEveryTarget                        // run the other targets' plans with the primary plan
 	RolloutRunsPrimary                            // run the primary plan alone
 	RolloutUpToDate                               // nothing to apply
 )

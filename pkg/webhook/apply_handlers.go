@@ -344,25 +344,25 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.logger.Debug("apply: only the primary target's own plan runs",
 			"repo", repo, "pr", pr, "database", database, "environment", environment, "plan_id", planResp.PlanID)
 	case api.RolloutUpToDate:
-		if !planNarrowed(planResp) {
-			commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
+		if planNarrowed(planResp) {
+			// The named target already has the change. Its empty plan says nothing
+			// about the other targets, so it records no stored check state.
+			h.logger.Info("apply: the target the apply was narrowed to has no changes; posting its plan without updating stored check state",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
+			commentData := h.commandPlanCommentData(schemaResult, planResp, nil, environment, requestedBy, result)
 			commentData.ScopedDatabase = result.Database
-			commentData.DeploymentDrift = rolloutPreview
-			if err := h.recordUpToDateRollout(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); err != nil {
-				h.logger.Error("apply found no changes but could not record the passing check; the aggregate check is left as it was",
-					"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planResp.PlanID, "error", err)
-			}
+			narrowPlanComment(&commentData, planResp, result.Target)
 			h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
 			return false, nil
 		}
-		// The named target already has the change. Its empty plan says nothing
-		// about the other targets, so it records no stored check state.
-		h.logger.Info("apply: the target the apply was narrowed to has no changes; posting its plan without updating stored check state",
-			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
-		commentData := h.commandPlanCommentData(schemaResult, planResp, nil, environment, requestedBy, result)
+		if err := h.recordUpToDateRollout(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); err != nil {
+			h.logger.Error("apply found no changes but could not record the passing check; the aggregate check is left as it was",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planResp.PlanID, "error", err)
+		}
+		commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 		commentData.ScopedDatabase = result.Database
-		narrowPlanComment(&commentData, planResp, result.Target)
+		commentData.DeploymentDrift = rolloutPreview
 		h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
 		return false, nil
 	}
