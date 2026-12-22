@@ -794,10 +794,9 @@ func failPendingControlRequests(ctx context.Context, store storage.Storage, appl
 // only while its row still carries the revision the caller evaluated, so a
 // drive that decided on one command never settles a later command re-armed on
 // the same row. A row that has moved on is left to the drive evaluating the
-// command it now carries. remoteIDs are the remote applies a failure message
-// may name, kept out of the operator-facing text.
-func settlePendingControlRequestRevision(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string, remoteIDs ...string) error {
-	_, err := settleControlRequestRevisionIfCurrent(ctx, store, logger, apply, controlReq, status, errorMessage, remoteIDs...)
+// command it now carries.
+func settlePendingControlRequestRevision(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string) error {
+	_, err := settleControlRequestRevisionIfCurrent(ctx, store, logger, apply, controlReq, status, errorMessage)
 	return err
 }
 
