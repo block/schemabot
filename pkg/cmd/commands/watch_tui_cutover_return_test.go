@@ -151,6 +151,12 @@ func TestWatchModel_RolloutFooterSaysEnterRunsTheNextCutover(t *testing.T) {
 	automatic := stripANSI(updated.(WatchModel).View().Content)
 	assert.NotContains(t, automatic, "Press Enter")
 	assert.Contains(t, automatic, "no action needed")
+
+	// While the deployments still copy, there is no cutover to run, so Enter
+	// is not offered either.
+	running := twoDeploymentRollout(state.Apply.Running, state.ApplyOperation.Running, state.ApplyOperation.Running)
+	updated, _ = waitingWatchModel(state.Apply.Running).Update(parseProgressResult(running))
+	assert.NotContains(t, stripANSI(updated.(WatchModel).View().Content), "Press Enter to run")
 }
 
 // A cutover the apply refused leaves it waiting for cutover with the request

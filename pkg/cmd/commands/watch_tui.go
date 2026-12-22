@@ -352,29 +352,7 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case cutoverResultMsg:
-		if msg.request != m.cutoverRequests {
-			// The answer to an earlier Enter arrived after a later one asked
-			// for the next cutover, so it says nothing about that request.
-			return m, nil
-		}
-		if lines, ok := m.changeGateLines("cutover", msg.err); ok {
-			m.changeGateAnswer = lines
-		} else if msg.err != nil {
-			m.errorMsg = controlErrorText(msg.err)
-			if state.IsState(m.state, state.Apply.WaitingForCutover) {
-				// The waiting views do not show errorMsg, and the next poll
-				// clears it, so the footer keeps the error until Enter or a
-				// state change.
-				m.changeGateAnswer = []string{"✗ The cutover request failed: " + strings.TrimRight(m.errorMsg, ". ") + ". Press Enter to try again."}
-			}
-		}
-		if msg.err != nil {
-			// After any error the polled state says whether the cutover began,
-			// and Enter can ask for it again, which the server answers as
-			// already in progress when it did.
-			m.cutoverTriggered = false
-		}
-		// Continue polling - next tick will fetch updated state
+		return m.handleCutoverResult(msg), nil
 
 	case deployResultMsg:
 		if lines, ok := m.changeGateLines("start", msg.err); ok {
@@ -407,6 +385,34 @@ func (m WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, nil
+}
+
+// handleCutoverResult records the answer to a cutover request. Polling
+// continues either way, and the next tick fetches the updated state.
+func (m WatchModel) handleCutoverResult(msg cutoverResultMsg) WatchModel {
+	if msg.request != m.cutoverRequests {
+		// The answer to an earlier Enter arrived after a later one asked
+		// for the next cutover, so it says nothing about that request.
+		return m
+	}
+	if lines, ok := m.changeGateLines("cutover", msg.err); ok {
+		m.changeGateAnswer = lines
+	} else if msg.err != nil {
+		m.errorMsg = controlErrorText(msg.err)
+		if state.IsState(m.state, state.Apply.WaitingForCutover) {
+			// The waiting views do not show errorMsg, and the next poll
+			// clears it, so the footer keeps the error until Enter or a
+			// state change.
+			m.changeGateAnswer = []string{cutoverRequestFailed("✗ The cutover request failed", m.errorMsg) + ". Press Enter to try again."}
+		}
+	}
+	if msg.err != nil {
+		// After any error the polled state says whether the cutover began,
+		// and Enter can ask for it again, which the server answers as
+		// already in progress when it did.
+		m.cutoverTriggered = false
+	}
+	return m
 }
 
 // controlErrorText is the error a refused start, cutover, stop, cancel or

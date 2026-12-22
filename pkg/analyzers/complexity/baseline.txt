@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 362 functions over the limit, 4516 branches over it in total. Both should only go down.
+# Progress: 362 functions over the limit, 4513 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -104,7 +104,7 @@ pkg/cmd/commands/status.go StatusCmd.Run 17
 pkg/cmd/commands/stop.go StopCmd.Run 17
 pkg/cmd/commands/storage_schema.go StorageApplyCmd.Run 21
 pkg/cmd/commands/unlock.go UnlockCmd.Run 27
-pkg/cmd/commands/watch_tui.go WatchModel.Update 62
+pkg/cmd/commands/watch_tui.go WatchModel.Update 59
 pkg/cmd/commands/watch_tui_view.go WatchModel.progressSections 94
 pkg/cmd/internal/templates/pending_drop_restore.go WritePendingDropRestore 19
 pkg/cmd/internal/templates/plan.go WritePlanHeader 16

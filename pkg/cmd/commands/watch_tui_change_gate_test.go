@@ -147,26 +147,37 @@ func TestWatchModel_OtherCutoverErrorShowsTheErrorAndReleasesTheCutoverLock(t *t
 	// the next step stays on screen.
 	updated, _ = m.Update(tea.WindowSizeMsg{Width: 30, Height: 40})
 	assert.Contains(t, stripANSI(updated.(WatchModel).changeGateFooter()), "\nconnection reset. Press Enter\nto try again.")
+
+	// Outside the waiting state the view already draws the error line, so the
+	// footer stays empty rather than showing the error twice.
+	updated, _ = waitingWatchModel(state.Apply.Running).Update(cutoverResultMsg{err: errors.New("connection reset")})
+	running := updated.(WatchModel)
+	assert.Equal(t, "connection reset", running.errorMsg)
+	assert.Empty(t, running.changeGateAnswer)
 }
 
 // The answer to an earlier cutover request can arrive after a later Enter has
 // asked for the next one. That late error does not release the later
-// request's lock or put its text on screen.
+// request's lock or put its text on screen. The first Enter's own command is
+// run late, as the program would run it, so the test fails if Enter stops
+// numbering its requests.
 func TestWatchModel_LateAnswerToAnEarlierCutoverLeavesTheNextOneLocked(t *testing.T) {
 	original := callCutoverAPI
 	t.Cleanup(func() { callCutoverAPI = original })
 	callCutoverAPI = func(_, _, _ string) (*apitypes.ControlResponse, error) {
-		return &apitypes.ControlResponse{Accepted: true}, nil
+		return nil, errors.New("connection reset")
 	}
 	m := waitingWatchModel(state.Apply.WaitingForCutover)
-	updated, _ := m.Update(keyEnter) // us; its answer has not arrived
+	updated, firstCmd := m.Update(keyEnter) // us; its answer has not arrived
+	require.NotNil(t, firstCmd)
 	m = updated.(WatchModel)
 	updated, _ = m.Update(progressMsg{state: state.Apply.CuttingOver})
 	updated, _ = updated.(WatchModel).Update(progressMsg{state: state.Apply.WaitingForCutover})
-	m = pressEnter(t, updated.(WatchModel)) // eu
+	updated, _ = updated.(WatchModel).Update(keyEnter) // eu; still pending
+	m = updated.(WatchModel)
 	require.True(t, m.cutoverTriggered)
 
-	updated, _ = m.Update(cutoverResultMsg{err: errors.New("connection reset"), request: 1})
+	updated, _ = m.Update(firstCmd()) // the late answer to us's request
 	m = updated.(WatchModel)
 
 	assert.True(t, m.cutoverTriggered, "eu's request is still pending")
