@@ -9661,34 +9661,40 @@ func TestGRPCClient_ResumeApply_SkipsStartWhenNotStopped(t *testing.T) {
 func TestGRPCClient_ResumeApplyDoesNotStartWhenStoppedStateCheckFails(t *testing.T) {
 	// A stale stored stopped state is not enough to issue Start. If the remote
 	// state check fails, leave the apply stopped and let a later attempt retry
-	// with a fresh view of the data plane.
-	server := &capturingTernServer{
-		progressErr: status.Error(codes.Unavailable, "remote progress unavailable"),
+	// with a fresh view of the data plane. An auth or routing refusal on the
+	// way to the data plane says nothing about the apply, so it is handled the
+	// same way as an outage.
+	for _, code := range []codes.Code{codes.Unavailable, codes.PermissionDenied, codes.Unauthenticated, codes.Unimplemented} {
+		t.Run(code.String(), func(t *testing.T) {
+			server := &capturingTernServer{
+				progressErr: status.Error(code, "remote progress refused"),
+			}
+			client, cleanup := testCapturingGRPCClient(t, server)
+			defer cleanup()
+
+			logs := &mockApplyLogStore{}
+			client.storage = &mockStorage{logs: logs}
+			apply := &storage.Apply{
+				ID:              1,
+				ApplyIdentifier: "apply-stopped-check-error",
+				Database:        "testdb",
+				Environment:     "staging",
+				ExternalID:      "remote_tern_xyz",
+				State:           state.Apply.Stopped,
+			}
+
+			err := client.ResumeApply(t.Context(), apply)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "check stopped gRPC apply")
+
+			server.mu.Lock()
+			startCalled := server.startCalled
+			server.mu.Unlock()
+			assert.False(t, startCalled, "Start should not be called when the remote state check fails")
+			assert.Equal(t, state.Apply.Stopped, apply.State)
+			assert.True(t, hasLogMessageContaining(logs.logs, "Remote stopped-state check failed before operator start"))
+		})
 	}
-	client, cleanup := testCapturingGRPCClient(t, server)
-	defer cleanup()
-
-	logs := &mockApplyLogStore{}
-	client.storage = &mockStorage{logs: logs}
-	apply := &storage.Apply{
-		ID:              1,
-		ApplyIdentifier: "apply-stopped-check-error",
-		Database:        "testdb",
-		Environment:     "staging",
-		ExternalID:      "remote_tern_xyz",
-		State:           state.Apply.Stopped,
-	}
-
-	err := client.ResumeApply(t.Context(), apply)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "check stopped gRPC apply")
-
-	server.mu.Lock()
-	startCalled := server.startCalled
-	server.mu.Unlock()
-	assert.False(t, startCalled, "Start should not be called when the remote state check fails")
-	assert.Equal(t, state.Apply.Stopped, apply.State)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Remote stopped-state check failed before operator start"))
 }
 
 func TestGRPCClient_ResumeApplyFailsWhenStoppedRemoteHasNoActiveProgress(t *testing.T) {
