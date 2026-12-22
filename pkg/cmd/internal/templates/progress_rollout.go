@@ -874,7 +874,7 @@ func FormatNextCutover(v RolloutView) string {
 	// each cutover; otherwise SchemaBot cuts the ready member over itself,
 	// and offering the command would contradict that.
 	if !v.DeferCutover {
-		return fmt.Sprintf("SchemaBot will run the cutover for %s next — no action needed.\n", next.Name)
+		return fmt.Sprintf("SchemaBot will run the cutover for %s next. No action is needed.\n", next.Name)
 	}
 	return FormatNextCommand(fmt.Sprintf("To run the cutover for %s", next.Name), ControlCommand("cutover", v.ApplyID, v.Environment))
 }

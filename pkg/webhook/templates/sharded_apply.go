@@ -401,7 +401,7 @@ func writeShardedStatusLine(sb *strings.Builder, data ShardedApplyData) {
 	if data.Rollback {
 		verb = "rolled back"
 	}
-	fmt.Fprintf(sb, "\n**Status**: %s — %d of %d %s %s%s\n", word, applied, total, noun, verb, shardsLandedSuffix(data))
+	fmt.Fprintf(sb, "\n**Status**: %s · %d of %d %s %s%s\n", word, applied, total, noun, verb, shardsLandedSuffix(data))
 }
 
 // shardsLandedSuffix qualifies the status line while the apply's changes have

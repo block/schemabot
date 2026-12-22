@@ -1646,7 +1646,7 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 			writeCutoverFooterAction(sb, "To proceed with cutover:", "this cutover", data.ApplyID, data.Environment, data.Tenant, data.CutoverFreeze)
 		} else {
 			sb.WriteString("\n---\n\n")
-			sb.WriteString("SchemaBot triggers cutover automatically — no action needed.\n")
+			sb.WriteString("SchemaBot runs the cutover automatically. No action is needed.\n")
 		}
 	case state.Apply.Recovering:
 		sb.WriteString("\n---\n\n")
@@ -1688,7 +1688,7 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 		fmt.Fprintf(sb, "\nTo revert:\n```\n%s\n```\n", AppendTenantFlag(fmt.Sprintf("schemabot revert %s -e %s", data.ApplyID, data.Environment), data.Tenant))
 	case state.Apply.SkippingRevert:
 		sb.WriteString("\n---\n\n")
-		sb.WriteString("Skip-revert was requested — closing the revert window and making this schema change permanent. This can no longer be reverted.\n")
+		sb.WriteString("Skip-revert was requested. SchemaBot is closing the revert window and making this schema change permanent. This can no longer be reverted.\n")
 	}
 }
 
@@ -1760,9 +1760,9 @@ func writeSummaryCompleted(sb *strings.Builder, data ApplyStatusCommentData, tot
 func completedOutcomeMessage(singular, rollback bool) string {
 	if rollback {
 		if singular {
-			return "Rolled back successfully — the schema change has been reverted."
+			return "Rolled back successfully. The schema change has been reverted."
 		}
-		return "Rolled back successfully — the schema changes have been reverted."
+		return "Rolled back successfully. The schema changes have been reverted."
 	}
 	if singular {
 		return "Applied successfully — your schema change is live!"

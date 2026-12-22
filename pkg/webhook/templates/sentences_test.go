@@ -16,6 +16,11 @@ import (
 var semicolonChainExempt = map[string]string{
 	// MySQL's own error 1205 text, shown verbatim so an operator can search for it.
 	"lock wait timeout exceeded; try restarting transaction": "MySQL server error text",
+	// Spirit's redundant_indexes lint message, carried through as Spirit wrote it.
+	"has a redundant primary key suffix": "Spirit lint message",
+	// The generic frozen-comment headline. Earlier releases recognize it by
+	// its text, so it cannot change.
+	"progress comment superseded — progress continues in": "headline recognized by text",
 }
 
 var (
@@ -119,7 +124,7 @@ var (
 	// notSchemaBotProse marks lines SchemaBot shows as another program wrote
 	// them, or that hold data rather than sentences: table rows, HTML, log
 	// lines, JSON, and the error text a failure reports.
-	notSchemaBotProse = regexp.MustCompile(`^\s*[|<]|^\s*\d{4}-\d{2}-\d{2} |\{"|\*\*(Error|Failure|First failure)[:*]|Last error:`)
+	notSchemaBotProse = regexp.MustCompile(`^\s*[|<]|^\s*\d{4}-\d{2}-\d{2} |\{"|\*\*(Error|Failure|First failure)[:*]|First failure: |Last error:`)
 )
 
 // Every rendered preview reads as plain English: a reader gets each sentence
@@ -157,6 +162,19 @@ func TestCrowdedSentencesCountsClausesNotListItems(t *testing.T) {
 // with more than maxClauseBreaks clause breaks.
 func crowdedSentences(markdown string) []string {
 	var crowded []string
+	for _, sentence := range proseSentences(markdown) {
+		if clauseBreaks(sentence) > maxClauseBreaks {
+			crowded = append(crowded, sentence)
+		}
+	}
+	return crowded
+}
+
+// proseSentences returns each sentence SchemaBot wrote in markdown: outside
+// code fences, with code spans as §, links reduced to their text, and asides,
+// markup and lead-in labels removed.
+func proseSentences(markdown string) []string {
+	var sentences []string
 	inFence, skipFence := false, false
 	for line := range strings.SplitSeq(markdown, "\n") {
 		if m := fenceLine.FindStringSubmatch(line); m != nil {
@@ -175,15 +193,69 @@ func crowdedSentences(markdown string) []string {
 		text = digitGroup.ReplaceAllString(parenthetical.ReplaceAllString(text, ""), "$1$2")
 		text = listLabel.ReplaceAllString(text, "")
 		// A middle dot separates fragments, as on a progress line, so each
-		// fragment is counted on its own rather than the line being skipped.
+		// fragment is read on its own rather than the line being skipped.
 		text = strings.ReplaceAll(text, "·", "\n")
 		for sentence := range strings.SplitSeq(sentenceEnd.ReplaceAllString(text, "$1\n"), "\n") {
-			if clauseBreaks(sentence) > maxClauseBreaks {
-				crowded = append(crowded, strings.TrimSpace(sentence))
+			if sentence = strings.TrimSpace(sentence); sentence != "" {
+				sentences = append(sentences, sentence)
 			}
 		}
 	}
-	return crowded
+	return sentences
+}
+
+// spacedDash is a dash with a space on each side, which joins two clauses.
+var spacedDash = regexp.MustCompile(`\s[—–]\s`)
+
+// Every rendered preview ends a clause with a full stop, not a dash. A dash
+// between two clauses splices them into one sentence the reader has to take
+// apart, so SchemaBot writes each clause as its own sentence. A short lead-in
+// such as "`users` — 40% copied" still reads as a label.
+func TestRenderedPreviewsDoNotSpliceClausesWithADash(t *testing.T) {
+	raw, err := os.ReadFile("../../../TEMPLATES.md")
+	require.NoError(t, err, "read the generated previews")
+	assert.Empty(t, dashSplicedSentences(string(raw)), "rendered sentences that join two clauses with a dash; write each clause as its own sentence")
+}
+
+// The guard flags a dash with a clause on each side, and leaves a short
+// label or fragment on either side alone, and skips headings and text
+// another program wrote.
+func TestDashSplicedSentencesFlagsTwoClauses(t *testing.T) {
+	markdown := strings.Join([]string{
+		"To retry once the failure above is resolved — a new apply plans again from the live schema.",
+		"SchemaBot will run the cutover for `eu` next — no action needed.",
+		"Rolled back — the table is as it was.",
+		"`users` — 40% copied",
+		"## PR Comment Command — Waiting for the GitHub Quota Reset",
+		"⏭️ Progress comment superseded — progress continues in [a new progress comment](https://example.com).",
+	}, "\n")
+	assert.Equal(t, []string{
+		"To retry once the failure above is resolved — a new apply plans again from the live schema.",
+		"SchemaBot will run the cutover for § next — no action needed.",
+	}, dashSplicedSentences(markdown))
+}
+
+// markdownHeading is a heading line, a title rather than a sentence.
+var markdownHeading = regexp.MustCompile(`(?m)^#{1,6} .*$`)
+
+// dashSplicedSentences returns each prose sentence of markdown in which a
+// spaced dash has three or more words on both sides. Headings are titles, and
+// text another program wrote stays as it was written.
+func dashSplicedSentences(markdown string) []string {
+	var spliced []string
+	for _, sentence := range proseSentences(markdownHeading.ReplaceAllString(markdown, "")) {
+		if exemptFromSentenceRule(sentence) {
+			continue
+		}
+		runs := spacedDash.Split(sentence, -1)
+		for i := 1; i < len(runs); i++ {
+			if len(word.FindAllString(runs[i-1], -1)) >= 3 && len(word.FindAllString(runs[i], -1)) >= 3 {
+				spliced = append(spliced, sentence)
+				break
+			}
+		}
+	}
+	return spliced
 }
 
 // clauseBreaks counts the colons and semicolons in sentence, and each comma

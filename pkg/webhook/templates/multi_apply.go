@@ -521,7 +521,7 @@ func writeAggregateNextAction(sb *strings.Builder, data MultiDeploymentApplyData
 		// and offering the command would contradict that.
 		if !rolloutOptions(data.Details).DeferCutover {
 			sb.WriteString("\n---\n\n")
-			fmt.Fprintf(sb, "SchemaBot will run the cutover for %s next — no action needed.\n", ui.CodeSpan(na.Name))
+			fmt.Fprintf(sb, "SchemaBot will run the cutover for %s next. No action is needed.\n", ui.CodeSpan(na.Name))
 			return
 		}
 		writeCutoverFooterAction(sb, fmt.Sprintf("To run the cutover for %s:", ui.CodeSpan(na.Name)),

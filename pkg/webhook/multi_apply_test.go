@@ -66,7 +66,7 @@ func TestFormatApplyStatusComment_CutoverNextActionFollowsDeferCutover(t *testin
 	}
 
 	automatic := formatApplyStatusComment(runningApply(), ops, false, nil, nil, nil, nil, "", "", nil, 0, 0)
-	assert.Contains(t, automatic, "SchemaBot will run the cutover for `eu` next — no action needed.")
+	assert.Contains(t, automatic, "SchemaBot will run the cutover for `eu` next. No action is needed.")
 	assert.NotContains(t, automatic, "schemabot cutover")
 
 	deferred := runningApply()

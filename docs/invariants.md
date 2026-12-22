@@ -2259,8 +2259,9 @@ plane in gRPC mode (`pkg/tern/grpc_client.go`); and `TestResumeWindowReadsTheSam
 
 Every message SchemaBot posts or prints, including the PR comments and check summaries it previews,
 is written so a reader understands each sentence the first time through. A sentence carries at most
-three clause breaks, and a longer thought is split into sentences of its own. Text another program
-wrote is shown as that program wrote it. *Enforced:* `TestRenderedPreviewsReadAsPlainEnglish` in
+three clause breaks, never joins two clauses with a dash, and a longer thought is split into sentences
+of its own. Text another program wrote is shown as that program wrote it. *Enforced:*
+`TestRenderedPreviewsReadAsPlainEnglish` and `TestRenderedPreviewsDoNotSpliceClausesWithADash` in
 `pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
 current with the renderers. A message with no preview there is held to it in review.
 

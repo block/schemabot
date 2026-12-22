@@ -140,7 +140,7 @@ func TestRenderShardedApplyComment_PendingExplainsItIsQueued(t *testing.T) {
 	}
 
 	queued := RenderShardedApplyComment(data)
-	assert.Contains(t, queued, "**Status**: Queued — 0 of 1 change applied")
+	assert.Contains(t, queued, "**Status**: Queued · 0 of 1 change applied")
 	assert.Contains(t, queued, queuedApplyExplanation)
 
 	data.State = state.Apply.Running
@@ -535,7 +535,7 @@ func TestRenderShardedApplySummaryComment_Rollback(t *testing.T) {
 		}, []ShardCell{mutesCell("-40")}),
 	})
 
-	assert.Contains(t, out, "Rolled back successfully — the schema change has been reverted.")
+	assert.Contains(t, out, "Rolled back successfully. The schema change has been reverted.")
 	assert.NotContains(t, out, "Schema Change Status")
 
 	const label = "<details><summary>Apply details (1 table)</summary>"
@@ -1069,7 +1069,7 @@ func TestRenderShardedApplyComment_StatusLineChangeFraction(t *testing.T) {
 		VSchemaChanges: []apitypes.VSchemaChange{{Namespace: "cdb_resolute_sharded", Status: ""}},
 	})
 
-	assert.Contains(t, out, "**Status**: In Progress — 2 of 4 changes applied",
+	assert.Contains(t, out, "**Status**: In Progress · 2 of 4 changes applied",
 		"completed and revert-window tables count as applied; the running table and pending VSchema update do not")
 
 	single := RenderShardedApplyComment(ShardedApplyData{
@@ -1082,7 +1082,7 @@ func TestRenderShardedApplyComment_StatusLineChangeFraction(t *testing.T) {
 			Cells:    []ShardCell{mutesCell("-40")},
 		}},
 	})
-	assert.Contains(t, single, "**Status**: In Progress — 0 of 1 change applied", "a lone change reads in the singular")
+	assert.Contains(t, single, "**Status**: In Progress · 0 of 1 change applied", "a lone change reads in the singular")
 }
 
 // Under wave dispatch a table's aggregate status can hold in the revert
@@ -1110,7 +1110,7 @@ func TestShardedChangeFraction_UndispatchedShardHoldsTheChange(t *testing.T) {
 		}},
 	})
 
-	assert.Contains(t, out, "**Status**: In Progress — 0 of 1 change applied",
+	assert.Contains(t, out, "**Status**: In Progress · 0 of 1 change applied",
 		"a revert-window aggregate with a pending shard has not landed everywhere")
 }
 
@@ -1166,7 +1166,7 @@ func TestRenderShardedApplyComment_RollbackStatusWord(t *testing.T) {
 		}},
 	})
 
-	assert.Contains(t, out, "**Status**: Rolled Back — 1 of 1 change rolled back",
+	assert.Contains(t, out, "**Status**: Rolled Back · 1 of 1 change rolled back",
 		"a rollback apply's fraction counts changes rolled back, not applied")
 }
 
@@ -1298,7 +1298,7 @@ func TestRenderShardedApplyComment_PartialLandingStatesCoverage(t *testing.T) {
 
 	betweenWaves := RenderShardedApplyComment(mixed(state.Task.Pending, state.Task.Pending))
 	assert.Contains(t, betweenWaves, "**`mutes`**: ⏳ Queued — applied on 2 of 4 shards")
-	assert.Contains(t, betweenWaves, "**Status**: In Progress — 0 of 1 change applied (done on 2 of 4 shards)",
+	assert.Contains(t, betweenWaves, "**Status**: In Progress · 0 of 1 change applied (done on 2 of 4 shards)",
 		"a change counts only once it lands everywhere, so the status line says how far it has got")
 	assert.NotContains(t, betweenWaves, "| Shard | Status |",
 		"a routine wave rollout does not promote the per-shard table")
@@ -1544,6 +1544,6 @@ func TestShardedStatusLine_FullRangeKeyspacesKeepRetrying(t *testing.T) {
 		},
 	}
 	out := RenderShardedApplyComment(data)
-	assert.Contains(t, out, "**Status**: Retrying — ")
+	assert.Contains(t, out, "**Status**: Retrying · ")
 	assert.NotContains(t, out, "waiting to retry")
 }
