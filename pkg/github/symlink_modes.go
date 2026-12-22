@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 
 	"github.com/block/schemabot/pkg/metrics"
 )
@@ -526,7 +526,11 @@ func (ic *InstallationClient) graphQLListDirectories(ctx context.Context, repo, 
 		return nil, fmt.Errorf("marshal GraphQL directory listing: %w", err)
 	}
 	ctx = withGitHubRateLimitContext(ctx, metrics.GitHubOperationGraphQLTreeEntries, repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ic.graphQLURL(), bytes.NewReader(payload))
+	endpoint, err := ic.graphQLURL()
+	if err != nil {
+		return nil, fmt.Errorf("build GraphQL directory listing: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, fmt.Errorf("build GraphQL directory listing: %w", err)
 	}

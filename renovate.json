@@ -1,4 +1,23 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"]
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "packageRules": [
+    {
+      "description": "Docker images are pinned to release tags, not SHA digests, so a bump reads as a version change.",
+      "matchDatasources": ["docker"],
+      "pinDigests": false
+    },
+    {
+      "description": "The consumer module resolves github.com/block/schemabot through a replace to the parent checkout, so its required version is a placeholder.",
+      "matchFileNames": ["e2e/consumermodule/go.mod"],
+      "matchPackageNames": ["github.com/block/schemabot"],
+      "enabled": false
+    },
+    {
+      "description": "Go modules move by release version, not by commit. A module pinned to a commit (such as genproto) gets no digest PRs of its own and moves when a released dependency that requires it moves.",
+      "matchManagers": ["gomod"],
+      "matchUpdateTypes": ["digest"],
+      "enabled": false
+    }
+  ]
 }

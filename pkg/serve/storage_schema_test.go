@@ -78,7 +78,7 @@ func TestStorageSchemaAdapter_RefusesTheDestructiveOptInWhenLocallyHosted(t *tes
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tern.ErrInvalidStorageSchemaRequest, "the request is what is wrong, not this server")
 	assert.Contains(t, err.Error(), "locally hosted")
-	assert.Contains(t, err.Error(), "re-run without the destructive opt-in",
+	assert.Contains(t, err.Error(), "Re-run without the destructive opt-in",
 		"the refusal names the way forward that does converge everything else")
 }
 

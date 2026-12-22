@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -19,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -27,6 +25,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/clock"
+	"github.com/block/schemabot/pkg/engine"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -211,8 +210,7 @@ func setupFakeGitHubForComments(t *testing.T) (*ghclient.InstallationClient, *co
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	installClient := ghclient.NewInstallationClient(client, logger)
 
@@ -485,7 +483,7 @@ func TestE2EResumeRotatesProgressComment(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, stoppedProgressID, edited.CommentID, "the freeze edit lands on the superseded comment")
-		assert.Contains(t, edited.Body, "Progress before the stop — the schema change resumed in")
+		assert.Contains(t, edited.Body, "Progress before the stop. The schema change resumed in")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", newProgressID), "the frozen comment links to its successor")
 		assert.Contains(t, edited.Body, "<details>")
 		assert.Contains(t, edited.Body, "Stopped at 21%", "the pre-stop body is preserved inside the fold")
@@ -1197,7 +1195,7 @@ func TestE2EResumeRotationFreezesAcrossIterations(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, secondProgressID, edited.CommentID, "the freeze edit lands on the second cycle's comment")
-		assert.Contains(t, edited.Body, "Progress before the stop — the schema change resumed in")
+		assert.Contains(t, edited.Body, "Progress before the stop. The schema change resumed in")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", thirdProgressID), "the frozen comment links to its successor")
 		assert.Contains(t, edited.Body, "Stopped at 63%", "the superseded body is preserved inside the fold")
 	case <-time.After(5 * time.Second):
@@ -1425,7 +1423,7 @@ func TestE2ERevertRotatesProgressComment(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, preRevertID, edited.CommentID, "the freeze edit lands on the superseded comment")
-		assert.Contains(t, edited.Body, "Progress before the revert — the revert is tracked in")
+		assert.Contains(t, edited.Body, "Progress before the revert. The revert is tracked in")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", newProgressID), "the frozen comment links to its successor")
 		assert.Contains(t, edited.Body, "<details>")
 		assert.Contains(t, edited.Body, "Revert window open", "the pre-revert body is preserved inside the fold")
@@ -1538,7 +1536,7 @@ func TestE2ESkipRevertRotatesProgressComment(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, preSkipID, edited.CommentID, "the freeze edit lands on the superseded comment")
-		assert.Contains(t, edited.Body, "Progress before the revert was skipped — the schema change is finalizing in")
+		assert.Contains(t, edited.Body, "Progress before the revert was skipped. The schema change is finalizing in")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", newProgressID), "the frozen comment links to its successor")
 		assert.Contains(t, edited.Body, "<details>")
 		assert.Contains(t, edited.Body, "Revert window open", "the revert-window body is preserved inside the fold")
@@ -1876,7 +1874,7 @@ func TestE2EFailedFreezeRetriesOnTheNextTick(t *testing.T) {
 	assert.Equal(t, preRevertID, *prog.FreezeCommentID)
 	require.NotNil(t, prog.FrozenBody, "the frozen body is stored before the edit")
 	stored := *prog.FrozenBody
-	assert.Contains(t, stored, "Progress before the revert — the revert is tracked in")
+	assert.Contains(t, stored, "Progress before the revert. The revert is tracked in")
 
 	capture.setFailEdits(false)
 	task.RowsCopied = 300
@@ -2003,7 +2001,7 @@ func TestE2ERotationWaitsForAnOwedFreeze(t *testing.T) {
 	assert.Equal(t, olderID, edits[0].CommentID, "the owed freeze lands first")
 	assert.Contains(t, edits[0].Body, fmt.Sprintf("#issuecomment-%d", preRevertID), "the older comment links to the comment that replaced it")
 	assert.Equal(t, preRevertID, edits[1].CommentID, "the revert's freeze lands on the comment it superseded")
-	assert.Contains(t, edits[1].Body, "Progress before the revert — the revert is tracked in")
+	assert.Contains(t, edits[1].Body, "Progress before the revert. The revert is tracked in")
 	assert.Contains(t, edits[1].Body, fmt.Sprintf("#issuecomment-%d", freshID))
 	assert.Contains(t, edits[1].Body, "Revert window open — closes in 25m", "the folded comment keeps its pre-revert content")
 
@@ -2055,7 +2053,7 @@ func TestE2ERejectedFreezeDoesNotHoldBackRotation(t *testing.T) {
 	edits := bufferedEdits(capture)
 	require.Len(t, edits, 1, "only the pre-revert comment is folded")
 	assert.Equal(t, preRevertID, edits[0].CommentID)
-	assert.Contains(t, edits[0].Body, "Progress before the revert — the revert is tracked in")
+	assert.Contains(t, edits[0].Body, "Progress before the revert. The revert is tracked in")
 	assert.Contains(t, edits[0].Body, fmt.Sprintf("#issuecomment-%d", freshID))
 
 	body, ok := capture.body(olderID)
@@ -2179,7 +2177,7 @@ func TestE2EDeferredCutoverRotatesProgressComment(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, cutoverPromptID, edited.CommentID, "the freeze edit lands on the cutover prompt")
-		assert.Contains(t, edited.Body, "Cutover prompt — the cutover completed")
+		assert.Contains(t, edited.Body, "Cutover prompt. The cutover completed")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", newProgressID), "the frozen prompt links to its successor")
 		assert.Contains(t, edited.Body, "<details>")
 		assert.Contains(t, edited.Body, "Ready for cutover", "the prompt body is preserved inside the fold")
@@ -2277,7 +2275,7 @@ func TestE2EDeferredCutoverSupersedeRetriedUntilItLands(t *testing.T) {
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, cutoverPromptID, edited.CommentID, "the freeze edit lands on the cutover prompt")
-		assert.Contains(t, edited.Body, "Cutover prompt — the cutover completed")
+		assert.Contains(t, edited.Body, "Cutover prompt. The cutover completed")
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "expected the cutover prompt to be frozen")
 	}
@@ -2377,6 +2375,106 @@ func TestE2EDeferredCutoverPromptStaysMutedWithoutCutover(t *testing.T) {
 	require.NotNil(t, prog)
 	assert.Equal(t, preCutoverProgressID, prog.GitHubCommentID, "the tracked progress comment is unchanged")
 	assert.False(t, postCutoverPhase(trackedPhase(prog)), "no post-cutover phase is recorded without a cutover")
+}
+
+// A deferred-cutover apply that parks at the gate while a freeze of its
+// database is in effect cannot run its cutover without an override. The
+// progress comment says a freeze holds the cutover, and the command in its
+// footer carries the --override placeholder, so the pasted command is the one
+// the freeze lets through.
+func TestE2EDeferredCutoverHeldByAFreezeOffersTheOverride(t *testing.T) {
+	ctx := t.Context()
+
+	f := setupApplyCommentFixture(t, applyCommentFixtureParams{
+		repo:         "org/repo-cutover-frozen",
+		pr:           157,
+		database:     "e2e_cutover_frozen_db",
+		applyState:   state.Apply.Checksumming,
+		deferCutover: true,
+	})
+	st, apply, task, capture, h := f.st, f.apply, f.task, f.capture, f.handler
+
+	freezeID := engine.NewFreezeID()
+	_, err := st.Freezes().Create(ctx, &storage.EnvironmentFreeze{
+		Identifier:  freezeID,
+		Environment: apply.Environment,
+		Databases:   []string{apply.Database},
+		Kind:        storage.FreezeKindOnDemand,
+		Running:     storage.FreezeRunningContinue,
+		StartsAt:    time.Now().Add(-time.Hour),
+		Reason:      "incident 45",
+		CreatedBy:   "alice",
+		Source:      storage.FreezeSourceManual,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = st.Freezes().Lift(context.WithoutCancel(t.Context()), freezeID, "alice", "test done")
+	})
+
+	h.postAndTrackComment(ctx, "org/repo-cutover-frozen", 157, 12345, apply, state.Comment.Progress, "Checksumming to verify data")
+	progressID := requireCommentCreate(t, capture)
+
+	cfg := h.commentObserverConfig(f.factory, apply.Repository, apply.PullRequest, apply.InstallationID)
+	cfg.ApplyID = apply.ID
+	fake := clock.NewFake(task.CreatedAt)
+	cfg.Clock = fake
+	obs := NewCommentObserver(cfg)
+
+	apply.State = state.Apply.WaitingForCutover
+	task.State = state.Task.WaitingForCutover
+	task.RowsCopied = 1000
+	task.ProgressPercent = 100
+	obs.OnProgress(apply, []*storage.Task{task})
+
+	select {
+	case edited := <-capture.edits:
+		assert.Equal(t, progressID, edited.CommentID, "the gate edits the tracked progress comment")
+		assert.Contains(t, edited.Body, "A freeze holds this cutover. Wait for the freeze to end, or if the cutover can't wait, run it with your reason:\n"+
+			fmt.Sprintf("```\nschemabot cutover %s -e staging --override \"<why it can't wait>\"\n```\n", apply.ApplyIdentifier))
+		assert.NotContains(t, edited.Body, "To proceed with cutover:")
+	case created := <-capture.creates:
+		require.FailNow(t, fmt.Sprintf("reaching the gate must not post a comment; got %d: %s", created.ID, created.Body))
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected the progress comment to move to waiting for cutover")
+	}
+
+	// A freeze approver approves carol's override of this cutover from the
+	// pull request. The gate now lets carol's cutover through, so the next
+	// render offers her the plain command.
+	request, err := st.FreezeOverrides().Create(ctx, &storage.FreezeOverrideRequest{
+		Identifier:  engine.NewFreezeOverrideID(),
+		Environment: apply.Environment,
+		Action:      storage.FreezeOverrideActionCutover,
+		TargetID:    apply.ApplyIdentifier,
+		Database:    apply.Database,
+		Repository:  apply.Repository,
+		PullRequest: apply.PullRequest,
+		PRAuthor:    storage.GitHubIdentity("testuser"),
+		Blockers:    []string{"freeze " + freezeID},
+		Reason:      "fix the index",
+		RequestedBy: storage.GitHubIdentity("carol"),
+		ExpiresAt:   time.Now().Add(time.Hour),
+	})
+	require.NoError(t, err)
+	schemabotDB := openDriftDB(t, e2eSchemabotDSN)
+	t.Cleanup(func() {
+		_, err := schemabotDB.ExecContext(context.WithoutCancel(t.Context()), "DELETE FROM `freeze_override_requests` WHERE `override_identifier` = ?", request.Identifier)
+		assert.NoError(t, err)
+	})
+	_, err = st.FreezeOverrides().Approve(ctx, request.Identifier, storage.GitHubIdentity("dave"))
+	require.NoError(t, err)
+
+	fake.Advance(activeInterval + time.Second)
+	obs.OnProgress(apply, []*storage.Task{task})
+	select {
+	case edited := <-capture.edits:
+		assert.Contains(t, edited.Body, "A freeze holds this cutover. Its override is approved, so @carol can run the cutover now:\n"+
+			fmt.Sprintf("```\nschemabot cutover %s -e staging\n```\n", apply.ApplyIdentifier))
+	case created := <-capture.creates:
+		require.FailNow(t, fmt.Sprintf("an approval must not post a comment; got %d: %s", created.ID, created.Body))
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected the progress comment to offer the approved cutover")
+	}
 }
 
 // A deferred-cutover apply that finishes its checksum parks at the gate in
@@ -2503,7 +2601,7 @@ func TestE2EDeferredCutoverCommandRotatesProgressComment(t *testing.T) {
 			case edited := <-capture.edits:
 				assert.Equal(t, gateProgressID, edited.CommentID, "the fold lands on the comment that waited for cutover")
 				assert.True(t, strings.HasPrefix(edited.Body, fmt.Sprintf(
-					"Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/%s/pull/156#issuecomment-%d).", repo, freshID)), edited.Body)
+					"Progress before the cutover. The cutover is tracked in [a new progress comment](https://github.com/%s/pull/156#issuecomment-%d).", repo, freshID)), edited.Body)
 				assert.Contains(t, edited.Body, "<summary>Progress before the cutover</summary>")
 				assert.Contains(t, edited.Body, "Waiting for Cutover — run `schemabot cutover` to proceed", "the waiting rendering is kept inside the fold")
 			case <-time.After(5 * time.Second):
@@ -2577,7 +2675,7 @@ func TestE2EDeferredCutoverFirstObservedSkippingRevertRotates(t *testing.T) {
 	case edited := <-capture.edits:
 		assert.Equal(t, gateProgressID, edited.CommentID, "the fold lands on the comment that waited for cutover")
 		assert.True(t, strings.HasPrefix(edited.Body, fmt.Sprintf(
-			"Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/%s/pull/158#issuecomment-%d).", repo, freshID)), edited.Body)
+			"Progress before the cutover. The cutover is tracked in [a new progress comment](https://github.com/%s/pull/158#issuecomment-%d).", repo, freshID)), edited.Body)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "expected the comment that waited for cutover to be folded")
 	}
@@ -2658,7 +2756,7 @@ func TestE2EOrderedDeferredCutoverRotatesForEachMember(t *testing.T) {
 				case edited := <-capture.edits:
 					assert.Equal(t, supersededID, edited.CommentID, "the fold lands on the comment tracking the previous cutover")
 					assert.True(t, strings.HasPrefix(edited.Body, fmt.Sprintf(
-						"Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/%s/pull/159#issuecomment-%d).", repo, freshID)), edited.Body)
+						"Progress before the cutover. The cutover is tracked in [a new progress comment](https://github.com/%s/pull/159#issuecomment-%d).", repo, freshID)), edited.Body)
 				case <-time.After(5 * time.Second):
 					require.FailNow(t, "expected the comment tracking the previous cutover to be folded")
 				}
@@ -2766,7 +2864,7 @@ func TestE2EOrderedDeferredCutoverRotatesPastCommentWithoutMember(t *testing.T) 
 	case edited := <-capture.edits:
 		assert.Equal(t, pastID, edited.CommentID, "the fold lands on the comment that recorded no member")
 		assert.True(t, strings.HasPrefix(edited.Body, fmt.Sprintf(
-			"Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/%s/pull/160#issuecomment-%d).", repo, freshID)), edited.Body)
+			"Progress before the cutover. The cutover is tracked in [a new progress comment](https://github.com/%s/pull/160#issuecomment-%d).", repo, freshID)), edited.Body)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "expected the comment that recorded no member to be folded")
 	}
@@ -3099,7 +3197,7 @@ func TestE2EDeferredCutoverUntrackedFreshCommentAdoptedWhenStorageHeals(t *testi
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, cutoverPromptID, edited.CommentID, "the freeze edit lands on the cutover prompt")
-		assert.Contains(t, edited.Body, "Cutover prompt — the cutover completed")
+		assert.Contains(t, edited.Body, "Cutover prompt. The cutover completed")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", freshProgressID), "the frozen prompt links to its adopted successor")
 	case created := <-capture.creates:
 		require.FailNow(t, fmt.Sprintf("adoption must not post another comment; got %d", created.ID))
@@ -3368,7 +3466,7 @@ func TestE2ERevertRotationUntrackedFreshCommentAdoptedWhenStorageHeals(t *testin
 	select {
 	case edited := <-capture.edits:
 		assert.Equal(t, preRevertID, edited.CommentID, "the freeze edit lands on the superseded comment")
-		assert.Contains(t, edited.Body, "Progress before the revert — the revert is tracked in")
+		assert.Contains(t, edited.Body, "Progress before the revert. The revert is tracked in")
 		assert.Contains(t, edited.Body, fmt.Sprintf("#issuecomment-%d", freshProgressID), "the frozen comment links to its adopted successor")
 	case created := <-capture.creates:
 		require.FailNow(t, fmt.Sprintf("adoption must not post another comment; got %d", created.ID))

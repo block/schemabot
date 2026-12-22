@@ -225,7 +225,7 @@ type KubernetesPods struct {
 // the mounted service account.
 func NewInClusterPods(host, port string, namespaces []string, selector string, metricsPort int) (*KubernetesPods, error) {
 	if host == "" || port == "" {
-		return nil, errors.New("KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are not set; counting GitHub calls needs to run in a pod")
+		return nil, errors.New("KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are not set. Counting GitHub calls needs to run in a pod")
 	}
 	token, err := os.ReadFile(serviceAccountDir + "/token")
 	if err != nil {

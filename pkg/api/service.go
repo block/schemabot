@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"reflect"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -85,11 +86,17 @@ var errTernDeploymentNotConfigured = errors.New("tern deployment not configured"
 
 // errTernClientConfig marks a Tern client the server configuration can never
 // produce: an empty or malformed endpoint, a token in the wrong shape, an
-// invalid revert window, or a DSN or token file that does not exist. Every
+// invalid revert window, a DSN or token file that does not exist, or a
+// database type with no registered engine. Every
 // attempt fails the same way until an operator fixes the configuration. A
 // failed call to a secrets backend or custom resolver is not marked, since a
 // later attempt can succeed.
 var errTernClientConfig = errors.New("tern client configuration is invalid")
+
+// errTernClientPanicked marks a client resolution that panicked. The panic is a
+// SchemaBot bug that a retry would hit again with the same input (AV-5), so a
+// caller must not answer it as a failure a later attempt can clear.
+var errTernClientPanicked = errors.New("tern client resolution panicked")
 
 // Endpoint returns the Tern endpoint for the given deployment and environment.
 // For single-deployment deployments, use DefaultDeployment ("default") as the deployment.
@@ -175,8 +182,20 @@ type Service struct {
 	// ternFlight shares one client resolution among concurrent first callers of
 	// the same cache key.
 	ternFlight singleflight.Group
+	// ternBuilt holds the cache keys whose client the service built itself, as
+	// opposed to one an embedder supplied through New or RegisterTernClient.
+	// Only a built client is retired when an embedder registers a replacement,
+	// because the service owns it and nothing else will close it. Guarded by
+	// ternMu.
+	ternBuilt map[string]struct{}
+	// ternRetired holds built clients that a registered client replaced. A
+	// drive or handler may still be using one, and closing it would fail the
+	// work in flight, so it stays open, shutdown halts its engines, and Close
+	// closes it with the cached clients. Guarded by ternMu.
+	ternRetired []retiredTernClient
 	// ternClosed is set by Close so a resolution that finishes afterwards closes
-	// its client instead of installing one nothing will ever close. Guarded by
+	// its client instead of installing one nothing will ever close, and so a
+	// client registered afterwards is closed rather than installed. Guarded by
 	// ternMu.
 	ternClosed bool
 	// newLocalTernClientFn builds a local client. Nil means newLocalTernClient;
@@ -379,6 +398,14 @@ type Service struct {
 	// summary-marker claim inside the publish path keeps it exactly-once
 	// against any still-live per-driver observer.
 	OnApplyTerminalSummary ApplyTerminalSummaryCallback
+
+	// OnRestoreOnlyRollbackStored is called after a rollback whose only work
+	// was restoring tables from quarantine is stored as a completed rollback
+	// apply. No drive runs for that apply, so this is how its PR check reaches
+	// the outcome a completed rollback's terminal refresh gives it. Set by the
+	// webhook handler to run that refresh. It must not block: the apply's
+	// response waits on it.
+	OnRestoreOnlyRollbackStored func(apply *storage.Apply)
 
 	// OnMergeGateRecorded is called after a drive tail durably records a
 	// merge gate request. A merge gate consumer registers it to start draining
@@ -707,7 +734,7 @@ func (s *Service) ternClientContext(ctx context.Context, deployment, environment
 			if r := recover(); r != nil {
 				s.logger.Error("tern client resolution panicked; the request fails and the server keeps serving",
 					"deployment", deployment, "environment", environment, "panic", r, "stack", string(debug.Stack()))
-				client, err = nil, fmt.Errorf("resolve tern client for %s: panicked: %v", key, r)
+				client, err = nil, fmt.Errorf("resolve tern client for %s: panicked: %v: %w", key, r, errTernClientPanicked)
 			}
 		}()
 		return s.resolveTernClient(key, deployment, environment)
@@ -886,6 +913,10 @@ func (s *Service) installTernClient(key string, client tern.Client) (installed t
 		return existing, false, nil
 	}
 	s.ternClients[key] = client
+	if s.ternBuilt == nil {
+		s.ternBuilt = make(map[string]struct{})
+	}
+	s.ternBuilt[key] = struct{}{}
 	delete(s.ternFailures, key)
 	s.ternMu.Unlock()
 	return client, true, nil
@@ -982,15 +1013,91 @@ func (s *Service) RoutingTernClient() (*tern.RoutingClient, error) {
 //
 // Registering also forgets any remembered resolution failure for the key, so a
 // client supplied after a failed lookup takes effect at once.
+//
+// A client the service built for the key stays open when it is replaced, because
+// a drive or handler may still be using the client it got from TernClient.
+// Close closes it along with the cached clients. A client an embedder supplied
+// earlier is neither closed nor retained, because the embedder owns it. Once the
+// service is closed, the client is closed instead of installed, because Close
+// has already run and nothing could have received it.
 func (s *Service) RegisterTernClient(deployment, environment string, client tern.Client) {
 	if deployment == "" {
 		deployment = DefaultDeployment
 	}
 	key := deployment + "/" + environment
+
 	s.ternMu.Lock()
-	defer s.ternMu.Unlock()
+	if s.ternClosed {
+		s.ternMu.Unlock()
+		s.logger.Warn("service is closed; the tern client being registered is closed instead of installed",
+			"key", key, "deployment", deployment, "environment", environment)
+		if err := client.Close(); err != nil {
+			s.logger.Warn("closing the tern client registered after the service closed failed",
+				"key", key, "deployment", deployment, "environment", environment, "error", err)
+		}
+		return
+	}
+	// Registering the built client again changes nothing about who owns it, so
+	// it keeps its mark and is retired if a later registration replaces it.
+	var retired tern.Client
+	if _, built := s.ternBuilt[key]; built && !sameTernClient(s.ternClients[key], client) {
+		retired = s.ternClients[key]
+		delete(s.ternBuilt, key)
+		s.ternRetired = append(s.ternRetired, retiredTernClient{key: key, client: retired})
+	}
 	s.ternClients[key] = client
 	delete(s.ternFailures, key)
+	s.ternMu.Unlock()
+
+	if retired != nil {
+		s.logger.Info("the registered tern client replaced one the service built; the replaced client stays open until the service closes",
+			"key", key, "deployment", deployment, "environment", environment)
+	}
+}
+
+// retiredTernClient is a built client a registered client replaced, with the
+// cache key it was built for.
+type retiredTernClient struct {
+	key    string
+	client tern.Client
+}
+
+// retiredTernClientsLocked returns the retired clients that are not cached
+// again under any key. A retired client that was registered again is shut down
+// as a cached client, so leaving it out here halts and closes it once. The
+// caller holds ternMu.
+func (s *Service) retiredTernClientsLocked() []retiredTernClient {
+	retired := make([]retiredTernClient, 0, len(s.ternRetired))
+	for _, entry := range s.ternRetired {
+		cachedAgain := false
+		for _, cached := range s.ternClients {
+			if sameTernClient(entry.client, cached) {
+				cachedAgain = true
+				break
+			}
+		}
+		if cachedAgain {
+			s.logger.Debug("retired tern client is cached again; it is shut down with the cached clients",
+				"key", entry.key)
+			continue
+		}
+		retired = append(retired, entry)
+	}
+	return retired
+}
+
+// sameTernClient reports whether a and b are the same client. Clients whose
+// type cannot be compared are treated as different, so comparing them never
+// panics.
+func sameTernClient(a, b tern.Client) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 // SetDefaultTernClient sets a fallback tern client used by TernClient for any
@@ -1144,6 +1251,9 @@ func (s *Service) newLocalTernClient(key, database, dbType string, envConfig Env
 		WakeOperator:                          s.wakeOperator,
 		EngineFactories:                       engineFactories,
 	}, s.storage, s.logger)
+	if errors.Is(err, tern.ErrEngineNotRegistered) {
+		return nil, fmt.Errorf("create local tern client for %s: %w: %w", key, errTernClientConfig, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create local tern client for %s: %w", key, err)
 	}
@@ -1368,20 +1478,7 @@ func (s *Service) Close() error {
 	s.StopFreezeMonitor()
 	s.StopOperatorStuckPendingMonitor()
 
-	s.ternMu.Lock()
-	s.ternClosed = true
-	var errs []error
-	if s.routingTernClient != nil {
-		if err := s.routingTernClient.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	for _, client := range s.ternClients {
-		if err := client.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	s.ternMu.Unlock()
+	errs := s.closeTernClients()
 	if err := s.storage.Close(); err != nil {
 		errs = append(errs, err)
 	}
@@ -1389,4 +1486,31 @@ func (s *Service) Close() error {
 		return fmt.Errorf("close errors: %v", errs)
 	}
 	return nil
+}
+
+// closeTernClients marks the service closed and closes the routing client, every
+// cached client, and every retired client, returning the close errors.
+func (s *Service) closeTernClients() []error {
+	s.ternMu.Lock()
+	defer s.ternMu.Unlock()
+	s.ternClosed = true
+
+	var errs []error
+	if s.routingTernClient != nil {
+		if err := s.routingTernClient.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close routing tern client: %w", err))
+		}
+	}
+	for key, client := range s.ternClients {
+		if err := client.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close tern client %s: %w", key, err))
+		}
+	}
+	for _, entry := range s.retiredTernClientsLocked() {
+		if err := entry.client.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close retired tern client for %s: %w", entry.key, err))
+		}
+	}
+	s.ternRetired = nil
+	return errs
 }

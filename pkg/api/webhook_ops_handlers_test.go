@@ -264,7 +264,7 @@ func TestRepoTakingEndpointsRefuseAMalformedRepository(t *testing.T) {
 	}{
 		{"inspect", func(ctx context.Context, repo string) error {
 			store := &inspectStorage{checks: &inspectCheckStore{}, applies: &inspectApplyStore{}}
-			_, err := executeChecksInspect(ctx, cfg, store, ChecksInspectRequest{Repo: repo, PullRequest: 7}, discardLogger())
+			_, err := executeChecksInspectWith(ctx, cfg, store, ChecksInspectRequest{Repo: repo, PullRequest: 7}, discardLogger(), installationChecksInspectClient)
 			return err
 		}},
 		{"scan", func(ctx context.Context, repo string) error {
@@ -369,7 +369,7 @@ func checksEnvironmentTakingEndpoints(t *testing.T, cfg *ServerConfig) []checksE
 			})
 			require.NoError(t, err)
 			store := &inspectStorage{checks: &inspectCheckStore{}, applies: &inspectApplyStore{}}
-			_, err = executeChecksInspect(ctx, cfg, store, req, discardLogger())
+			_, err = executeChecksInspectWith(ctx, cfg, store, req, discardLogger(), installationChecksInspectClient)
 			return err
 		}},
 	}
@@ -1455,7 +1455,7 @@ func TestExecuteChecksScanOfNamedPRsValidation(t *testing.T) {
 	}{
 		"page":          {ChecksScanRequest{Repo: "octo/repo", PRs: []int{1}, Page: 2}, "page does not apply to a scan of named prs"},
 		"updated since": {ChecksScanRequest{Repo: "octo/repo", PRs: []int{1}, UpdatedSince: "2026-11-19T00:00:00Z"}, "updated_since does not apply to a scan of named prs"},
-		"non-positive":  {ChecksScanRequest{Repo: "octo/repo", PRs: []int{1, 0}}, "pr numbers must be positive; got 0"},
+		"non-positive":  {ChecksScanRequest{Repo: "octo/repo", PRs: []int{1, 0}}, "pr numbers must be positive, got 0"},
 		"too many":      {ChecksScanRequest{Repo: "octo/repo", PRs: make([]int, checksScanMaxNamedPRs+1)}, "at most 30 prs per scan"},
 	} {
 		t.Run(name, func(t *testing.T) {

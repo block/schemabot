@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -155,9 +155,10 @@ func listenOnlyAggregateClear(t *testing.T, status int) (int32, []map[string]any
 			return
 		}
 		require.NoError(t, json.NewEncoder(w).Encode(gh.PullRequest{
-			State: new("open"),
-			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
+			AuthorAssociation: new("MEMBER"),
+			State:             new("open"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
 		}))
 	})
 
@@ -250,7 +251,7 @@ func TestPostCommentLogsListenOnlyRefusalAtInfo(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			client := gh.NewClient(&http.Client{Transport: refusingTransport{err: tc.err}})
+			client := newGitHubClient(t, gh.WithTransport(refusingTransport{err: tc.err}))
 			var logs bytes.Buffer
 			logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 			h := &Handler{

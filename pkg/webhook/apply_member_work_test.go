@@ -20,48 +20,6 @@ import (
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// A PR apply runs the other targets' plans only when the rollout passed its
-// contract, a target other than the primary has work, and the comment
-// renders every target's plan. Anything else refuses, since the apply would
-// otherwise run statements its comment never showed.
-func TestRolloutRunsMemberWork(t *testing.T) {
-	pending := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 2, members: 3, others: 2, names: []string{"payments-002", "payments-003"}}}
-	targetPlans := func() *templates.DeploymentDriftData {
-		return &templates.DeploymentDriftData{
-			Computed: true, Clean: true, Independent: true,
-			Plans: []templates.DeploymentPlanGroup{
-				{Members: []string{"primary/payments-001"}, Primary: true},
-				{Members: []string{"primary/payments-002", "primary/payments-003"}, Changes: []templates.KeyspaceChangeData{{
-					Keyspace:   "payments",
-					Statements: []string{"ALTER TABLE `orders` ADD COLUMN `region` varchar(16)"},
-				}}},
-			},
-		}
-	}
-
-	assert.True(t, rolloutRunsMemberWork(pending, targetPlans()))
-
-	blocked := pending
-	blocked.state = driftBlocked
-	assert.False(t, rolloutRunsMemberWork(blocked, targetPlans()), "a blocked rollout never runs")
-
-	converged := reviewDriftOutcome{state: driftClean, work: memberWork{members: 3}}
-	assert.False(t, rolloutRunsMemberWork(converged, targetPlans()), "a rollout with no work left has nothing to run")
-
-	reviewedOnly := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 1, members: 3, names: []string{"payments-001"}}}
-	assert.False(t, rolloutRunsMemberWork(reviewedOnly, targetPlans()), "work on the primary target alone runs the primary target's plan")
-
-	assert.False(t, rolloutRunsMemberWork(pending, nil), "no preview means the comment showed no target's plan")
-
-	mirrored := targetPlans()
-	mirrored.Independent = false
-	assert.False(t, rolloutRunsMemberWork(pending, mirrored), "mirrored targets render the primary target's plan alone")
-
-	diverged := targetPlans()
-	diverged.Clean = false
-	assert.False(t, rolloutRunsMemberWork(pending, diverged), "a diverged rollout renders no target plans")
-}
-
 // Confirming an apply covers the work its comment showed. A member planned
 // again at confirm whose work differs from the confirmed round's, by any field
 // an operator reads, is not covered, and the difference names the part of the
@@ -83,32 +41,32 @@ func TestMemberWorkDifference(t *testing.T) {
 		}}
 	}
 
-	assert.Equal(t, workUnchanged, memberWorkDifference(plan(nil), plan(nil)))
-	assert.Equal(t, workStatements, memberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkUnchanged, api.MemberWorkDifference(plan(nil), plan(nil)))
+	assert.Equal(t, api.WorkStatements, api.MemberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
 		c.DDL = "ALTER TABLE `orders` ADD COLUMN `region` varchar(32)"
 	})), "a different statement")
-	assert.Equal(t, workStatements, memberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkStatements, api.MemberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
 		c.Table = "refunds"
 	})), "a different table")
-	assert.Equal(t, workObjects, memberWorkDifference(plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkObjects, api.MemberWorkDifference(plan(func(c *storage.TableChange) {
 		c.Metadata = map[string]string{"reviewed_object": "column region, position 4"}
 	}), plan(func(c *storage.TableChange) {
 		c.Metadata = map[string]string{"reviewed_object": "column region, position 9"}
 	})), "the same statement, now acting on an object the confirmed plan did not record")
-	assert.Equal(t, workExecutionMode, memberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkExecutionMode, api.MemberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
 		c.ExecutionMode = "direct"
 	})), "the same statement, now run as direct execution")
-	assert.Equal(t, workExecutionMode, memberWorkDifference(plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkExecutionMode, api.MemberWorkDifference(plan(func(c *storage.TableChange) {
 		c.ExecutionMode = "direct"
 	}), plan(func(c *storage.TableChange) {
 		c.ExecutionMode = "blocked"
 	})), "the same statement, now blocked")
-	assert.Equal(t, workStatements, memberWorkDifference(plan(nil), &storage.Plan{}), "work the confirmed round did not plan")
-	assert.Equal(t, workUnsafe, memberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkStatements, api.MemberWorkDifference(plan(nil), &storage.Plan{}), "work the confirmed round did not plan")
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
 		c.IsUnsafe = true
 		c.UnsafeReason = "drop_index: index idx_email is visible"
 	})), "the same statement, now unsafe on this target's schema")
-	assert.Equal(t, workUnsafe, memberWorkDifference(plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(plan(func(c *storage.TableChange) {
 		c.IsUnsafe = true
 		c.UnsafeReason = "has_timestamp: column created_at uses TIMESTAMP"
 	}), plan(func(c *storage.TableChange) {
@@ -123,31 +81,31 @@ func TestMemberWorkDifference(t *testing.T) {
 	}
 	const createdAt = "Column `created_at` uses `TIMESTAMP`"
 	const updatedAt = "Column `updated_at` uses `TIMESTAMP`"
-	assert.Equal(t, workUnchanged, memberWorkDifference(unsafeFor(createdAt+"; "+updatedAt), unsafeFor(updatedAt+"; "+createdAt)),
+	assert.Equal(t, api.WorkUnchanged, api.MemberWorkDifference(unsafeFor(createdAt+"; "+updatedAt), unsafeFor(updatedAt+"; "+createdAt)),
 		"the same findings reported in another order")
-	assert.Equal(t, workUnsafe, memberWorkDifference(unsafeFor(createdAt+"; "+updatedAt), unsafeFor(createdAt)),
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(unsafeFor(createdAt+"; "+updatedAt), unsafeFor(createdAt)),
 		"a finding the confirmed round showed is gone")
-	assert.Equal(t, workUnsafe, memberWorkDifference(unsafeFor(createdAt), unsafeFor(createdAt+"; "+updatedAt)),
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(unsafeFor(createdAt), unsafeFor(createdAt+"; "+updatedAt)),
 		"a finding the confirmed round did not show")
 	const sameOnTwoColumns = "Column uses `TIMESTAMP`"
-	assert.Equal(t, workUnsafe, memberWorkDifference(unsafeFor(sameOnTwoColumns), unsafeFor(sameOnTwoColumns+"; "+sameOnTwoColumns)),
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(unsafeFor(sameOnTwoColumns), unsafeFor(sameOnTwoColumns+"; "+sameOnTwoColumns)),
 		"the same message raised on a second column is a second finding")
 
 	sharded := plan(nil)
 	sharded.Shards = []storage.ShardPlan{{Shard: "-80", Namespace: "payments", Changes: sharded.FlatDDLChanges()}}
-	assert.Equal(t, workStatements, memberWorkDifference(plan(nil), sharded), "a shard's own changes")
+	assert.Equal(t, api.WorkStatements, api.MemberWorkDifference(plan(nil), sharded), "a shard's own changes")
 	directShard := plan(nil)
 	directShard.Shards = []storage.ShardPlan{{Shard: "-80", Namespace: "payments", Changes: directShard.FlatDDLChanges()}}
 	directShard.Shards[0].Changes[0].ExecutionMode = "direct"
-	assert.Equal(t, workExecutionMode, memberWorkDifference(sharded, directShard), "a shard's change that now runs as direct execution")
+	assert.Equal(t, api.WorkExecutionMode, api.MemberWorkDifference(sharded, directShard), "a shard's change that now runs as direct execution")
 	unsafeShard := plan(nil)
 	unsafeShard.Shards = []storage.ShardPlan{{Shard: "-80", Namespace: "payments", Changes: unsafeShard.FlatDDLChanges()}}
 	unsafeShard.Shards[0].Changes[0].IsUnsafe = true
-	assert.Equal(t, workUnsafe, memberWorkDifference(sharded, unsafeShard), "a shard's change that is now unsafe")
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(sharded, unsafeShard), "a shard's change that is now unsafe")
 
 	finalized := plan(nil)
 	finalized.Namespaces["payments"].Finalize = true
-	assert.Equal(t, workFinalizer, memberWorkDifference(plan(nil), finalized), "a finalizer")
+	assert.Equal(t, api.WorkFinalizer, api.MemberWorkDifference(plan(nil), finalized), "a finalizer")
 
 	vschema := func(document, diff string) *storage.Plan {
 		p := plan(nil)
@@ -159,10 +117,10 @@ func TestMemberWorkDifference(t *testing.T) {
 		return p
 	}
 	const hashed = `{"vindexes":{"hash":{"type":"hash"}}}`
-	assert.Equal(t, workUnchanged, memberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(hashed, "+ vindex hash")))
-	assert.Equal(t, workVSchema, memberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(`{"vindexes":{"xxhash":{"type":"xxhash"}}}`, "+ vindex hash")),
+	assert.Equal(t, api.WorkUnchanged, api.MemberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(hashed, "+ vindex hash")))
+	assert.Equal(t, api.WorkVSchema, api.MemberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(`{"vindexes":{"xxhash":{"type":"xxhash"}}}`, "+ vindex hash")),
 		"a different VSchema document in a namespace that changes its VSchema either way")
-	assert.Equal(t, workVSchema, memberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(hashed, "- vindex lookup\n+ vindex hash")),
+	assert.Equal(t, api.WorkVSchema, api.MemberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(hashed, "- vindex lookup\n+ vindex hash")),
 		"the same document with a different recorded effect")
 }
 
@@ -200,8 +158,8 @@ func TestMemberWorkOfCarriesAnotherTargetsDiscardedCopy(t *testing.T) {
 
 	primary := &apitypes.PlanResponse{}
 	outcome := reviewDriftOutcome{state: driftClean, work: got}
-	assert.Equal(t, 1, rolloutDiscardedCopies(primary, outcome, true), "the apply runs the member's plan, so its copy needs consent")
-	assert.Equal(t, 0, rolloutDiscardedCopies(primary, outcome, false), "an apply that runs only the primary plan discards nothing on the member")
+	assert.Len(t, rolloutDisclosedCopies(primary, outcome, true), 1, "the apply runs the member's plan, so its copy needs consent")
+	assert.Empty(t, rolloutDisclosedCopies(primary, outcome, false), "an apply that runs only the primary plan discards nothing on the member")
 
 	rollup.Entries[1].ExistingCopies = nil
 	assert.Empty(t, memberWorkOf(&rollup).discarded, "a member that reported a clean target discards nothing")
@@ -265,7 +223,8 @@ func TestPlanCommentOffersNoApplyWhenAMembersCopiesWereNotRead(t *testing.T) {
 // A confirmation covers the statements its comment showed on every target,
 // the primary included. The primary target's re-plan at confirm must run
 // what the confirmed plan showed, unless it now runs nothing; each other target
-// with work must run what the confirmed round planned for it.
+// with work must run what the confirmed round planned for it. The primary
+// member's identity is part of the confirmation too, whatever it now runs.
 func TestRoundCoversWork(t *testing.T) {
 	plan := func(ddl string) *storage.Plan {
 		return &storage.Plan{Namespaces: map[string]*storage.NamespacePlanData{
@@ -279,72 +238,55 @@ func TestRoundCoversWork(t *testing.T) {
 	members := func(ddl string) map[string]*storage.Plan {
 		return map[string]*storage.Plan{"eu/payments-002": plan(ddl)}
 	}
-
-	unnamed := func() string {
-		assert.Fail(t, "a round that covers the work never names the primary target")
-		return ""
-	}
-	covered, reason := roundCoversWork(unnamed, plan(region), plan(region), members(region), members(region))
-	assert.True(t, covered, reason)
-
-	covered, reason = roundCoversWork(staticName("eu/payments-001"), plan(region), &storage.Plan{}, members(region), members(region))
-	assert.True(t, covered, "a primary target that converged since runs nothing: %s", reason)
-
-	covered, reason = roundCoversWork(staticName("eu/payments-001"), plan(region), plan(wider), members(region), members(region))
-	assert.False(t, covered)
-	assert.Equal(t, "the re-plan of target `eu/payments-001` differs from the confirmed plan in its statements", reason)
-
-	covered, reason = roundCoversWork(staticName("eu/payments-001"), &storage.Plan{}, plan(region), members(region), members(region))
-	assert.False(t, covered, "work on a primary target the confirmed plan showed as converged")
-	assert.Equal(t, "the re-plan of target `eu/payments-001` differs from the confirmed plan in its statements", reason)
-
 	reviewedDirect := plan(region)
 	reviewedDirect.Namespaces["payments"].Tables[0].ExecutionMode = "direct"
-	covered, reason = roundCoversWork(staticName("eu/payments-001"), plan(region), reviewedDirect, members(region), members(region))
-	assert.False(t, covered, "a reviewed-target statement that turned direct since the confirmed round is refused")
-	assert.Equal(t, "the re-plan of target `eu/payments-001` differs from the confirmed plan in how its statements run", reason)
-
-	covered, reason = roundCoversWork(staticName("eu/payments-001"), plan(region), plan(region), members(region), members(wider))
-	assert.False(t, covered)
-	assert.Equal(t, "the plan of target `eu/payments-002` differs from what the confirmed round planned, in its statements", reason)
-
 	// A target whose statement is unchanged but now runs as direct-execution
 	// DDL would run write-blocking native DDL the confirmed comment disclosed as
 	// running through the schema change engine.
 	nowDirect := members(region)
 	nowDirect["eu/payments-002"].Namespaces["payments"].Tables[0].ExecutionMode = "direct"
-	covered, reason = roundCoversWork(staticName("eu/payments-001"), plan(region), plan(region), members(region), nowDirect)
-	assert.False(t, covered, "a target that turned direct since the confirmed round is refused")
-	assert.Equal(t, "the plan of target `eu/payments-002` differs from what the confirmed round planned, in how its statements run", reason)
-
-	covered, reason = roundCoversWork(staticName("eu/payments-001"), plan(region), plan(region), map[string]*storage.Plan{}, members(region))
-	assert.False(t, covered)
-	assert.Equal(t, "target `eu/payments-002` has work the confirmed round did not plan", reason)
+	on := func(target string, plan *storage.Plan) *storage.Plan {
+		plan.Target = target
+		return plan
+	}
+	for _, tc := range []struct {
+		name            string
+		pinned, current *storage.Plan
+		confirmed, now  map[string]*storage.Plan
+		want            api.UncoveredWork
+	}{
+		{"the same work", plan(region), plan(region), members(region), members(region), api.UncoveredWork{}},
+		{"a primary target that converged since runs nothing", plan(region), &storage.Plan{}, members(region), members(region), api.UncoveredWork{}},
+		{"the same statement on another primary member", on("eu", plan(region)), on("us", plan(region)), members(region), members(region), api.UncoveredWork{Difference: api.WorkTarget}},
+		{"another primary member that runs nothing", on("eu", plan(region)), on("us", &storage.Plan{}), members(region), members(region), api.UncoveredWork{Difference: api.WorkTarget}},
+		{"the primary target's statement changed", plan(region), plan(wider), members(region), members(region), api.UncoveredWork{Difference: api.WorkStatements}},
+		{"work on a primary target the confirmed plan showed as converged", &storage.Plan{}, plan(region), members(region), members(region), api.UncoveredWork{Difference: api.WorkStatements}},
+		{"a primary statement that turned direct", plan(region), reviewedDirect, members(region), members(region), api.UncoveredWork{Difference: api.WorkExecutionMode}},
+		{"another target's statement changed", plan(region), plan(region), members(region), members(wider), api.UncoveredWork{Member: "eu/payments-002", Difference: api.WorkStatements}},
+		{"another target's statement that turned direct", plan(region), plan(region), members(region), nowDirect, api.UncoveredWork{Member: "eu/payments-002", Difference: api.WorkExecutionMode}},
+		{"another target's work the confirmed round did not plan", plan(region), plan(region), map[string]*storage.Plan{}, members(region), api.UncoveredWork{Member: "eu/payments-002", Unplanned: true}},
+	} {
+		assert.Equal(t, tc.want, api.RoundCoversWork(tc.pinned, tc.current, tc.confirmed, tc.now), tc.name)
+	}
 }
 
-// A primary member's identity is part of the confirmation even when its DDL
-// matches another member's reviewed DDL. A converged primary still fixes the
-// round's identity while another target has work; an unchanged identity allows
-// the primary to converge without discarding consent for that other work.
-func TestRoundCoversWorkRequiresTheReviewedPrimaryMember(t *testing.T) {
-	pinned := storedPlan(1, "plan_reviewed", addEmail)
-	pinned.Deployment, pinned.Target = "primary", "eu"
-	current := storedPlan(2, "plan_current", addEmail)
-	current.Deployment, current.Target = "primary", "us"
-	members := map[string]*storage.Plan{"primary/ap": storedPlan(3, "plan_ap", addEmail)}
-
-	covered, reason := roundCoversWork(staticName("us"), pinned, current, members, members)
-	assert.False(t, covered, "the same DDL on another primary member needs fresh review")
-	assert.Equal(t, "target `us` is not the target the confirmed plan reviewed", reason)
-
-	current.Namespaces = nil
-	covered, reason = roundCoversWork(staticName("us"), pinned, current, members, members)
-	assert.False(t, covered, "a changed primary with no work still requires a fresh rollout confirmation")
-	assert.Equal(t, primaryTargetDifferenceReason("us", workTarget), reason)
-
-	current.Target = "eu"
-	covered, reason = roundCoversWork(staticName("us"), pinned, current, members, members)
-	assert.True(t, covered, "the reviewed primary converged without changing identity: %s", reason)
+// Each part of the work a confirmation does not cover reads as the comment
+// names its target, and a covered round names no target at all.
+func TestUncoveredWorkReason(t *testing.T) {
+	unnamed := func() string {
+		assert.Fail(t, "a round that covers the work never names the primary target")
+		return ""
+	}
+	assert.Empty(t, uncoveredWorkReason(api.UncoveredWork{}, unnamed))
+	for uncovered, want := range map[api.UncoveredWork]string{
+		{ConfirmedPlanMissing: true}:                                   "the confirmed plan no longer exists",
+		{Difference: api.WorkTarget}:                                   "target `eu/payments-001` is not the target the confirmed plan reviewed",
+		{Difference: api.WorkStatements}:                               "the re-plan of target `eu/payments-001` differs from the confirmed plan in its statements",
+		{Member: "eu/payments-002", Difference: api.WorkExecutionMode}: "the plan of target `eu/payments-002` differs from what the confirmed round planned, in how its statements run",
+		{Member: "eu/payments-002", Unplanned: true}:                   "target `eu/payments-002` has work the confirmed round did not plan",
+	} {
+		assert.Equal(t, want, uncoveredWorkReason(uncovered, staticName("eu/payments-001")))
+	}
 }
 
 type primaryConfirmationPlanStore struct {
@@ -396,22 +338,17 @@ func TestConfirmationRequiresTheReviewedPrimaryMember(t *testing.T) {
 				store.plans[member.PlanIdentifier] = member
 			}
 			var logs bytes.Buffer
-			h := &Handler{
-				service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, testLogger()),
-				logger:  slog.New(slog.NewTextHandler(&logs, nil)),
-			}
+			svc := api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+			confirm := api.ApplyConfirm{PinnedPlanID: pinned.PlanIdentifier, CurrentPlanID: current.PlanIdentifier, Environment: "production"}
 
-			covered, reason, err := h.confirmationCoversMemberWork(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", staticName(tc.deployment))
+			uncovered, err := svc.ConfirmationCoversMemberWork(t.Context(), confirm)
 			require.NoError(t, err)
-			assert.Equal(t, !tc.changed, covered)
-			wantDifference := workUnchanged
+			wantDifference := api.WorkUnchanged
 			if tc.changed {
-				wantDifference = workTarget
-				assert.Equal(t, "target `"+tc.deployment+"` is not the target the confirmed plan reviewed", reason)
-			} else {
-				assert.Empty(t, reason)
+				wantDifference = api.WorkTarget
 			}
-			difference, _, err := h.confirmationCoversPrimaryTarget(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", tc.rolloutAtConfirm)
+			assert.Equal(t, api.UncoveredWork{Difference: wantDifference}, uncovered)
+			difference, _, err := svc.ConfirmationCoversPrimaryTarget(t.Context(), confirm, tc.rolloutAtConfirm)
 			require.NoError(t, err)
 			assert.Equal(t, wantDifference, difference)
 			if tc.changed {
@@ -434,7 +371,8 @@ func (s *failingMemberListPlanStore) List(context.Context, storage.ListPlansOpti
 // The primary member's identity is settled by the two plans alone, so a
 // confirmation whose primary moved is refused even when the member plans cannot
 // be read: the pending confirmation is released rather than preserved behind a
-// read failure that can tell the operator nothing more.
+// read failure that can tell the operator nothing more. A confirmed plan that is
+// no longer stored is refused the same way.
 func TestChangedPrimaryIsRefusedBeforeMemberPlansAreRead(t *testing.T) {
 	pinned := storedPlan(1, "plan_reviewed", addEmail)
 	pinned.Deployment, pinned.Target = "eu", "payments"
@@ -444,32 +382,22 @@ func TestChangedPrimaryIsRefusedBeforeMemberPlansAreRead(t *testing.T) {
 		plans: map[string]*storage.Plan{pinned.PlanIdentifier: pinned, current.PlanIdentifier: current},
 	}}
 	var logs bytes.Buffer
-	h := &Handler{
-		service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, testLogger()),
-		logger:  slog.New(slog.NewTextHandler(&logs, nil)),
-	}
+	svc := api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+	confirm := api.ApplyConfirm{PinnedPlanID: pinned.PlanIdentifier, CurrentPlanID: current.PlanIdentifier, Environment: "production"}
 
-	covered, reason, err := h.confirmationCoversMemberWork(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", staticName("us"))
+	uncovered, err := svc.ConfirmationCoversMemberWork(t.Context(), api.ApplyConfirm{PinnedPlanID: "plan_gone", CurrentPlanID: current.PlanIdentifier})
 	require.NoError(t, err)
-	assert.False(t, covered)
-	assert.Equal(t, "target `us` is not the target the confirmed plan reviewed", reason)
+	assert.Equal(t, api.UncoveredWork{ConfirmedPlanMissing: true}, uncovered)
+
+	uncovered, err = svc.ConfirmationCoversMemberWork(t.Context(), confirm)
+	require.NoError(t, err)
+	assert.Equal(t, api.UncoveredWork{Difference: api.WorkTarget}, uncovered)
 	assert.Contains(t, logs.String(), "confirmed_deployment=eu confirmed_target=payments")
 	assert.Contains(t, logs.String(), "current_deployment=us current_target=payments")
 
 	current.Deployment = "eu"
-	_, _, err = h.confirmationCoversMemberWork(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", staticName("eu"))
+	_, err = svc.ConfirmationCoversMemberWork(t.Context(), confirm)
 	require.ErrorContains(t, err, "member plan listing unavailable", "an unchanged primary still needs the member plans to decide")
-}
-
-// When the primary target has work too, the refusal counts every target that
-// needs the change, the primary included, and says the comment showed only
-// that target's plan.
-func TestPendingRolloutMessageNamesTheTargetsThatNeedTheChange(t *testing.T) {
-	outcome := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 2, members: 2, others: 1, names: []string{"eu", "us"}, primary: "eu"}}
-
-	assert.Equal(t,
-		"Targets `eu`, `us` need this change. The comment this apply acts on showed only the plan of target `eu`, so nothing was applied. Run apply again for this environment to review and confirm each target's own plan.",
-		pendingRolloutMessage(outcome, false, "eu"))
 }
 
 // Every refusal of a pending rollout names the target the apply's own plan
@@ -489,10 +417,6 @@ func TestPendingRolloutMessageNamesThePrimaryTarget(t *testing.T) {
 		"converged, rollout blocked": {
 			outcome: reviewDriftOutcome{state: driftBlocked, summary: "deployment us could not be diffed", work: pending}, converged: true,
 			want: "Target `eu` already has this schema, but SchemaBot could not confirm that the other targets do (deployment us could not be diffed)",
-		},
-		"primary with work": {
-			outcome: reviewDriftOutcome{state: driftClean, work: pending},
-			want:    "The comment this apply acts on showed only the plan of target `eu`",
 		},
 	}
 	for name, tc := range cases {
@@ -539,15 +463,15 @@ func TestPrimaryTargetName(t *testing.T) {
 		"a plan with no target is named by its deployment, never with a trailing slash")
 
 	pinned := &storage.Plan{Deployment: "eu", Target: "payments-001"}
-	assert.Equal(t, "eu", roundMemberName(pinned, map[string]*storage.Plan{"us/payments-002": {Deployment: "us", Target: "payments-002"}}))
-	assert.Equal(t, "eu/payments-001", roundMemberName(pinned, map[string]*storage.Plan{"eu/payments-002": {Deployment: "eu", Target: "payments-002"}}),
+	assert.Equal(t, "eu", api.RoundMemberName(pinned, map[string]*storage.Plan{"us/payments-002": {Deployment: "us", Target: "payments-002"}}))
+	assert.Equal(t, "eu/payments-001", api.RoundMemberName(pinned, map[string]*storage.Plan{"eu/payments-002": {Deployment: "eu", Target: "payments-002"}}),
 		"a deployment with a second target in the round qualifies its members")
 }
 
 // A changed primary gets target-change guidance rather than claiming its
 // identical statements changed. The preview uses that same curated reason.
 func TestUnconfirmedWorkMessageForAChangedPrimary(t *testing.T) {
-	message := unconfirmedWorkMessage(memberWork{}, primaryTargetDifferenceReason("us", workTarget))
+	message := unconfirmedWorkMessage(memberWork{}, primaryTargetDifferenceReason("us", api.WorkTarget))
 	assert.Equal(t,
 		"This confirmation no longer covers what the apply would run: target `us` is not the target the confirmed plan reviewed, so nothing was applied. Run apply again for this environment to review and confirm each target's own plan.", message)
 	preview := PreviewConfirmationPrimaryTargetChanged()
@@ -568,77 +492,12 @@ func TestUnconfirmedWorkMessageNamesTheTargetWhosePlanChanged(t *testing.T) {
 	confirmed := plan("ALTER TABLE `orders` MODIFY COLUMN `region` varchar(255)")
 	unchanged := map[string]*storage.Plan{"us/payments-002": plan("ALTER TABLE `orders` ADD COLUMN `region` varchar(32)")}
 
-	covered, reason := roundCoversWork(staticName("eu/payments-001"), confirmed, plan("ALTER TABLE `orders` MODIFY COLUMN `region` varchar(32)"), unchanged, unchanged)
-	require.False(t, covered)
+	reason := uncoveredWorkReason(api.RoundCoversWork(confirmed, plan("ALTER TABLE `orders` MODIFY COLUMN `region` varchar(32)"), unchanged, unchanged), staticName("eu/payments-001"))
 	message := unconfirmedWorkMessage(memberWork{pending: 2, members: 2, names: []string{"eu/payments-001", "us/payments-002"}}, reason)
 	assert.Equal(t,
 		"Targets `eu/payments-001`, `us/payments-002` need this change. This confirmation no longer covers what the apply would run: the re-plan of target `eu/payments-001` differs from the confirmed plan in its statements, so nothing was applied. Run apply again for this environment to review and confirm each target's own plan.",
 		message)
 	assert.NotContains(t, message, "primary")
-}
-
-// An apply that does not run the other targets' plans runs the primary plan
-// alone, so the primary plan alone decides whether --defer-cutover has anything
-// to defer, and no other target's plan is read. The handler has no storage, so
-// reading one would fail the test.
-func TestDeferCutoverHasNothingToDefer_PrimaryPlanDecidesWhenNoOtherTargetRuns(t *testing.T) {
-	h := &Handler{}
-	direct := &apitypes.PlanResponse{PlanID: "plan-1", Changes: []*apitypes.SchemaChangeResponse{{
-		Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ExecutionMode: "direct"}},
-	}}}
-	engine := &apitypes.PlanResponse{PlanID: "plan-2", Changes: []*apitypes.SchemaChangeResponse{{
-		Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders"}},
-	}}}
-
-	nothingToDefer, err := h.deferCutoverHasNothingToDefer(t.Context(), direct, "staging", false)
-	require.NoError(t, err)
-	assert.True(t, nothingToDefer, "a primary plan of direct changes has no cutover to defer")
-
-	nothingToDefer, err = h.deferCutoverHasNothingToDefer(t.Context(), engine, "staging", false)
-	require.NoError(t, err)
-	assert.False(t, nothingToDefer, "a primary plan with an engine-driven change has a cutover to defer")
-}
-
-// --defer-cutover has a cutover to defer when any target the apply runs
-// carries an engine-driven change, whichever target that is. A target already
-// at the desired schema runs nothing, so it decides nothing either way.
-func TestRolloutAllChangesDirect(t *testing.T) {
-	directPrimary := &apitypes.PlanResponse{Changes: []*apitypes.SchemaChangeResponse{{
-		Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ExecutionMode: "direct"}},
-	}}}
-	enginePrimary := &apitypes.PlanResponse{Changes: []*apitypes.SchemaChangeResponse{{
-		Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders"}},
-	}}}
-	convergedPrimary := &apitypes.PlanResponse{}
-	plan := func(mode string) *storage.Plan {
-		return &storage.Plan{Namespaces: map[string]*storage.NamespacePlanData{
-			"orders": {Tables: []storage.TableChange{{Table: "orders", Operation: "alter", ExecutionMode: mode}}},
-		}}
-	}
-	converged := &storage.Plan{Namespaces: map[string]*storage.NamespacePlanData{"orders": {}}}
-
-	tests := []struct {
-		name    string
-		primary *apitypes.PlanResponse
-		members map[string]*storage.Plan
-		want    bool
-	}{
-		{name: "the primary target alone runs direct changes", primary: directPrimary, want: true},
-		{name: "the primary target is converged and another target runs only direct changes",
-			primary: convergedPrimary, members: map[string]*storage.Plan{"us": plan("direct"), "eu": converged}, want: true},
-		{name: "the primary target runs direct changes and another target runs an engine change",
-			primary: directPrimary, members: map[string]*storage.Plan{"us": plan("")}, want: false},
-		{name: "another target runs direct changes and the primary target runs an engine change",
-			primary: enginePrimary, members: map[string]*storage.Plan{"us": plan("direct")}, want: false},
-		{name: "every target runs only direct changes",
-			primary: directPrimary, members: map[string]*storage.Plan{"us": plan("direct")}, want: true},
-		{name: "no target has work", primary: convergedPrimary, members: map[string]*storage.Plan{"us": converged}, want: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, rolloutAllChangesDirect(tt.primary, tt.members))
-		})
-	}
 }
 
 // An apply that could not verify the other targets' plans tells the operator
@@ -650,7 +509,7 @@ func TestUnverifiedMemberWorkMessage(t *testing.T) {
 		"SchemaBot could not verify the other targets' plans, so nothing was applied. Run apply again, and see server logs if it persists.",
 		unverifiedMemberWorkMessage("the other targets' plans", "staging", true))
 	assert.Equal(t,
-		"SchemaBot could not verify the other targets' plans, so nothing was applied. The pending confirmation is preserved; re-run `schemabot apply-confirm -e staging` with the same flags, and see server logs if it persists.",
+		"SchemaBot could not verify the other targets' plans, so nothing was applied. The pending confirmation is preserved. Re-run `schemabot apply-confirm -e staging` with the same flags, and see server logs if it persists.",
 		unverifiedMemberWorkMessage("the other targets' plans", "staging", false))
 }
 
@@ -680,12 +539,12 @@ func TestSingleTargetConfirmationRefusesAStatementWhoseObjectsChanged(t *testing
 	for _, tc := range []struct {
 		name    string
 		current []storage.TableChange
-		want    workDifference
+		want    api.WorkDifference
 	}{
-		{name: "the reviewed column was replaced", current: []storage.TableChange{drop("attnum 7")}, want: workObjects},
-		{name: "the reviewed column is still there", current: []storage.TableChange{drop("attnum 3")}, want: workUnchanged},
+		{name: "the reviewed column was replaced", current: []storage.TableChange{drop("attnum 7")}, want: api.WorkObjects},
+		{name: "the reviewed column is still there", current: []storage.TableChange{drop("attnum 3")}, want: api.WorkUnchanged},
 		{name: "a statement the confirmed plan did not run", current: []storage.TableChange{drop("attnum 3"),
-			{Namespace: "public", Table: "users", Operation: "alter", DDL: addNote}}, want: workUnchanged},
+			{Namespace: "public", Table: "users", Operation: "alter", DDL: addNote}}, want: api.WorkUnchanged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pinned := planOf(1, "plan_reviewed", drop("attnum 3"))
@@ -694,17 +553,15 @@ func TestSingleTargetConfirmationRefusesAStatementWhoseObjectsChanged(t *testing
 				plans: map[string]*storage.Plan{pinned.PlanIdentifier: pinned, current.PlanIdentifier: current},
 			}}
 			var logs bytes.Buffer
-			h := &Handler{
-				service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, testLogger()),
-				logger:  slog.New(slog.NewTextHandler(&logs, nil)),
-			}
-			difference, tables, err := h.confirmationCoversPrimaryTarget(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", false)
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			h := &Handler{service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, logger), logger: logger}
+			difference, tables, err := h.service.ConfirmationCoversPrimaryTarget(t.Context(), api.ApplyConfirm{PinnedPlanID: pinned.PlanIdentifier, CurrentPlanID: current.PlanIdentifier, Environment: "production"}, false)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, difference)
-			if tc.want != workObjects {
+			if tc.want != api.WorkObjects {
 				assert.Empty(t, tables)
 			}
-			if tc.want == workObjects {
+			if tc.want == api.WorkObjects {
 				assert.Equal(t, []string{"users"}, tables)
 				assert.Contains(t, logs.String(), "a reviewed statement now acts on objects the confirmed plan did not record")
 				assert.Contains(t, logs.String(), "pending_plan_id=plan_reviewed plan_id=plan_current tables=[users]")
@@ -735,7 +592,7 @@ func TestObjectsChangedSinceReview(t *testing.T) {
 		}}},
 		Shards: []storage.ShardPlan{{Namespace: "public", Shard: "-80", Changes: []storage.TableChange{change("events", "a")}}},
 	}
-	assert.Empty(t, objectsChangedSinceReview(reviewed, same))
+	assert.Empty(t, api.ObjectsChangedSinceReview(reviewed, same))
 
 	changed := &storage.Plan{
 		Namespaces: map[string]*storage.NamespacePlanData{"public": {Tables: []storage.TableChange{
@@ -746,6 +603,6 @@ func TestObjectsChangedSinceReview(t *testing.T) {
 			{Namespace: "public", Shard: "80-", Changes: []storage.TableChange{change("events", "z")}},
 		},
 	}
-	assert.Equal(t, []string{"events", "users"}, objectsChangedSinceReview(reviewed, changed),
+	assert.Equal(t, []string{"events", "users"}, api.ObjectsChangedSinceReview(reviewed, changed),
 		"shard 80- ran no reviewed statement, so only shard -80's record is compared")
 }

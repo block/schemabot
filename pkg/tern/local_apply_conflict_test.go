@@ -1729,8 +1729,8 @@ func TestBlockingTaskComposesTheWholeRefusal(t *testing.T) {
 		apply:          &storage.Apply{ApplyIdentifier: "apply-holding", State: state.Apply.Stopped},
 	}
 	assert.Equal(t,
-		"table xfers shard -40 (task task-holding) is held by a schema change (stopped); "+
-			"it holds the database until it is started or cancelled",
+		"table xfers shard -40 (task task-holding) is held by a schema change (stopped). "+
+			"It holds the database until it is started or cancelled",
 		held.describe())
 
 	unloadable := blockingTask{
@@ -1781,7 +1781,7 @@ func TestBlockingTaskNamesTheHolderNotTheEngineIdentifier(t *testing.T) {
 		table:          "xfers",
 		apply:          &storage.Apply{ApplyIdentifier: "apply-holding", State: state.Apply.Stopped},
 	}
-	assert.Contains(t, anonymous.describe(), "is held by a schema change (stopped);")
+	assert.Contains(t, anonymous.describe(), "is held by a schema change (stopped). It holds")
 }
 
 // A state whose next move is not certain gets no resolution line rather than a

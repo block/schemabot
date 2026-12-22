@@ -8,11 +8,11 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -63,9 +63,7 @@ func TestUpdateCheckRecordForApplyStart_ConvergesWhenApplyAlreadyTerminal(t *tes
 	// after writing stored state. Point GitHub at an unrouted test server: the
 	// stored updates (the behavior under test) land first, and the GitHub
 	// refresh fails gracefully without a real installation.
-	ghClient := gh.NewClient(nil)
-	ghClient.BaseURL, err = url.Parse("http://127.0.0.1:0/")
-	require.NoError(t, err)
+	ghClient := newGitHubClient(t, gh.WithURLs(new("http://127.0.0.1:0/"), nil))
 	installClient := ghclient.NewInstallationClient(ghClient, logger)
 	factory := &fakeClientFactory{client: installClient}
 	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
@@ -161,9 +159,7 @@ func TestUpdateCheckRecordForApplyStart_KeepsInProgressForRunningApply(t *testin
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	svc := api.New(st, &api.ServerConfig{}, nil, logger)
 
-	ghClient := gh.NewClient(nil)
-	ghClient.BaseURL, err = url.Parse("http://127.0.0.1:0/")
-	require.NoError(t, err)
+	ghClient := newGitHubClient(t, gh.WithURLs(new("http://127.0.0.1:0/"), nil))
 	installClient := ghclient.NewInstallationClient(ghClient, logger)
 	factory := &fakeClientFactory{client: installClient}
 	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
@@ -243,9 +239,7 @@ func TestUpdateCheckRecordForApplyStart_ApplyRowNamesTheTargetsItRan(t *testing.
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	svc := api.New(st, &api.ServerConfig{}, nil, logger)
 
-	ghClient := gh.NewClient(nil)
-	ghClient.BaseURL, err = url.Parse("http://127.0.0.1:0/")
-	require.NoError(t, err)
+	ghClient := newGitHubClient(t, gh.WithURLs(new("http://127.0.0.1:0/"), nil))
 	installClient := ghclient.NewInstallationClient(ghClient, logger)
 	factory := &fakeClientFactory{client: installClient}
 	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())

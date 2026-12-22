@@ -77,6 +77,8 @@ type options struct {
 // for a server GitHub cannot reach, such as one on a laptop: the server only
 // makes outbound requests to GitHub, with nothing in between. It refuses an
 // App whose webhook points at a server, which already acts on those events.
+//
+// Documented in docs/embedding.md (Options); update it in the same change.
 func WithDeliveryPolling() Option {
 	return func(o *options) { o.pollDeliveries = true }
 }
@@ -92,6 +94,8 @@ func withLocalHosting() Option {
 
 // WithLogger sets the logger Run uses. A nil logger is ignored so Run keeps
 // slog.Default(); when unset, Run uses slog.Default().
+//
+// Documented in docs/embedding.md (Options); update it in the same change.
 func WithLogger(logger *slog.Logger) Option {
 	return func(o *options) {
 		if logger != nil {
@@ -107,6 +111,8 @@ func WithLogger(logger *slog.Logger) Option {
 // threads it into the data-plane client factory (so the gRPC/router path uses it
 // too). Inputs are validated when Run registers them, failing startup on a bad
 // type or nil factory. Registering the same type twice keeps the last factory.
+//
+// Documented in docs/embedding.md (Register a custom engine); update it in the same change.
 func WithEngine(databaseType string, factory tern.EngineFactory) Option {
 	return func(o *options) {
 		if o.engines == nil {
@@ -117,6 +123,8 @@ func WithEngine(databaseType string, factory tern.EngineFactory) Option {
 }
 
 // WithBuildInfo sets the build identifiers logged on startup.
+//
+// Documented in docs/embedding.md (Options); update it in the same change.
 func WithBuildInfo(version, commit, date string) Option {
 	return func(o *options) {
 		o.version = version
@@ -363,6 +371,17 @@ func watchForShutdownSignal(ctx context.Context) (context.Context, <-chan os.Sig
 // server is stopped from under them.
 const grpcDrainTimeout = 10 * time.Second
 
+// serverReadHeaderTimeout bounds how long the HTTP and metrics servers wait
+// for a request's headers, so a client that opens a connection and sends its
+// headers slowly cannot hold the connection for the whole read timeout.
+const serverReadHeaderTimeout = 10 * time.Second
+
+// serverMaxHeaderBytes caps the size of a request's headers on the HTTP and
+// metrics servers. Webhook deliveries, API calls, and metric scrapes all send
+// headers far smaller than this. Without it net/http accepts up to 1 MiB of
+// headers on every request.
+const serverMaxHeaderBytes = 64 << 10
+
 // stopGRPCServer ends the gRPC server, letting in-flight RPCs finish within
 // drainTimeout and stopping them once it is spent.
 //
@@ -412,7 +431,7 @@ func logShutdownCause(ctx context.Context, logger *slog.Logger, signalled <-chan
 }
 
 // Run starts the SchemaBot server with the given configuration and blocks until
-// it receives SIGINT/SIGTERM or either HTTP server fails, then shuts down
+// it receives SIGINT/SIGTERM or any of its listeners fails, then shuts down
 // gracefully. The storage DSN is resolved from cfg (falling back to the
 // STORAGE_DSN env var, then MYSQL_DSN);
 // PORT and GRPC_PORT are read from the environment. Prometheus metrics are
@@ -568,9 +587,12 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 		go func() {
 			srv.logger.Info("starting gRPC server", "port", grpcPort)
 			// Serve returns ErrServerStopped on GracefulStop during normal
-			// shutdown; that is expected, not an error worth alerting on.
+			// shutdown, which is expected. Any other return means the gRPC
+			// port has stopped accepting RPCs, so the run shuts down as it
+			// does when the HTTP or metrics listener fails, rather than
+			// staying up with a port that answers nothing.
 			if err := grpcServer.Serve(grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-				srv.logger.Error("gRPC server error", "port", grpcPort, "error", err)
+				errCh <- fmt.Errorf("grpc server on port %s: %w", grpcPort, err)
 			}
 		}()
 		defer stopGRPCServer(grpcServer, srv.logger, grpcDrainTimeout)
@@ -581,33 +603,40 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 	srv.Start(backgroundCtx)
 
 	server := &http.Server{
-		Handler:      srv.Handler(),
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    serverMaxHeaderBytes,
 	}
 
 	metricsMux := http.NewServeMux()
 	metricsMux.Handle("GET /metrics", srv.MetricsHandler())
 	metricsServer := &http.Server{
-		Handler:      metricsMux,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Handler:           metricsMux,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    serverMaxHeaderBytes,
 	}
 
-	go func() {
+	// Each Serve closes its listener when it returns, so the run waits for both
+	// before it returns and holds no socket afterwards.
+	var serving sync.WaitGroup
+	serving.Go(func() {
 		srv.logger.Info("starting http server", "port", port)
 		if err := server.Serve(httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http server: %w", err)
 		}
-	}()
-	go func() {
+	})
+	serving.Go(func() {
 		srv.logger.Info("starting metrics server", "port", metricsPort)
 		if err := metricsServer.Serve(metricsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("metrics server: %w", err)
 		}
-	}()
+	})
 
 	if poller != nil {
 		poller.Start(backgroundCtx)
@@ -645,6 +674,9 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 
 	srv.logger.Info("shutting down server")
 	shutdownErr := errors.Join(server.Shutdown(shutdownCtx), metricsServer.Shutdown(shutdownCtx))
+	// A Serve that had not started when Shutdown ran returns as soon as it
+	// starts, closing its listener on the way out.
+	serving.Wait()
 	return errors.Join(runErr, shutdownErr)
 }
 
@@ -735,6 +767,20 @@ func registerPlanetScaleMTLS(cfg *api.ServerConfig, logger *slog.Logger) error {
 	return nil
 }
 
+// validateConfigForBuild runs the config checks Build makes before it opens
+// anything. A host that builds its config without the YAML loader skips
+// Validate, so these hold it to the same rules: the experimental Strata gate,
+// the storage retention windows, and the retired keys that fail startup.
+func validateConfigForBuild(cfg *api.ServerConfig) error {
+	if err := cfg.ValidateExperimentalStrata(); err != nil {
+		return err
+	}
+	if err := validateStorageRetentionWindows(cfg); err != nil {
+		return err
+	}
+	return cfg.ValidateRetiredKeys()
+}
+
 // Build constructs a SchemaBot server from cfg without opening any listener. It
 // resolves and migrates storage, constructs the service, registers
 // embedder-supplied engines, builds the webhook runtime and (when a target
@@ -742,11 +788,10 @@ func registerPlanetScaleMTLS(cfg *api.ServerConfig, logger *slog.Logger) error {
 // and telemetry, and returns a Server. The caller wires it to a transport
 // (RegisterGRPC / Handler), starts background work (Start), and releases
 // resources (Close). Run is Build plus SchemaBot's own gRPC/HTTP listeners.
+//
+// Documented in docs/embedding.md (The embedding seam); update it in the same change.
 func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server, error) {
-	if err := cfg.ValidateExperimentalStrata(); err != nil {
-		return nil, err
-	}
-	if err := validateStorageRetentionWindows(cfg); err != nil {
+	if err := validateConfigForBuild(cfg); err != nil {
 		return nil, err
 	}
 	o := options{logger: slog.Default()}
@@ -765,6 +810,7 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 		logger = logger.With("schemabot_version", version)
 	}
 	logger.Info("building server", "version", version, "commit", o.commit, "built", o.date)
+	cfg.WarnRetiredKeys(logger)
 
 	queues, err := sqspublisher.NewDestinations(ctx, cfg.SQSChangeEvents)
 	if err != nil {
@@ -966,6 +1012,8 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 // deployment's startup-probe budget: the HTTP listener (and with it /livez)
 // only starts after boot completes, so the startup probe is what bounds a pod
 // whose storage never becomes reachable.
+//
+// Documented in docs/embedding.md (Lifecycle rules); update it in the same change.
 const (
 	storageBootRetryBudget   = 8 * time.Minute
 	storageBootRetryInterval = 5 * time.Second
@@ -1147,8 +1195,8 @@ func pinnedStorageDSN(dialect schema.Dialect, bootDSN string, cfg *api.ServerCon
 				"booted_against", boot.String(),
 				"now_configured", resolved.String(),
 				"dialect", dialect)
-			return "", fmt.Errorf("the configured storage now names %s, but this server booted against %s; "+
-				"its storage schema was converged on the database it booted against, so restart it to adopt the new storage", resolved, boot)
+			return "", fmt.Errorf("the configured storage now names %s, but this server booted against %s. "+
+				"Its storage schema was converged on the database it booted against, so restart it to adopt the new storage", resolved, boot)
 		}
 		return next, nil
 	}
@@ -1232,6 +1280,8 @@ func (s *Server) Service() *api.Service { return s.svc }
 // a few thousand tables is refused with ResourceExhausted. Construct gs with
 // grpc.MaxRecvMsgSize(tern.DefaultMaxRecvMsgBytes), as the server Run serves
 // does.
+//
+// Documented in docs/embedding.md (The embedding seam, Lifecycle rules); update it in the same change.
 func (s *Server) RegisterGRPC(ctx context.Context, gs *grpc.Server) error {
 	client := s.dataPlaneClient
 	if client == nil {
@@ -1327,6 +1377,8 @@ func (s *Server) MetricsHandler() http.Handler {
 // The operator starts claiming work as soon as Start returns, so an embedder
 // binds its own listeners before calling it: a process that then fails to bind
 // would exit holding claims a peer has to wait out.
+//
+// Documented in docs/embedding.md (The embedding seam, Lifecycle rules); update it in the same change.
 func (s *Server) Start(ctx context.Context) {
 	s.reconcile = s.webhook.StartTerminalOutcomeReconciliation(ctx, s.logger)
 	if s.targetResolver != nil {
@@ -1412,6 +1464,8 @@ func (s *Server) stopTargetProbe() {
 // declared, alongside what its stage gives up by expiring; none of them gives up
 // anything another process cannot redo or reclaim, which is what makes stopping
 // the right move when the wait is the thing holding the process open.
+//
+// Documented in docs/embedding.md (Lifecycle rules); update it in the same change.
 func (s *Server) Close() error {
 	s.stopTargetProbe()
 	s.webhook.stopQuotaProbes()
@@ -1499,7 +1553,7 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 	// Single-database fallback selects the one database in config with a local
 	// DSN for env. It requires an environment to select against.
 	if env == "" {
-		return nil, fmt.Errorf("TERN_ENVIRONMENT is required for single-database gRPC mode; set it or configure target_resolver")
+		return nil, fmt.Errorf("TERN_ENVIRONMENT is required for single-database gRPC mode. Set it or configure target_resolver")
 	}
 
 	// A single LocalClient serves exactly one database, so selection must be
@@ -1520,7 +1574,7 @@ func buildGRPCTernClient(ctx context.Context, config *api.ServerConfig, st stora
 	case 1:
 		// Exactly one database matches — serve it below.
 	default:
-		return nil, fmt.Errorf("environment %q matches %d databases with local DSNs (%s); single-database gRPC mode serves one database — configure target_resolver to route multiple", env, len(matches), strings.Join(matches, ", "))
+		return nil, fmt.Errorf("environment %q matches %d databases with local DSNs (%s). Single-database gRPC mode serves one database. Configure target_resolver to route several", env, len(matches), strings.Join(matches, ", "))
 	}
 
 	dbName := matches[0]
@@ -1660,6 +1714,11 @@ func buildWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Service, logge
 	return buildSingleAppWebhookRuntime(serverConfig, svc, logger)
 }
 
+// buildSingleAppWebhookRuntime resolves the single App's private key once, at
+// startup, and holds it for the life of the process.
+// Documented in docs/github-app-setup.md (Rotating the Private Key);
+// update it in the same change.
+// Its log message is quoted there and checked by TestKeyRotationLogLinesAreDocumented.
 func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Service, logger *slog.Logger) (webhookRuntime, error) {
 	// The credentials are resolved once and the outcome decides the runtime.
 	// An App that is not configured, or whose credentials are declared but not
@@ -1702,7 +1761,7 @@ func buildSingleAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servi
 	if previousRepoWebhookSecret != "" && repoWebhookSecret == "" {
 		// Rotating to an empty secret would turn repository webhook dispatch
 		// off and refuse every delivery still signed with the old secret.
-		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set but github.repo-webhook-secret resolved to an empty value; set repo-webhook-secret to the new secret")
+		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set but github.repo-webhook-secret resolved to an empty value. Set repo-webhook-secret to the new secret")
 	}
 
 	ghClient := ghclient.NewClient(creds.AppID, []byte(creds.PrivateKey), logger,
@@ -1777,7 +1836,9 @@ func disabledWebhookRuntime(logger *slog.Logger) webhookRuntime {
 // resolves the remaining per-App credentials (private key, webhook secret)
 // and assembles the dispatch tables and ClientSet. Any resolution error
 // fails startup so a misconfigured multi-App deployment never serves the
-// webhook endpoint.
+// webhook endpoint. Each App's private key is read once, at startup.
+// Documented in docs/github-app-setup.md (Rotating the Private Key);
+// update it in the same change.
 func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Service, logger *slog.Logger) (webhookRuntime, error) {
 	appsByID, err := serverConfig.ResolveGitHubAppsByID()
 	if err != nil {
@@ -1809,11 +1870,11 @@ func buildMultiAppWebhookRuntime(serverConfig *api.ServerConfig, svc *api.Servic
 	// secret being rotated out has nothing to verify here. Refuse it rather
 	// than accept a rotation that does nothing.
 	if serverConfig.GitHub.PreviousRepoWebhookSecret != "" {
-		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set, but repository webhooks are not served when apps: is configured; remove it")
+		return webhookRuntime{}, fmt.Errorf("github.previous-repo-webhook-secret is set, but repository webhooks are not served when apps: is configured. Remove it")
 	}
 	for _, e := range entries {
 		if e.cfg.PreviousRepoWebhookSecret != "" {
-			return webhookRuntime{}, fmt.Errorf("app %q sets previous-repo-webhook-secret, but repository webhooks are not served when apps: is configured; remove it", e.name)
+			return webhookRuntime{}, fmt.Errorf("app %q sets previous-repo-webhook-secret, but repository webhooks are not served when apps: is configured. Remove it", e.name)
 		}
 		privateKey, err := e.cfg.ResolvePrivateKey()
 		if err != nil {
@@ -1909,6 +1970,8 @@ func getEnv(key, defaultValue string) string {
 // so a malformed value ("off", "disabled") is treated as intent to disable —
 // an operator reaching for a kill switch mid-incident must get the
 // switched-off behavior, not a warning in pod logs they are not watching.
+//
+// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 func webhookReconcileSynthesisOptions(logger *slog.Logger) []webhook.HandlerOption {
 	if value := os.Getenv("WEBHOOK_RECONCILE_SYNTHESIS"); value != "" {
 		enabled, err := strconv.ParseBool(value)
@@ -1946,6 +2009,8 @@ func webhookReconcileScanBoundsOptions(logger *slog.Logger) []webhook.HandlerOpt
 
 // parseWebhookReconcileScanBounds reads the scan-bound environment variables,
 // returning zero for each that is unset or rejected.
+//
+// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 func parseWebhookReconcileScanBounds(logger *slog.Logger) (maxPages int, lookback time.Duration) {
 	if value := os.Getenv("WEBHOOK_RECONCILE_MAX_PAGES"); value != "" {
 		switch parsed, err := strconv.Atoi(value); {
@@ -1986,6 +2051,8 @@ func parseWebhookReconcileScanBounds(logger *slog.Logger) (maxPages int, lookbac
 // A server that does not run the webhook reconciler is checked too: it shares
 // its storage with deployments that do, and a deployment that omits the
 // variable runs the default lookback.
+//
+// Documented in docs/webhook-recovery.md (Page budget and the cursor); update it in the same change.
 func validateStorageRetentionWindows(cfg *api.ServerConfig) error {
 	if !cfg.StorageRetentionEnabled() {
 		return nil
@@ -2002,8 +2069,8 @@ func validateStorageRetentionWindows(cfg *api.ServerConfig) error {
 		return nil
 	}
 	return fmt.Errorf("storage_retention.webhook_events is %s, shorter than the %s the webhook reconciler still reads: "+
-		"its lookback is %s (WEBHOOK_RECONCILE_LOOKBACK, or its default when unset) plus a %s grace plus a %s failed-delivery cool-off; "+
-		"set storage_retention.webhook_events to at least %s, or shorten WEBHOOK_RECONCILE_LOOKBACK",
+		"its lookback is %s (WEBHOOK_RECONCILE_LOOKBACK, or its default when unset) plus a %s grace plus a %s failed-delivery cool-off. "+
+		"Set storage_retention.webhook_events to at least %s, or shorten WEBHOOK_RECONCILE_LOOKBACK",
 		window, coverage.Total(), coverage.Lookback, coverage.Grace, coverage.FailedCoverageCoolOff, coverage.Total())
 }
 
@@ -2067,6 +2134,8 @@ func parseSynchronizeQuietPeriod(logger *slog.Logger) time.Duration {
 // value ("off", "disabled") is treated as intent to disable — an operator
 // reaching for a kill switch mid-incident must get the switched-off behavior,
 // not a warning in pod logs they are not watching.
+//
+// Documented in docs/webhook-recovery.md (Recovery from a lost `check_suite` or `pull_request` event); update it in the same change.
 func checkSuiteRecoveryOptions(logger *slog.Logger) []webhook.HandlerOption {
 	if value := os.Getenv("WEBHOOK_CHECK_SUITE_RECOVERY"); value != "" {
 		enabled, err := strconv.ParseBool(value)
@@ -2090,7 +2159,7 @@ func checkSuiteRecoveryOptions(logger *slog.Logger) []webhook.HandlerOption {
 // function. The local host injects its private-token authorizer separately and
 // rejects service authentication configuration before Build.
 func buildServerAuthorizer(ctx context.Context, cfg *api.ServerConfig, logger *slog.Logger) (auth.Authorizer, error) {
-	return buildAuthorizer(ctx, cfg.Auth, cfg.PRCommandAuthorization.AdminTeams, cfg.ScopedWriteGroupUnion(), logger)
+	return buildAuthorizer(ctx, cfg.Auth, cfg.PRCommandAuthorization.AdminTeams, cfg.ScopedWriteGroupUnion(), cfg.ControlGroupUnion(), logger)
 }
 
 // buildAuthorizer selects the API authorizer from config. The default
@@ -2100,8 +2169,9 @@ func buildServerAuthorizer(ctx context.Context, cfg *api.ServerConfig, logger *s
 // rather than silently disabling auth.
 // operatorGroups is the union of every database's operator_groups; forward-auth
 // admits its members to the write tier, with per-database enforcement in the
-// handlers.
-func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, operatorGroups []string, logger *slog.Logger) (auth.Authorizer, error) {
+// handlers. controlGroups is the union of every database's control_groups;
+// forward-auth admits its members to the control tier only.
+func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, operatorGroups, controlGroups []string, logger *slog.Logger) (auth.Authorizer, error) {
 	// Embedders can pass a config that never went through the config
 	// loader's validation. Validate it here, before choosing an
 	// authenticator, so a rule the loader enforces, such as tokens listed
@@ -2138,6 +2208,7 @@ func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, opera
 			"read_groups", len(fa.ReadGroups),
 			"write_groups", len(fa.WriteGroups),
 			"operator_groups", len(operatorGroups),
+			"control_groups", len(controlGroups),
 			"trusted_gateway_spiffe", len(fa.TrustedGatewaySPIFFE),
 			"read_service_spiffe", len(fa.ReadServiceSPIFFE),
 			"trusted_mesh_loopback_sources", len(fa.TrustedMeshLoopbackSources))
@@ -2150,6 +2221,7 @@ func buildAuthorizer(ctx context.Context, cfg api.AuthConfig, adminGroups, opera
 			ReadGroups:                 fa.ReadGroups,
 			WriteGroups:                fa.WriteGroups,
 			OperatorGroups:             operatorGroups,
+			ControlGroups:              controlGroups,
 			TrustedGatewaySPIFFE:       fa.TrustedGatewaySPIFFE,
 			CallerSPIFFEHeader:         fa.CallerSPIFFEHeader,
 			ReadServiceSPIFFE:          fa.ReadServiceSPIFFE,

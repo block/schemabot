@@ -107,7 +107,7 @@ func TestQueryOneFailsClosedOnMultipleMatches(t *testing.T) {
 	_, err := c.QueryOne(t.Context(), map[string]string{"name": "orders"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "2 etre")
-	assert.Contains(t, err.Error(), "expected exactly one")
+	assert.Contains(t, err.Error(), "but exactly one was expected")
 }
 
 func TestQueryOnePropagatesQueryError(t *testing.T) {

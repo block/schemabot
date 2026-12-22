@@ -57,7 +57,7 @@ func TestRenderMultiDeploymentApplyComment_BarrierInProgress(t *testing.T) {
 	// Single next-action points at the cutover-ready deployment, even though the
 	// aggregate is still running. The apply was not deferred, so SchemaBot cuts
 	// eu over itself and the comment offers no command to run.
-	assert.Contains(t, out, "SchemaBot will run the cutover for `eu` next — no action needed.")
+	assert.Contains(t, out, "SchemaBot will run the cutover for `eu` next. No action is needed.")
 	assert.NotContains(t, out, "To run the cutover")
 	assert.NotContains(t, out, "schemabot cutover")
 
@@ -125,7 +125,7 @@ func TestRenderMultiDeploymentApplyComment_TerminalFailureOffersRetry(t *testing
 	})
 
 	footer := out[strings.LastIndex(out, "\n---\n"):]
-	assert.Contains(t, footer, "To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:\n```\nschemabot apply -e production\n```\n")
+	assert.Contains(t, footer, "After you fix the error above, retry with:\n```\nschemabot apply -e production\n```\n")
 	assert.NotContains(t, out, "schemabot stop")
 	assert.NotContains(t, out, "schemabot revert")
 	assert.NotContains(t, out, presentation.RetryOnceSettledNote)
@@ -449,7 +449,7 @@ func TestRenderMultiDeploymentApplySummaryComment_FailedDeploymentSummary(t *tes
 	// The failed deployment's section carries the single-deployment summary's
 	// error and retry guidance.
 	assert.Contains(t, out, "lock wait timeout")
-	assert.Contains(t, out, presentation.RetryLabel+":")
+	assert.Contains(t, out, presentation.RetryLabel("")+":")
 }
 
 // When the first deployment's engine rejects the change before copying a
@@ -579,7 +579,7 @@ func TestRenderMultiDeploymentApplyComment_NoNextActionWhenCompleted(t *testing.
 	assert.NotContains(t, out, "schemabot cutover")
 	assert.NotContains(t, out, "schemabot revert")
 	assert.NotContains(t, out, "To resume:")
-	assert.NotContains(t, out, "To retry")
+	assert.NotContains(t, out, "retry with:")
 	assert.NotContains(t, out, "Last updated")
 }
 
@@ -718,7 +718,7 @@ func TestRenderMultiDeploymentApplyComment_RolledUpTargetsDivergeByChange(t *tes
 	)
 
 	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**targets `testapp-001`, `testapp-003`**\n```sql\nALTER TABLE `orders`\n    ADD COLUMN `note` text;\n```\n")
-	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**target `testapp-002`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note`(`note`);\n```\n")
+	assert.Contains(t, out, "**`orders`**: "+ui.ProgressBarRowCopy(50)+" 50.00%\n\n**target `testapp-002`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note` (`note`);\n```\n")
 	assert.NotContains(t, out, "####", "lines replace the per-group headings")
 	assert.Equal(t, 1, strings.Count(out, "ADD COLUMN `note`"))
 	assert.Equal(t, 1, strings.Count(out, "ADD INDEX `idx_note`"))
@@ -747,7 +747,7 @@ func TestRenderMultiDeploymentApplyComment_WideTargetSubsetKeepsItsNames(t *test
 	out := renderTargets(presentation.Derive(ops), details...)
 
 	assert.Contains(t, out, "<details>\n<summary><b>9 of 10 targets</b></summary>\n\n"+strings.Join(names, ", ")+"\n\n</details>\n\n```sql\nALTER TABLE `orders`\n    ADD COLUMN `note` text;\n```\n")
-	assert.Contains(t, out, "**target `testapp-010`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note`(`note`);\n```\n")
+	assert.Contains(t, out, "**target `testapp-010`**\n```sql\nALTER TABLE `orders`\n    ADD INDEX `idx_note` (`note`);\n```\n")
 }
 
 // Rolled-up targets that run different DDL each point a cut block at the
@@ -773,8 +773,8 @@ func TestRenderMultiDeploymentApplyComment_RolledUpCutDDLNamesEachGroupsStoredPl
 	)
 
 	assert.LessOrEqual(t, len(out), commentBodyLimit-applyCommentAppendReserve)
-	assert.Contains(t, out, "the full plan for `testapp-001` is available from the CLI with `acme schemabot list-plans -e production plan_001` (every target named above runs the same DDL).")
-	assert.Contains(t, out, "the full plan for this target is available from the CLI with `acme schemabot list-plans -e production plan_002`.")
+	assert.Contains(t, out, "The full plan for `testapp-001` is available from the CLI with `acme schemabot list-plans -e production plan_001` (every target named above runs the same DDL).")
+	assert.Contains(t, out, "The full plan for this target is available from the CLI with `acme schemabot list-plans -e production plan_002`.")
 	assert.NotContains(t, out, "plan_003", "a line names only its first target's plan")
 }
 
@@ -797,7 +797,7 @@ func TestRenderMultiDeploymentApplyComment_SoleGroupCutDDLSpeaksOnlyForReporting
 	silent := func(database string) *ApplyStatusCommentData {
 		return &ApplyStatusCommentData{Database: database, State: state.Apply.Running, ApplyID: "apply-123", Environment: "production", Engine: storage.EngineSpirit}
 	}
-	const pointer = "_DDL truncated to fit GitHub's comment size limit; the full plan for `testapp-001` is available from the CLI with `acme schemabot list-plans -e production plan_001`"
+	const pointer = "_DDL truncated to fit GitHub's comment size limit. The full plan for `testapp-001` is available from the CLI with `acme schemabot list-plans -e production plan_001`"
 
 	t.Run("every target reports", func(t *testing.T) {
 		out := renderTargets(model, reporting("testapp_001", "plan_001"), reporting("testapp_002", "plan_002"), reporting("testapp_003", "plan_003"))
@@ -1162,7 +1162,7 @@ func TestRenderMultiDeploymentApplyComment_DeferredCutoverOffersCommand(t *testi
 
 	assert.Contains(t, out, "To run the cutover for `eu`:\n```\nschemabot cutover apply-123 -e production\n```")
 	assert.NotContains(t, out, "--deployment")
-	assert.NotContains(t, out, "no action needed")
+	assert.NotContains(t, out, "No action is needed")
 }
 
 // A cutover suggestion names the member it applies to, so an operator reading it
@@ -1235,7 +1235,7 @@ func TestRenderMultiDeploymentApplyComment_HostileMemberNamesCannotWriteMarkdown
 		Environment: "production",
 	})
 	assert.NotContains(t, automatic, "\n## Injected")
-	assert.Contains(t, automatic, "SchemaBot will run the cutover for `` us` ## Injected [click](https://example.invalid) `` next — no action needed.")
+	assert.Contains(t, automatic, "SchemaBot will run the cutover for `` us` ## Injected [click](https://example.invalid) `` next. No action is needed.")
 }
 
 // Every control command addresses the whole apply, so a rollout writes its
@@ -1316,7 +1316,7 @@ func TestRenderMultiDeploymentApplyComment_LiveMemberKeepsStopBesideThePendingAc
 		},
 		"automatic cutover ready beside a copying sibling": {
 			ops:  []presentation.Operation{barrierOp("us", so.WaitingForCutover), barrierOp("eu", so.Running)},
-			lead: "SchemaBot will run the cutover for `us` next — no action needed.\n",
+			lead: "SchemaBot will run the cutover for `us` next. No action is needed.\n",
 		},
 		"revert window beside a running sibling": {
 			ops:  []presentation.Operation{rollingOp("us", so.RevertWindow), rollingOp("eu", so.Running)},
@@ -1424,7 +1424,7 @@ func TestRenderMultiDeploymentApplyComment_PausedRolloutWithPendingCutoverShares
 		cutoverLine  string
 	}{
 		{name: "deferred", deferCutover: true, cutoverLine: "To run the cutover for `us`:\n```\nschemabot cutover apply-123 -e production\n```\n"},
-		{name: "automatic", cutoverLine: "SchemaBot will run the cutover for `us` next — no action needed.\n"},
+		{name: "automatic", cutoverLine: "SchemaBot will run the cutover for `us` next. No action is needed.\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := RenderMultiDeploymentApplyComment(MultiDeploymentApplyData{
@@ -1958,7 +1958,7 @@ func TestRenderMultiDeploymentApplyComment_EveryDeploymentAlreadyHadTheChange(t 
 			assert.Contains(t, out, "- ✅ `eu` — already had it (2 targets)\n")
 			assert.Contains(t, out, "<summary>✅ primary — already had it (2 targets)</summary>")
 			assert.Contains(t, out, "<summary>✅ eu — already had it (2 targets)</summary>")
-			assert.Equal(t, 2, strings.Count(out, "_Every target already had this schema; nothing ran._"))
+			assert.Equal(t, 2, strings.Count(out, "_Every target already had this schema, so nothing ran._"))
 			assert.NotContains(t, out, "(0 targets)")
 		})
 	}
@@ -2359,9 +2359,10 @@ func TestRenderMultiDeploymentApplyComment_TableByTableRolloutCountsTables(t *te
 }
 
 // An operator stopped a rollout with testapp-001 done and testapp-002 part-way
-// through `orders`. The table reads as stopped and lists its targets, the
-// stopped one saying where it stopped, since that is where it resumes: the
-// lines the CLI's progress view prints for the same rollout.
+// through `orders`. The table's line says how far the copy got across both
+// targets, with the rows they copied, and lists its targets, the stopped one
+// saying where it stopped, since that is where it resumes: the lines the CLI's
+// progress view prints for the same rollout.
 func TestRenderMultiDeploymentApplyComment_StoppedTableListsWhereEachTargetStopped(t *testing.T) {
 	model := presentation.Derive([]presentation.Operation{
 		parallelTarget("primary", "testapp-001", so.Completed),
@@ -2377,8 +2378,8 @@ func TestRenderMultiDeploymentApplyComment_StoppedTableListsWhereEachTargetStopp
 		orders("testapp_002", state.Task.Stopped, 400),
 	)
 
-	assert.Contains(t, out, "**`orders`**: ⏹️ Stopped\n", "%s", out)
-	assert.Contains(t, out, "- Targets: 2 (1 stopped, 1 complete)\n  - ✓ `testapp-001`: 1,000 rows\n  - ○ `testapp-002`: stopped at 40.00% · 400 / 1,000 rows\n", "%s", out)
+	assert.Contains(t, out, "**`orders`**: 🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧🟧⬜⬜⬜⬜⬜⬜ ⏹️ Stopped at 70.00%\n", "%s", out)
+	assert.Contains(t, out, "- Rows: 1,400 / 2,000\n- Targets: 2 (1 stopped, 1 complete)\n  - ✓ `testapp-001`: 1,000 rows\n  - ○ `testapp-002`: stopped at 40.00% · 400 / 1,000 rows\n", "%s", out)
 }
 
 // A rollout of `orders` then `refunds` table by table is stopped while both

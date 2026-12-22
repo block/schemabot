@@ -129,6 +129,11 @@ func authoredMessageSamples(t *testing.T) []authoredMessageSample {
 		add("pending drops list, "+code, code, decodeErrorMessage(t, rec, tc.status, code))
 	}
 
+	// checkpoint_expired: a start on a stopped apply whose checkpoint expired.
+	expiredStart := newCheckpointExpiredFixture(t, windowMetadata(t, apitypes.ResumeWindow{State: apitypes.ResumeWindowClosed}))
+	add("start, checkpoint expired", apitypes.ErrCodeCheckpointExpired,
+		decodeErrorMessage(t, expiredStart.postStart(t), http.StatusConflict, apitypes.ErrCodeCheckpointExpired))
+
 	// active_apply_exists: the apply holding the target, in each state that
 	// has its own remedy, and a drop of an apply's working table.
 	add("active apply, holder unknown", apitypes.ErrCodeActiveApplyExists, activeApplyConflictMessage(errors.New("store refused the apply")))

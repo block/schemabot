@@ -37,7 +37,8 @@ import (
 // ReleaseCancelledArtifacts drops the SET NOT NULL helper constraints, and the
 // unvalidated constraints it was still validating, that a cancelled schema
 // change added and left on the named tables of one schema, as
-// req.AddedConstraints names them, connecting
+// req.AddedConstraints names them, and the invalid index a concurrent index
+// build in req.StartedStatements left there, connecting
 // from the request's credentials rather than from in-process state, since the
 // cancel may land on an instance that never drove the apply.
 //
@@ -61,7 +62,8 @@ func (e *Engine) ReleaseFailedArtifacts(ctx context.Context, req *engine.Release
 }
 
 // releaseAddedHelpers drops the helpers and the unvalidated constraints
-// req.AddedConstraints names on each of req.Tables. outcome names how the
+// req.AddedConstraints names on each of req.Tables, and the invalid index a
+// concurrent build in req.StartedStatements left there. outcome names how the
 // schema change ended, for the errors.
 func releaseAddedHelpers(ctx context.Context, req *engine.ReleaseArtifactsRequest, outcome string) (*engine.ReleaseArtifactsResult, error) {
 	if req == nil {
@@ -85,6 +87,8 @@ func releaseAddedHelpers(ctx context.Context, req *engine.ReleaseArtifactsReques
 	result := &engine.ReleaseArtifactsResult{}
 	var errs []error
 	for _, table := range slices.Sorted(slices.Values(req.Tables)) {
+		builds := indexBuildRelease{pool: pool, namespace: req.Database, table: table, outcome: outcome, result: result}
+		errs = append(errs, builds.release(ctx, req.StartedStatements[table]))
 		helpers, err := diffplan.LeftoverNotNullHelpers(ctx, pool, req.Database, table)
 		if err != nil {
 			// Without the table's helpers known, an unvalidated constraint

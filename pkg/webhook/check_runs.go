@@ -54,6 +54,11 @@ type checkBlockReason struct {
 	// failed". Empty keeps the default. It changes only the words: the Check
 	// Run still fails.
 	title string
+	// summaryIsSafeMarkup marks a block whose posted summary SchemaBot built
+	// as markdown, with every name from the PR in a code span. It is posted as
+	// written, keeping its line breaks, instead of going through the
+	// single-line sanitizer that would flatten it and cut it short.
+	summaryIsSafeMarkup bool
 }
 
 // checkTitle is the title a failing aggregate Check Run shows when b is
@@ -236,10 +241,11 @@ var prSchemaCapBlock = checkBlockReason{
 // config while keeping schema changes. The aggregate fails closed so dropping
 // the config cannot silently unmanage a server-owned schema directory; the
 // per-environment message naming the directories and databases is built at the
-// call site.
+// call site and posted as written, so it keeps its list and remedy lines.
 var managedDirMissingConfigBlock = checkBlockReason{
-	blockingReason: checkstate.BlockManagedDirMissingConfig,
-	message:        "A schema change under a SchemaBot-managed directory has no schemabot.yaml config.",
+	blockingReason:      checkstate.BlockManagedDirMissingConfig,
+	message:             "A schema change under a SchemaBot-managed directory has no schemabot.yaml config.",
+	summaryIsSafeMarkup: true,
 }
 
 // reviewTimeDeploymentDriftBlock is used when a review-time drift rollup finds a
@@ -273,6 +279,15 @@ var schemaChangedReplanFailedBlock = checkBlockReason{
 var schemaChangedReplanDeferredBlock = checkBlockReason{
 	blockingReason: checkstate.BlockSchemaChangedReplanDeferred,
 	message:        "This database's live schema changed after the plan. Re-run this check or push a commit to re-plan it against the new schema.",
+}
+
+// untrustedForkReplanDeferredBlock is the merge gate's block on a sibling PR
+// from a fork whose author the repository does not trust. The live schema
+// changed under the PR's plan, and SchemaBot does not re-plan such a PR on its
+// own (AZ-16), so only a maintainer's `schemabot plan` releases it.
+var untrustedForkReplanDeferredBlock = checkBlockReason{
+	blockingReason: checkstate.BlockSchemaChangedReplanDeferred,
+	message:        "This database's live schema changed after the plan. An owner, member, or collaborator can comment `schemabot plan` to re-plan this PR against the new schema.",
 }
 
 // namespacePlacementRefusedBlock is used when an environment's plan was refused
@@ -333,35 +348,4 @@ var sourcePolicyRefusedBlock = checkBlockReason{
 var noAllowedConfiguredEnvironmentsBlock = checkBlockReason{
 	blockingReason: checkstate.BlockNoAllowedConfiguredEnvironments,
 	message:        "SchemaBot found schema changes, but no configured environment for this database is allowed for this SchemaBot deployment. Align server environment configuration with allowed_environments, then retry the check.",
-}
-
-// allCheckBlockReasons is every blocking reason a check row can carry: the
-// durable ones SchemaBot writes to storage, plus the marker a synthesized
-// participant row carries in memory. A reader reaches both and has to know
-// what each one means for the operator, and the reason column is a plain
-// string, so the set is enumerated here rather than left to be rediscovered:
-// the completeness test walks it and fails when a reason ships without a
-// classification in `pkg/checkstate`.
-var allCheckBlockReasons = []checkBlockReason{
-	schemaRemovedAfterApplyBlock,
-	rollbackCompletedBlock,
-	applyCancelledBlock,
-	applyCancelledAfterTaskCompletedBlock,
-	githubConfigDiscoveryUnavailableBlock,
-	configDiscoveryTimedOutBlock,
-	configDiscoveryFailedBlock,
-	githubQuotaReservedBlock,
-	planPublishVerificationFailedBlock,
-	prFileCapExceededBlock,
-	prSchemaCapBlock,
-	managedDirMissingConfigBlock,
-	reviewTimeDeploymentDriftBlock,
-	namespacePlacementRefusedBlock,
-	noAllowedConfiguredEnvironmentsBlock,
-	narrowedApplyBlock,
-	planFailedUnrecordedBlock,
-	sourcePolicyRefusedBlock,
-	schemaChangedReplanFailedBlock,
-	schemaChangedReplanDeferredBlock,
-	{blockingReason: participantUnresolvedBlockingReason},
 }

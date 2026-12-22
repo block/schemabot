@@ -313,10 +313,10 @@ func ensureFinishedApplyGuardHeld(ctx context.Context, db queryRower, apply *sto
 		return fmt.Errorf("re-read apply %s after guarded update to state %s: %w", apply.ApplyIdentifier, apply.State, err)
 	}
 	if wouldReopenFinishedApply(currentState, apply.State) {
-		return fmt.Errorf("apply %s is %s; update to %s would reopen it: %w", apply.ApplyIdentifier, currentState, apply.State, storage.ErrApplyReopenRefused)
+		return fmt.Errorf("apply %s is %s, so an update to %s would reopen it: %w", apply.ApplyIdentifier, currentState, apply.State, storage.ErrApplyReopenRefused)
 	}
 	if wouldRewriteSettledOutcome(currentState, apply.State) {
-		return fmt.Errorf("apply %s already settled as %s; update to %s would rewrite its outcome: %w", apply.ApplyIdentifier, currentState, apply.State, storage.ErrApplyOutcomeSettled)
+		return fmt.Errorf("apply %s already settled as %s, so an update to %s would rewrite its outcome: %w", apply.ApplyIdentifier, currentState, apply.State, storage.ErrApplyOutcomeSettled)
 	}
 	return nil
 }
@@ -380,7 +380,7 @@ func acquireApplyTargetLockConn(ctx context.Context, db *rebindDB, locker namedl
 		return nil, "", fmt.Errorf("active apply target is required for %s/%s/%s", database, dbType, environment)
 	}
 	if locker == nil {
-		return nil, "", fmt.Errorf("apply target lock for %s/%s/%s requires an advisory locker; applies cannot serialize across instances without one", database, dbType, environment)
+		return nil, "", fmt.Errorf("apply target lock for %s/%s/%s requires an advisory locker, because applies cannot serialize across instances without one", database, dbType, environment)
 	}
 
 	conn, err := db.Conn(ctx)
@@ -959,12 +959,12 @@ func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, e
 		INSERT INTO applies (
 			apply_identifier, lock_id, plan_id, database_name, database_type,
 			repository, pull_request, environment, deployment, caller, installation_id, external_id, idempotency_key, expected_operation_keys, engine,
-			state, error_message, options, attempt, expected_pending_plan_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			state, error_message, options, attempt, expected_pending_plan_id, started_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		apply.ApplyIdentifier, apply.LockID, apply.PlanID, apply.Database, apply.DatabaseType,
 		apply.Repository, apply.PullRequest, apply.Environment, apply.Deployment, apply.Caller, apply.InstallationID, apply.ExternalID, nullString(apply.IdempotencyKey), expectedOperationKeys, apply.Engine,
-		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID),
+		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID), nullTimePtr(apply.StartedAt), nullTimePtr(apply.CompletedAt),
 	)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
@@ -1512,7 +1512,7 @@ func insertApplyTasksAndOperations(ctx context.Context, tx *rebindTx, identity i
 		// mapping the moment multi-entry deployments are unblocked.
 		for _, task := range tasks {
 			if task.ApplyOperationID == nil {
-				return fmt.Errorf("create apply %s: task %s missing apply_operation_id (apply has %d operations; caller must encode the per-task mapping)", apply.ApplyIdentifier, task.TaskIdentifier, len(operations))
+				return fmt.Errorf("create apply %s: task %s missing apply_operation_id (apply has %d operations, so the caller must encode the per-task mapping)", apply.ApplyIdentifier, task.TaskIdentifier, len(operations))
 			}
 			if _, ok := insertedOpIDs[*task.ApplyOperationID]; !ok {
 				return fmt.Errorf("create apply %s: task %s apply_operation_id=%d does not match any inserted operation for this apply", apply.ApplyIdentifier, task.TaskIdentifier, *task.ApplyOperationID)
@@ -1690,7 +1690,7 @@ func (s *applyStore) Update(ctx context.Context, apply *storage.Apply) error {
 	// refused here.
 	if _, hasOpLease := storage.OperationLeaseFromContext(ctx); hasOpLease {
 		if _, hasApplyLease := storage.ApplyLeaseFromContext(ctx); !hasApplyLease {
-			return fmt.Errorf("operation lease does not authorize a direct update of apply %d; parent state is owned by the rollout projection: %w", apply.ID, storage.ErrApplyLeaseLost)
+			return fmt.Errorf("operation lease does not authorize a direct update of apply %d, because the rollout projection owns parent state: %w", apply.ID, storage.ErrApplyLeaseLost)
 		}
 	}
 
@@ -3432,7 +3432,7 @@ func (s *applyStore) Heartbeat(ctx context.Context, applyID int64) error {
 	// context is refused here. Mirrors the guard in Update.
 	if _, hasOpLease := storage.OperationLeaseFromContext(ctx); hasOpLease {
 		if _, hasApplyLease := storage.ApplyLeaseFromContext(ctx); !hasApplyLease {
-			return fmt.Errorf("operation lease does not authorize a heartbeat of apply %d; parent liveness is owned by the parent lease: %w", applyID, storage.ErrApplyLeaseLost)
+			return fmt.Errorf("operation lease does not authorize a heartbeat of apply %d, because the parent lease owns parent liveness: %w", applyID, storage.ErrApplyLeaseLost)
 		}
 	}
 

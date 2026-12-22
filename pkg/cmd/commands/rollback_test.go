@@ -24,7 +24,7 @@ func TestRollbackPreviewUsesTargetDialect(t *testing.T) {
 	setColors(t, true)
 	tests := []struct{ name, databaseType, sql, expected string }{
 		{"mysql multiline", "mysql", "alter table orders add column note varchar(32), add column item_count int", "ALTER TABLE `orders`\n    ADD COLUMN `note` varchar(32),\n    ADD COLUMN `item_count` int;"},
-		{"vitess", "vitess", "alter table orders add index idx_status(status)", "ALTER TABLE `orders`\n    ADD INDEX `idx_status`(`status`);"},
+		{"vitess", "vitess", "alter table orders add index idx_status(status)", "ALTER TABLE `orders`\n    ADD INDEX `idx_status` (`status`);"},
 		{"strata", "strata", "alter table orders add column note text", "ALTER TABLE `orders`\n    ADD COLUMN `note` text;"},
 		{"postgres", "postgres", `alter table "OrderHistory" add column "Label" text, add column payload jsonb`, "ALTER TABLE \"OrderHistory\"\n    ADD COLUMN \"Label\" text,\n    ADD COLUMN payload jsonb;"},
 		{"mysql quoted values", "mysql", "\n  ALTER TABLE `INT`\n    ADD COLUMN `TEXT` varchar(64) DEFAULT 'KEEP INT, DEFAULT NULL';  \n", "ALTER TABLE `INT`\n    ADD COLUMN `TEXT` varchar(64) DEFAULT 'KEEP INT, DEFAULT NULL';"},
@@ -245,6 +245,17 @@ func TestRollbackCmd_ApplySaysItShowedThePlanEveryMemberRuns(t *testing.T) {
 	assert.Equal(t, "plan-rollback-1", req.PlanID)
 	assert.Empty(t, req.Target, "a rollback runs on every member the apply ran on")
 	assert.True(t, req.RendersRollout, "the rollback says it showed the plan every member runs")
+	assert.False(t, req.ShowsRestores, "a rollback that restores nothing does not send the restore capability")
 	require.NotNil(t, req.LockID, "the rollback names the lock it took")
 	assert.Equal(t, int64(57), *req.LockID)
+}
+
+// A rollback that lists tables it restores says so on its apply, and only a
+// rollback does: a server that predates restores never sees the flag.
+func TestShowsRollbackRestores(t *testing.T) {
+	restoring := &apitypes.PlanResponse{RollbackRestores: []*apitypes.RollbackRestore{{Namespace: "shop", Table: "refunds", DropID: "drop_refunds"}}}
+
+	assert.True(t, showsRollbackRestores(restoring, "rollback"))
+	assert.False(t, showsRollbackRestores(&apitypes.PlanResponse{}, "rollback"))
+	assert.False(t, showsRollbackRestores(restoring, "apply"))
 }
