@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 362 functions over the limit, 4491 branches over it in total. Both should only go down.
+# Progress: 362 functions over the limit, 4488 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -110,7 +110,7 @@ pkg/cmd/internal/templates/pending_drop_restore.go WritePendingDropRestore 19
 pkg/cmd/internal/templates/plan.go WritePlanHeader 16
 pkg/cmd/internal/templates/preview_dispatch.go PreviewCLIOutput 192
 pkg/cmd/internal/templates/progress.go FormatNamespacedTablesWithActivity 21
-pkg/cmd/internal/templates/progress.go FormatProgressState 29
+pkg/cmd/internal/templates/progress.go FormatProgressState 28
 pkg/cmd/internal/templates/progress.go FormatTableProgressWithActivity 66
 pkg/cmd/internal/templates/progress.go WriteProgress 55
 pkg/cmd/internal/templates/progress.go stateColorFunc 17
@@ -128,7 +128,7 @@ pkg/ddl/table_change.go specElements 17
 pkg/e2eutil/localscale.go LocalScaleCleanupSchema 16
 pkg/engine/planetscale/apply.go Engine.Apply 53
 pkg/engine/planetscale/apply.go Engine.resumeApply 53
-pkg/engine/planetscale/apply.go Engine.resumeExistingDeployRequest 22
+pkg/engine/planetscale/apply.go Engine.resumeExistingDeployRequest 21
 pkg/engine/planetscale/apply.go remainingPlannedChanges 16
 pkg/engine/planetscale/branch.go Engine.diffKeyspace 19
 pkg/engine/planetscale/branch_cleanup.go Engine.ReclaimCancelledResumeState 16
@@ -198,7 +198,7 @@ pkg/pendingdrops/restore.go checkRestorable 16
 pkg/presentation/presentation.go aggregateLabel 18
 pkg/presentation/shard_rollup.go TaskAttentionRank 18
 pkg/serve/local.go RunLocal 26
-pkg/serve/serve.go Build 29
+pkg/serve/serve.go Build 28
 pkg/serve/serve.go serveUntilShutdown 22
 pkg/state/apply.go DeriveApplyState 28
 pkg/state/apply.go DeriveRolloutApplyState 21
@@ -279,7 +279,7 @@ pkg/tern/local_control_reconcile.go LocalClient.adoptEngineTerminalTruth 18
 pkg/tern/local_control_resume.go LocalClient.driveFinalizerToTerminal 17
 pkg/tern/local_control_resume.go LocalClient.driveGroupFinalizer 36
 pkg/tern/local_control_resume.go LocalClient.launchAtomicResume 27
-pkg/tern/local_control_resume.go LocalClient.processPendingStartControlRequest 23
+pkg/tern/local_control_resume.go LocalClient.processPendingStartControlRequest 22
 pkg/tern/local_control_resume.go LocalClient.replanAndFilterTasks 23
 pkg/tern/local_control_resume.go LocalClient.resolveStartRequest 28
 pkg/tern/local_control_resume.go LocalClient.resumeApplySequential 35
@@ -298,7 +298,7 @@ pkg/webhook/apply_execute.go Handler.executeApply 91
 pkg/webhook/apply_execute.go dispatchErrorMessage 18
 pkg/webhook/apply_execute.go newlyDirectChanges 19
 pkg/webhook/apply_execute.go targetPlanDriftEntries 17
-pkg/webhook/apply_handlers.go Handler.applyCommandCore 89
+pkg/webhook/apply_handlers.go Handler.applyCommandCore 88
 pkg/webhook/apply_handlers.go Handler.applyConfirmCommandCore 19
 pkg/webhook/apply_handlers.go Handler.unlockCommandCore 39
 pkg/webhook/apply_pr_plan_drift.go unsafeChangesNotShown 21

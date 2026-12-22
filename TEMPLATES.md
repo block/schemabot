@@ -14344,7 +14344,7 @@ schemabot apply -e production
 
 *Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
-**Status**: In Progress · 0 of 1 change applied
+**Status**: In Progress (degraded) · 0 of 1 change applied
 
 **Shards**: 3 failed, 4 running table copy, 9 halted
 
