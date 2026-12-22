@@ -57,7 +57,9 @@ func (h *Handler) postControlRetryableError(repo string, pr int, installationID 
 // a nil error for an answer the same input always reproduces (a missing apply
 // ID, an apply that is not found or belongs elsewhere, or a deployment with no
 // service or storage configured). Every exit that stops the command has logged
-// why, and has posted its comment unless a durable driver will retry it.
+// why, and has posted its comment unless a durable driver will retry it. Such
+// an answer that GitHub failed to take under a durable driver is retryable
+// too, with an error wrapping errAnswerNotPosted (see postTerminalAnswer).
 func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, command string) (*storage.Apply, bool, error) {
 	if result.ApplyID == "" {
 		if h.silentUsageErrorOnUnscopedFanOut(repo, result.Tenant) {
@@ -69,8 +71,9 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 				"requested_by", requestedBy)
 			return nil, false, nil
 		}
-		h.postComment(repo, pr, installationID, templates.RenderControlMissingApplyID(h.cliName(), command, result.Environment))
-		return nil, false, nil
+		retry, err := h.postTerminalAnswer(repo, pr, installationID, result,
+			templates.RenderControlMissingApplyID(h.cliName(), command, result.Environment))
+		return nil, retry, err
 	}
 	if h.service == nil {
 		h.logger.Error("service not configured for PR control command",
@@ -80,8 +83,8 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_id", result.ApplyID,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, "SchemaBot service is not configured for "+command+" commands")
-		return nil, false, nil
+		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy, "SchemaBot service is not configured for "+command+" commands")
+		return nil, retry, err
 	}
 	store := h.service.Storage()
 	if store == nil {
@@ -92,8 +95,8 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_id", result.ApplyID,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, "SchemaBot storage is not configured for "+command+" commands")
-		return nil, false, nil
+		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy, "SchemaBot storage is not configured for "+command+" commands")
+		return nil, retry, err
 	}
 	applyStore := store.Applies()
 	if applyStore == nil {
@@ -104,8 +107,8 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_id", result.ApplyID,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, "SchemaBot apply storage is not configured for "+command+" commands")
-		return nil, false, nil
+		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy, "SchemaBot apply storage is not configured for "+command+" commands")
+		return nil, retry, err
 	}
 	apply, err := applyStore.GetByApplyIdentifier(ctx, result.ApplyID)
 	if err != nil {
@@ -142,8 +145,8 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_id", result.ApplyID,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, "Apply not found: "+result.ApplyID)
-		return nil, false, nil
+		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy, "Apply not found: "+result.ApplyID)
+		return nil, retry, err
 	}
 	if apply.Repository != repo || apply.PullRequest != pr {
 		h.logger.Warn("PR control command rejected because apply belongs to another PR",
@@ -155,8 +158,8 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_pr", apply.PullRequest,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy, "Apply "+result.ApplyID+" is not associated with this PR")
-		return nil, false, nil
+		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy, "Apply "+result.ApplyID+" is not associated with this PR")
+		return nil, retry, err
 	}
 	if apply.Environment != result.Environment {
 		h.logger.Warn("PR control command rejected because environment does not match apply",
@@ -167,9 +170,9 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_environment", apply.Environment,
 			"requested_environment", result.Environment,
 			"requested_by", requestedBy)
-		h.postCommandError(repo, pr, installationID, command, result.Environment, requestedBy,
+		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy,
 			fmt.Sprintf("Apply %s belongs to environment %q, not %q", result.ApplyID, apply.Environment, result.Environment))
-		return nil, false, nil
+		return nil, retry, err
 	}
 	h.acknowledgeCommandActPoint(repo, pr, installationID, result)
 	return apply, false, nil
@@ -194,7 +197,8 @@ type controlOutcome[R any] struct {
 //
 // Once execute returns without an error the operation has been decided, so a
 // missing response or a rejection is the command's answer and is never
-// retried: a re-drive would run the operation a second time.
+// retried for the operation's sake. Only a post GitHub failed to take is
+// retried, so the answer still reaches the PR (see postTerminalAnswer).
 func runControlCommand[R any](
 	h *Handler,
 	ctx context.Context,
@@ -264,9 +268,9 @@ func runControlCommand[R any](
 			"apply_id", result.ApplyID,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy,
+		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, actionName, requestedBy,
 			fmt.Sprintf("SchemaBot accepted the %s command but returned no response", actionName))
-		return controlOutcome[R]{}
+		return controlOutcome[R]{retry: retry, err: err}
 	}
 	if !accepted(resp) {
 		detail := errorMessage(resp)
@@ -280,8 +284,8 @@ func runControlCommand[R any](
 			"environment", result.Environment,
 			"requested_by", requestedBy,
 			"error_message", errorMessage(resp))
-		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy, detail)
-		return controlOutcome[R]{}
+		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, actionName, requestedBy, detail)
+		return controlOutcome[R]{retry: retry, err: err}
 	}
 	return controlOutcome[R]{resp: resp, apply: apply}
 }
@@ -304,12 +308,14 @@ func prControlCommandID(apply *storage.Apply, result CommandResult) string {
 // and an operator-actionable rejection are the command's answer. A freeze
 // check that could not decide, and an internal failure such as a storage or
 // data plane error, may clear on a later attempt, so they are retryable and
-// their comment is withheld under a durable driver.
+// their comment is withheld under a durable driver. A command's answer that
+// GitHub failed to take under a durable driver is retryable as well, with an
+// error wrapping errAnswerNotPosted.
 func (h *Handler) answerControlExecuteError(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, actionName string, err error) (bool, error) {
 	wrapped := fmt.Errorf("%s command apply %s for %s#%d: %w", actionName, result.ApplyID, repo, pr, err)
 	if _, refused := errors.AsType[*api.ChangeGateRefusedError](err); refused {
-		h.postChangeGateRefusal(repo, pr, installationID, actionName, result.Environment, requestedBy, err)
-		return false, nil
+		return h.postTerminalAnswer(repo, pr, installationID, result,
+			h.changeGateRefusalBody(repo, actionName, result.Environment, requestedBy, err))
 	}
 	if isChangeGateError(err) {
 		if result.SuppressRetryComments {
@@ -321,22 +327,18 @@ func (h *Handler) answerControlExecuteError(ctx context.Context, repo string, pr
 		return true, wrapped
 	}
 	if expired, ok := errors.AsType[*api.CheckpointExpiredError](err); ok {
-		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, checkpointExpiredMessage(expired, result.Environment, h.deploymentTenant()))
-		return false, nil
+		return h.postNothingToControl(repo, pr, installationID, result, actionName, requestedBy, checkpointExpiredMessage(expired, result.Environment, h.deploymentTenant()))
 	}
 	if api.ControlOperationErrorCode(err) == apitypes.ErrCodeStoppedAfterStart {
-		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, h.stoppedAfterStartReply(ctx, repo, pr, result))
-		return false, nil
+		return h.postNothingToControl(repo, pr, installationID, result, actionName, requestedBy, h.stoppedAfterStartReply(ctx, repo, pr, result))
 	}
 	refusal, _ := api.AuthoredControlFailureMessage(err)
 	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment, h.deploymentTenant()); ok {
-		h.postNothingToControl(repo, pr, installationID, actionName, result.Environment, requestedBy, message)
-		return false, nil
+		return h.postNothingToControl(repo, pr, installationID, result, actionName, requestedBy, message)
 	}
 	if api.IsTerminalControlError(err) {
-		h.postCommandError(repo, pr, installationID, actionName, result.Environment, requestedBy,
+		return h.postCommandErrorAnswer(repo, pr, installationID, result, actionName, requestedBy,
 			controlOperationFailureMessage(err, actionName, result.ApplyID, result.Environment))
-		return false, nil
 	}
 	h.postControlRetryableError(repo, pr, installationID, requestedBy, result, actionName,
 		controlOperationFailureMessage(err, actionName, result.ApplyID, result.Environment))
@@ -511,9 +513,8 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 			"repo", repo, "pr", pr, "apply_id", result.ApplyID, "environment", result.Environment,
 			"requested_by", requestedBy, "delivery_id", result.DeliveryID, "comment_id", result.CommentID)
 		start := "`" + templates.TenantCommand("schemabot start "+result.ApplyID, result.Environment, h.deploymentTenant()) + "`"
-		h.postCommandError(repo, pr, installationID, action.Start, result.Environment, requestedBy,
+		return h.postCommandErrorAnswer(repo, pr, installationID, result, action.Start, requestedBy,
 			fmt.Sprintf("SchemaBot could not tell when this start was sent, so it cannot tell whether a later stop keeps apply `%s` stopped. To resume it, comment %s again.", result.ApplyID, start))
-		return false, nil
 	}
 
 	// A command that already ran is answered with how that run ended, which
@@ -536,8 +537,7 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 		if h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, storage.ControlOperationStart, result, resp.Accepted) {
 			return false, nil
 		}
-		h.postStartCommandAlreadyHandled(ctx, repo, pr, installationID, requestedBy, result, resp)
-		return false, nil
+		return h.postStartCommandAlreadyHandled(ctx, repo, pr, installationID, requestedBy, result, resp)
 	}
 
 	h.logger.Info("start PR command accepted",
@@ -696,8 +696,9 @@ func (h *Handler) recordControlAcknowledged(ctx context.Context, apply *storage.
 // how that run ended. The apply is read again after the start intake answered,
 // since it can finish or be superseded while the command is authorized, and
 // the reply offers a start only when the apply's state as read now admits one.
-// When that read fails, the reply names no state and offers no start.
-func (h *Handler) postStartCommandAlreadyHandled(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, resp *apitypes.StartResponse) {
+// When that read fails, the reply names no state and offers no start. It
+// returns the disposition of the reply's post, as postTerminalAnswer describes.
+func (h *Handler) postStartCommandAlreadyHandled(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, resp *apitypes.StartResponse) (bool, error) {
 	data := templates.StartCommandAlreadyHandledData{
 		ApplyID:     result.ApplyID,
 		Environment: result.Environment,
@@ -722,7 +723,7 @@ func (h *Handler) postStartCommandAlreadyHandled(ctx context.Context, repo strin
 	h.logger.Info("start PR command already ran; answering with its outcome instead of starting again",
 		append(attrs, "requested_by", requestedBy, "comment_id", result.CommentID,
 			"failed", !resp.Accepted, "error_message", resp.ErrorMessage)...)
-	h.postComment(repo, pr, installationID, templates.RenderStartCommandAlreadyHandled(data))
+	return h.postTerminalAnswer(repo, pr, installationID, result, templates.RenderStartCommandAlreadyHandled(data))
 }
 
 // applyStateAdmitsStart reports whether the apply's own state admits a new
@@ -830,8 +831,9 @@ type answeredControlCommand struct {
 	operation storage.ControlOperation
 	execute   func(ctx context.Context, req apitypes.ControlRequest) (*apitypes.ControlResponse, error)
 	// answerAlreadyHandled logs and posts the reply to a command that already
-	// ran, from the apply as loaded for this command.
-	answerAlreadyHandled func(apply *storage.Apply, resp *apitypes.ControlResponse)
+	// ran, from the apply as loaded for this command. It returns the
+	// disposition of the reply's post, as postTerminalAnswer describes.
+	answerAlreadyHandled func(apply *storage.Apply, resp *apitypes.ControlResponse) (bool, error)
 	// acceptedComment renders the acknowledgement of an accepted command.
 	acceptedComment func(resp *apitypes.ControlResponse) string
 }
@@ -854,10 +856,10 @@ func (h *Handler) runAnsweredControlCommand(parent context.Context, c durableCom
 		return outcome.retry, outcome.err
 	}
 	if resp.Status == apitypes.ControlStatusAlreadyHandled {
-		if !h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, cmd.operation, c.result, resp.Accepted) {
-			cmd.answerAlreadyHandled(outcome.apply, resp)
+		if h.settledControlCommandAlreadyAnswered(ctx, outcome.apply, cmd.operation, c.result, resp.Accepted) {
+			return false, nil
 		}
-		return false, nil
+		return cmd.answerAlreadyHandled(outcome.apply, resp)
 	}
 
 	h.logger.Info(cmd.name+" PR command accepted",
@@ -879,7 +881,7 @@ func (h *Handler) releaseCommandCore(parent context.Context, repo string, pr int
 		name:      action.Release,
 		operation: storage.ControlOperationRelease,
 		execute:   h.service.ExecuteRelease,
-		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) {
+		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) (bool, error) {
 			h.logger.Info("release PR command already ran; answering with its outcome instead of releasing again",
 				"repo", repo,
 				"pr", pr,
@@ -893,7 +895,7 @@ func (h *Handler) releaseCommandCore(parent context.Context, repo string, pr int
 			// The apply says whether release still applies, so the reply
 			// offers a retry only when one would be admitted.
 			applyState := state.NormalizeState(apply.State)
-			h.postComment(repo, pr, installationID, templates.RenderReleaseCommandAlreadyHandled(templates.ReleaseCommandAlreadyHandledData{
+			return h.postTerminalAnswer(repo, pr, installationID, result, templates.RenderReleaseCommandAlreadyHandled(templates.ReleaseCommandAlreadyHandledData{
 				ApplyID:     result.ApplyID,
 				Environment: result.Environment,
 				RequestedBy: requestedBy,
@@ -922,7 +924,7 @@ func (h *Handler) cutoverCommandCore(parent context.Context, repo string, pr int
 		name:      action.Cutover,
 		operation: storage.ControlOperationCutover,
 		execute:   h.service.ExecuteCutover,
-		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) {
+		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) (bool, error) {
 			h.logger.Info("cutover PR command already ran; answering with its outcome instead of running the cutover again",
 				"repo", repo,
 				"pr", pr,
@@ -936,7 +938,7 @@ func (h *Handler) cutoverCommandCore(parent context.Context, repo string, pr int
 			// The apply says whether cutover still applies, so the reply
 			// offers a retry only when one would be admitted.
 			applyState := state.NormalizeState(apply.State)
-			h.postComment(repo, pr, installationID, templates.RenderCutoverCommandAlreadyHandled(templates.CutoverCommandAlreadyHandledData{
+			return h.postTerminalAnswer(repo, pr, installationID, result, templates.RenderCutoverCommandAlreadyHandled(templates.CutoverCommandAlreadyHandledData{
 				ApplyID:           result.ApplyID,
 				Environment:       result.Environment,
 				RequestedBy:       requestedBy,
@@ -966,8 +968,8 @@ func (h *Handler) skipRevertCommandCore(parent context.Context, repo string, pr 
 		name:      action.SkipRevert,
 		operation: storage.ControlOperationSkipRevert,
 		execute:   h.service.ExecuteSkipRevert,
-		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) {
-			h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.SkipRevert, apply, resp,
+		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) (bool, error) {
+			return h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.SkipRevert, apply, resp,
 				templates.RenderSkipRevertCommandAlreadyHandled)
 		},
 		acceptedComment: func(*apitypes.ControlResponse) string {
@@ -988,8 +990,8 @@ func (h *Handler) revertCommandCore(parent context.Context, repo string, pr int,
 		name:      action.Revert,
 		operation: storage.ControlOperationRevert,
 		execute:   h.service.ExecuteRevert,
-		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) {
-			h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.Revert, apply, resp,
+		answerAlreadyHandled: func(apply *storage.Apply, resp *apitypes.ControlResponse) (bool, error) {
+			return h.postRevertWindowCommandAlreadyHandled(repo, pr, installationID, requestedBy, result, action.Revert, apply, resp,
 				templates.RenderRevertCommandAlreadyHandled)
 		},
 		acceptedComment: func(*apitypes.ControlResponse) string {
@@ -1012,8 +1014,9 @@ func acceptedOrAlreadyHandled(r *apitypes.ControlResponse) bool {
 // postRevertWindowCommandAlreadyHandled answers a revert or skip-revert command
 // that already ran with how that run ended. The apply as loaded for this
 // command says whether its revert window is still open, so the reply offers a
-// retry only when one would be admitted.
-func (h *Handler) postRevertWindowCommandAlreadyHandled(repo string, pr int, installationID int64, requestedBy string, result CommandResult, command string, apply *storage.Apply, resp *apitypes.ControlResponse, render func(templates.RevertWindowCommandAlreadyHandledData) string) {
+// retry only when one would be admitted. It returns the disposition of the
+// reply's post, as postTerminalAnswer describes.
+func (h *Handler) postRevertWindowCommandAlreadyHandled(repo string, pr int, installationID int64, requestedBy string, result CommandResult, command string, apply *storage.Apply, resp *apitypes.ControlResponse, render func(templates.RevertWindowCommandAlreadyHandledData) string) (bool, error) {
 	h.logger.Info(command+" PR command already ran; answering with its outcome instead of sending it again",
 		"repo", repo,
 		"pr", pr,
@@ -1025,7 +1028,7 @@ func (h *Handler) postRevertWindowCommandAlreadyHandled(repo string, pr int, ins
 		"apply_state", apply.State,
 		"error_message", resp.ErrorMessage)
 	applyState := state.NormalizeState(apply.State)
-	h.postComment(repo, pr, installationID, render(templates.RevertWindowCommandAlreadyHandledData{
+	return h.postTerminalAnswer(repo, pr, installationID, result, render(templates.RevertWindowCommandAlreadyHandledData{
 		ApplyID:        result.ApplyID,
 		Environment:    result.Environment,
 		RequestedBy:    requestedBy,

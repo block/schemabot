@@ -36,17 +36,31 @@ func (h *Handler) postCommandError(
 	h.postCommandErrorLanded(repo, pr, installationID, commandName, environment, requestedBy, errorDetail)
 }
 
-// postNothingToControl answers a stop or cancel that had nothing to act on,
-// headed by that outcome rather than by a failure.
+// postCommandErrorAnswer is postCommandError for the answer that ends a
+// command, scoped to the command's own environment: it returns the
+// disposition the command core hands its caller, as postTerminalAnswer
+// describes.
+func (h *Handler) postCommandErrorAnswer(
+	repo string, pr int, installationID int64, result CommandResult,
+	commandName, requestedBy, errorDetail string,
+) (bool, error) {
+	return h.postTerminalAnswer(repo, pr, installationID, result,
+		h.commandErrorBody(commandName, result.Environment, requestedBy, errorDetail))
+}
+
+// postNothingToControl answers a control command that had nothing to act
+// on, headed by that outcome rather than by a failure, and returns the
+// disposition the command core hands its caller, as postTerminalAnswer
+// describes.
 func (h *Handler) postNothingToControl(
-	repo string, pr int, installationID int64,
-	commandName, environment, requestedBy, message string,
-) {
-	h.postCommentBestEffortID(repo, pr, installationID, templates.RenderNothingToControl(templates.SchemaErrorData{
+	repo string, pr int, installationID int64, result CommandResult,
+	commandName, requestedBy, message string,
+) (bool, error) {
+	return h.postTerminalAnswer(repo, pr, installationID, result, templates.RenderNothingToControl(templates.SchemaErrorData{
 		RequestedBy:  requestedBy,
 		Timestamp:    templates.NowFunc().UTC().Format("2006-01-02 15:04:05"),
-		Environment:  environment,
-		Environments: h.deploymentEnvironmentScope(environment),
+		Environment:  result.Environment,
+		Environments: h.deploymentEnvironmentScope(result.Environment),
 		CommandName:  commandName,
 		ErrorDetail:  message,
 	}))
