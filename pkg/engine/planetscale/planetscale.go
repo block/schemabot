@@ -945,16 +945,16 @@ func isRetryablePSError(err error) bool {
 // or answered as unavailable or throttled, rather than anything about the
 // request. The SDK returns a *url.Error for every failed HTTP round trip (a
 // DNS failure, a refused or reset connection, a TLS handshake timeout, a
-// timeout), returns the body read's io.EOF or io.ErrUnexpectedEOF unwrapped,
-// and reports an edge's HTML 502, 503 or 504 page as ErrResponseMalformed and
-// a body that is not its error shape as ErrInternal. A not-found, permission
-// or invalid-request answer is not an outage.
+// timeout), returns a body cut short as io.ErrUnexpectedEOF, and reports an
+// edge's HTML 502, 503 or 504 page as ErrResponseMalformed and a body that is
+// not its error shape as ErrInternal. A not-found, permission or
+// invalid-request answer is not an outage.
 func isProviderOutage(err error) bool {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		return true
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var psErr *ps.Error

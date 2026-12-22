@@ -2798,6 +2798,17 @@ func finalizerVSchemaApplied(s engine.State) bool {
 	return s == engine.StateCompleted || s == engine.StateRevertWindow
 }
 
+// isFinalizerProgressOutage reports whether a failed finalizer progress poll is
+// a provider outage. The engine reports one as engine.OutageError when the
+// provider could not be reached or answered as unavailable or throttled. An
+// engine that does not report outages by type, such as one a host registers,
+// is read by the transport and rate-limit text engine.IsTransientTransportError
+// matches, so no engine loses the allowance. The text match retires once every
+// engine that drives a finalizer reports engine.OutageError.
+func isFinalizerProgressOutage(err error) bool {
+	return engine.IsOutage(err) || engine.IsTransientTransportError(err)
+}
+
 // driveFinalizerToTerminal polls the engine until the finalizer's work reaches a
 // terminal (or revert-window) state, persisting resume state on each poll so a
 // reclaim reattaches. An instance-local engine reports terminal on the first
@@ -2811,25 +2822,23 @@ func finalizerVSchemaApplied(s engine.State) bool {
 // between polls grows while they fail (progressPollWait), so a provider that
 // throttles the drive is not polled through the budget in a few seconds.
 //
-// A run of failures that the engine all reported as a provider outage
-// (engine.OutageError: the provider could not be reached, or answered as
-// unavailable or throttled) is an outage of the progress endpoint, not a fault
-// in the deploy, which keeps running without the drive. The engine classifies
-// what it saw, so the drive checks the error's type, not its text. Until
-// outageAllowanceEnds such a run does not end the drive at the budget: the
-// drive keeps polling at the capped wait, so the outage costs the finalizer no
-// recovery attempt. Once the allowance has run out, or as soon as one failure
-// in the run is of any other kind, the budget ends the drive as before. A zero
-// outageAllowanceEnds grants no allowance. Past the budget the drive logs every
-// maxConsecutiveProgressPollErrors-th failed poll rather than each one, and it
-// logs when the endpoint answers again.
+// A run of failures that are all provider outages (isFinalizerProgressOutage)
+// is an outage of the progress endpoint, not a fault in the deploy, which keeps
+// running without the drive. Until outageAllowanceEnds such a run does not
+// end the drive at the budget: the drive keeps polling at the capped wait, so
+// the outage costs the finalizer no recovery attempt. Once the allowance has
+// run out, or as soon as one failure in the run is of any other kind, the
+// budget ends the drive as before. A zero outageAllowanceEnds grants no
+// allowance. Past the budget the drive logs every
+// maxConsecutiveProgressPollErrors-th failed poll rather than each one, and
+// it logs when the endpoint answers again.
 func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.Engine, apply *storage.Apply, op *storage.ApplyOperation, creds *engine.Credentials, resumeState *engine.ResumeState, persistResume func(*engine.ResumeState), outageAllowanceEnds time.Time) (engine.State, error) {
 	// A sharded apply has one finalizer per namespace, so every line names
 	// the operation as well as the apply.
 	logAttrs := slices.Clip(append(apply.LogAttrs(), "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "operation_key", op.OperationKey))
 	consecutiveErrors := 0
-	// failuresAreOutage reports that the engine reported every failure in the
-	// current run as a provider outage.
+	// failuresAreOutage reports that every failure in the current run is a
+	// provider outage.
 	failuresAreOutage := true
 	var nextPollWait time.Duration
 	for {
@@ -2845,7 +2854,7 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 				return "", fmt.Errorf("group_finalizer progress poll failed permanently: %w", err)
 			}
 			consecutiveErrors++
-			if !engine.IsOutage(err) {
+			if !isFinalizerProgressOutage(err) {
 				failuresAreOutage = false
 			}
 			nextPollWait = c.progressPollWait(consecutiveErrors)
@@ -2891,16 +2900,16 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 }
 
 // finalizerProgressOutageAllowance is how long after a group_finalizer first
-// starts its drives keep polling a progress endpoint whose every failure the
-// engine reports as a provider outage, without pausing and so without spending a
-// recovery attempt. Without it the operation's retry budget bounds the outage:
-// each attempt spends one run of failed polls at the capped backoff plus the
-// wait for the next claim, so the whole budget lasts minutes, and a finalizer
-// whose deploy is still running would fail for good during a short provider
-// outage. The allowance is measured from the operation's first start, which no
-// re-drive resets, so every drive of the finalizer shares one allowance and the
-// longest an outage can keep it active is this allowance plus the retry budget
-// (ST-9).
+// starts its drives keep polling a progress endpoint whose every failure is a
+// provider outage (isFinalizerProgressOutage), without pausing and so without
+// spending a recovery attempt. Without it the operation's retry budget bounds
+// the outage: each attempt spends one run of failed polls at the capped
+// backoff plus the wait for the next claim, so the whole budget lasts minutes,
+// and a finalizer whose deploy is still running would fail for good during a
+// short provider outage. The allowance is measured from the operation's first
+// start, which no re-drive resets, so every drive of the finalizer shares one
+// allowance and the longest an outage can keep it active is this allowance
+// plus the retry budget (ST-9).
 const finalizerProgressOutageAllowance = time.Hour
 
 // finalizerOutageAllowanceEnds returns when op's progress outage allowance

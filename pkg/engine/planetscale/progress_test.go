@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"testing"
@@ -320,6 +321,12 @@ func TestProgress_UnreachableAPIIsReportedAsAnOutage(t *testing.T) {
 			wantOutage: true,
 		},
 		{name: "provider asks for a retry", getErr: &ps.Error{Code: ps.ErrRetry}, wantOutage: true},
+		{name: "error body not in the API's error shape", getErr: &ps.Error{Code: ps.ErrInternal}, wantOutage: true},
+		{
+			name:       "provider throttles with a JSON 429",
+			getErr:     createBranchErrorFromAPI(t, http.StatusTooManyRequests, `{"code":"too_many_requests","message":"Too many requests"}`),
+			wantOutage: true,
+		},
 		{name: "response body cut short", getErr: io.ErrUnexpectedEOF, wantOutage: true},
 		{name: "unknown failure", getErr: errors.New("boom")},
 		{name: "permission denied", getErr: &ps.Error{Code: ps.ErrPermission}},

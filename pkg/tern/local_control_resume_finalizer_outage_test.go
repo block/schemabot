@@ -284,26 +284,39 @@ func TestGroupFinalizer_OneNonTransportErrorEndsTheAllowanceForItsRun(t *testing
 	})
 }
 
-// An outage the engine reports by type gets the allowance whatever its text
-// says, such as an edge's 502 page in front of the provider's API: the drive
-// keeps polling past the poll budget and follows the deploy to completion
-// without a pause or a spent attempt.
-func TestGroupFinalizer_OutageReportedByTypeGetsTheAllowanceWhateverItsText(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const outage = 30 * time.Minute
-		f := newFinalizerOutageFixture(func(elapsed time.Duration) (*engine.ProgressResult, error) {
-			if elapsed < outage {
-				return nil, engine.NewOutageError(errors.New("get deploy request: 502 Bad Gateway"))
-			}
-			return &engine.ProgressResult{State: engine.StateCompleted}, nil
+// A 30-minute progress outage gets the allowance in either form an engine can
+// report it: by type whatever its text says, such as an edge's 502 page in
+// front of the provider's API, or, from an engine that does not report
+// outages by type such as one a host registers, as a transport failure in the
+// error's text. Either way the drive keeps polling past the poll budget and
+// follows the deploy to completion without a pause or a spent attempt.
+func TestGroupFinalizer_ProgressOutageGetsTheAllowanceTypedOrNot(t *testing.T) {
+	tests := []struct {
+		name   string
+		outage error
+	}{
+		{name: "reported by type", outage: engine.NewOutageError(errors.New("get deploy request: 502 Bad Gateway"))},
+		{name: "untyped transport failure", outage: errors.New("get deploy request: dial tcp 10.0.0.1:443: connect: connection refused")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const outage = 30 * time.Minute
+				f := newFinalizerOutageFixture(func(elapsed time.Duration) (*engine.ProgressResult, error) {
+					if elapsed < outage {
+						return nil, tt.outage
+					}
+					return &engine.ProgressResult{State: engine.StateCompleted}, nil
+				})
+
+				f.driveUntilSettled(t)
+
+				assert.Equal(t, state.ApplyOperation.Completed, f.op.State)
+				assert.Zero(t, f.op.Attempt, "the outage spends no attempt")
+				assert.Greater(t, len(f.eng.polls), 3*maxConsecutiveProgressPollErrors, "the drive kept polling past the poll budget")
+			})
 		})
-
-		f.driveUntilSettled(t)
-
-		assert.Equal(t, state.ApplyOperation.Completed, f.op.State)
-		assert.Zero(t, f.op.Attempt, "the outage spends no attempt")
-		assert.Greater(t, len(f.eng.polls), 3*maxConsecutiveProgressPollErrors, "the drive kept polling past the poll budget")
-	})
+	}
 }
 
 // A progress outage that ends inside the allowance costs the finalizer
