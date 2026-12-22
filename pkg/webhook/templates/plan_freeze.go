@@ -51,15 +51,13 @@ func (n *PlanFreezeNotice) HasFreezes() bool {
 	return n != nil && (len(n.InEffect) > 0 || len(n.Scheduled) > 0)
 }
 
-// writePlanFreezes writes the freezes that cover environment's change: those
-// in effect, which refuse its apply now, then those scheduled, which will.
-// Every reason is a person's text, so it is redacted and clamped, as in a
-// refusal.
-func writePlanFreezes(sb *strings.Builder, environment string, notice *PlanFreezeNotice) {
-	if !notice.HasFreezes() {
+// writeInEffectFreezes writes the freezes that refuse environment's apply
+// now. They lead the plan, because the apply below would be refused. Every
+// reason is a person's text, so it is redacted and clamped, as in a refusal.
+func writeInEffectFreezes(sb *strings.Builder, environment string, notice *PlanFreezeNotice) {
+	if notice == nil {
 		return
 	}
-	env := ui.CodeSpan(environment)
 	if len(notice.InEffect) > 0 {
 		fmt.Fprintf(sb, "%s **%s, so applying this plan would be refused now.**\n\n", glyph.Frozen, frozenClause(environment, refusingScopes(notice.InEffect)))
 		writeRefusingFreezes(sb, notice.InEffect)
@@ -78,24 +76,45 @@ func writePlanFreezes(sb *strings.Builder, environment string, notice *PlanFreez
 			fmt.Fprintf(sb, "Wait for %s to end before you apply.\n\n", theFreezes(len(notice.InEffect)))
 		}
 	}
-	if len(notice.Scheduled) > 0 {
-		count := len(notice.Scheduled)
-		fmt.Fprintf(sb, "%s **%s in %s.** %s\n\n", glyph.Frozen, presentation.ScheduledFreezesHeading(count), env,
-			presentation.ScheduledFreezesAdvice(count, notice.OffersOverride(), func(c string) string { return "`" + c + "`" }))
-		writeScheduledFreezes(sb, notice.Scheduled)
-	}
 }
 
-// writePlanFreezesIfApplyOffered writes the plan's freeze notice only when
-// its footer offers the apply. The notice points at that command, so a plan
-// whose apply is withheld, by a member apply refusal or behind an earlier
-// environment's refused apply, shows none: it would send the author to a
-// command the comment does not give.
-func writePlanFreezesIfApplyOffered(sb *strings.Builder, data PlanCommentData) {
-	if !data.OffersApply() || data.MemberApplyRefusal != "" || data.applyWithheld {
+// writeUpcomingFreezes writes the freezes that will cover environment's
+// change once they start. Nothing refuses the apply yet, so the notice
+// follows the plan rather than leading it, just above the apply command.
+func writeUpcomingFreezes(sb *strings.Builder, environment string, notice *PlanFreezeNotice) {
+	if notice == nil || len(notice.Scheduled) == 0 {
 		return
 	}
-	writePlanFreezes(sb, data.Environment, data.Freezes)
+	count := len(notice.Scheduled)
+	fmt.Fprintf(sb, "\n%s **%s in %s.** %s\n\n", glyph.Frozen, presentation.ScheduledFreezesHeading(count), ui.CodeSpan(environment),
+		presentation.ScheduledFreezesAdvice(count, notice.OffersOverride(), func(c string) string { return "`" + c + "`" }))
+	writeScheduledFreezes(sb, notice.Scheduled)
+}
+
+// writeInEffectFreezesIfApplyOffered and writeUpcomingFreezesIfApplyOffered
+// write the plan's freeze notices only when its footer offers the apply. The
+// notices point at that command, so a plan whose apply is withheld, by a
+// member apply refusal or behind an earlier environment's refused apply,
+// shows neither: it would send the author to a
+// command the comment does not give.
+func writeInEffectFreezesIfApplyOffered(sb *strings.Builder, data PlanCommentData) {
+	if !data.offersFreezeNotice() {
+		return
+	}
+	writeInEffectFreezes(sb, data.Environment, data.Freezes)
+}
+
+func writeUpcomingFreezesIfApplyOffered(sb *strings.Builder, data PlanCommentData) {
+	if !data.offersFreezeNotice() {
+		return
+	}
+	writeUpcomingFreezes(sb, data.Environment, data.Freezes)
+}
+
+// offersFreezeNotice reports whether the footer offers the apply that a
+// freeze notice points at.
+func (d PlanCommentData) offersFreezeNotice() bool {
+	return d.OffersApply() && d.MemberApplyRefusal == "" && !d.applyWithheld
 }
 
 // appendFreezeOverride adds the --override placeholder to an apply command
