@@ -7,13 +7,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -114,7 +113,7 @@ func TestFailingAggregateTitleIsPlanFailedUnlessItIsAQuotaWait(t *testing.T) {
 			name:   "plan failure over a stored quota wait",
 			stored: quotaWait,
 			post: func(h *Handler, client *ghclient.InstallationClient) {
-				h.postFailingAggregates(t.Context(), client, "octocat/hello-world", 1, "abc123", map[string]string{aggregateSentinel: "plan failed; see the plan comment"})
+				h.postFailingAggregates(t.Context(), client, "octocat/hello-world", 1, "abc123", map[string]string{aggregateSentinel: "plan failed. See the plan comment"})
 			},
 			reason: githubQuotaReservedBlock.blockingReason,
 		},
@@ -235,8 +234,7 @@ func TestAutoPlanDiscoveryRefusedByQuotaReserveConvergesAtTheReset(t *testing.T)
 			events := newRecordingWebhookEventStore()
 			plain, mux := setupGitHubServer(t)
 			reserve := &refuseSchemaReadsOutsidePublication{resetAt: resetAt}
-			client := gh.NewClient(&http.Client{Transport: reserve})
-			client.BaseURL = plain.BaseURL
+			client := newGitHubClient(t, gh.WithTransport(reserve), gh.WithURLs(new(plain.BaseURL()), nil))
 			installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")
 			installClient.SetInstallationIDForTest(12345)
 			h := &Handler{
@@ -415,8 +413,7 @@ func TestDeferredPlanBackfillRefusedByQuotaReserveQueuesNoReplan(t *testing.T) {
 	store := &foldCheckStore{}
 	events := newRecordingWebhookEventStore()
 	plain, mux := setupGitHubServer(t)
-	client := gh.NewClient(&http.Client{Transport: &refuseSchemaReadsOutsidePublication{resetAt: resetAt}})
-	client.BaseURL = plain.BaseURL
+	client := newGitHubClient(t, gh.WithTransport(&refuseSchemaReadsOutsidePublication{resetAt: resetAt}), gh.WithURLs(new(plain.BaseURL()), nil))
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")
 	installClient.SetInstallationIDForTest(12345)
 	h := &Handler{
@@ -555,10 +552,7 @@ func newQuotaReserveReviewGateHandler(t *testing.T, config *api.ServerConfig) (*
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 	reserve := &refuseSchemaReadsOutsidePublication{}
-	client := gh.NewClient(&http.Client{Transport: reserve})
-	var err error
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newGitHubClient(t, gh.WithTransport(reserve), gh.WithURLs(new(server.URL+"/"), nil))
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	svc := api.New(&emptyStorage{}, config, nil, logger)
 	h := NewHandler(svc, &fakeClientFactory{client: ghclient.NewInstallationClient(client, logger)}, nil, logger)
@@ -589,7 +583,7 @@ func TestCheckReviewGateRetriesEarlierApprovalRefusedByQuotaReserve(t *testing.T
 	result, err := h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
 
 	require.ErrorIs(t, err, ghclient.ErrGitHubQuotaReserved)
-	require.NotErrorIs(t, err, errApprovalNotComparable)
+	require.NotErrorIs(t, err, api.ErrApprovalNotComparable)
 	assert.Nil(t, result, "no block is returned, so no comment asks for an approval of the latest commit")
 	assert.Positive(t, reserve.refused.Load(), "the comparison reached a read the quota reserve refused")
 }

@@ -47,9 +47,9 @@ func (cmd *InitCmd) missingInputsError(missing []string) error {
 		}
 		flags = append(flags, "--"+name)
 	}
-	message := fmt.Sprintf("initialization needs %s; provide them, or run init with terminal input and output to be asked", strings.Join(flags, ", "))
+	message := fmt.Sprintf("initialization needs %s. Provide them, or run init with terminal input and output to be asked", strings.Join(flags, ", "))
 	if cmd.sampleAccepts() {
-		message += "; to try SchemaBot on a disposable local database instead, run init --sample"
+		message += ". To try SchemaBot on a disposable local database instead, run init --sample"
 	}
 	return errors.New(message)
 }
@@ -101,7 +101,7 @@ func (cmd *InitCmd) collectInputsWithTerminalState(ctx context.Context, g *Globa
 	cmd.interactive = !cmd.NonInteractive && !cmd.JSON && stdinTerminal && stdoutTerminal
 	if cmd.Type != "" && !cmd.engineSupported() {
 		if cmd.Type == "vitess" {
-			return fmt.Errorf("a Vitess target is set up as a sample; run init --sample --type vitess")
+			return fmt.Errorf("a Vitess target is set up as a sample. Run init --sample --type vitess")
 		}
 		return fmt.Errorf("database engine must be mysql or postgres")
 	}

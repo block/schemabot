@@ -83,7 +83,7 @@ import (
 	"time"
 
 	mysql "github.com/block/mysql"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 
@@ -180,6 +180,21 @@ type e2eServiceOpts struct {
 	// restart fixtures' crash/recovery seam. Only the first instance of a
 	// test may clean; a recovering instance must see the queued rows.
 	preserveDurableState bool
+	// pendingDrops turns the quarantine on, so a DROP TABLE moves the table
+	// aside and records its copy instead of dropping it.
+	pendingDrops bool
+}
+
+// localEngineMetadata is the metadata the local engine is built with: the
+// scenario's own, plus the quarantine switch when the scenario turns it on.
+func (o e2eServiceOpts) localEngineMetadata() map[string]string {
+	if !o.pendingDrops {
+		return o.engineMetadata
+	}
+	metadata := map[string]string{}
+	maps.Copy(metadata, o.engineMetadata)
+	metadata["pending_drops"] = "true"
+	return metadata
 }
 
 // namespaceFreeTargetDSN returns the shared MySQL target's DSN with no
@@ -266,7 +281,7 @@ func setupE2EServiceOpts(t *testing.T, appDBName string, opts e2eServiceOpts) *a
 		Database:  appDBName,
 		Type:      databaseType,
 		TargetDSN: appDSN,
-		Metadata:  opts.engineMetadata,
+		Metadata:  opts.localEngineMetadata(),
 	}, st, logger)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = localClient.Close() })
@@ -281,6 +296,7 @@ func setupE2EServiceOpts(t *testing.T, appDBName string, opts e2eServiceOpts) *a
 				},
 			},
 		},
+		PendingDrops: api.PendingDropsConfig{Enabled: &opts.pendingDrops},
 	}
 
 	svc := api.New(st, serverConfig, map[string]tern.Client{
@@ -443,10 +459,20 @@ type planFlowResult struct {
 	// differs from the base it would be published on.
 	BaseRef atomic.Pointer[string]
 
+	// ForkAuthorAssociation, when set, serves /pulls/1 as a PR from a fork
+	// whose author GitHub relates to the repository this way, such as
+	// "CONTRIBUTOR" or "MEMBER". Nil (the default) serves a PR whose head
+	// branch lives in the repository it targets.
+	ForkAuthorAssociation atomic.Pointer[string]
+
 	// PRMerged marks the PR served by /pulls/1 as merged. GitHub reports a
 	// merged PR with state "closed" and merged true, so tests exercising the
 	// merged-PR rejection copy set this together with PRState "closed".
 	PRMerged atomic.Bool
+
+	// PRDraft marks the open PR served by /pulls/1 as a draft, for tests
+	// exercising the draft-PR apply gate.
+	PRDraft atomic.Bool
 
 	// CheckStatusNodes optionally overrides the default passing-checks REST
 	// responses installed by setupFakeGitHubForPlan. Tests that need to drive
@@ -502,6 +528,10 @@ type planFlowResult struct {
 	// branch advancing after the PR diverged install a provider returning
 	// the moved tip and register comparison fixtures for it.
 	BaseTip atomic.Pointer[func() string]
+
+	// FailCheckRunWrites makes every Check Run create and update fail with a
+	// server error, for tests of a delivery that could not post its check.
+	FailCheckRunWrites atomic.Bool
 }
 
 func (p *planFlowResult) nextHeadSHA() string {
@@ -917,21 +947,29 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 			prState = *override
 		}
 		merged := result.PRMerged.Load()
+		draft := result.PRDraft.Load()
 		baseRef := "main"
 		if override := result.BaseRef.Load(); override != nil {
 			baseRef = *override
 		}
+		headRepo, association := "octocat/hello-world", "MEMBER"
+		if fork := result.ForkAuthorAssociation.Load(); fork != nil {
+			headRepo, association = "stranger/hello-world", *fork
+		}
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			State:  &prState,
-			Merged: &merged,
+			State:             &prState,
+			Merged:            &merged,
+			AuthorAssociation: &association,
+			Draft:             &draft,
 			Head: &gh.PullRequestBranch{
-				Ref: new("feature-branch"),
-				SHA: &sha,
+				Ref:  new("feature-branch"),
+				SHA:  &sha,
+				Repo: &gh.Repository{FullName: &headRepo},
 			},
 			Base: &gh.PullRequestBranch{
 				Ref:  &baseRef,
 				SHA:  new("def456"),
-				Repo: &gh.Repository{DefaultBranch: new("main")},
+				Repo: &gh.Repository{DefaultBranch: new("main"), FullName: new("octocat/hello-world")},
 			},
 			User: &gh.User{Login: new("testuser")},
 		})
@@ -941,7 +979,8 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 
 	// PR changed files — report schema files changed (in namespace subdir)
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, r *http.Request) {
-		if result.FailPRFilesAfterFirstFetch.Load() && result.prFilesRequests.Add(1) > 1 {
+		listings := result.prFilesRequests.Add(1)
+		if result.FailPRFilesAfterFirstFetch.Load() && listings > 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -1098,6 +1137,10 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 	// resolves its reuse/rewind decision from that list.
 	checkRunState := &fakeCheckRunStore{}
 	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
+		if result.FailCheckRunWrites.Load() {
+			http.Error(w, "check run write failed", http.StatusInternalServerError)
+			return
+		}
 		var body checkRunCapture
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		result.checkRuns <- body
@@ -1107,6 +1150,10 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 	})
 
 	mux.HandleFunc("PATCH /repos/octocat/hello-world/check-runs/", func(w http.ResponseWriter, r *http.Request) {
+		if result.FailCheckRunWrites.Load() {
+			http.Error(w, "check run write failed", http.StatusInternalServerError)
+			return
+		}
 		var body checkRunCapture
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		result.checkRuns <- body

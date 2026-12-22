@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/go-github/v86/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -26,10 +26,8 @@ func newTestGitHub(t *testing.T, owner, repo string, handler http.Handler) *apiG
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	base, err := url.Parse(server.URL + "/")
+	client, err := github.NewClient(github.WithHTTPClient(server.Client()), github.WithURLs(new(server.URL+"/"), nil))
 	require.NoError(t, err)
-	client := github.NewClient(server.Client())
-	client.BaseURL = base
 	return &apiGitHub{client: client, owner: owner, repo: repo}
 }
 

@@ -40,6 +40,9 @@ type RolloutView struct {
 	// live watcher does. The rollout footer then leaves out the stop command,
 	// so the view offers one way to stop rather than two.
 	StopByKey bool
+	// ResumeWindow is the window the rollout's start command is bound by
+	// (RolloutResumeWindow).
+	ResumeWindow apitypes.ResumeWindow
 }
 
 // RolloutCountsUnit is what the rollout's status counts count: targets once
@@ -247,7 +250,7 @@ func writeTargetTables(b *strings.Builder, v RolloutView, g presentation.Group) 
 	sortRolledTables(rolled)
 	writeRolledTables(b, rolled)
 	if converged > 0 {
-		fmt.Fprintf(b, "  %s%d of %d targets already had this schema; nothing ran there.%s\n", ANSIDim(), converged, len(g.Members), ANSIReset())
+		fmt.Fprintf(b, "  %s%d of %d targets already had this schema, so nothing ran there.%s\n", ANSIDim(), converged, len(g.Members), ANSIReset())
 	}
 	// A target no block lists is counted here instead: one that has not
 	// reported when the reporting targets run different changes, or when no
@@ -610,26 +613,6 @@ func formatIndexBuildAcrossTargets(t TableProgress) string {
 	return b.String()
 }
 
-// stoppedRowsAcrossTargets sums the rows a stopped table's targets copied, for
-// its "Stopped at" line. A target that completed the change counts in full,
-// and every other target counts the rows it copied, capped at its own total.
-// It cannot use presentation.SumTargetRows, which leaves stopped targets out
-// because their rows are not progressing: here the rows a stopped target
-// copied are the point. The caller has every target's own row total, so no
-// plan's estimate is in the sum.
-func stoppedRowsAcrossTargets(targets []ShardProgress) (copied, total int64) {
-	for _, target := range targets {
-		if state.IsState(target.Status, state.Task.Completed, state.Task.RevertWindow) {
-			total += target.RowsTotal
-			copied += target.RowsTotal
-			continue
-		}
-		total += target.RowsTotal
-		copied += ui.ClampRows(target.RowsCopied, target.RowsTotal)
-	}
-	return copied, total
-}
-
 // formatPartlyCompletedAcrossTargets renders a table completed on some targets
 // and queued on the rest (presentation.PartlyCompletedAcrossTargets): how many
 // completed, then how many are queued, or not started once the rollout has
@@ -696,7 +679,11 @@ func formatHaltedAcrossTargets(t TableProgress) string {
 		b.WriteString("\n")
 		return b.String()
 	}
-	stopped, ok := stoppedAcrossTargets(t.Shards)
+	parts := make([]presentation.Part, len(t.Shards))
+	for i, s := range t.Shards {
+		parts[i] = shardPart(s)
+	}
+	stopped, ok := presentation.StoppedAcrossTargets(parts)
 	if !ok || !state.IsState(t.Status, state.Task.Stopped) || !anyTargetStarted(t.Shards) {
 		writeTableLine(&b, t, "%s%s", presentation.HaltedAcrossTargetsLabel(t.Status, anyTargetStarted(t.Shards)), coverage)
 		if t.DDL != "" {
@@ -708,42 +695,13 @@ func formatHaltedAcrossTargets(t TableProgress) string {
 	}
 	// Laid out the way a stopped table of one target is: its bar, its DDL,
 	// and the rows its targets copied.
-	writeTableLine(&b, t, "%s ⏹️ Stopped at %s%s", ui.ProgressBarStopped(stopped.pct), stopped.text, coverage)
+	writeTableLine(&b, t, "%s ⏹️ Stopped at %s%s", ui.ProgressBarStopped(stopped.Percent), stopped.Text, coverage)
 	if t.DDL != "" {
 		b.WriteString(formatTableDDL(t))
 	}
-	fmt.Fprintf(&b, indentDetail+"Rows: %s / %s\n", ui.FormatNumber(stopped.copied), ui.FormatNumber(stopped.total))
+	fmt.Fprintf(&b, indentDetail+"Rows: %s / %s\n", ui.FormatNumber(stopped.Copied), ui.FormatNumber(stopped.Total))
 	b.WriteString(formatTableParts(t))
 	return b.String()
-}
-
-// stoppedAcrossTargets is how far a stopped table got across its targets: the
-// rows its targets copied of the rows they had to copy, where a target that
-// completed the change counts in full. ok is false when a target's rows are
-// not known, since a bar would then guess at how far that target got.
-func stoppedAcrossTargets(targets []ShardProgress) (stoppedProgress, bool) {
-	for _, target := range targets {
-		if target.RowsTotal <= 0 {
-			return stoppedProgress{}, false
-		}
-	}
-	var p stoppedProgress
-	p.copied, p.total = stoppedRowsAcrossTargets(targets)
-	if p.total == 0 {
-		return stoppedProgress{}, false
-	}
-	whole := min(int(p.copied*100/p.total), 99)
-	p.pct = ui.RowCopyDisplayPercent(whole, p.copied)
-	p.text = presentation.AcrossTargetsPercent(whole, true, p.copied, p.total)
-	return p, true
-}
-
-// stoppedProgress is where a stopped table's targets stopped, as rows, as the
-// percent its bar fills, and as the percent its line reads.
-type stoppedProgress struct {
-	copied, total int64
-	pct           int
-	text          string
 }
 
 // targetsCoverage counts a rolled-up table's targets for its line, as the PR
@@ -869,7 +827,7 @@ func FormatRolloutFooter(v RolloutView) string {
 	case presentation.NextActionCutover:
 		b.WriteString(FormatNextCutover(v))
 	case presentation.NextActionResume:
-		writeRolloutCommand(&b, ResumeLabel, applyCommand("start"))
+		b.WriteString(FormatStoppedStart(v.ResumeWindow, v.ApplyID, v.Environment))
 	case presentation.NextActionReviewFailure:
 		// A failed apply is recovered by a fresh apply, which resumes from
 		// where this one stopped. Progress is read by apply ID and does not

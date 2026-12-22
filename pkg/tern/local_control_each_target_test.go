@@ -93,6 +93,12 @@ func (s *perOperationResumeStateStore) ListByApply(context.Context, int64) ([]*s
 	return nil, nil
 }
 
+// Get answers the stop's read of the operation it records a resume window on
+// with an operation that has stored no progress metadata.
+func (s *perOperationResumeStateStore) Get(_ context.Context, operationID int64) (*storage.ApplyOperation, error) {
+	return &storage.ApplyOperation{ID: operationID}, nil
+}
+
 // newEachTargetControlTestClient builds a MySQL-family control test client
 // whose engine runs each target separately.
 func newEachTargetControlTestClient(apply *storage.Apply, tasks []*storage.Task, eng *eachTargetControlEngine) *LocalClient {

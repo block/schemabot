@@ -43,7 +43,7 @@ func (a *LocalAuthorizer) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		authDecision(r, tier, "allow", "local_token")
-		if tier == TierWrite {
+		if tier.Mutates() {
 			a.logger.Info("local runtime write authorized", "method", r.Method, "path", r.URL.Path, "subject", "local-runtime")
 		}
 		next.ServeHTTP(w, r.WithContext(WithVerifiedUser(r.Context(), &User{Subject: "local-runtime"})))

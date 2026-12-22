@@ -188,7 +188,7 @@ func (c *Client) QueryOne(ctx context.Context, selector map[string]string) (etre
 		return nil, err
 	}
 	if len(matches) > 1 {
-		return nil, fmt.Errorf("%d etre %q entities matched %q (expected exactly one); narrow the selector to disambiguate", len(matches), c.entityType, buildQuery(selector))
+		return nil, fmt.Errorf("%d etre %q entities matched %q, but exactly one was expected. Narrow the selector to disambiguate", len(matches), c.entityType, buildQuery(selector))
 	}
 	c.logger.Debug("etre: resolved one entity", "entity_type", c.entityType, "query", buildQuery(selector))
 	return matches[0], nil

@@ -140,13 +140,13 @@ func heldByStoppedStatement(stmt unconfirmedStatement, username, database string
 	switch {
 	case stmt.connID == 0:
 		return engine.OperatorErrorf(errors.New("session unknown"),
-			"a statement from a stopped schema change on database %s may still be running, and its session is unknown; once it has ended, restart the server running this schema change", database)
+			"a statement from a stopped schema change on database %s may still be running, and its session is unknown. Once it has ended, restart the server running this schema change", database)
 	case stmt.username != username:
 		return engine.OperatorErrorf(session,
-			"a statement from a stopped schema change on database %s ran as a different database user, so session %d cannot be checked; once it has ended, restart the server running this schema change", database, stmt.connID)
+			"a statement from a stopped schema change on database %s ran as a different database user, so session %d cannot be checked. Once it has ended, restart the server running this schema change", database, stmt.connID)
 	default:
 		return engine.OperatorErrorf(session,
-			"a statement from a stopped schema change on database %s is still running on the server; wait for it to finish or kill session %d", database, stmt.connID)
+			"a statement from a stopped schema change on database %s is still running on the server. Wait for it to finish or kill session %d", database, stmt.connID)
 	}
 }
 

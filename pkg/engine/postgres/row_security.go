@@ -244,11 +244,11 @@ func planningPrivilegeRefusal(namespace, filename string, wrapped error) *planni
 	if ref, ok := referencedTablePrivilege(wrapped); ok {
 		text = fmt.Sprintf("grant SchemaBot's role %s on the table a foreign key references, then re-plan: %s (", ref.privilege, ref.message)
 		if ref.sqlstate != "" {
-			text += "SQLSTATE " + ref.sqlstate + "; "
+			text += "SQLSTATE " + ref.sqlstate + ", "
 		}
 		text += fmt.Sprintf("file %q/%q)", namespace, filename)
 	} else if denied, ok := errors.AsType[*pgconn.PgError](wrapped); ok && denied.Code == sqlstateInsufficientPrivilege {
-		text = fmt.Sprintf("grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: %s (SQLSTATE %s; file %q/%q)", denied.Message, denied.Code, namespace, filename)
+		text = fmt.Sprintf("grant SchemaBot's role the privilege this error names, or remove what needs it from the file, then re-plan: %s (SQLSTATE %s, file %q/%q)", denied.Message, denied.Code, namespace, filename)
 	} else {
 		return nil
 	}

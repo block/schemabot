@@ -25,10 +25,10 @@ import (
 // that no workstation can dial, and connect directly when the server is down —
 // including when it is down because its own schema bootstrap is failing.
 type StorageCmd struct {
-	Plan                     StoragePlanCmd              `cmd:"" help:"Show the storage DDL outstanding between a live storage database and the release you name; read-only, safe at any time. Exits 0 when converged and 2 when statements are outstanding." group:"commands"`
+	Plan                     StoragePlanCmd              `cmd:"" help:"Show the storage DDL outstanding between a live storage database and the release you name. It is read-only and safe at any time. Exits 0 when converged and 2 when statements are outstanding." group:"commands"`
 	Apply                    StorageApplyCmd             `cmd:"" help:"Converge a SchemaBot instance's storage database by running the schema bootstrap it would run on its next boot, under the same advisory lock and the same destructive-statement refusal." group:"commands"`
-	ResyncIdentitySequences  ResyncIdentitySequencesCmd  `cmd:"" name:"resync-identity-sequences" help:"Advance PostgreSQL identity sequences on storage tables past their columns' stored maxima after an explicit-id bulk load; run after the load has fully committed and before default inserts resume — advance-only and safe to rerun." group:"commands"`
-	CanonicalizeIdentityKeys CanonicalizeIdentityKeysCmd `cmd:"" name:"canonicalize-identity-keys" help:"Fold stored identity strings (repository, database, environment, deployment, lock owner) on PostgreSQL storage tables to canonical lowercase; run once, in a quiesced maintenance window, after every writer runs a release that folds identity strings at the write boundaries. The rewrite is one-way — original spellings are not recorded — so the command prompts unless --auto-approve is set; it only rewrites non-canonical rows, safe to rerun." group:"commands"`
+	ResyncIdentitySequences  ResyncIdentitySequencesCmd  `cmd:"" name:"resync-identity-sequences" help:"Advance PostgreSQL identity sequences on storage tables past their columns' stored maxima after an explicit-id bulk load. Run it after the load has fully committed and before default inserts resume. It only advances and is safe to rerun." group:"commands"`
+	CanonicalizeIdentityKeys CanonicalizeIdentityKeysCmd `cmd:"" name:"canonicalize-identity-keys" help:"Fold stored identity strings (repository, database, environment, deployment, lock owner) on PostgreSQL storage tables to canonical lowercase. Run it once, in a quiesced maintenance window, after every writer runs a release that folds identity strings at the write boundaries. The rewrite is one-way, since original spellings are not recorded, so the command prompts unless --auto-approve is set. It only rewrites non-canonical rows and is safe to rerun." group:"commands"`
 }
 
 // UsesAPI reports whether the named storage subcommand will reach its target
@@ -61,8 +61,8 @@ func (c *StorageCmd) UsesAPI(subcommand string) bool {
 // (--config, falling back to $SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE) whose storage dialect
 // must be postgres.
 type ResyncIdentitySequencesCmd struct {
-	DSN    string `help:"PostgreSQL DSN of the storage database to resync; bypasses the server config"`
-	Config string `help:"Server config file to resolve the storage DSN from; defaults to $SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE when neither flag is set"`
+	DSN    string `help:"PostgreSQL DSN of the storage database to resync. Bypasses the server config"`
+	Config string `help:"Server config file to resolve the storage DSN from. Defaults to $SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE when neither flag is set"`
 }
 
 // storagePingTimeout bounds the connection check so an unreachable storage
@@ -125,8 +125,8 @@ func (cmd *ResyncIdentitySequencesCmd) Run(ctx context.Context, g *Globals) erro
 // (--config, falling back to $SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE) whose storage dialect
 // must be postgres.
 type CanonicalizeIdentityKeysCmd struct {
-	DSN         string `help:"PostgreSQL DSN of the storage database to canonicalize; bypasses the server config"`
-	Config      string `help:"Server config file to resolve the storage DSN from; defaults to $SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE when neither flag is set"`
+	DSN         string `help:"PostgreSQL DSN of the storage database to canonicalize. Bypasses the server config"`
+	Config      string `help:"Server config file to resolve the storage DSN from. Defaults to $SCHEMABOT_CONFIG or $SCHEMABOT_CONFIG_FILE when neither flag is set"`
 	AutoApprove bool   `short:"y" help:"Skip confirmation prompt" name:"auto-approve"`
 }
 
@@ -190,7 +190,7 @@ func (cmd *CanonicalizeIdentityKeysCmd) Run(ctx context.Context, g *Globals) err
 // DSN itself, which may embed credentials.
 func resolveStorageDSN(dsnFlag, configFlag, purpose string) (string, string, error) {
 	if dsnFlag != "" && configFlag != "" {
-		return "", "", fmt.Errorf("--dsn and --config are mutually exclusive; pass the storage DSN directly or resolve it from a server config, not both")
+		return "", "", fmt.Errorf("--dsn and --config are mutually exclusive. Pass the storage DSN directly or resolve it from a server config, not both")
 	}
 	// A direct DSN is checked against the PostgreSQL grammar rather than handed
 	// to the generic family inference: these commands take no --dialect, so
@@ -207,7 +207,7 @@ func resolveStorageDSN(dsnFlag, configFlag, purpose string) (string, string, err
 			return "", "", fmt.Errorf("storage DSN not configured: --dsn contains only whitespace")
 		}
 		if _, err := postgresconn.ConnectionDSN(directDSN); err != nil {
-			return "", "", fmt.Errorf("storage DSN from --dsn is not a PostgreSQL DSN; %s only applies to %q storage: %w", purpose, schema.DialectPostgres, err)
+			return "", "", fmt.Errorf("%s only applies to %q storage, and the storage DSN from --dsn is not a PostgreSQL DSN (%w)", purpose, schema.DialectPostgres, err)
 		}
 		return directDSN, "--dsn flag", nil
 	}
@@ -219,7 +219,7 @@ func resolveStorageDSN(dsnFlag, configFlag, purpose string) (string, string, err
 		return "", "", err
 	}
 	if configured.dialect != schema.DialectPostgres {
-		return "", "", fmt.Errorf("storage dialect in %s is %q; %s only applies to %q storage", configured.source, configured.dialect, purpose, schema.DialectPostgres)
+		return "", "", fmt.Errorf("%s only applies to %q storage, and the storage dialect in %s is %q", purpose, schema.DialectPostgres, configured.source, configured.dialect)
 	}
 	target, err := configured.target()
 	if err != nil {

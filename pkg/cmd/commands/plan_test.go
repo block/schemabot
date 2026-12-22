@@ -250,6 +250,26 @@ func TestPlanFingerprint_RefusalSetsPlansApart(t *testing.T) {
 	assert.NotEqual(t, refusesKind, refusesNote, "refusing different statements sets the plans apart")
 }
 
+// Staging and production run the same change in schemas `a` and `b`, but
+// only `a`'s is unsafe on staging and only `b`'s on production. The two render
+// apart, so neither environment's warning names the other's schema.
+func TestPlanFingerprint_UnsafeSchemaSetsPlansApart(t *testing.T) {
+	narrow := func(namespace string, unsafe bool) *apitypes.SchemaChangeResponse {
+		return &apitypes.SchemaChangeResponse{
+			Namespace: namespace,
+			TableChanges: []*apitypes.TableChangeResponse{{
+				TableName: "legacy", Namespace: namespace, DDL: "ALTER TABLE `legacy` MODIFY COLUMN `note` varchar(32)", ChangeType: "alter",
+				IsUnsafe: unsafe, UnsafeReason: "narrows a column that holds longer values",
+			}},
+		}
+	}
+	plan := func(aUnsafe, bUnsafe bool) *apitypes.PlanResponse {
+		return &apitypes.PlanResponse{Database: "ledger", DatabaseType: "mysql", Changes: []*apitypes.SchemaChangeResponse{narrow("a", aUnsafe), narrow("b", bUnsafe)}}
+	}
+	assert.NotEqual(t, planFingerprint(plan(true, false)), planFingerprint(plan(false, true)))
+	assert.Equal(t, planFingerprint(plan(true, false)), planFingerprint(plan(true, false)))
+}
+
 // A plan that only refuses schema files runs no statement, yet it is not a
 // plan with no changes: environments that refuse different files, or the
 // same file for different reasons, render apart.
@@ -1026,8 +1046,9 @@ func TestWriteTimeInfo(t *testing.T) {
 	})
 }
 
-func TestWriteNamespaceChanges_CollapseIdenticalKeyspaces(t *testing.T) {
-	// 8 keyspaces with identical DDL — should collapse after 3
+// Eight keyspaces run the same ALTER. The plan prints the ALTER once, under
+// one header that counts the keyspaces and names every one of them.
+func TestWriteNamespaceChanges_FoldsIdenticalKeyspaces(t *testing.T) {
 	var namespaces []templates.NamespaceChange
 	for i := range 8 {
 		namespaces = append(namespaces, templates.NamespaceChange{
@@ -1038,51 +1059,33 @@ func TestWriteNamespaceChanges_CollapseIdenticalKeyspaces(t *testing.T) {
 		})
 	}
 
-	output := captureStdout(func() {
+	plainOutput := stripAnsi(captureStdout(func() {
 		templates.WriteNamespaceChanges(namespaces, false, "commerce", schema.DialectMySQL)
-	})
+	}))
 
-	plainOutput := stripAnsi(output)
-
-	// First 3 keyspaces shown with headers
-	assert.Contains(t, plainOutput, "commerce_sharded_000")
-	assert.Contains(t, plainOutput, "commerce_sharded_001")
-	assert.Contains(t, plainOutput, "commerce_sharded_002")
-
-	// Remaining collapsed
-	assert.Contains(t, plainOutput, "5 more keyspaces with identical changes")
-
-	// DDL shown only once
-	assert.Equal(t, 1, strings.Count(plainOutput, "ADD COLUMN"), "DDL should appear only once for collapsed keyspaces")
-
-	// Keyspaces beyond the first 3 should NOT have individual headers
-	assert.NotContains(t, plainOutput, "commerce_sharded_005")
+	assert.Contains(t, plainOutput, "── 8 keyspaces ──\n  commerce_sharded_000, commerce_sharded_001, commerce_sharded_002, commerce_sharded_003, commerce_sharded_004, commerce_sharded_005, commerce_sharded_006, commerce_sharded_007\n", "%s", plainOutput)
+	assert.Equal(t, 1, strings.Count(plainOutput, "ADD COLUMN"), "%s", plainOutput)
 }
 
-func TestWriteNamespaceChanges_NoCollapseUnderThreshold(t *testing.T) {
-	// 4 keyspaces — under threshold, no collapse
+// Of four schemas, the first, second, and fourth run the same ALTER and the
+// third runs another. The three print their ALTER once under a header naming
+// them, wherever they sit in the list, and the third prints its own.
+func TestWriteNamespaceChanges_FoldsIdenticalSchemasThatAreNotAdjacent(t *testing.T) {
+	addX := templates.DDLChange{ChangeType: "ALTER", TableName: "users", DDL: "ALTER TABLE `users` ADD COLUMN `x` int NULL"}
+	addY := templates.DDLChange{ChangeType: "ALTER", TableName: "users", DDL: "ALTER TABLE `users` ADD COLUMN `y` int NULL"}
 	var namespaces []templates.NamespaceChange
-	for i := range 4 {
-		namespaces = append(namespaces, templates.NamespaceChange{
-			Namespace: fmt.Sprintf("ks_%d", i),
-			Changes: []templates.DDLChange{
-				{ChangeType: "ALTER", TableName: "users", DDL: "ALTER TABLE `users` ADD COLUMN `x` int NULL"},
-			},
-		})
+	for i, change := range []templates.DDLChange{addX, addX, addY, addX} {
+		namespaces = append(namespaces, templates.NamespaceChange{Namespace: fmt.Sprintf("app_%d", i), Changes: []templates.DDLChange{change}})
 	}
 
-	output := captureStdout(func() {
-		templates.WriteNamespaceChanges(namespaces, false, "db", schema.DialectMySQL)
-	})
+	plainOutput := stripAnsi(captureStdout(func() {
+		templates.WriteNamespaceChanges(namespaces, true, "app", schema.DialectMySQL)
+	}))
 
-	plainOutput := stripAnsi(output)
-
-	// All 4 keyspaces shown individually
-	for i := range 4 {
-		assert.Contains(t, plainOutput, fmt.Sprintf("ks_%d", i))
-	}
-	assert.NotContains(t, plainOutput, "more keyspaces")
-	assert.Equal(t, 4, strings.Count(plainOutput, "ADD COLUMN"), "each keyspace should show DDL")
+	assert.Contains(t, plainOutput, "── 3 of 4 schemas ──\n  app_0, app_1, app_3\n", "%s", plainOutput)
+	assert.Contains(t, plainOutput, "── app_2 ──", "%s", plainOutput)
+	assert.Equal(t, 1, strings.Count(plainOutput, "ADD COLUMN `x`"), "%s", plainOutput)
+	assert.Equal(t, 1, strings.Count(plainOutput, "ADD COLUMN `y`"), "%s", plainOutput)
 }
 
 // Plan output retains the target grammar and each statement while leaving

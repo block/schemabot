@@ -288,7 +288,7 @@ func (s *Server) PrunePendingDropRecords(ctx context.Context, req *ternv1.PruneP
 		}
 		// The raw error can name the server's address, account, or driver
 		// internals, so the caller is told only where to look.
-		return nil, status.Error(codes.Internal, "prune pending drop records failed; see data plane logs")
+		return nil, status.Error(codes.Internal, "prune pending drop records failed. See data plane logs")
 	}
 	return resp, nil
 }

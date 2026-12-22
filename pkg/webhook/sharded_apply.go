@@ -456,20 +456,11 @@ func shardStatusesByKeyspace(applyState string, groups []shardWorkGroup, release
 	for _, g := range groups {
 		sw := presentation.ShardWork{Keyspace: g.namespace, Shard: g.shard}
 		for _, op := range g.ops {
-			sw.Operations = append(sw.Operations, presentation.Operation{
-				Deployment:        op.Deployment,
-				Target:            op.Target,
-				OperationKey:      op.OperationKey,
-				EndedBy:           endedBy[op.ID],
-				State:             op.State,
-				Barrier:           op.CutoverPolicy == storage.CutoverPolicyBarrier,
-				Parallel:          op.CutoverPolicy == storage.CutoverPolicyParallel,
-				ContinueOnFailure: op.OnFailure == storage.OnFailureContinue,
-				PauseOnFailure:    op.OnFailure == storage.OnFailurePause,
-				Released:          released,
-				CopiesNoRows:      presentation.TasksCopyNoRows(tasksByOp[op.ID]),
-				Error:             op.FailureMessage(tasksByOp[op.ID]),
-			})
+			input := presentation.StoredOperation(op, released)
+			input.EndedBy = endedBy[op.ID]
+			input.CopiesNoRows = presentation.TasksCopyNoRows(tasksByOp[op.ID])
+			input.Error = op.FailureMessage(tasksByOp[op.ID])
+			sw.Operations = append(sw.Operations, input)
 		}
 		work = append(work, sw)
 	}
