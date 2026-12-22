@@ -1065,6 +1065,14 @@ func (s *exactProgressApplyOperationStore) ListByApply(context.Context, int64) (
 	return s.ops, nil
 }
 
+// CutoverBlocker reports that no earlier member holds the operation's cutover.
+func (s *exactProgressApplyOperationStore) CutoverBlocker(context.Context, int64) (*storage.ApplyOperation, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return nil, nil
+}
+
 func (s *exactProgressApplyOperationStore) FailedSiblingHaltingOperation(_ context.Context, applyID, operationID int64) (*storage.ApplyOperation, error) {
 	if s.err != nil {
 		return nil, s.err
@@ -3663,25 +3671,26 @@ func TestLocalClient_ProcessPendingCutoverRestoreFailureKeepsRequestPending(t *t
 // A drive re-sends a still-pending cutover and finds the apply already stored
 // as cutting_over by the drive that first sent it. When the engine refuses the
 // re-send, the apply returns to the state its tasks derive, so the operator can
-// command cutover again instead of being told one is in progress. Tasks
-// already cutting over are a state the progress sync settles, so nothing is
-// written for them.
+// command cutover again instead of being told one is in progress. A task
+// already cutting over beside one still waiting is a state the progress sync
+// settles, so nothing is written for it. The waiting task is what makes the
+// drive send the cutover again at all.
 func TestLocalClient_RefusedResentCutoverRestoresStateFromTasks(t *testing.T) {
 	tests := []struct {
 		name        string
-		taskState   string
+		taskStates  []string
 		wantState   string
 		wantUpdates int
 	}{
 		{
 			name:        "task parked at waiting_for_cutover",
-			taskState:   state.Task.WaitingForCutover,
+			taskStates:  []string{state.Task.WaitingForCutover},
 			wantState:   state.Apply.WaitingForCutover,
 			wantUpdates: 1,
 		},
 		{
-			name:        "task already cutting over in the engine",
-			taskState:   state.Task.CuttingOver,
+			name:        "one task already cutting over in the engine and one still waiting",
+			taskStates:  []string{state.Task.CuttingOver, state.Task.WaitingForCutover},
 			wantState:   state.Apply.CuttingOver,
 			wantUpdates: 0,
 		},
@@ -3692,7 +3701,15 @@ func TestLocalClient_RefusedResentCutoverRestoresStateFromTasks(t *testing.T) {
 			client, apply, applies, tasks, controlRequests := newLocalParkedCutoverClient(eng)
 			apply.State = state.Apply.CuttingOver
 			applies.apply.State = state.Apply.CuttingOver
-			tasks.tasks[0].State = tt.taskState
+			template := *tasks.tasks[0]
+			tasks.tasks = nil
+			for i, taskState := range tt.taskStates {
+				task := template
+				task.ID += int64(i)
+				task.TaskIdentifier = fmt.Sprintf("%s-%d", template.TaskIdentifier, i)
+				task.State = taskState
+				tasks.tasks = append(tasks.tasks, &task)
+			}
 
 			err := client.processPendingCutoverControlRequest(t.Context(), apply, tasks.tasks)
 			require.Error(t, err)
@@ -3971,6 +3988,107 @@ func TestLocalClient_TakeBoundCutoverRequestKeepsRequestPendingWhenOutcomeUnknow
 	assert.Equal(t, cutoverOutcomeUnconfirmedMessage, fx.controlRequests.requests[0].ErrorMessage)
 	assert.Equal(t, 3, fx.engine.cutoverCount)
 	assert.True(t, hasLogMessageContaining(fx.logs.logs, cutoverOutcomeUnconfirmedMessage), "settling the request closes the timeline's unknown-outcome entry")
+}
+
+// The engine took an earlier send of the cutover, but the write that completes
+// the request failed, so the next tick finds the task cutting over and the
+// request still pending. The drive completes the request without sending the
+// cutover again. An engine that answers a second send with an error would
+// otherwise fail the request and record "Cutover failed" while its cutover
+// runs. This holds for an unbound request and for one bound to the drive's
+// operation.
+func TestLocalClient_ProcessPendingCutoverControlRequestCompletesARequestWhoseCutoverIsRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		operationID int64
+	}{
+		{name: "unbound", operationID: 0},
+		{name: "bound to the drive's operation", operationID: 77},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newUnknownCutoverFixture(t, tc.operationID)
+			fx.apply.State = state.Apply.CuttingOver
+			fx.task.State = state.Task.CuttingOver
+			fx.engine.cutoverErr = errors.New("start cutover: the schema change is already cutting over")
+
+			require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.task}))
+			assert.Equal(t, 0, fx.engine.cutoverCount, "a cutover the engine is already running is not sent again")
+			require.Len(t, fx.controlRequests.requests, 1)
+			assert.Equal(t, storage.ControlRequestCompleted, fx.controlRequests.requests[0].Status)
+			assert.Empty(t, fx.controlRequests.requests[0].ErrorMessage)
+			assert.Equal(t, state.Apply.CuttingOver, fx.apply.State, "the apply stays cutting_over while the engine runs the cutover")
+			assert.False(t, hasLogMessageContaining(fx.logs.logs, "Cutover failed"), "a running cutover must not record a failure in the timeline")
+		})
+		t.Run(tc.name+": re-armed after the read", func(t *testing.T) {
+			fx := newUnknownCutoverFixture(t, tc.operationID)
+			fx.apply.State = state.Apply.CuttingOver
+			fx.task.State = state.Task.CuttingOver
+			fx.client.storage.(*exactProgressStorage).controlRequests = &reArmAfterReadControlRequestStore{testControlRequestStore: fx.controlRequests}
+
+			require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.task}))
+			require.Len(t, fx.controlRequests.requests, 1)
+			assert.Equal(t, storage.ControlRequestPending, fx.controlRequests.requests[0].Status, "a newer command re-armed on the row is left for the drive that reads it (CO-6)")
+		})
+		t.Run(tc.name+": after a send whose answer was lost", func(t *testing.T) {
+			fx := newUnknownCutoverFixture(t, tc.operationID)
+			tasks := []*storage.Task{fx.task}
+			require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, tasks))
+			require.NotNil(t, fx.pending(t), "the lost answer keeps the request pending")
+			fx.task.State = state.Task.CuttingOver
+
+			require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, tasks))
+			assert.Nil(t, fx.pending(t))
+			assert.Equal(t, 1, fx.engine.cutoverCount, "the cutover is not sent a second time")
+			last := fx.logs.logs[len(fx.logs.logs)-1].Message
+			assert.Equal(t, "Cutover confirmed: the schema change is cutting over", last, "the timeline does not end on a resend that never happens")
+		})
+	}
+}
+
+// A pending unbound cutover request beside a task the engine is cutting over
+// waits while the apply is recovering, and completes even with a stop
+// pending: the cutover is running, so the request is answered with what
+// happened rather than failed as superseded by the stop (CO-4).
+func TestLocalClient_RunningCutoverRequestWaitsForRecoveryAndIsNotSupersededByAStop(t *testing.T) {
+	t.Run("recovering", func(t *testing.T) {
+		fx := newUnknownCutoverFixture(t, 0)
+		fx.apply.State = state.Apply.Recovering
+		fx.task.State = state.Task.CuttingOver
+
+		require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.task}))
+		assert.NotNil(t, fx.pending(t), "the request waits for recovery to finish")
+		assert.Equal(t, 0, fx.engine.cutoverCount)
+	})
+	t.Run("stop pending", func(t *testing.T) {
+		fx := newUnknownCutoverFixture(t, 0)
+		fx.apply.State = state.Apply.CuttingOver
+		fx.task.State = state.Task.CuttingOver
+		fx.controlRequests.requests = append(fx.controlRequests.requests, &storage.ApplyControlRequest{
+			ID: 2, ApplyID: fx.apply.ID, Operation: storage.ControlOperationStop, Status: storage.ControlRequestPending, RequestedBy: "cli:bob",
+		})
+
+		require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.task}))
+		assert.Equal(t, storage.ControlRequestCompleted, fx.controlRequests.requests[0].Status)
+		assert.Equal(t, storage.ControlRequestPending, fx.controlRequests.requests[1].Status, "the stop is left for the stop path")
+		assert.Equal(t, 0, fx.engine.cutoverCount)
+	})
+}
+
+// reArmAfterReadControlRequestStore re-arms the request row for a newer
+// command right after the first pending read hands it out, standing in for an
+// operator's command accepted between a drive's read and its write.
+type reArmAfterReadControlRequestStore struct {
+	*testControlRequestStore
+	reArmed bool
+}
+
+func (s *reArmAfterReadControlRequestStore) GetPending(ctx context.Context, applyID int64, operation storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	req, err := s.testControlRequestStore.GetPending(ctx, applyID, operation)
+	if err == nil && req != nil && !s.reArmed {
+		s.reArmed = true
+		s.requests[0].Revision++
+	}
+	return req, err
 }
 
 // secondReadFailsTaskStore answers the first task read and fails every later
