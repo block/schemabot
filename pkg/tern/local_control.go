@@ -391,7 +391,7 @@ func (c *LocalClient) queueCutoverRequest(ctx context.Context, apply *storage.Ap
 		}
 		request.Metadata = metadata
 	}
-	existing, alreadyPending, err := recordCutoverRequest(ctx, controlStore, request, commandID)
+	existing, alreadyPending, err := recordControlCommand(ctx, controlStore, request, commandID)
 	if err != nil {
 		return nil, fmt.Errorf("record cutover control request for apply %s: %w", apply.ApplyIdentifier, err)
 	}
@@ -439,11 +439,11 @@ func (c *LocalClient) queueCutoverRequest(ctx context.Context, apply *storage.Ap
 	return &ternv1.CutoverResponse{Accepted: true, CommandId: commandID}, nil
 }
 
-// recordCutoverRequest records a cutover request for the operator command
+// recordControlCommand records a control request for the operator command
 // commandID. A request that names its command is recorded once per command,
 // so a re-send of a command the apply already settled returns the settled
 // row; one that names none is recorded as a new command on every send.
-func recordCutoverRequest(ctx context.Context, controlStore storage.ControlRequestStore, request *storage.ApplyControlRequest, commandID string) (*storage.ApplyControlRequest, bool, error) {
+func recordControlCommand(ctx context.Context, controlStore storage.ControlRequestStore, request *storage.ApplyControlRequest, commandID string) (*storage.ApplyControlRequest, bool, error) {
 	if commandID == "" {
 		return controlStore.RequestPending(ctx, request)
 	}

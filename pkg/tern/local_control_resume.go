@@ -21,6 +21,12 @@ import (
 
 // Start resumes a stopped schema change.
 func (c *LocalClient) Start(ctx context.Context, req *ternv1.StartRequest) (*ternv1.StartResponse, error) {
+	// A re-send of a command that already settled is answered before the state
+	// checks: the apply's state may be the start's own effect, such as running
+	// again or finished.
+	if resp, err := c.settledStartCommandResponse(ctx, req); resp != nil || err != nil {
+		return resp, err
+	}
 	apply, startedCount, skippedCount, err := c.resolveStartRequest(ctx, req)
 	if err != nil {
 		return nil, err
@@ -36,15 +42,21 @@ func (c *LocalClient) Start(ctx context.Context, req *ternv1.StartRequest) (*ter
 	if err != nil {
 		return nil, fmt.Errorf("marshal start control request metadata for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	_, alreadyPending, err := controlStore.RequestPending(ctx, &storage.ApplyControlRequest{
+	existing, alreadyPending, err := recordControlCommand(ctx, controlStore, &storage.ApplyControlRequest{
 		ApplyID:     apply.ID,
 		Operation:   storage.ControlOperationStart,
 		Status:      storage.ControlRequestPending,
 		RequestedBy: controlRequestRequester(req.Caller),
 		Metadata:    metadata,
-	})
+	}, req.GetCommandId())
 	if err != nil {
 		return nil, fmt.Errorf("record start control request for apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	if existing != nil && existing.Status != storage.ControlRequestPending {
+		// The command settled between the lookup above and this record.
+		// Recording it again would retry a start that failed without the
+		// operator asking.
+		return c.settledStartAnswer(apply, existing, req.GetCommandId())
 	}
 	if alreadyPending {
 		c.logger.Info("start request already pending for apply owner",
@@ -65,6 +77,72 @@ func (c *LocalClient) Start(ctx context.Context, req *ternv1.StartRequest) (*ter
 		StartedCount: startedCount,
 		SkippedCount: skippedCount,
 	}, nil
+}
+
+// settledStartCommandResponse answers a start whose command already settled
+// the named apply's start request, or returns nil when the start names no
+// command or apply, or its command has not settled a request.
+func (c *LocalClient) settledStartCommandResponse(ctx context.Context, req *ternv1.StartRequest) (*ternv1.StartResponse, error) {
+	commandID := req.GetCommandId()
+	if commandID == "" || req.GetApplyId() == "" {
+		return nil, nil
+	}
+	apply, existing, err := c.namedApplyStartRequest(ctx, req.GetApplyId(), commandID)
+	if err != nil || apply == nil {
+		return nil, err
+	}
+	settled, err := existing.SettledByControlCommand(commandID)
+	if err != nil {
+		return nil, fmt.Errorf("check whether command %s settled the start control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	if !settled {
+		return nil, nil
+	}
+	return c.settledStartAnswer(apply, existing, commandID)
+}
+
+// namedApplyStartRequest loads the apply a start names and its start request,
+// to check the start's command against. It returns a nil apply when none has
+// that identifier, leaving the refusal to the start checks.
+func (c *LocalClient) namedApplyStartRequest(ctx context.Context, applyIdentifier, commandID string) (*storage.Apply, *storage.ApplyControlRequest, error) {
+	apply, err := c.storage.Applies().GetByApplyIdentifier(ctx, applyIdentifier)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load apply %s to check start command %s: %w", applyIdentifier, commandID, err)
+	}
+	if apply == nil {
+		c.logger.Debug("start command names an apply that does not exist; leaving the refusal to the start checks",
+			"apply_id", applyIdentifier, "command_id", commandID, "database", c.config.Database)
+		return nil, nil, nil
+	}
+	controlStore := c.storage.ControlRequests()
+	if controlStore == nil {
+		return nil, nil, fmt.Errorf("control request store is not available")
+	}
+	existing, err := controlStore.GetByOperation(ctx, apply.ID, storage.ControlOperationStart)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load start control request for apply %s to check command %s: %w", apply.ApplyIdentifier, commandID, err)
+	}
+	return apply, existing, nil
+}
+
+// settledStartAnswer answers a re-send of a start command with the outcome its
+// request settled with: a failure with its reason, or acceptance with the
+// counts recorded when the start was taken.
+func (c *LocalClient) settledStartAnswer(apply *storage.Apply, existing *storage.ApplyControlRequest, commandID string) (*ternv1.StartResponse, error) {
+	if existing.Status == storage.ControlRequestFailed {
+		c.logger.Info("start command already failed; answering the re-send with its failure",
+			append(apply.LogAttrs(), "command_id", commandID, "error_message", existing.ErrorMessage)...)
+		return &ternv1.StartResponse{Accepted: false, ErrorMessage: existing.ErrorMessage}, nil
+	}
+	var recorded localStartControlRequestMetadata
+	if len(existing.Metadata) > 0 {
+		if err := json.Unmarshal(existing.Metadata, &recorded); err != nil {
+			return nil, fmt.Errorf("read start control request metadata for apply %s: %w", apply.ApplyIdentifier, err)
+		}
+	}
+	c.logger.Debug("start command already completed; answering the re-send as accepted",
+		append(apply.LogAttrs(), "command_id", commandID)...)
+	return &ternv1.StartResponse{Accepted: true, StartedCount: recorded.StartedCount, SkippedCount: recorded.SkippedCount}, nil
 }
 
 type localStartControlRequestMetadata struct {

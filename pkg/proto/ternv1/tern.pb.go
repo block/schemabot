@@ -7557,7 +7557,14 @@ type StartRequest struct {
 	// plane that accepted it. The plane that records the durable control request
 	// may not be the one the operator talked to, and the request is what names
 	// the requester in the PR notice and the apply log.
-	Caller        string `protobuf:"bytes,3,opt,name=caller,proto3" json:"caller,omitempty"`
+	Caller string `protobuf:"bytes,3,opt,name=caller,proto3" json:"caller,omitempty"`
+	// When set, identifies the operator command this request carries, the same
+	// on every send of it, as CutoverRequest.command_id does. A data plane that
+	// already settled the command answers a re-send with that outcome instead
+	// of recording the command again, so a re-send never retries a start the
+	// data plane failed. A data plane that predates it records every send as a
+	// new command.
+	CommandId     string `protobuf:"bytes,4,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7609,6 +7616,13 @@ func (x *StartRequest) GetEnvironment() string {
 func (x *StartRequest) GetCaller() string {
 	if x != nil {
 		return x.Caller
+	}
+	return ""
+}
+
+func (x *StartRequest) GetCommandId() string {
+	if x != nil {
+		return x.CommandId
 	}
 	return ""
 }
@@ -8966,11 +8980,13 @@ const file_tern_proto_rawDesc = "" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\x12#\n" +
 	"\rerror_message\x18\x02 \x01(\tR\ferrorMessage\x12'\n" +
 	"\x0fcancelled_count\x18\x03 \x01(\x03R\x0ecancelledCount\x12#\n" +
-	"\rskipped_count\x18\x04 \x01(\x03R\fskippedCount\"c\n" +
+	"\rskipped_count\x18\x04 \x01(\x03R\fskippedCount\"\x82\x01\n" +
 	"\fStartRequest\x12\x19\n" +
 	"\bapply_id\x18\x01 \x01(\tR\aapplyId\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\x12\x16\n" +
-	"\x06caller\x18\x03 \x01(\tR\x06caller\"\x9a\x01\n" +
+	"\x06caller\x18\x03 \x01(\tR\x06caller\x12\x1d\n" +
+	"\n" +
+	"command_id\x18\x04 \x01(\tR\tcommandId\"\x9a\x01\n" +
 	"\rStartResponse\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\x12#\n" +
 	"\rerror_message\x18\x02 \x01(\tR\ferrorMessage\x12#\n" +
