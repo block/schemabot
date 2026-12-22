@@ -446,8 +446,9 @@ func PlanFreezesText(environment string, freezes []apitypes.Freeze) []string {
 		if len(lines) > 0 {
 			lines = append(lines, "")
 		}
+		// The CLI offers --override under every policy, as the refusal does.
 		lines = append(lines, fmt.Sprintf("%s %s in %s. %s", glyph.Frozen, presentation.ScheduledFreezesHeading(len(scheduled)), env,
-			presentation.ScheduledFreezesAdvice(len(scheduled), func(c string) string { return c })))
+			presentation.ScheduledFreezesAdvice(len(scheduled), true, func(c string) string { return c })))
 		for _, f := range scheduled {
 			lines = append(lines, fmt.Sprintf("   %s  %s  (%s)", ui.TerminalSafeLine(f.ID), quotedFreezeReason(f.Reason),
 				scopedUntil(ui.FreezeScope{Deployments: f.Deployments, Databases: f.Databases}, "starts "+freezeTime(f.StartsAt)+", "+freezeUntil(f))))

@@ -3225,7 +3225,7 @@ schemabot apply -e staging --override "<why it can't wait>"
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-❄️ **Upcoming freeze in `staging`.** An apply that starts before the freeze keeps running through it. During the freeze, SchemaBot refuses the `apply`, `start` and `cutover` commands.
+❄️ **Upcoming freeze in `staging`.** An apply that starts before the freeze keeps running through it. During the freeze, the `apply`, `start` and `cutover` commands need `--override`.
 
 | Freeze | Scope | Starts | Holds | Reason |
 | :-- | :-- | :-- | :-- | :-- |

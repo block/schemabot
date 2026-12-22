@@ -173,7 +173,7 @@ func TestPlanFreezesText(t *testing.T) {
 		"   freeze-def  deploy freeze  (until lifted)",
 		`Wait for the freezes to end before you apply. If this change can't wait, apply with --override "<reason>": as the server's override policy says, SchemaBot lets it through on your reason, or asks a freeze approver to approve it first.`,
 		"",
-		"❄️ Upcoming freeze in production. An apply that starts before the freeze keeps running through it. During the freeze, SchemaBot refuses the apply, start and cutover commands.",
+		"❄️ Upcoming freeze in production. An apply that starts before the freeze keeps running through it. During the freeze, the apply, start and cutover commands need --override.",
 		"   freeze-ghi  launch week  (starts 2026-11-26T08:00:00Z, until 2026-11-28T08:00:00Z)",
 	}, lines)
 	assertNoTerminalControls(t, strings.Join(lines, "\n"))
