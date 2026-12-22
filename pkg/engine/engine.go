@@ -1486,6 +1486,14 @@ type ApplyRequest struct {
 	OnEvent func(event ApplyEvent)
 }
 
+// ApplyOptionReattachOnly is the ApplyRequest option a resume sets, to "true",
+// when the engine may only reattach to work that has already started. The
+// resume sets it when its re-plan found the target drifted from the reviewed
+// plan but kept a task because its stored resume state names engine work
+// (RV-1). An engine whose resume would otherwise start recorded work that never
+// began refuses it permanently instead.
+const ApplyOptionReattachOnly = "reattach_only"
+
 // ApplyEvent represents a structured lifecycle event emitted by an engine during Apply.
 // Mirrors the OldState/NewState convention from storage.ApplyLog.
 type ApplyEvent struct {

@@ -1228,6 +1228,68 @@ func TestResumeExistingDeployRequest_InFlightIsNotRedeployed(t *testing.T) {
 	assert.Empty(t, *persisted)
 }
 
+// A resume whose re-plan found the target drifted from the reviewed plan asks
+// the engine only to reattach (engine.ApplyOptionReattachOnly). A recovered
+// deploy request that never deployed, deferred or not, is then refused and
+// closed instead of deployed, so a drifted target never gets a schema change
+// started on it (RV-1). A request that has started still reattaches, because
+// it runs at the provider whatever SchemaBot decides.
+func TestResumeExistingDeployRequest_ReattachOnlyNeverStartsADeploy(t *testing.T) {
+	deployedAt := time.Now()
+	tests := []struct {
+		name        string
+		recovered   *ps.DeployRequest
+		meta        *psMetadata
+		wantRefused bool
+	}{
+		{
+			name:        "a ready request that never deployed is refused",
+			recovered:   &ps.DeployRequest{DeploymentState: deployState.Ready},
+			meta:        &psMetadata{BranchName: "schemabot-testdb-abc", DeployRequestID: 42},
+			wantRefused: true,
+		},
+		{
+			name:        "a deferred request that never deployed is refused",
+			recovered:   &ps.DeployRequest{DeploymentState: deployState.Ready},
+			meta:        &psMetadata{BranchName: "schemabot-testdb-abc", DeployRequestID: 42, DeferredDeploy: true},
+			wantRefused: true,
+		},
+		{
+			name:      "a request already deploying reattaches",
+			recovered: &ps.DeployRequest{DeploymentState: deployState.InProgress},
+			meta:      &psMetadata{BranchName: "schemabot-testdb-abc", DeployRequestID: 42},
+		},
+		{
+			name:      "a deployed request still reporting ready reattaches",
+			recovered: &ps.DeployRequest{DeploymentState: deployState.Ready, DeployedAt: &deployedAt},
+			meta:      &psMetadata{BranchName: "schemabot-testdb-abc", DeployRequestID: 42},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := New(slog.New(slog.DiscardHandler))
+			client := &resumeDeployClient{recovered: tt.recovered}
+			req := resumeRequest(t, tt.meta, "singularity:real-context")
+			req.Options = map[string]string{engine.ApplyOptionReattachOnly: "true"}
+
+			result, err := e.resumeExistingDeployRequest(t.Context(), client, "org", req, tt.meta)
+
+			assert.Equal(t, 0, client.deployCalls, "a reattach-only resume never starts a deploy")
+			if !tt.wantRefused {
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.True(t, result.Accepted)
+				assert.Empty(t, client.closed, "a request that started is left running")
+				return
+			}
+			require.Error(t, err)
+			assert.False(t, engine.IsRetryable(err), "the refusal fails the apply rather than pausing it")
+			assert.Contains(t, err.Error(), "Deploy request #42 was never deployed")
+			assert.Equal(t, []uint64{42}, client.closed, "the refused request is closed so nobody deploys it later")
+		})
+	}
+}
+
 // A driver can crash between creating a deploy request and deploying it, and the
 // drive that recovers it cannot know how it was created — the setting is fixed at
 // creation and the deploy request looks ordinary either way. So a recovered
