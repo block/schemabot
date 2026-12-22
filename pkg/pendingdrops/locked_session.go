@@ -20,6 +20,10 @@ import (
 // it to exit. A variable so tests can make the kill fail.
 var killLockedSession = dbconn.KillSessionAndWait
 
+// afterCancel arms a function to run once a context ends. A variable so tests
+// can hold the function back, as the runtime may until after stop runs.
+var afterCancel = context.AfterFunc
+
 // serverClockLayout is how serverClock asks the server to write its clock.
 const serverClockLayout = "2006-01-02 15:04:05.000"
 
@@ -112,7 +116,7 @@ func (s *lockedSession) killOnCancel(ctx context.Context) (stop func()) {
 		}
 	}
 	killed := make(chan struct{})
-	stopKill := context.AfterFunc(ctx, func() {
+	stopKill := afterCancel(ctx, func() {
 		defer close(killed)
 		kill()
 	})
