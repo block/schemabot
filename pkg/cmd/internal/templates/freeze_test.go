@@ -173,7 +173,7 @@ func TestPlanFreezesText(t *testing.T) {
 		"   freeze-def  deploy freeze  (until lifted)",
 		`Wait for the freezes to end before you apply. If this change can't wait, apply with --override "<reason>": as the server's override policy says, SchemaBot lets it through on your reason, or asks a freeze approver to approve it first.`,
 		"",
-		"❄️ A freeze is scheduled in production. Apply early enough for the change to finish before the freeze starts. During the freeze, SchemaBot refuses the apply, start and cutover commands.",
+		"❄️ Upcoming freeze in production. An apply that starts before the freeze keeps running through it. During the freeze, SchemaBot refuses the apply, start and cutover commands.",
 		"   freeze-ghi  launch week  (starts 2026-11-26T08:00:00Z, until 2026-11-28T08:00:00Z)",
 	}, lines)
 	assertNoTerminalControls(t, strings.Join(lines, "\n"))
@@ -208,7 +208,7 @@ func TestPlanFreezesSurfacesAgree(t *testing.T) {
 
 	for surface, out := range map[string]string{"CLI": cli, "PR comment": comment} {
 		frozenAt := strings.Index(out, "is frozen, so applying this plan would be refused now.")
-		scheduledAt := strings.Index(out, "Apply early enough for the change to finish")
+		scheduledAt := strings.Index(out, "An apply that starts before the freeze keeps running")
 		inEffectAt := strings.Index(out, "freeze-aaaaaaaaaaaaaaaa")
 		laterAt := strings.Index(out, "freeze-bbbbbbbbbbbbbbbb")
 		require.True(t, frozenAt >= 0 && scheduledAt >= 0, "%s names both kinds:\n%s", surface, out)

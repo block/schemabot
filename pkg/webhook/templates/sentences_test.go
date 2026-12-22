@@ -136,7 +136,7 @@ func TestRenderedPreviewsReadAsPlainEnglish(t *testing.T) {
 func TestCrowdedSentencesCountsClausesNotListItems(t *testing.T) {
 	markdown := strings.Join([]string{
 		"Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs.",
-		"Apply early enough for the change to finish before the freeze starts. During the freeze, SchemaBot refuses the `apply`, `start` and `cutover` commands.",
+		"An apply that starts before the freeze keeps running through it. During the freeze, SchemaBot refuses the `apply`, `start` and `cutover` commands.",
 		"Recreate the view, restoring its grants, comment, owner, rules, and column defaults.",
 		"- `users`: the table has 48,200 rows (over the 10,000 bound, the limit, the cap, the ceiling).",
 		"> ❌ **Error:** table orders failed: preflight check failed: values are unsafe: keep their order, and append new ones",
