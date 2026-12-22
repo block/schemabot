@@ -2989,7 +2989,8 @@ a cached copy, and a state that cannot be read stops the command. Commands that 
 already started, such as stop, start, cutover and cancel, stay available, and so do rollback on a
 pull request closed without merging and unlock. *Enforced:* `NotReadyToApply` in
 `pkg/api/pr_admission.go`, which `enforcePRMayApply` in `pkg/webhook/apply_gating.go` checks before
-the apply and apply-confirm commands in `pkg/webhook/apply_handlers.go` plan, and which
+the apply and apply-confirm commands plan, from the admission both share (`admitApplyCommand` in
+`pkg/webhook/apply_admission.go`), and which
 `refusePRNotReadyToApply` checks on the final PR read in `pkg/webhook/apply_execute.go` after the
 re-plan.
 
