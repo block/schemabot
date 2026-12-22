@@ -29,7 +29,8 @@ type ConfirmationPin struct {
 // is a released lock re-created: both return storage.ErrLockIntentChanged, and
 // another owner's lock storage.ErrLockHeld. An observed lock with neither a
 // row nor a pending plan cannot be told from a free one, so it is refused.
-func (s *Service) PinConfirmation(ctx context.Context, c ConfirmationPin, observed *storage.Lock) error {
+// It returns the lock it wrote.
+func (s *Service) PinConfirmation(ctx context.Context, c ConfirmationPin, observed *storage.Lock) (*storage.Lock, error) {
 	lock := &storage.Lock{
 		DatabaseName:    c.Database,
 		DatabaseType:    c.DatabaseType,
@@ -42,14 +43,14 @@ func (s *Service) PinConfirmation(ctx context.Context, c ConfirmationPin, observ
 	observedPlanID := ""
 	if observed != nil {
 		if observed.ID == 0 && observed.PendingPlanID == "" {
-			return fmt.Errorf("pin plan %s on the apply lock of %s (%s): the lock observed carries no pending confirmation to move",
+			return nil, fmt.Errorf("pin plan %s on the apply lock of %s (%s): the lock observed carries no pending confirmation to move",
 				c.PlanID, c.Database, c.DatabaseType)
 		}
 		lock.ID, observedPlanID = observed.ID, observed.PendingPlanID
 	}
 	if err := s.storage.Locks().AcquireIfPendingPlanID(ctx, lock, observedPlanID); err != nil {
-		return fmt.Errorf("pin plan %s on the apply lock of %s (%s) observed with pending plan %q: %w",
+		return nil, fmt.Errorf("pin plan %s on the apply lock of %s (%s) observed with pending plan %q: %w",
 			c.PlanID, c.Database, c.DatabaseType, observedPlanID, err)
 	}
-	return nil
+	return lock, nil
 }

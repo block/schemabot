@@ -417,7 +417,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// Pin the plan this command posts, on the lock as the apply found it
 	// before planning (see api.PinConfirmation).
 	disclosed := rolloutDisclosedCopies(planResp, rollout, runsMemberWork)
-	if err := h.service.PinConfirmation(ctx, api.ConfirmationPin{Database: database, DatabaseType: dbType, Repository: repo, PullRequest: pr,
+	if _, err := h.service.PinConfirmation(ctx, api.ConfirmationPin{Database: database, DatabaseType: dbType, Repository: repo, PullRequest: pr,
 		PlanID: planResp.PlanID, DisclosedCopies: disclosed}, existingLock); err != nil {
 		if errors.Is(err, storage.ErrLockHeld) {
 			// Another owner won the lock between the pre-check above and this

@@ -1403,7 +1403,7 @@ func (h *Handler) moveConfirmationToShownReplan(ctx context.Context, repo string
 // apply-confirm stops and discloses again rather than proceeding on consent
 // that was never recorded.
 func (h *Handler) repinPendingConfirmation(ctx context.Context, repo string, pr int, database, dbType, environment, actionName, expectedPendingPlanID, planID string, disclosedCopies []storage.DisclosedCopy) error {
-	err := h.service.PinConfirmation(ctx, api.ConfirmationPin{Database: database, DatabaseType: dbType, Repository: repo, PullRequest: pr,
+	_, err := h.service.PinConfirmation(ctx, api.ConfirmationPin{Database: database, DatabaseType: dbType, Repository: repo, PullRequest: pr,
 		PlanID: planID, DisclosedCopies: disclosedCopies}, &storage.Lock{PendingPlanID: expectedPendingPlanID})
 	if errors.Is(err, storage.ErrLockIntentChanged) {
 		h.logPreservedLockIntent(ctx, repo, pr, database, dbType, environment, actionName, expectedPendingPlanID, planID)
@@ -1541,7 +1541,7 @@ func (h *Handler) restoreApplyLock(ctx context.Context, pin applyLockPin, reason
 		}
 		return false, cleared
 	}
-	err := h.service.PinConfirmation(ctx, api.ConfirmationPin{Database: pin.database, DatabaseType: pin.dbType, Repository: pin.repo, PullRequest: pin.pr,
+	_, err := h.service.PinConfirmation(ctx, api.ConfirmationPin{Database: pin.database, DatabaseType: pin.dbType, Repository: pin.repo, PullRequest: pin.pr,
 		PlanID: found.PendingPlanID, DisclosedCopies: found.DisclosedCopies}, &storage.Lock{ID: found.ID, PendingPlanID: pin.planID})
 	switch {
 	case err == nil:
