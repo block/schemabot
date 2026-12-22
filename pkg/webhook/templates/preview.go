@@ -2602,7 +2602,7 @@ func PreviewCommentBlockedByPriorCheck() string {
 
 // PreviewCommentApplyBlockedByPriorEnvFailed renders a sample "production blocked by failed staging" comment.
 func PreviewCommentApplyBlockedByPriorEnvFailed() string {
-	return RenderApplyBlockedByPriorEnv("testapp", "production", "staging", "failed", "Fix the issue and re-apply staging")
+	return RenderApplyBlockedByPriorEnv("testapp", "production", "staging", true)
 }
 
 // PreviewCommentApplyBlockedByPriorEnvInProgress renders a sample "production blocked by in-progress staging" comment.

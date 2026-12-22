@@ -917,7 +917,7 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 			logFields...)
 		return
 	}
-	if !autoPlanAuthorTrusted(prInfo) {
+	if !pullRequestFacts(prInfo).FromTrustedSource() {
 		// The new head is a commit no one the repository trusts has asked to
 		// plan. The row recorded for the apply's commit keeps the aggregate
 		// blocking until a maintainer comments `schemabot plan` (AZ-16).

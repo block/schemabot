@@ -608,7 +608,7 @@ func (h *Handler) executeApply(
 	// here only when reading the targets' plans fails.
 	if result.DeferCutover {
 		automatic := storedPlan != nil
-		nothingToDefer, deferErr := h.deferCutoverHasNothingToDefer(ctx, planResp, environment, runsMemberWork)
+		nothingToDefer, deferErr := h.service.DeferCutoverHasNothingToDefer(ctx, planResp, environment, runsMemberWork)
 		if deferErr != nil {
 			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, automatic, pin, planResp.PlanID,
 				"could not read every target's plan to tell whether --defer-cutover has a cutover to defer", deferErr,
@@ -827,11 +827,11 @@ func runCancelled(ctx context.Context) (context.Context, bool) {
 // a statement runs, which statements are unsafe, the namespaces it finalizes,
 // or the VSchema it writes, gets one entry naming that part.
 func (h *Handler) rolloutPlansChangedCause(ctx context.Context, postedPlanID, planID, environment string) (*templates.PausedApplyCauseData, error) {
-	postedPrimary, posted, err := h.reviewRoundPlans(ctx, postedPlanID, environment)
+	postedPrimary, posted, err := h.service.ReviewRoundPlans(ctx, postedPlanID, environment)
 	if err != nil {
 		return nil, fmt.Errorf("load the round the apply posted: %w", err)
 	}
-	currentPrimary, current, err := h.reviewRoundPlans(ctx, planID, environment)
+	currentPrimary, current, err := h.service.ReviewRoundPlans(ctx, planID, environment)
 	if err != nil {
 		return nil, fmt.Errorf("load the round the apply re-planned: %w", err)
 	}

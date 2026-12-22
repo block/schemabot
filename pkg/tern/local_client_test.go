@@ -4339,6 +4339,84 @@ func TestLocalClient_AutoTriggerCutoverPausesApplyAfterRepeatedHardRejections(t 
 	}
 }
 
+// The engine answers the drive's cutover without taking it on, with no error:
+// Spirit does this when the running change was not started with
+// defer_cutover. The engine is not cutting over, so each answer counts toward
+// the consecutive-failure bound, and the apply settles failed_retryable with
+// the engine's reason once the bound is reached, instead of the drive
+// re-sending the cutover on every tick forever.
+func TestLocalClient_AutoTriggerCutoverCountsRefusalsTowardTheBound(t *testing.T) {
+	cases := []struct {
+		name        string
+		fake        *fakeControlEngine
+		wantMessage string
+	}{
+		{
+			name:        "refused with a reason",
+			fake:        &fakeControlEngine{cutoverResult: &engine.ControlResult{Accepted: false, Message: "schema change was not started with defer_cutover"}},
+			wantMessage: "cutover not accepted: schema change was not started with defer_cutover",
+		},
+		{
+			name:        "refused without a reason",
+			fake:        &fakeControlEngine{cutoverResult: &engine.ControlResult{Accepted: false}},
+			wantMessage: "cutover not accepted",
+		},
+		{
+			name:        "no answer",
+			fake:        &fakeControlEngine{cutoverNoResult: true},
+			wantMessage: "cutover not accepted: no response from engine",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			apply := &storage.Apply{
+				ID:              135,
+				ApplyIdentifier: "apply-auto-cutover-refused",
+				Database:        "testdb",
+				DatabaseType:    storage.DatabaseTypeMySQL,
+				Environment:     "staging",
+				State:           state.Apply.WaitingForCutover,
+			}
+			task := &storage.Task{
+				ID:             467,
+				ApplyID:        apply.ID,
+				TaskIdentifier: "task-auto-cutover-refused",
+				Database:       "testdb",
+				DatabaseType:   storage.DatabaseTypeMySQL,
+				TableName:      "users",
+				State:          state.Task.WaitingForCutover,
+			}
+			client := &LocalClient{
+				config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+				storage: &exactProgressStorage{
+					applies: &exactProgressApplyStore{apply: apply},
+					tasks:   &exactProgressTaskStore{tasks: []*storage.Task{task}},
+					logs:    &mockApplyLogStore{},
+				},
+				spiritEngine: tc.fake,
+				logger:       slog.Default(),
+			}
+			controlReq := &engine.ControlRequest{Database: apply.Database}
+			pollState := &atomicPollState{}
+			now := time.Now()
+
+			for i := 1; i < maxConsecutiveCutoverFailures; i++ {
+				require.False(t, client.autoTriggerCutover(t.Context(), tc.fake, apply, []*storage.Task{task}, controlReq, pollState, now),
+					"the drive keeps trying below the consecutive-failure bound (attempt %d)", i)
+				assert.Equal(t, i, pollState.consecutiveCutoverFailures, "a refusal must count as a failed attempt")
+			}
+
+			require.True(t, client.autoTriggerCutover(t.Context(), tc.fake, apply, []*storage.Task{task}, controlReq, pollState, now),
+				"the drive owner must exit once the bound is reached")
+			assert.Equal(t, maxConsecutiveCutoverFailures, tc.fake.cutoverCount)
+			assert.Equal(t, state.Apply.FailedRetryable, apply.State)
+			assert.Equal(t, state.Task.FailedRetryable, task.State)
+			assert.Contains(t, apply.ErrorMessage, fmt.Sprintf("cutover failed after %d consecutive attempts", maxConsecutiveCutoverFailures))
+			assert.Contains(t, apply.ErrorMessage, tc.wantMessage)
+		})
+	}
+}
+
 // A cutover rejection the engine classifies as permanent (the deploy request
 // no longer exists) can never succeed on retry, so the drive fails the apply
 // on the first rejection instead of burning the consecutive-failure bound.

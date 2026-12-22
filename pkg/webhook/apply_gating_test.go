@@ -14,198 +14,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
-	"github.com/block/schemabot/pkg/webhook/templates"
 )
-
-func TestFilterNonPassingNonSchemaBotChecks(t *testing.T) {
-	tests := []struct {
-		name       string
-		statuses   []ghclient.PRCheckStatus
-		wantLen    int
-		wantNames  []string
-		wantStates []string
-	}{
-		{
-			name:     "empty statuses returns nil",
-			statuses: nil,
-			wantLen:  0,
-		},
-		{
-			name: "all passing checks block nothing",
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "CI / unit-tests", Status: "completed", Conclusion: "success"},
-				{Name: "CI / lint", Status: "completed", Conclusion: "success"},
-			},
-			wantLen: 0,
-		},
-		{
-			name: "failure is caught",
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "CI / unit-tests", Status: "completed", Conclusion: "failure"},
-				{Name: "CI / lint", Status: "completed", Conclusion: "success"},
-			},
-			wantLen:   1,
-			wantNames: []string{"CI / unit-tests"},
-		},
-		{
-			name: "error and timed_out are caught",
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "security-scan", Status: "completed", Conclusion: "error"},
-				{Name: "CI / integration", Status: "completed", Conclusion: "timed_out"},
-			},
-			wantLen:    2,
-			wantNames:  []string{"security-scan", "CI / integration"},
-			wantStates: []string{"error", "timed_out"},
-		},
-		{
-			// A check whose run was cancelled, never started, went stale, or
-			// stopped awaiting action has not verified the PR. Each of these
-			// conclusions blocks apply, while SchemaBot's own checks remain
-			// excluded.
-			name: "checks completed without success block apply",
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "CI / unit-tests", Status: "completed", Conclusion: "cancelled"},
-				{Name: "CI / lint", Status: "completed", Conclusion: "action_required"},
-				{Name: "CI / integration", Status: "completed", Conclusion: "stale"},
-				{Name: "CI / build", Status: "completed", Conclusion: "startup_failure"},
-				{Name: "SchemaBot (staging)", Status: "completed", Conclusion: "cancelled", IsSchemaBot: true},
-				{Name: "CI / docs", Status: "completed", Conclusion: "success"},
-			},
-			wantLen:    4,
-			wantNames:  []string{"CI / unit-tests", "CI / lint", "CI / integration", "CI / build"},
-			wantStates: []string{"cancelled", "action_required", "stale", "startup_failure"},
-		},
-		{
-			// Conclusions SchemaBot does not recognize block apply, so the
-			// gate fails closed if GitHub introduces a new conclusion.
-			name: "unknown conclusion blocks apply",
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "CI / new-check", Status: "completed", Conclusion: "some_future_conclusion"},
-			},
-			wantLen:    1,
-			wantNames:  []string{"CI / new-check"},
-			wantStates: []string{"some_future_conclusion"},
-		},
-		{
-			name: "SchemaBot checks are excluded",
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "SchemaBot Apply: /mysql/payments", Status: "completed", Conclusion: "failure", IsSchemaBot: true},
-				{Name: "SchemaBot (staging)", Status: "completed", Conclusion: "failure", IsSchemaBot: true},
-				{Name: "CI / unit-tests", Status: "completed", Conclusion: "failure"},
-			},
-			wantLen:   1,
-			wantNames: []string{"CI / unit-tests"},
-		},
-		{
-			name: "neutral and skipped are ignored",
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "informational-check", Status: "completed", Conclusion: "neutral"},
-				{Name: "optional-check", Status: "completed", Conclusion: "skipped"},
-				{Name: "CI / lint", Status: "completed", Conclusion: "failure"},
-			},
-			wantLen:   1,
-			wantNames: []string{"CI / lint"},
-		},
-		{
-			name: "in-progress checks are excluded from the completed-check filter",
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "CI / unit-tests", Status: "in_progress", Conclusion: ""},
-				{Name: "CI / lint", Status: "queued", Conclusion: ""},
-			},
-			wantLen: 0,
-		},
-		{
-			name: "mixed statuses",
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "CI / unit-tests", Status: "completed", Conclusion: "success"},
-				{Name: "CI / lint", Status: "completed", Conclusion: "failure"},
-				{Name: "CI / integration", Status: "in_progress", Conclusion: ""},
-				{Name: "SchemaBot Apply: /mysql/db", Status: "completed", Conclusion: "action_required", IsSchemaBot: true},
-				{Name: "optional", Status: "completed", Conclusion: "neutral"},
-				{Name: "security", Status: "completed", Conclusion: "error"},
-			},
-			wantLen:   2,
-			wantNames: []string{"CI / lint", "security"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			notPassing := filterNonPassingNonSchemaBotChecks(tt.statuses, nil)
-			require.Len(t, notPassing, tt.wantLen)
-			for i, name := range tt.wantNames {
-				assert.Equal(t, name, notPassing[i].Name)
-			}
-			for i, state := range tt.wantStates {
-				assert.Equal(t, state, notPassing[i].State)
-			}
-		})
-	}
-}
-
-func TestFilterNonPassingNonSchemaBotChecks_RequiredChecks(t *testing.T) {
-	tests := []struct {
-		name      string
-		config    *api.ServerConfig
-		statuses  []ghclient.PRCheckStatus
-		wantNames []string
-	}{
-		{
-			name:   "configured failing check blocks when present",
-			config: &api.ServerConfig{RequiredChecks: []string{"Required Review"}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "Required Review", Status: "completed", Conclusion: "failure"},
-				{Name: "CI / lint", Status: "completed", Conclusion: "failure"},
-			},
-			wantNames: []string{"Required Review"},
-		},
-		{
-			name:   "unlisted failing check is ignored when configured check is present",
-			config: &api.ServerConfig{RequiredChecks: []string{"Required Review", "Security scan"}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "Required Review", Status: "completed", Conclusion: "success"},
-				{Name: "CI / lint", Status: "completed", Conclusion: "failure"},
-			},
-			wantNames: nil,
-		},
-		{
-			name:   "all checks apply when no configured check is present",
-			config: &api.ServerConfig{RequiredChecks: []string{"Required Review"}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "CI / lint", Status: "completed", Conclusion: "failure"},
-				{Name: "Security scan", Status: "completed", Conclusion: "error"},
-			},
-			wantNames: []string{"CI / lint", "Security scan"},
-		},
-		{
-			name:   "SchemaBot check does not activate required check filter",
-			config: &api.ServerConfig{RequiredChecks: []string{"SchemaBot (staging)"}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "SchemaBot (staging)", Status: "completed", Conclusion: "failure", IsSchemaBot: true},
-				{Name: "CI / lint", Status: "completed", Conclusion: "failure"},
-			},
-			wantNames: []string{"CI / lint"},
-		},
-		{
-			name:   "empty required checks preserves default behavior",
-			config: &api.ServerConfig{RequiredChecks: []string{}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "CI / lint", Status: "completed", Conclusion: "failure"},
-			},
-			wantNames: []string{"CI / lint"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			notPassing := filterNonPassingNonSchemaBotChecks(tt.statuses, tt.config)
-			require.Len(t, notPassing, len(tt.wantNames))
-			for i, name := range tt.wantNames {
-				assert.Equal(t, name, notPassing[i].Name)
-			}
-		})
-	}
-}
 
 func TestIsAggregateCheckName(t *testing.T) {
 	cases := []struct {
@@ -228,70 +37,6 @@ func TestIsAggregateCheckName(t *testing.T) {
 	}
 }
 
-// TestFilterNonPassingNonSchemaBotChecks_SiblingAggregate covers the
-// split-deployment topology where another deployment in the promotion chain
-// publishes its aggregate Check Run under a different GitHub App. When that
-// App's slug is configured as trusted, the aggregate is classified as a
-// SchemaBot check and never blocks applies. When the App is untrusted, the
-// same-named check is treated as ordinary external CI and its non-passing
-// conclusion blocks applies — name alone can never unblock the gate, so a
-// spoofed aggregate name cannot hide a failing check.
-func TestFilterNonPassingNonSchemaBotChecks_SiblingAggregate(t *testing.T) {
-	t.Run("trusted sibling aggregate does not block", func(t *testing.T) {
-		statuses := []ghclient.PRCheckStatus{
-			{Name: "SchemaBot (production)", Status: "completed", Conclusion: "action_required", AppSlug: "schemabot-production", IsSchemaBot: true},
-			{Name: "CI / unit-tests", Status: "completed", Conclusion: "failure"},
-		}
-
-		notPassing := filterNonPassingNonSchemaBotChecks(statuses, nil)
-
-		require.Len(t, notPassing, 1)
-		assert.Equal(t, "CI / unit-tests", notPassing[0].Name)
-		assert.Equal(t, "failure", notPassing[0].State)
-	})
-
-	t.Run("untrusted aggregate-named check blocks", func(t *testing.T) {
-		statuses := []ghclient.PRCheckStatus{
-			{Name: "SchemaBot (production)", Status: "completed", Conclusion: "action_required", AppSlug: "github-actions", IsSchemaBot: false},
-		}
-
-		notPassing := filterNonPassingNonSchemaBotChecks(statuses, nil)
-
-		require.Len(t, notPassing, 1)
-		assert.Equal(t, "SchemaBot (production)", notPassing[0].Name)
-		assert.Equal(t, "action_required", notPassing[0].State)
-	})
-}
-
-// TestFilterInProgressNonSchemaBotChecks_SiblingAggregate verifies the same
-// identity rule for in-flight checks: a trusted sibling deployment's
-// mid-apply aggregate does not block, while an untrusted aggregate-named
-// check that is still running blocks like any other in-progress CI.
-func TestFilterInProgressNonSchemaBotChecks_SiblingAggregate(t *testing.T) {
-	t.Run("trusted sibling aggregate does not block", func(t *testing.T) {
-		statuses := []ghclient.PRCheckStatus{
-			{Name: "SchemaBot (production)", Status: "in_progress", Conclusion: "", AppSlug: "schemabot-production", IsSchemaBot: true},
-			{Name: "CI / tests", Status: "in_progress", Conclusion: ""},
-		}
-
-		inProgress := filterInProgressNonSchemaBotChecks(statuses, nil)
-
-		require.Len(t, inProgress, 1)
-		assert.Equal(t, "CI / tests", inProgress[0].Name)
-	})
-
-	t.Run("untrusted aggregate-named check blocks", func(t *testing.T) {
-		statuses := []ghclient.PRCheckStatus{
-			{Name: "SchemaBot (production)", Status: "in_progress", Conclusion: "", AppSlug: "github-actions", IsSchemaBot: false},
-		}
-
-		inProgress := filterInProgressNonSchemaBotChecks(statuses, nil)
-
-		require.Len(t, inProgress, 1)
-		assert.Equal(t, "SchemaBot (production)", inProgress[0].Name)
-	})
-}
-
 // TestFlagUntrustedAggregateNamedChecks verifies that the spoof/misconfig
 // signal states the check's actual gating impact: when required_checks
 // narrowing excludes a non-required untrusted aggregate-named check from the
@@ -300,9 +45,8 @@ func TestFlagUntrustedAggregateNamedChecks(t *testing.T) {
 	newHandler := func(buf *bytes.Buffer) *Handler {
 		return &Handler{logger: slog.New(slog.NewTextHandler(buf, nil))}
 	}
-	untrustedAggregate := ghclient.PRCheckStatus{
-		Name: "SchemaBot (production)", Status: "completed", Conclusion: "action_required",
-		AppSlug: "github-actions", IsSchemaBot: false,
+	untrustedAggregate := api.PRCheck{
+		Name: "SchemaBot (production)", Status: "completed", Conclusion: "action_required", App: "github-actions",
 	}
 
 	t.Run("gating check is reported as blocking", func(t *testing.T) {
@@ -310,8 +54,8 @@ func TestFlagUntrustedAggregateNamedChecks(t *testing.T) {
 		h := newHandler(&buf)
 
 		h.flagUntrustedAggregateNamedChecks(t.Context(),
-			[]ghclient.PRCheckStatus{untrustedAggregate},
-			nil, "octocat/hello-world", 1, "abc123", "staging")
+			[]api.PRCheck{untrustedAggregate},
+			nil, false, "octocat/hello-world", 1, "abc123", "staging")
 
 		assert.Contains(t, buf.String(), "will block applies unless passing")
 		assert.Contains(t, buf.String(), "app_slug=github-actions")
@@ -321,191 +65,17 @@ func TestFlagUntrustedAggregateNamedChecks(t *testing.T) {
 		var buf bytes.Buffer
 		h := newHandler(&buf)
 		config := &api.ServerConfig{RequiredChecks: []string{"Owner Owl"}}
-		statuses := []ghclient.PRCheckStatus{
+		statuses := []api.PRCheck{
 			untrustedAggregate,
 			{Name: "Owner Owl", Status: "completed", Conclusion: "success"},
 		}
 
 		h.flagUntrustedAggregateNamedChecks(t.Context(),
-			statuses, config, "octocat/hello-world", 1, "abc123", "staging")
+			statuses, config, true, "octocat/hello-world", 1, "abc123", "staging")
 
 		assert.Contains(t, buf.String(), "required_checks narrowing keeps it from gating applies")
 		assert.NotContains(t, buf.String(), "will block applies unless passing")
 	})
-}
-
-func TestFilterInProgressNonSchemaBotChecks(t *testing.T) {
-	statuses := []ghclient.PRCheckStatus{
-		{Name: "CI / tests", Status: "in_progress", Conclusion: ""},
-		{Name: "CI / lint", Status: "completed", Conclusion: "success"},
-		{Name: "Security scan", Status: "queued", Conclusion: ""},
-		{Name: "SchemaBot (staging)", Status: "in_progress", Conclusion: "", IsSchemaBot: true},
-		{Name: "Deploy preview", Status: "pending", Conclusion: ""},
-	}
-
-	inProgress := filterInProgressNonSchemaBotChecks(statuses, nil)
-	require.Len(t, inProgress, 3)
-	assert.Equal(t, "CI / tests", inProgress[0].Name)
-	assert.Equal(t, "in_progress", inProgress[0].State)
-	assert.Equal(t, "Security scan", inProgress[1].Name)
-	assert.Equal(t, "queued", inProgress[1].State)
-	assert.Equal(t, "Deploy preview", inProgress[2].Name)
-	assert.Equal(t, "pending", inProgress[2].State)
-}
-
-// Any status other than "completed" means the check has not concluded, so the
-// gate treats it as unfinished: "waiting" (an Actions job paused on an
-// environment protection rule), "requested", and statuses GitHub has not
-// defined yet all block apply as in progress, and none of them is evaluated
-// as a non-passing completed check.
-func TestFilterInProgressNonSchemaBotChecks_UnfinishedStatusesFailClosed(t *testing.T) {
-	statuses := []ghclient.PRCheckStatus{
-		{Name: "Deploy / production-approval", Status: "waiting", Conclusion: ""},
-		{Name: "CI / integration", Status: "requested", Conclusion: ""},
-		{Name: "Security scan", Status: "some_future_status", Conclusion: ""},
-		{Name: "CI / lint", Status: "completed", Conclusion: "success"},
-	}
-
-	inProgress := filterInProgressNonSchemaBotChecks(statuses, nil)
-	require.Len(t, inProgress, 3)
-	assert.Equal(t, templates.BlockingCheck{Name: "Deploy / production-approval", State: "waiting"}, inProgress[0])
-	assert.Equal(t, templates.BlockingCheck{Name: "CI / integration", State: "requested"}, inProgress[1])
-	assert.Equal(t, templates.BlockingCheck{Name: "Security scan", State: "some_future_status"}, inProgress[2])
-
-	assert.Empty(t, filterNonPassingNonSchemaBotChecks(statuses, nil),
-		"unfinished checks block as in progress, not as completed checks with a failing conclusion")
-}
-
-// A check whose status is missing entirely (the API returned no status, or a
-// check-run was mapped without one) is not "completed", so it is unfinished and
-// blocks apply like any other status the gate does not recognize. Treating an
-// empty status as finished would let a check pass without ever having reported.
-func TestFilterInProgressNonSchemaBotChecks_MissingStatusFailsClosed(t *testing.T) {
-	statuses := []ghclient.PRCheckStatus{
-		{Name: "CI / tests", Status: "", Conclusion: ""},
-		{Name: "CI / lint", Status: "completed", Conclusion: "success"},
-	}
-
-	inProgress := filterInProgressNonSchemaBotChecks(statuses, nil)
-	require.Len(t, inProgress, 1)
-	assert.Equal(t, templates.BlockingCheck{Name: "CI / tests", State: ""}, inProgress[0])
-
-	assert.Empty(t, filterNonPassingNonSchemaBotChecks(statuses, nil),
-		"a check with no status blocks as unfinished, not as a completed check with a failing conclusion")
-}
-
-func TestFilterInProgressNonSchemaBotChecks_RequiredChecks(t *testing.T) {
-	tests := []struct {
-		name      string
-		config    *api.ServerConfig
-		statuses  []ghclient.PRCheckStatus
-		wantNames []string
-	}{
-		{
-			name:   "configured in-progress check blocks when present",
-			config: &api.ServerConfig{RequiredChecks: []string{"Required Review"}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "Required Review", Status: "queued", Conclusion: ""},
-				{Name: "CI / tests", Status: "in_progress", Conclusion: ""},
-			},
-			wantNames: []string{"Required Review"},
-		},
-		{
-			name:   "unlisted in-progress check is ignored when configured check is present",
-			config: &api.ServerConfig{RequiredChecks: []string{"Required Review"}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "Required Review", Status: "completed", Conclusion: "success"},
-				{Name: "CI / tests", Status: "in_progress", Conclusion: ""},
-			},
-			wantNames: nil,
-		},
-		{
-			name:   "all checks apply when no configured check is present",
-			config: &api.ServerConfig{RequiredChecks: []string{"Required Review"}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "CI / tests", Status: "in_progress", Conclusion: ""},
-				{Name: "Deploy preview", Status: "pending", Conclusion: ""},
-			},
-			wantNames: []string{"CI / tests", "Deploy preview"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			inProgress := filterInProgressNonSchemaBotChecks(tt.statuses, tt.config)
-			require.Len(t, inProgress, len(tt.wantNames))
-			for i, name := range tt.wantNames {
-				assert.Equal(t, name, inProgress[i].Name)
-			}
-		})
-	}
-}
-
-// A configured required check that GitHub has not reported on the commit must
-// block apply: the gate fails closed and surfaces the missing check by name so
-// the operator knows which check still has to report before apply can proceed.
-func TestMissingRequiredChecks(t *testing.T) {
-	tests := []struct {
-		name       string
-		config     *api.ServerConfig
-		statuses   []ghclient.PRCheckStatus
-		wantNames  []string
-		wantStates []string
-	}{
-		{
-			name:     "no required checks configured demands nothing",
-			config:   &api.ServerConfig{RequiredChecks: nil},
-			statuses: nil,
-		},
-		{
-			name:   "one of two required checks absent blocks on the missing one",
-			config: &api.ServerConfig{RequiredChecks: []string{"check-a", "check-b"}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "check-a", Status: "completed", Conclusion: "success"},
-			},
-			wantNames:  []string{"check-b"},
-			wantStates: []string{"not reported"},
-		},
-		{
-			name:   "no required check reported blocks on all of them",
-			config: &api.ServerConfig{RequiredChecks: []string{"check-a", "check-b"}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "incidental", Status: "completed", Conclusion: "success"},
-			},
-			wantNames:  []string{"check-a", "check-b"},
-			wantStates: []string{"not reported", "not reported"},
-		},
-		{
-			name:   "all required checks present demand nothing",
-			config: &api.ServerConfig{RequiredChecks: []string{"check-a", "check-b"}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "check-a", Status: "completed", Conclusion: "success"},
-				{Name: "check-b", Status: "in_progress", Conclusion: ""},
-			},
-			wantNames: nil,
-		},
-		{
-			name:   "required check reported by SchemaBot is not demanded",
-			config: &api.ServerConfig{RequiredChecks: []string{"SchemaBot (staging)"}},
-			statuses: []ghclient.PRCheckStatus{
-				{Name: "SchemaBot (staging)", Status: "completed", Conclusion: "success", IsSchemaBot: true},
-			},
-			wantNames: nil,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			missing := missingRequiredChecks(tt.statuses, tt.config)
-			require.Len(t, missing, len(tt.wantNames))
-			for i, name := range tt.wantNames {
-				assert.Equal(t, name, missing[i].Name)
-			}
-			for i, state := range tt.wantStates {
-				assert.Equal(t, state, missing[i].State)
-			}
-		})
-	}
 }
 
 // checkStatusNode is a single check run or commit status used by tests to build
@@ -1236,6 +806,34 @@ func TestEnforcePassingChecks(t *testing.T) {
 		assert.False(t, blocked, "should not block on own failed check with variant slug")
 	})
 
+	// Another deployment in the promotion chain publishes its aggregate under
+	// a different GitHub App. When that App is trusted the aggregate is
+	// SchemaBot's own and never gates; when it is not, the same name is
+	// ordinary external CI and its failure blocks, so a spoofed aggregate
+	// name cannot hide a failing check.
+	for slug, wantBlocked := range map[string]bool{"schemabot-production": false, "github-actions": true} {
+		t.Run("sibling aggregate from "+slug, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			registerCheckStatusRESTHandlers(mux, []checkStatusNode{
+				{Typename: "CheckRun", Name: "SchemaBot (production)", Status: "completed", Conclusion: "failure", AppSlug: slug},
+			})
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 99})
+			})
+			installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot", "schemabot-production")
+			h := &Handler{
+				service:   api.New(nil, &api.ServerConfig{}, nil, testLogger()),
+				ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
+				logger:    testLogger(),
+			}
+
+			blocked, err := h.enforcePassingChecks(t.Context(), installClient, "octocat/hello-world", 1, 12345, "abc123", "staging", false)
+			require.NoError(t, err)
+			assert.Equal(t, wantBlocked, blocked)
+		})
+	}
+
 	t.Run("disabled by config", func(t *testing.T) {
 		client, _ := setupGitHubServer(t)
 		installClient := ghclient.NewInstallationClient(client, testLogger())
@@ -1285,151 +883,98 @@ func TestEnforcePRReadyToApply(t *testing.T) {
 		return h, installClient, mux, comments
 	}
 
-	registerPRStateEndpoint := func(mux *http.ServeMux, state string, merged bool, draft ...bool) {
+	registerPRStateEndpoint := func(mux *http.ServeMux, state string, merged, draft bool) {
 		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"state":  state,
-				"merged": merged,
-				"draft":  len(draft) > 0 && draft[0],
-				"head":   map[string]any{"ref": "feature-branch", "sha": "abc123"},
-				"base":   map[string]any{"ref": "main", "sha": "def456", "repo": map[string]any{"default_branch": "main"}},
-				"user":   map[string]any{"login": "alice"},
+				"state":              state,
+				"merged":             merged,
+				"draft":              draft,
+				"author_association": "NONE",
+				"head":               map[string]any{"ref": "feature-branch", "sha": "abc123", "repo": map[string]any{"full_name": "stranger/hello-world"}},
+				"base":               map[string]any{"ref": "main", "sha": "def456", "repo": map[string]any{"full_name": "octocat/hello-world", "default_branch": "main"}},
+				"user":               map[string]any{"login": "alice"},
 			})
 		})
 	}
 
-	t.Run("PR fetch failure returns error without blocking and posts retry guidance", func(t *testing.T) {
-		h, installClient, mux, comments := newReadyGateHandler(t)
-		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
-		})
-
-		blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", false)
-		require.Error(t, err)
-		assert.False(t, blocked, "evaluation failure must not report a merit block")
-
-		select {
-		case body := <-comments:
-			assert.Contains(t, body, "Could not verify the pull request state")
-			assert.Contains(t, body, "Retry")
-			assert.NotContains(t, body, "Resource not accessible", "raw GitHub error text must never render in PR markdown")
-		case <-time.After(2 * time.Second):
-			require.FailNow(t, "timed out waiting for evaluation-failure comment")
-		}
-	})
-
-	t.Run("durable attempt suppresses the fetch-failure retry comment", func(t *testing.T) {
-		h, installClient, mux, comments := newReadyGateHandler(t)
-		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
-		})
-
-		blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", true)
-		require.Error(t, err)
-		assert.False(t, blocked, "evaluation failure must not report a merit block")
-		assert.Empty(t, comments, "a durable attempt must not post per-retry evaluation-failure comments")
-	})
-
-	t.Run("closed PR blocks on the merits even on a durable attempt", func(t *testing.T) {
-		h, installClient, mux, comments := newReadyGateHandler(t)
-		registerPRStateEndpoint(mux, "closed", false)
-
-		blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", true)
-		require.NoError(t, err)
-		assert.True(t, blocked)
-
-		select {
-		case body := <-comments:
-			assert.Contains(t, body, "Apply Blocked: PR Is Closed")
-		case <-time.After(2 * time.Second):
-			require.FailNow(t, "timed out waiting for closed-PR block comment")
-		}
-	})
-
-	t.Run("closed PR blocks on the merits without error", func(t *testing.T) {
-		h, installClient, mux, comments := newReadyGateHandler(t)
-		registerPRStateEndpoint(mux, "closed", false)
-
-		blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", false)
-		require.NoError(t, err)
-		assert.True(t, blocked)
-
-		select {
-		case body := <-comments:
-			assert.Contains(t, body, "Apply Blocked: PR Is Closed")
-		case <-time.After(2 * time.Second):
-			require.FailNow(t, "timed out waiting for closed-PR block comment")
-		}
-	})
-
-	t.Run("merged PR blocks on the merits without error", func(t *testing.T) {
-		h, installClient, mux, comments := newReadyGateHandler(t)
-		registerPRStateEndpoint(mux, "closed", true)
-
-		blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", false)
-		require.NoError(t, err)
-		assert.True(t, blocked)
-
-		select {
-		case body := <-comments:
-			assert.Contains(t, body, "Apply Blocked: PR Is Merged")
-		case <-time.After(2 * time.Second):
-			require.FailNow(t, "timed out waiting for merged-PR block comment")
-		}
-	})
-
-	// A draft PR is open, but its author has not said it is ready for review,
-	// so its apply is refused on the merits, on a durable attempt too.
-	for _, durable := range []bool{false, true} {
-		t.Run(fmt.Sprintf("draft PR blocks on the merits (durable=%v)", durable), func(t *testing.T) {
+	// On an open PR from an outside fork, a commenter who may not run the
+	// command hears that refusal, not the fork's: the actor gate runs before
+	// the trust gate. A commenter who may run it hears the fork refusal.
+	for actor, heading := range map[string]string{"renovate[bot]": "SchemaBot Command Not Authorized", "alice": "Apply Blocked: PR Is From a Fork"} {
+		t.Run("open fork PR, commenter "+actor, func(t *testing.T) {
 			h, installClient, mux, comments := newReadyGateHandler(t)
-			registerPRStateEndpoint(mux, "open", false, true)
+			registerPRStateEndpoint(mux, "open", false, false)
 
-			blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", durable)
+			blocked, err := h.enforcePRMayApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "orders", "mysql", actor, false)
 			require.NoError(t, err)
 			assert.True(t, blocked)
-
-			select {
-			case body := <-comments:
-				assert.Contains(t, body, "Apply Blocked: PR Is a Draft")
-				assert.Contains(t, body, "Mark this PR ready for review, then run the command again.")
-			case <-time.After(2 * time.Second):
-				require.FailNow(t, "timed out waiting for draft-PR block comment")
-			}
+			require.Len(t, comments, 1, "one refusal answers the command")
+			assert.Contains(t, <-comments, heading)
 		})
 	}
 
-	// A closed draft PR gets the closed-PR answer, since marking it ready for
+	// A PR that cannot be read stops the command without a block. The commenter
+	// is told to retry, except on a durable attempt, where the driver retries
+	// and posts the single terminal answer instead.
+	for _, durable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("PR fetch failure durable=%v", durable), func(t *testing.T) {
+			h, installClient, mux, comments := newReadyGateHandler(t)
+			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
+			})
+
+			_, blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", durable)
+			require.Error(t, err)
+			assert.False(t, blocked, "evaluation failure must not report a merit block")
+			if durable {
+				assert.Empty(t, comments, "a durable attempt must not post per-retry evaluation-failure comments")
+				return
+			}
+			require.Len(t, comments, 1)
+			body := <-comments
+			assert.Contains(t, body, "Could not verify the pull request state")
+			assert.Contains(t, body, "Retry")
+			assert.NotContains(t, body, "Resource not accessible", "raw GitHub error text must never render in PR markdown")
+		})
+	}
+
+	// Each PR state gets the answer the PR can act on, on a durable attempt
+	// too. A closed draft is told it is closed, since marking it ready for
 	// review would not let it apply.
-	t.Run("closed draft PR gets the closed-PR answer", func(t *testing.T) {
-		h, installClient, mux, comments := newReadyGateHandler(t)
-		registerPRStateEndpoint(mux, "closed", false, true)
+	cases := []struct {
+		state         string
+		merged, draft bool
+		heading       string
+	}{
+		{state: "closed", heading: "Apply Blocked: PR Is Closed"},
+		{state: "closed", merged: true, heading: "Apply Blocked: PR Is Merged"},
+		{state: "closed", draft: true, heading: "Apply Blocked: PR Is Closed"},
+		{state: "open", draft: true, heading: "Apply Blocked: PR Is a Draft"},
+		{state: "open"},
+	}
+	for _, tc := range cases {
+		for _, durable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s merged=%v draft=%v durable=%v", tc.state, tc.merged, tc.draft, durable), func(t *testing.T) {
+				h, installClient, mux, comments := newReadyGateHandler(t)
+				registerPRStateEndpoint(mux, tc.state, tc.merged, tc.draft)
 
-		blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", false)
-		require.NoError(t, err)
-		assert.True(t, blocked)
-
-		select {
-		case body := <-comments:
-			assert.Contains(t, body, "Apply Blocked: PR Is Closed")
-			assert.NotContains(t, body, "Draft")
-		case <-time.After(2 * time.Second):
-			require.FailNow(t, "timed out waiting for closed-PR block comment")
+				_, blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", durable)
+				require.NoError(t, err)
+				assert.Equal(t, tc.heading != "", blocked)
+				if tc.heading == "" {
+					assert.Empty(t, comments, "an open PR must not draw a gate comment")
+					return
+				}
+				select {
+				case body := <-comments:
+					assert.Contains(t, body, tc.heading)
+				case <-time.After(2 * time.Second):
+					require.FailNow(t, "timed out waiting for the gate comment")
+				}
+			})
 		}
-	})
-
-	t.Run("open PR passes without comment", func(t *testing.T) {
-		h, installClient, mux, comments := newReadyGateHandler(t)
-		registerPRStateEndpoint(mux, "open", false)
-
-		blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", false)
-		require.NoError(t, err)
-		assert.False(t, blocked)
-		assert.Empty(t, comments, "an open PR must not draw a gate comment")
-	})
+	}
 }

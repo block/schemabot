@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
 )
@@ -403,13 +404,87 @@ func (s *Service) deregisterDriverPool(serverID string) {
 	}
 }
 
-// DeferredCutoverCapacityRefusal reports whether an apply of req's plan would
-// be refused for keeping more drivers waiting at its deferred cutover than it
-// can have, so a caller that asks a person to confirm the apply can refuse
-// before asking. It returns nil when req does not defer the cutover or the
-// apply fits. Apply creation checks again, so a fleet that shrinks between
-// the two is still refused there.
-func (s *Service) DeferredCutoverCapacityRefusal(ctx context.Context, req ApplyRequest) (*DeferredCutoverCapacityError, error) {
+// ErrNothingToDefer refuses --defer-cutover on an apply whose every target
+// runs only direct-execution changes, which have no cutover to defer.
+var ErrNothingToDefer = errors.New("every target runs only direct changes, so there is no cutover to defer")
+
+// ErrDeferredCutoverCapacityUnverified marks a RefuseDeferredCutover error
+// from the capacity check rather than from reading the targets' plans.
+var ErrDeferredCutoverCapacityUnverified = errors.New("could not check deferred cutover capacity")
+
+// RefuseDeferredCutover decides, before a person confirms it, whether an apply
+// of plan that defers its cutover is refused: nil goes ahead, ErrNothingToDefer
+// or a *DeferredCutoverCapacityError refuses, and any other error means it
+// cannot tell. Apply creation checks capacity again. plan names the plan the
+// apply would run, so req.PlanID is ignored.
+func (s *Service) RefuseDeferredCutover(ctx context.Context, req ApplyRequest, plan *apitypes.PlanResponse, runsMemberWork bool) error {
+	if !storage.ApplyOptionsFromMap(req.Options).DeferCutover {
+		return nil
+	}
+	req.PlanID = plan.PlanID
+	nothingToDefer, err := s.DeferCutoverHasNothingToDefer(ctx, plan, req.Environment, runsMemberWork)
+	if err != nil {
+		return fmt.Errorf("check whether --defer-cutover has a cutover to defer: %w", err)
+	}
+	if nothingToDefer {
+		return ErrNothingToDefer
+	}
+	refused, err := s.capacityRefusalBeforeConfirm(ctx, req)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrDeferredCutoverCapacityUnverified, err)
+	}
+	if refused != nil {
+		return refused
+	}
+	return nil
+}
+
+// DeferCutoverHasNothingToDefer reports whether --defer-cutover has nothing to
+// act on in an apply: every target it runs carries only direct-execution
+// changes, which have no cutover, and at least one carries a change. When the
+// apply runs other targets' own plans, their plans are read too, since the
+// primary plan speaks only for the primary target. When it does not, the
+// primary plan alone decides: runsMemberWork is the same answer that decides
+// whether the apply runs the other targets' plans, so a plan this check skips
+// is one the apply does not run.
+func (s *Service) DeferCutoverHasNothingToDefer(ctx context.Context, plan *apitypes.PlanResponse, environment string, runsMemberWork bool) (bool, error) {
+	if !runsMemberWork {
+		return plan.AllChangesDirect(), nil
+	}
+	_, members, err := s.ReviewRoundPlans(ctx, plan.PlanID, environment)
+	if err != nil {
+		return false, err
+	}
+	return rolloutAllChangesDirect(plan, members), nil
+}
+
+// rolloutAllChangesDirect reports whether every target with work, the
+// primary's included, runs only direct-execution changes, and at least one
+// target has work. A target already at the desired schema runs nothing, so it
+// neither carries a cutover nor counts as direct.
+func rolloutAllChangesDirect(primary *apitypes.PlanResponse, members map[string]*storage.Plan) bool {
+	direct := false
+	if primary.HasChanges() {
+		if !primary.AllChangesDirect() {
+			return false
+		}
+		direct = true
+	}
+	for _, member := range members {
+		if !member.HasWork() {
+			continue
+		}
+		if !member.AllChangesDirect() {
+			return false
+		}
+		direct = true
+	}
+	return direct
+}
+
+// capacityRefusalBeforeConfirm is RefuseDeferredCutover's capacity check. It
+// returns nil when the apply fits.
+func (s *Service) capacityRefusalBeforeConfirm(ctx context.Context, req ApplyRequest) (*DeferredCutoverCapacityError, error) {
 	plan, err := s.storage.Plans().Get(ctx, req.PlanID)
 	if errors.Is(err, storage.ErrPlanNotFound) {
 		s.logger.Info("deferred cutover capacity not checked ahead of apply creation; the plan is not stored, which apply creation reports",
@@ -430,9 +505,6 @@ func (s *Service) DeferredCutoverCapacityRefusal(ctx context.Context, req ApplyR
 	}
 	options["target"] = plan.Target
 	applyOpts := storage.ApplyOptionsFromMap(options)
-	if !applyOpts.DeferCutover {
-		return nil, nil
-	}
 	// The apply takes its shard narrowing from the plan, as createStoredApply
 	// does, so the check counts only the named shards' operations.
 	applyOpts.NarrowedToShards = storage.NormalizeShardNarrowing(plan.NarrowedToShards)
