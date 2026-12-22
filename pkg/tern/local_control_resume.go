@@ -595,13 +595,25 @@ func (c *LocalClient) answerFailedStart(ctx context.Context, apply *storage.Appl
 	if !settle {
 		return nil
 	}
-	if err := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, startOutcomeUnconfirmedMessage); err != nil {
-		return fmt.Errorf("process pending start for apply %s: %s: %w", apply.ApplyIdentifier, startOutcomeUnconfirmedMessage, err)
+	// Settle only the revision this send evaluated: a command re-armed on the
+	// same row meanwhile has its own window and is not failed with this one's.
+	settled, err := settleControlRequestRevisionIfCurrent(ctx, c.storage, c.logger.With(apply.IdentityLogAttrs()...), apply, send.request, storage.ControlRequestFailed, deferredStartUnconfirmedMessage)
+	if err != nil {
+		return fmt.Errorf("process pending start for apply %s: %s: %w", apply.ApplyIdentifier, deferredStartUnconfirmedMessage, err)
+	}
+	if !settled {
+		return fmt.Errorf("process pending start for apply %s: outcome unknown, and the request was settled or re-armed by another command: %w", apply.ApplyIdentifier, sendErr)
 	}
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
-		startOutcomeUnconfirmedMessage, "", "")
-	return fmt.Errorf("process pending start for apply %s: %s", apply.ApplyIdentifier, startOutcomeUnconfirmedMessage)
+		deferredStartUnconfirmedMessage, "", "")
+	return fmt.Errorf("process pending start for apply %s: %s", apply.ApplyIdentifier, deferredStartUnconfirmedMessage)
 }
+
+// deferredStartUnconfirmedMessage answers a local start of a deferred deploy
+// whose outcome was still unknown when the window closed. The apply waits for
+// its deploy rather than being stopped, so the message says what the operator
+// sees in that case. It does not claim the deploy failed.
+var deferredStartUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the start: %d minutes after it sent the deploy, it still could not tell whether the deploy began. The schema change's progress shows whether it did. If it still shows waiting for deploy, run start again.", int(startOutcomeUnknownWindow.Minutes()))
 
 // resumeApplySequential processes resumed tasks one at a time in sequence.
 // This preserves the sequential behavior of the original apply when --defer-cutover

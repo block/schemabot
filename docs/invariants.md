@@ -271,8 +271,9 @@ ready (`adoptDeployAfterError`, `pkg/engine/planetscale/branch.go`) and whose fa
 leaves that deploy request open for the recovery (`pkg/engine/planetscale/apply.go`), the
 PlanetScale engine's reading of a failed cutover call as an unknown outcome unless PlanetScale
 refused it (`cutoverRefusedByPlanetScale`, `pkg/engine/planetscale/control.go`), which the drive
-holds pending for a bounded window instead of failing (`holdCutoverRequestWithUnknownOutcome`,
-`pkg/tern/control_requests.go`), with the drive
+holds pending for a bounded window instead of failing, as it does a locally sent start of a deferred
+deploy whose outcome is unknown (`holdControlRequestWithUnknownOutcome`, `pkg/tern/control_requests.go`,
+and `answerFailedStart`, `pkg/tern/local_control_resume.go`), with the drive
 pausing an unknown outcome for recovery on every engine (`engine.OutcomeUnknownError`,
 `shouldRetryEngineError` in `pkg/tern/local_apply_sequential.go`).
 
