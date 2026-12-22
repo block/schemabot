@@ -2255,6 +2255,15 @@ the operation and the start clearing it (`pkg/tern/stopped_resume_window.go`), c
 plane in gRPC mode (`pkg/tern/grpc_client.go`); and `TestResumeWindowReadsTheSameOnEverySurface` and
 `TestRolloutResumeWindowReadsTheSameOnEverySurface` in `pkg/cmd/internal/templates`.
 
+### UX-17: A message reads as plain English on the first pass
+
+Every message SchemaBot posts or prints, including the PR comments and check summaries it previews,
+is written so a reader understands each sentence the first time through. A sentence carries at most
+three clause breaks, and a longer thought is split into sentences of its own. Text another program
+wrote is shown as that program wrote it. *Enforced:* `TestRenderedPreviewsReadAsPlainEnglish` in
+`pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
+current with the renderers. A message with no preview there is held to it in review.
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned

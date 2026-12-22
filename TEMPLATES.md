@@ -3225,7 +3225,7 @@ schemabot apply -e staging --override "<why it can't wait>"
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-❄️ **A freeze is scheduled in `staging`.** Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs.
+❄️ **Upcoming freeze in `staging`.** An apply that starts before the freeze keeps running through it. During the freeze, the `apply`, `start` and `cutover` commands need `--override`.
 
 | Freeze | Scope | Starts | Holds | Reason |
 | :-- | :-- | :-- | :-- | :-- |
@@ -4958,7 +4958,7 @@ Add this repository to the database's `allowed_repos` in the server config if it
 
 *Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
 
-GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server, and it has none it can search exhaustively for `payments`: the database is not configured on this instance, or its `allowed_dirs` leave the location of its config open.
+GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server. For `payments`, those directories don't pin down where its config lives, either because the database is not configured on this instance or because its `allowed_dirs` leave the location open.
 
 Give the database an `allowed_dirs` entry naming its schema directory in the server config, or check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves.
 <!-- schemabot:offer-support-channel -->
