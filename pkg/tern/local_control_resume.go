@@ -21,6 +21,12 @@ import (
 
 // Start resumes a stopped schema change.
 func (c *LocalClient) Start(ctx context.Context, req *ternv1.StartRequest) (*ternv1.StartResponse, error) {
+	// A re-send of a command that already settled is answered before the state
+	// checks: the apply's state may be the start's own effect, such as running
+	// again or finished.
+	if resp, err := c.settledStartCommandResponse(ctx, req); resp != nil || err != nil {
+		return resp, err
+	}
 	apply, startedCount, skippedCount, err := c.resolveStartRequest(ctx, req)
 	if err != nil {
 		return nil, err
@@ -36,15 +42,21 @@ func (c *LocalClient) Start(ctx context.Context, req *ternv1.StartRequest) (*ter
 	if err != nil {
 		return nil, fmt.Errorf("marshal start control request metadata for apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	_, alreadyPending, err := controlStore.RequestPending(ctx, &storage.ApplyControlRequest{
+	existing, alreadyPending, err := recordControlCommand(ctx, controlStore, &storage.ApplyControlRequest{
 		ApplyID:     apply.ID,
 		Operation:   storage.ControlOperationStart,
 		Status:      storage.ControlRequestPending,
 		RequestedBy: controlRequestRequester(req.Caller),
 		Metadata:    metadata,
-	})
+	}, req.GetCommandId())
 	if err != nil {
 		return nil, fmt.Errorf("record start control request for apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	if existing != nil && existing.Status != storage.ControlRequestPending {
+		// The command settled between the lookup above and this record.
+		// Recording it again would retry a start that failed without the
+		// operator asking.
+		return c.settledStartAnswer(apply, existing, req.GetCommandId())
 	}
 	if alreadyPending {
 		c.logger.Info("start request already pending for apply owner",
@@ -65,6 +77,72 @@ func (c *LocalClient) Start(ctx context.Context, req *ternv1.StartRequest) (*ter
 		StartedCount: startedCount,
 		SkippedCount: skippedCount,
 	}, nil
+}
+
+// settledStartCommandResponse answers a start whose command already settled
+// the named apply's start request, or returns nil when the start names no
+// command or apply, or its command has not settled a request.
+func (c *LocalClient) settledStartCommandResponse(ctx context.Context, req *ternv1.StartRequest) (*ternv1.StartResponse, error) {
+	commandID := req.GetCommandId()
+	if commandID == "" || req.GetApplyId() == "" {
+		return nil, nil
+	}
+	apply, existing, err := c.namedApplyStartRequest(ctx, req.GetApplyId(), commandID)
+	if err != nil || apply == nil {
+		return nil, err
+	}
+	settled, err := existing.SettledByControlCommand(commandID)
+	if err != nil {
+		return nil, fmt.Errorf("check whether command %s settled the start control request for apply %s: %w", commandID, apply.ApplyIdentifier, err)
+	}
+	if !settled {
+		return nil, nil
+	}
+	return c.settledStartAnswer(apply, existing, commandID)
+}
+
+// namedApplyStartRequest loads the apply a start names and its start request,
+// to check the start's command against. It returns a nil apply when none has
+// that identifier, leaving the refusal to the start checks.
+func (c *LocalClient) namedApplyStartRequest(ctx context.Context, applyIdentifier, commandID string) (*storage.Apply, *storage.ApplyControlRequest, error) {
+	apply, err := c.storage.Applies().GetByApplyIdentifier(ctx, applyIdentifier)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load apply %s to check start command %s: %w", applyIdentifier, commandID, err)
+	}
+	if apply == nil {
+		c.logger.Debug("start command names an apply that does not exist; leaving the refusal to the start checks",
+			"apply_id", applyIdentifier, "command_id", commandID, "database", c.config.Database)
+		return nil, nil, nil
+	}
+	controlStore := c.storage.ControlRequests()
+	if controlStore == nil {
+		return nil, nil, fmt.Errorf("control request store is not available")
+	}
+	existing, err := controlStore.GetByOperation(ctx, apply.ID, storage.ControlOperationStart)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load start control request for apply %s to check command %s: %w", apply.ApplyIdentifier, commandID, err)
+	}
+	return apply, existing, nil
+}
+
+// settledStartAnswer answers a re-send of a start command with the outcome its
+// request settled with: a failure with its reason, or acceptance with the
+// counts recorded when the start was taken.
+func (c *LocalClient) settledStartAnswer(apply *storage.Apply, existing *storage.ApplyControlRequest, commandID string) (*ternv1.StartResponse, error) {
+	if existing.Status == storage.ControlRequestFailed {
+		c.logger.Info("start command already failed; answering the re-send with its failure",
+			append(apply.LogAttrs(), "command_id", commandID, "error_message", existing.ErrorMessage)...)
+		return &ternv1.StartResponse{Accepted: false, ErrorMessage: existing.ErrorMessage}, nil
+	}
+	var recorded localStartControlRequestMetadata
+	if len(existing.Metadata) > 0 {
+		if err := json.Unmarshal(existing.Metadata, &recorded); err != nil {
+			return nil, fmt.Errorf("read start control request metadata for apply %s: %w", apply.ApplyIdentifier, err)
+		}
+	}
+	c.logger.Debug("start command already completed; answering the re-send as accepted",
+		append(apply.LogAttrs(), "command_id", commandID)...)
+	return &ternv1.StartResponse{Accepted: true, StartedCount: recorded.StartedCount, SkippedCount: recorded.SkippedCount}, nil
 }
 
 type localStartControlRequestMetadata struct {
@@ -254,7 +332,7 @@ func (c *LocalClient) noDiscoverableApplyError(ctx context.Context, taskCount in
 			c.logger.Warn("Start: the stopped task discovery passed over points at an apply that no longer exists; the refusal cannot name it",
 				passedOver.LogAttrs()...)
 		default:
-			return fmt.Errorf("schema change %s has been resting longer than the %s an unqualified start searches; re-issue the start naming %s to resume it anyway",
+			return fmt.Errorf("schema change %s has been resting longer than the %s an unqualified start searches. Re-issue the start naming %s to resume it anyway",
 				a.ApplyIdentifier, stoppedApplyDiscoveryWindow, a.ApplyIdentifier)
 		}
 	}
@@ -400,7 +478,7 @@ func (c *LocalClient) processPendingStartControlRequest(ctx context.Context, app
 		// it refused, rather than left for the next poll to read as a cancel.
 		settled, settleErr := c.settlePermanentStartRefusal(ctx, logger, c.getEngine(), apply, started.tasks, started.credentials, started.resumeState, err)
 		if failErr := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, err.Error()); failErr != nil {
-			return true, fmt.Errorf("process pending start for apply %s: %w; fail pending start request: %w", apply.ApplyIdentifier, err, failErr)
+			return true, fmt.Errorf("process pending start for apply %s: %w, and failing the pending start request also failed: %w", apply.ApplyIdentifier, err, failErr)
 		}
 		if settleErr != nil {
 			return true, fmt.Errorf("fail apply %s after its start was refused: %w", apply.ApplyIdentifier, settleErr)
@@ -412,7 +490,7 @@ func (c *LocalClient) processPendingStartControlRequest(ctx context.Context, app
 	}
 	if err != nil {
 		if failErr := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, err.Error()); failErr != nil {
-			return true, fmt.Errorf("process pending start for apply %s: %w; fail pending start request: %w", apply.ApplyIdentifier, err, failErr)
+			return true, fmt.Errorf("process pending start for apply %s: %w, and failing the pending start request also failed: %w", apply.ApplyIdentifier, err, failErr)
 		}
 		return true, fmt.Errorf("process pending start for apply %s: %w", apply.ApplyIdentifier, err)
 	}
@@ -1376,14 +1454,14 @@ func (c *LocalClient) verifyReplannedTaskDDL(task *storage.Task, replanned []str
 		operation: task.DDLAction,
 	})
 	if len(unreviewed) == 0 {
-		return "", false, engine.NewPermanentError("local schema has not drifted from the reviewed plan, but resume cannot run task %s: its reviewed DDL %q is absent from the re-plan for %s while the re-plan still lists the reviewed DDL of %s, which will not run it; resume refuses to run another task's statement in this task's place",
+		return "", false, engine.NewPermanentError("local schema has not drifted from the reviewed plan, but resume cannot run task %s: its reviewed DDL %q is absent from the re-plan for %s while the re-plan still lists the reviewed DDL of %s, which will not run it. Resume refuses to run another task's statement in this task's place",
 			task.TaskIdentifier, reviewedCanon, loc, describeSiblingsThatWillNotRun(orphaned))
 	}
 	if len(siblings.pending) == 0 && len(orphaned) == 0 && len(unreviewed) == 1 {
-		return "", false, engine.NewPermanentError("local schema has drifted from the reviewed plan; resume would apply unreviewed DDL for %s: reviewed %q, re-planned %q",
+		return "", false, engine.NewPermanentError("local schema has drifted from the reviewed plan, so resume would apply unreviewed DDL for %s: reviewed %q, re-planned %q",
 			loc, reviewedCanon, unreviewed[0])
 	}
-	return "", false, engine.NewPermanentError("local schema has drifted from the reviewed plan; the re-plan lists %s for %s, including %s that neither task %s nor %s was reviewed with, so resume refuses to apply unreviewed DDL: reviewed %q, unreviewed %q",
+	return "", false, engine.NewPermanentError("local schema has drifted from the reviewed plan. The re-plan lists %s for %s, including %s that neither task %s nor %s was reviewed with, so resume refuses to apply unreviewed DDL: reviewed %q, unreviewed %q",
 		countOf(len(replannedCanon), "pending statement"), loc, countOf(len(unreviewed), "statement"), task.TaskIdentifier, describePendingSiblings(siblings.pending), reviewedCanon, unreviewed)
 }
 
@@ -1539,6 +1617,7 @@ func (c *LocalClient) prepareStoppedTasksForResume(ctx context.Context, apply *s
 			*task = previous
 			return fmt.Errorf("%w: stopped task %s for start of apply %s: %w", ErrTaskRequeueRefused, task.TaskIdentifier, apply.ApplyIdentifier, err)
 		}
+		c.clearResumeWindow(ctx, task)
 	}
 	return nil
 }
@@ -2110,7 +2189,7 @@ func (c *LocalClient) guardDriveScope(apply *storage.Apply) error {
 	if apply.Deployment == c.config.Database || apply.Database == c.config.Database {
 		return nil
 	}
-	return fmt.Errorf("apply %s (database %q, deployment %q) is outside this client's database scope (%q); refusing to drive it against the wrong target",
+	return fmt.Errorf("apply %s (database %q, deployment %q) is outside this client's database scope (%q), so SchemaBot will not drive it against the wrong target",
 		apply.ApplyIdentifier, apply.Database, apply.Deployment, c.config.Database)
 }
 
@@ -2835,6 +2914,17 @@ func finalizerVSchemaApplied(s engine.State) bool {
 	return s == engine.StateCompleted || s == engine.StateRevertWindow
 }
 
+// isFinalizerProgressOutage reports whether a failed finalizer progress poll is
+// a provider outage. The engine reports one as engine.OutageError when the
+// provider could not be reached or answered as unavailable or throttled. An
+// engine that does not report outages by type, such as one a host registers,
+// is read by the transport and rate-limit text engine.IsTransientTransportError
+// matches, so no engine loses the allowance. The text match retires once every
+// engine that drives a finalizer reports engine.OutageError.
+func isFinalizerProgressOutage(err error) bool {
+	return engine.IsOutage(err) || engine.IsTransientTransportError(err)
+}
+
 // driveFinalizerToTerminal polls the engine until the finalizer's work reaches a
 // terminal (or revert-window) state, persisting resume state on each poll so a
 // reclaim reattaches. An instance-local engine reports terminal on the first
@@ -2848,23 +2938,23 @@ func finalizerVSchemaApplied(s engine.State) bool {
 // between polls grows while they fail (progressPollWait), so a provider that
 // throttles the drive is not polled through the budget in a few seconds.
 //
-// A run of failures that are all transport or rate-limit errors
-// (engine.IsTransientTransportError) is an outage of the progress endpoint,
-// not a fault in the deploy, which keeps running without the drive. Until
-// outageAllowanceEnds such a run does not end the drive at the budget: the
-// drive keeps polling at the capped wait, so the outage costs the finalizer no
-// recovery attempt. Once the allowance has run out, or as soon as one failure
-// in the run is of any other kind, the budget ends the drive as before. A zero
-// outageAllowanceEnds grants no allowance. Past the budget the drive logs every
-// maxConsecutiveProgressPollErrors-th failed poll rather than each one, and it
-// logs when the endpoint answers again.
+// A run of failures that are all provider outages (isFinalizerProgressOutage)
+// is an outage of the progress endpoint, not a fault in the deploy, which keeps
+// running without the drive. Until outageAllowanceEnds such a run does not
+// end the drive at the budget: the drive keeps polling at the capped wait, so
+// the outage costs the finalizer no recovery attempt. Once the allowance has
+// run out, or as soon as one failure in the run is of any other kind, the
+// budget ends the drive as before. A zero outageAllowanceEnds grants no
+// allowance. Past the budget the drive logs every
+// maxConsecutiveProgressPollErrors-th failed poll rather than each one, and
+// it logs when the endpoint answers again.
 func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.Engine, apply *storage.Apply, op *storage.ApplyOperation, creds *engine.Credentials, resumeState *engine.ResumeState, persistResume func(*engine.ResumeState), outageAllowanceEnds time.Time) (engine.State, error) {
 	// A sharded apply has one finalizer per namespace, so every line names
 	// the operation as well as the apply.
 	logAttrs := slices.Clip(append(apply.LogAttrs(), "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "operation_key", op.OperationKey))
 	consecutiveErrors := 0
 	// failuresAreOutage reports that every failure in the current run is a
-	// transport or rate-limit error.
+	// provider outage.
 	failuresAreOutage := true
 	var nextPollWait time.Duration
 	for {
@@ -2880,7 +2970,7 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 				return "", fmt.Errorf("group_finalizer progress poll failed permanently: %w", err)
 			}
 			consecutiveErrors++
-			if !engine.IsTransientTransportError(err) {
+			if !isFinalizerProgressOutage(err) {
 				failuresAreOutage = false
 			}
 			nextPollWait = c.progressPollWait(consecutiveErrors)
@@ -2890,7 +2980,7 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 			}
 			if consecutiveErrors >= maxConsecutiveProgressPollErrors {
 				if !failuresAreOutage {
-					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, not all of them connection or rate-limit errors: %w", consecutiveErrors, err)
+					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, not all of them a provider outage: %w", consecutiveErrors, err)
 				}
 				if !time.Now().Before(outageAllowanceEnds) {
 					return "", fmt.Errorf("group_finalizer progress poll failed after %d consecutive errors, and the progress outage allowance ended at %s: %w",
@@ -2926,16 +3016,16 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 }
 
 // finalizerProgressOutageAllowance is how long after a group_finalizer first
-// starts its drives keep polling a progress endpoint that answers only with
-// transport or rate-limit errors, without pausing and so without spending a
-// recovery attempt. Without it the operation's retry budget bounds the outage:
-// each attempt spends one run of failed polls at the capped backoff plus the
-// wait for the next claim, so the whole budget lasts minutes, and a finalizer
-// whose deploy is still running would fail for good during a short provider
-// outage. The allowance is measured from the operation's first start, which no
-// re-drive resets, so every drive of the finalizer shares one allowance and the
-// longest an outage can keep it active is this allowance plus the retry budget
-// (ST-9).
+// starts its drives keep polling a progress endpoint whose every failure is a
+// provider outage (isFinalizerProgressOutage), without pausing and so without
+// spending a recovery attempt. Without it the operation's retry budget bounds
+// the outage: each attempt spends one run of failed polls at the capped
+// backoff plus the wait for the next claim, so the whole budget lasts minutes,
+// and a finalizer whose deploy is still running would fail for good during a
+// short provider outage. The allowance is measured from the operation's first
+// start, which no re-drive resets, so every drive of the finalizer shares one
+// allowance and the longest an outage can keep it active is this allowance
+// plus the retry budget (ST-9).
 const finalizerProgressOutageAllowance = time.Hour
 
 // finalizerOutageAllowanceEnds returns when op's progress outage allowance
@@ -3041,7 +3131,7 @@ func failedTaskRefusingStart(tasks []*storage.Task) *storage.Task {
 // failed and the same one a failure recorded while the apply was running puts
 // on the apply.
 func startRefusedForFailedTaskMessage(task *storage.Task) string {
-	return fmt.Sprintf("start refused: table %s failed before the apply was stopped (%s); plan the schema change again and apply the new plan",
+	return fmt.Sprintf("start refused: table %s failed before the apply was stopped (%s). Plan the schema change again and apply the new plan",
 		presentation.TaskReasonName(task), settledTaskFailureMessage(task))
 }
 
@@ -3109,7 +3199,7 @@ func planIDForTasks(apply *storage.Apply, tasks []*storage.Task) (int64, error) 
 		case planID == 0:
 			planID = task.PlanID
 		case task.PlanID != planID:
-			return 0, fmt.Errorf("tasks of apply %s were built from different plans (%d and %d); refusing to judge them against one", apply.ApplyIdentifier, planID, task.PlanID)
+			return 0, fmt.Errorf("tasks of apply %s were built from different plans (%d and %d), so SchemaBot will not judge them against one", apply.ApplyIdentifier, planID, task.PlanID)
 		}
 	}
 	if planID != 0 {
@@ -3273,7 +3363,7 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 		}
 		releaseActiveApplyForDriveOutcome(ctx, apply, previousState)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
-			"Apply owns no task work; completed without engine work", previousState, state.Apply.Completed)
+			"Apply owns no task work, so it completed without engine work", previousState, state.Apply.Completed)
 		c.notifyTerminalObserver(ctx, apply, tasks)
 		return nil
 	}
@@ -3348,7 +3438,7 @@ func (c *LocalClient) resumeApplyWithTasks(ctx context.Context, apply *storage.A
 	// outcome moots are swept, and the summary posts. Nothing later re-claims
 	// a failed apply to do any of them.
 	if deferredCutoverSignalAbsent && len(activeTasks) > 0 {
-		message := "deferred cutover signal is absent but live schema does not match desired schema; manual reconciliation required"
+		message := "deferred cutover signal is absent but live schema does not match desired schema, so manual reconciliation is required"
 		logger.Error("deferred cutover recovery cannot reconcile absent cutover signal",
 			"active_task_count", len(activeTasks))
 		return c.failApplyAndNotify(ctx, apply, tasks, message)

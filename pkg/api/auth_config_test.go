@@ -71,7 +71,7 @@ func TestAuthConfigValidate(t *testing.T) {
 		for _, authType := range []string{"", "none", "oidc", "forward_auth"} {
 			err := (&api.AuthConfig{Type: authType, Issuer: "https://issuer.example.com", Audience: "schemabot", Tokens: tokens}).Validate()
 			require.Error(t, err, "auth type %q", authType)
-			assert.Contains(t, err.Error(), "set auth.type: token")
+			assert.Contains(t, err.Error(), "Set auth.type: token")
 		}
 	})
 

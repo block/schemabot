@@ -460,22 +460,29 @@ func newRollbackExemptService(plans storage.PlanStore, resp *ternv1.PlanResponse
 // whose re-plan is answered by something other than a plan, such as an engine
 // refusal.
 func newRollbackExemptServiceWithClient(plans storage.PlanStore, client tern.Client) (*Service, *storage.Apply) {
+	return newRollbackServiceWithStorage(&mockStorageWithPlanLookup{plans: plans}, client, storage.DatabaseTypeMySQL)
+}
+
+// newRollbackServiceWithStorage is newRollbackExemptServiceWithClient over a
+// storage the test builds, such as one that records pending drops, for a
+// payments database of dbType.
+func newRollbackServiceWithStorage(store storage.Storage, client tern.Client, dbType string) (*Service, *storage.Apply) {
 	apply := &storage.Apply{
 		ID: 1, ApplyIdentifier: "apply_rollback", PlanID: 10,
-		Database: "payments", DatabaseType: storage.DatabaseTypeMySQL,
+		Database: "payments", DatabaseType: dbType,
 		Repository: "org/repo", PullRequest: 7, Environment: "staging",
 		Deployment: DefaultDeployment, State: state.Apply.Completed,
 	}
 	cfg := &ServerConfig{
 		Databases: map[string]DatabaseConfig{
 			"payments": {
-				Type:         storage.DatabaseTypeMySQL,
+				Type:         dbType,
 				Environments: map[string]EnvironmentConfig{"staging": {Target: "payments-staging-target", Deployment: DefaultDeployment}},
 			},
 		},
 		TernDeployments: TernConfig{DefaultDeployment: {"staging": "localhost:9090"}},
 	}
-	svc := New(&mockStorageWithPlanLookup{plans: plans}, cfg, map[string]tern.Client{
+	svc := New(store, cfg, map[string]tern.Client{
 		DefaultDeployment + "/staging": client,
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return svc, apply

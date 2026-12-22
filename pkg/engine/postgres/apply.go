@@ -2431,6 +2431,14 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		return &refusal{reason: "engine-invariant-violation",
 			cause:  fmt.Sprintf("creating sequence %s did not produce the sequence, parameters and owner the engine checked, so nothing was created", quotedTable(table)),
 			remedy: invariantViolationRemedy}, true
+	case executor.CodeExtensionCreateMismatch:
+		// The CREATE EXTENSION did not install the extension, schema, version
+		// and owner the engine checked, and rolled back with nothing
+		// installed. SchemaBot does not run a CREATE EXTENSION through the
+		// engine; this arm keeps the switch total.
+		return &refusal{reason: "engine-invariant-violation",
+			cause:  fmt.Sprintf("installing the extension for %s did not produce the version, schema and owner the engine checked, so nothing was installed", quotedTable(table)),
+			remedy: invariantViolationRemedy}, true
 	case executor.CodeEnumLabelExists, executor.CodeEnumNeighborMissing:
 		// The enum type gained the label the ADD VALUE adds, or lost the
 		// label it is placed next to, after planning, and nothing was added.
@@ -2497,7 +2505,7 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		executor.CodePartitionedForeignKeyDeadlocked,
 		executor.CodeDetachInterrupted, executor.CodeAttachPartitionParentChanged, executor.CodeAttachPartitionNotReady,
 		executor.CodeSlotLagExceeded, executor.CodeTableLockHeld, executor.CodeSynchronousStandbyMissing,
-		executor.CodeExecutionFailed:
+		executor.CodeLockWaitFailed, executor.CodeExecutionFailed:
 		// Operational outcomes: a bounded lock race, another session holding
 		// the table's lock until its own work on the table ends, the caller's own
 		// context ending or an external stop, an invalid-index state a retry
@@ -2510,8 +2518,9 @@ func refusalForOutcome(code executor.Code, table string) (*refusal, bool) {
 		// slot lag ceiling that resumes once the lag drops, another session's
 		// work holding the table's lock until it ends, a step refused before
 		// its lock because the synchronous standbys its commit would wait for
-		// are missing, which clears when they return, or a failure outside
-		// the typed set. A retry can succeed once conditions change, so
+		// are missing, which clears when they return, a wait before a step's
+		// lock that failed on its own error, so the step never ran, or a
+		// failure outside the typed set. A retry can succeed once conditions change, so
 		// none is a permanent refusal.
 		return nil, true
 	}
@@ -3202,7 +3211,7 @@ type catalogOnlyProofError struct {
 }
 
 func (e *catalogOnlyProofError) Error() string {
-	return fmt.Sprintf("%s. Proving that the statement changes only the catalog failed: %s", e.size, e.proof)
+	return fmt.Sprintf("%s. Proving that the statement changes only the catalog failed (%s)", e.size, e.proof)
 }
 
 func (e *catalogOnlyProofError) Unwrap() error { return e.proof }

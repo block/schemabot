@@ -24,7 +24,9 @@ import (
 // rollout-wide apply of it refuses, so the CLI can refuse before it locks and
 // prompts. The list is what apply creation refuses, member for member: each
 // listed target is refused by createStoredApply under the unsafe opt-in, and a
-// rollout with nothing listed is applied.
+// rollout with nothing listed is applied. A pull request apply refuses only the
+// work no apply runs as planned, since its comment discloses the rest under the
+// target that runs it (PRApplyMemberRefusal).
 func TestRolloutApplyRefusals_ListWhatApplyCreationRefuses(t *testing.T) {
 	alter := storage.TableChange{Namespace: "testapp", Table: "users", Operation: "alter", DDL: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"}
 	drop := storage.TableChange{Namespace: "testapp", Table: "legacy_orders", Operation: "drop", DDL: "DROP TABLE `legacy_orders`", IsUnsafe: true}
@@ -70,6 +72,8 @@ func TestRolloutApplyRefusals_ListWhatApplyCreationRefuses(t *testing.T) {
 		// narrowedRefusal is what an apply narrowed to a blocked target
 		// refuses it for.
 		narrowedRefusal string
+		// prRefusal is what a pull request apply refuses testapp-002 for.
+		prRefusal string
 	}{
 		{name: "same work as the primary target's plan", reviewed: reviewedWith(alter), member: memberWith(alter)},
 		{name: "unsafe change the primary target's plan with work does not carry", reviewed: reviewedWith(alter), member: memberWith(alter, drop),
@@ -87,11 +91,16 @@ func TestRolloutApplyRefusals_ListWhatApplyCreationRefuses(t *testing.T) {
 		{name: "blocked change", reviewed: reviewedWith(alter), member: memberWith(blocked),
 			want: &apitypes.PlanMemberRefusalResponse{Member: "eu/testapp-002", Target: "testapp-002", Reason: apitypes.PlanMemberBlocked,
 				Detail: "carries changes its target's engine refuses"},
-			narrowedRefusal: `contains a blocked change for table "users"`},
+			narrowedRefusal: `contains a blocked change for table "users"`, prRefusal: "its plan carries changes its target's engine refuses"},
+		{name: "blocked change beside a converged primary target", reviewed: reviewedWith(), member: memberWith(blocked),
+			want: &apitypes.PlanMemberRefusalResponse{Member: "eu/testapp-002", Target: "testapp-002", Reason: apitypes.PlanMemberBlocked,
+				Detail: "carries changes its target's engine refuses"},
+			narrowedRefusal: `contains a blocked change for table "users"`, prRefusal: "its plan carries changes its target's engine refuses"},
 		{name: "shard work in a namespace with no table statements", reviewed: reviewedWith(alter), member: shardWorkElsewhere,
 			want: &apitypes.PlanMemberRefusalResponse{Member: "eu/testapp-002", Target: "testapp-002", Reason: apitypes.PlanMemberBlocked,
 				Detail: "has per-shard changes in namespaces [orders_a] with no table statements to run them from, and this apply runs " + operationShapePerMember.String()},
-			narrowedRefusal: "has per-shard changes in namespaces [orders_a]"},
+			narrowedRefusal: "has per-shard changes in namespaces [orders_a]",
+			prRefusal:       "its plan has per-shard changes in namespaces [orders_a] with no table statements to run them from, and this apply runs " + operationShapePerMember.String()},
 		{name: "engine finalize with no per-shard plan", reviewed: reviewedWith(alter), member: finalizeUnsharded,
 			want: &apitypes.PlanMemberRefusalResponse{Member: "eu/testapp-002", Target: "testapp-002", Reason: apitypes.PlanMemberBlocked,
 				Detail: "asks to finalize namespaces [testapp] with no per-shard plan to schedule the finalize behind"},
@@ -105,6 +114,9 @@ func TestRolloutApplyRefusals_ListWhatApplyCreationRefuses(t *testing.T) {
 
 			refused, err := svc.rolloutApplyRefusals(t.Context(), "production", "plan-primary", targetsFor(t, svc))
 			require.NoError(t, err)
+			_, prRefusal, err := svc.PRApplyMemberRefusal(t.Context(), "plan-primary", "production", !tc.reviewed.HasWork())
+			require.NoError(t, err)
+			assert.Equal(t, tc.prRefusal, prRefusal, "what a pull request apply refuses")
 
 			_, _, applyErr := svc.createStoredApply(t.Context(), tc.reviewed, ApplyRequest{Environment: "production"},
 				map[string]string{"allow_unsafe": "true"}, "apply-rollout-refusals")

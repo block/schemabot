@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
@@ -59,7 +61,7 @@ func (s *Service) resolveApplyMembers(ctx context.Context, plan *storage.Plan, e
 		// primary's DDL against a target nothing planned, which is the failure
 		// the per-member pairing below exists to prevent.
 		if targets[0].Deployment != plan.Deployment || targets[0].Target != plan.Target {
-			return nil, operatorMessagef("apply for %s/%s resolves to the single rollout member %s, but its plan %s was produced for %s; re-plan the environment so the apply runs the plan its target was planned for",
+			return nil, operatorMessagef("apply for %s/%s resolves to the single rollout member %s, but its plan %s was produced for %s. Re-plan the environment so the apply runs the plan its target was planned for",
 				plan.Database, environment, targets[0].MemberID(),
 				plan.PlanIdentifier, routing.ExecutionTarget{Deployment: plan.Deployment, Target: plan.Target}.MemberID())
 		}
@@ -99,12 +101,76 @@ func (s *Service) resolveApplyMembers(ctx context.Context, plan *storage.Plan, e
 		}
 		memberPlan, ok := memberPlans[target.MemberID()]
 		if !ok {
-			return nil, operatorMessagef("apply for %s/%s has no stored plan for rollout member %s in the plan round (plan %s); plan the environment again so every target is planned before applying",
+			return nil, operatorMessagef("apply for %s/%s has no stored plan for rollout member %s in the plan round (plan %s). Plan the environment again so every target is planned before applying",
 				plan.Database, environment, target.MemberID(), plan.PlanIdentifier)
 		}
 		members = append(members, applyMember{Target: target, Plan: memberPlan})
 	}
 	return members, nil
+}
+
+// reviewRoundListing selects the plans of one review round. The round's stamp
+// is what scopes it; the repository and pull request only narrow the scan to
+// an index. A pull request number means nothing without its repository, and a
+// CLI plan can carry one without the other, so the pull request is passed only
+// alongside the repository it belongs to.
+func reviewRoundListing(plan *storage.Plan, environment string) storage.ListPlansOptions {
+	opts := storage.ListPlansOptions{
+		Database:              plan.Database,
+		Environment:           environment,
+		Repository:            plan.Repository,
+		PrimaryPlanIdentifier: plan.PlanIdentifier,
+	}
+	if plan.Repository != "" {
+		opts.PullRequest = plan.PullRequest
+	}
+	return opts
+}
+
+// ReviewRoundPlans loads the primary target's plan stored as planID and the
+// plans its rollout round stored for the other targets, keyed by target.
+func (s *Service) ReviewRoundPlans(ctx context.Context, planID, environment string) (*storage.Plan, map[string]*storage.Plan, error) {
+	plan, err := s.storage.Plans().Get(ctx, planID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load primary target's plan %s: %w", planID, err)
+	}
+	if plan == nil {
+		return nil, nil, fmt.Errorf("primary target's plan %s was not stored", planID)
+	}
+	members, err := s.MemberPlansForReviewRound(ctx, plan, environment)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load member plans of round %s: %w", planID, err)
+	}
+	return plan, members, nil
+}
+
+// PRApplyMemberRefusal returns the first target, in name order, whose own
+// plan in the round behind planID a pull request apply cannot run, and why, or
+// two empty strings when every one can. It asks of each what apply creation
+// asks under the primary plan: an empty one leaves room only for per-member
+// table work (MemberWorkAConvergedPrimaryPlanCannotRun), and one with work
+// holds each member to its shape (MemberWorkThePrimaryPlanCannotRun).
+func (s *Service) PRApplyMemberRefusal(ctx context.Context, planID, environment string, primaryConverged bool) (target, reason string, err error) {
+	primary, members, err := s.ReviewRoundPlans(ctx, planID, environment)
+	if err != nil {
+		return "", "", err
+	}
+	for _, member := range slices.Sorted(maps.Keys(members)) {
+		plan := members[member]
+		if !plan.HasWork() {
+			continue
+		}
+		var cannotRun string
+		if primaryConverged {
+			cannotRun = MemberWorkAConvergedPrimaryPlanCannotRun(plan)
+		} else {
+			cannotRun = MemberWorkThePrimaryPlanCannotRun(primary, plan)
+		}
+		if cannotRun != "" {
+			return member, "its plan " + cannotRun, nil
+		}
+	}
+	return "", "", nil
 }
 
 // MemberPlansForReviewRound loads the plans stored for the members of this
@@ -125,24 +191,6 @@ func (s *Service) resolveApplyMembers(ctx context.Context, plan *storage.Plan, e
 // off the end, and a member the listing dropped is indistinguishable here from
 // one the round never planned, which is reported to the operator as an
 // unplanned target and sends them to re-plan a round that was planned fine.
-// reviewRoundListing selects the plans of one review round. The round's stamp
-// is what scopes it; the repository and pull request only narrow the scan to
-// an index. A pull request number means nothing without its repository, and a
-// CLI plan can carry one without the other, so the pull request is passed only
-// alongside the repository it belongs to.
-func reviewRoundListing(plan *storage.Plan, environment string) storage.ListPlansOptions {
-	opts := storage.ListPlansOptions{
-		Database:              plan.Database,
-		Environment:           environment,
-		Repository:            plan.Repository,
-		PrimaryPlanIdentifier: plan.PlanIdentifier,
-	}
-	if plan.Repository != "" {
-		opts.PullRequest = plan.PullRequest
-	}
-	return opts
-}
-
 func (s *Service) MemberPlansForReviewRound(ctx context.Context, plan *storage.Plan, environment string) (map[string]*storage.Plan, error) {
 	if plan.PlanIdentifier == "" {
 		return nil, fmt.Errorf("apply for %s/%s addresses several targets but its plan has no identifier to match member plans against",

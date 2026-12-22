@@ -93,7 +93,7 @@ func (c *GRPCClient) sendRemoteCutoverSetShare(ctx context.Context, apply *stora
 	if stopReq, err := pendingControlRequest(ctx, c.storage, apply, storage.ControlOperationStop); err != nil {
 		return fmt.Errorf("check pending stop request before pending gRPC cutover for apply %s: %w", apply.ApplyIdentifier, err)
 	} else if stopReq != nil {
-		return fmt.Errorf("process pending gRPC cutover for apply %s: schema change has a pending stop request; cutover is blocked until stop is processed", apply.ApplyIdentifier)
+		return fmt.Errorf("process pending gRPC cutover for apply %s: schema change has a pending stop request. Cutover is blocked until stop is processed", apply.ApplyIdentifier)
 	}
 	remoteID := scope.remoteApplyID(apply)
 	if remoteID == "" {

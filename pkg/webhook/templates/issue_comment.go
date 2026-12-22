@@ -66,11 +66,52 @@ func RenderUnsupportedOverrideFlag(action string) string {
 	return fmt.Sprintf("The `--override` flag is not supported for `%s`. Only `apply`, `apply-confirm`, `start` and `cutover` take it.", action)
 }
 
+// OverrideReasonProblem is why SchemaBot refused the reason after
+// `--override`.
+type OverrideReasonProblem int
+
+const (
+	// OverrideReasonMissing is a flag with no reason after it, or only
+	// spaces in quotes.
+	OverrideReasonMissing OverrideReasonProblem = iota
+	// OverrideReasonPlaceholder is the placeholder from a command SchemaBot
+	// offered, left as it was.
+	OverrideReasonPlaceholder
+	// OverrideReasonTooLong is a reason over the length limit.
+	OverrideReasonTooLong
+)
+
+// InvalidOverrideReasonData is a PR command whose `--override` reason
+// SchemaBot refused before running it.
+type InvalidOverrideReasonData struct {
+	// Action is the command, such as action.Apply.
+	Action  string
+	Problem OverrideReasonProblem
+	// Length and Limit count characters, for OverrideReasonTooLong.
+	Length int
+	Limit  int
+}
+
+// overrideReasonExample is an --override with a reason, shown so the reader
+// sees the quotes a reason of several words needs.
+const overrideReasonExample = "`--override \"fix the index\"`"
+
 // RenderInvalidOverrideReason renders the message posted when the reason
-// after `--override` is blank or too long. problem is the validator's text,
-// which names only lengths.
-func RenderInvalidOverrideReason(action, problem string) string {
-	return fmt.Sprintf("Could not read `--override` on `%s`: %s. Give the reason in quotes, like `--override \"fix the index\"`.", action, problem)
+// after `--override` is missing, still the placeholder, or too long: each
+// says what is wrong and what to change.
+func RenderInvalidOverrideReason(data InvalidOverrideReasonData) string {
+	command := ui.CodeSpan(data.Action)
+	switch data.Problem {
+	case OverrideReasonPlaceholder:
+		return fmt.Sprintf("The reason after `--override` on %s is still the placeholder. "+
+			"Replace it with why this change can't wait, like %s, and run the command again.", command, overrideReasonExample)
+	case OverrideReasonTooLong:
+		return fmt.Sprintf("The reason after `--override` on %s is %d characters. The limit is %d. "+
+			"Shorten it and run the command again.", command, data.Length, data.Limit)
+	default:
+		return fmt.Sprintf("`--override` on %s needs a reason. "+
+			"Put why this change can't wait in quotes after it, like %s, and run the command again.", command, overrideReasonExample)
+	}
 }
 
 // RenderShardMissingEnv renders the message posted when `--shard` is given
@@ -546,7 +587,7 @@ func renderSupersededFold(headline, foldLabel, repo string, pr int, newCommentID
 }
 
 // Every rotation's headline describes the period the frozen comment covered
-// and names the event that ended it only after the dash. The frozen comment
+// first, and names the event that ended it in the sentence after. The frozen comment
 // sits above the operator command that caused the rotation, so a headline that
 // led with the event would announce the effect before its cause. Nothing parses
 // these rotation headlines: the observer stores the frozen body before it edits
@@ -559,7 +600,7 @@ func renderSupersededFold(headline, foldLabel, repo string, pr int, newCommentID
 // into a details block, with a pointer to the comment where progress
 // continues.
 func RenderResumeSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold("Progress before the stop — the schema change resumed in", "Progress before the stop",
+	return renderSupersededFold("Progress before the stop. The schema change resumed in", "Progress before the stop",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
 
@@ -569,7 +610,7 @@ func RenderResumeSupersededProgressComment(data SupersededProgressData) string {
 // into a details block, with a pointer to the comment where the revert is
 // tracked.
 func RenderRevertSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold("Progress before the revert — the revert is tracked in", "Progress before the revert",
+	return renderSupersededFold("Progress before the revert. The revert is tracked in", "Progress before the revert",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
 
@@ -579,7 +620,7 @@ func RenderRevertSupersededProgressComment(data SupersededProgressData) string {
 // collapsed into a details block, with a pointer to the comment where the
 // finalization is tracked.
 func RenderSkipRevertSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold("Progress before the revert was skipped — the schema change is finalizing in", "Progress before the revert was skipped",
+	return renderSupersededFold("Progress before the revert was skipped. The schema change is finalizing in", "Progress before the revert was skipped",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
 
@@ -589,7 +630,7 @@ func RenderSkipRevertSupersededProgressComment(data SupersededProgressData) stri
 // a record, collapsed into a details block, with a pointer to the comment
 // where progress is tracked.
 func RenderCutoverSupersededComment(data SupersededProgressData) string {
-	return renderSupersededFold("Cutover prompt — the cutover completed, and progress continues in", "Cutover prompt",
+	return renderSupersededFold("Cutover prompt. The cutover completed, and progress continues in", "Cutover prompt",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
 
@@ -599,7 +640,7 @@ func RenderCutoverSupersededComment(data SupersededProgressData) string {
 // waiting-for-cutover rendering stays on the PR as a record, collapsed into a
 // details block, with a pointer to the comment where the cutover is tracked.
 func RenderCutoverCommandSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold("Progress before the cutover — the cutover is tracked in", "Progress before the cutover",
+	return renderSupersededFold("Progress before the cutover. The cutover is tracked in", "Progress before the cutover",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
 

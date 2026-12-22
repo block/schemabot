@@ -596,12 +596,12 @@ func TestPRClosedCleanupKeepsStateWrittenSinceThePassBegan(t *testing.T) {
 		{
 			name:      "check state written at the cutoff",
 			checkAt:   emptyStorageWriteCutoff,
-			wantError: "1 stored check rows for closed PR octocat/hello-world#1 were written since close cleanup began; nothing is released or deleted",
+			wantError: "1 stored check rows for closed PR octocat/hello-world#1 were written since close cleanup began. Nothing is released or deleted",
 		},
 		{
 			name:      "lock written after the cutoff",
 			lockAt:    emptyStorageWriteCutoff.Add(time.Second),
-			wantError: "1 locks of closed PR octocat/hello-world#1 were written since close cleanup began; no lock is released",
+			wantError: "1 locks of closed PR octocat/hello-world#1 were written since close cleanup began. No lock is released",
 		},
 	}
 	for _, tc := range tests {

@@ -93,6 +93,8 @@ terraform.rc
 !.claude/hooks/
 !.claude/agents/
 !.claude/docs/
+!.claude/rules/
+!.claude/skills/
 
 # Preview gist tracking
 .gist-id

@@ -4,6 +4,8 @@ import "strings"
 
 // FullKeyRangeShard is the name of the shard that covers a keyspace's whole
 // keyrange, which makes it the keyspace's only shard.
+// Documented in docs/storage-schema.md (What the `tasks.shard` column holds);
+// update it in the same change.
 const FullKeyRangeShard = "-"
 
 // ShardWorkKey splits a sharded work operation key "namespace/shard/table"
