@@ -556,7 +556,8 @@ func (h *Handler) pauseAutomaticApply(
 		return true, fmt.Errorf("apply command %s check record %s#%d: %w", reason, repo, pr, checkErr)
 	}
 	if headSHA != "" {
-		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
+		h.foldAggregateWithCatchUp(ctx, client, planFold{repo: repo, pr: pr, headSHA: headSHA, path: planFoldPathPausedApply,
+			environment: environment, database: database})
 	}
 	retry, postErr := h.postPendingConfirmation(ctx, repo, pr, installationID, requestedBy, result, database, dbType, environment, planResp.PlanID,
 		templates.RenderPlanComment(commentData), reason+" disclosure post failure")
