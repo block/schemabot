@@ -298,7 +298,7 @@ pkg/webhook/apply_execute.go Handler.executeApply 91
 pkg/webhook/apply_execute.go dispatchErrorMessage 18
 pkg/webhook/apply_execute.go newlyDirectChanges 19
 pkg/webhook/apply_execute.go targetPlanDriftEntries 17
-pkg/webhook/apply_handlers.go Handler.applyCommandCore 89
+pkg/webhook/apply_handlers.go Handler.applyCommandCore 88
 pkg/webhook/apply_handlers.go Handler.applyConfirmCommandCore 19
 pkg/webhook/apply_handlers.go Handler.unlockCommandCore 39
 pkg/webhook/apply_pr_plan_drift.go unsafeChangesNotShown 21
