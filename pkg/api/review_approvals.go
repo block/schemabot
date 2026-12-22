@@ -90,6 +90,10 @@ type ApprovalRequest struct {
 // when facts proves the schema change is the same at the head. An error from
 // facts other than ErrApprovalNotComparable leaves the answer unknown.
 func JudgeApprovals(ctx context.Context, request ApprovalRequest, facts ApprovalFacts) (ApprovalVerdict, error) {
+	if request.HeadSHA == "" {
+		// An approval with no recorded commit would match it and count unchecked.
+		return ApprovalVerdict{}, errors.New("judge approvals: the pull request has no head commit")
+	}
 	var verdict ApprovalVerdict
 	for _, approval := range request.headFirst() {
 		mustCover := request.RequireReapproval && approval.CommitSHA != request.HeadSHA

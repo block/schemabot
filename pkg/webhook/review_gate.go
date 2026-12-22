@@ -223,6 +223,7 @@ func (h *Handler) checkReviewGate(ctx context.Context, client *ghclient.Installa
 
 	h.logger.Info("review gate: blocked",
 		"repo", repo, "pr", pr, "database", database,
+		"approved_by", ghclient.GetApprovedReviewers(reviews), "pr_author", prInfo.User,
 		"changed_approvers", verdict.ChangedApprovers,
 		"uncompared_approvers", verdict.UncomparedApprovers,
 		"unauthorized_approvers", verdict.UnauthorizedApprovers,

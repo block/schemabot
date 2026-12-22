@@ -67,9 +67,10 @@ func TestJudgeApprovals(t *testing.T) {
 		},
 		{
 			name:       "a head approval is checked before earlier ones and needs no comparison",
-			approvals:  []Approval{approve("bob", "changed"), approve("dave", "head")},
+			approvals:  []Approval{approve("bob", "changed"), approve("mallory", "head"), approve("dave", "head")},
 			reapproval: true,
-			want:       ApprovalVerdict{Approval: new(approve("dave", "head")), Principal: "team:admins"},
+			want: ApprovalVerdict{Approval: new(approve("dave", "head")), Principal: "team:admins",
+				UnauthorizedApprovers: []string{"mallory"}},
 		},
 		{
 			name:         "an approval that cannot be compared defers to one that covers the head",
@@ -105,5 +106,10 @@ func TestJudgeApprovals(t *testing.T) {
 	t.Run("a comparison the code host cannot answer is an error", func(t *testing.T) {
 		_, err := JudgeApprovals(t.Context(), ApprovalRequest{Approvals: []Approval{approve("bob", "down"), approve("carol", "same")}, HeadSHA: "head", RequireReapproval: true}, &fakeApprovalFacts{})
 		require.EqualError(t, err, "github unavailable")
+	})
+
+	t.Run("a pull request with no head commit is an error", func(t *testing.T) {
+		_, err := JudgeApprovals(t.Context(), ApprovalRequest{Approvals: []Approval{approve("bob", "")}}, &fakeApprovalFacts{})
+		require.EqualError(t, err, "judge approvals: the pull request has no head commit")
 	})
 }
