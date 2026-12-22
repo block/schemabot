@@ -43,15 +43,27 @@ unless a step says to comment on a pull request (PR). [Connect the CLI](cli.md#c
 handles the change. Replace placeholders such as `<environment>` with your
 values, without the angle brackets.
 
-**Who handles the problem?** One person or team may fill both roles.
+**What access do you need?** These [permissions](auth.md#what-read-and-write-access-include)
+apply to the CLI and API.
 
-- The **database operator** manages the database whose schema is changing.
-  They investigate slow queries, blocked writes and replica lag.
-- The **SchemaBot operator** runs the SchemaBot service. They check its
-  health, logs and connections to its internal storage and remote deployments.
+| Action | Access needed |
+|---|---|
+| View status, progress or apply logs | Read access |
+| Stop, resume or cancel an existing apply | Control access for that apply |
+| Plan, apply or roll back a change | Write access for that database and environment |
+| Run `checks backfill` or force a lock release | SchemaBot admin access |
 
-Your [control access](auth.md#who-can-run-control-commands) determines
-whether you can send commands such as `stop`, `start` and `cancel`.
+A [database operator](auth.md#grant-a-team-access-to-its-database) can
+plan, apply and control changes to a specific database in the allowed
+environments. With control access alone, you can stop or resume an apply
+but cannot start a new one.
+
+[PR comments](auth.md#who-can-run-control-commands) use separate GitHub
+permissions. On a PR, control commands require the same permission as apply.
+
+In this guide, a **SchemaBot operator** has access to the server logs or
+deployment controls needed to troubleshoot the service. Access to the
+server and target database is separate from SchemaBot admin access.
 
 **Where does the change run?** Check the database and environment in the
 server configuration. One server can use both modes.
@@ -134,9 +146,9 @@ Waiting on an operator:
     do: Run one of these. To resume the stopped apply, run `schemabot start apply-example-81 -e staging`. To end it, run `schemabot cancel apply-example-81 -e staging`. To apply the pull request's current schema instead, comment `schemabot apply -e staging` on the pull request. If the pull request changes more than one database, add `-d shipments` to apply only this one. The new apply takes over the stopped copy, and asks before it throws one away. The apply does not settle on its own, and a plan does not clear this row.
 ```
 
-Read **Waiting on an operator** first. It means someone needs to act.
-In this example, anyone with [control access](auth.md#who-can-run-control-commands)
-can resume or cancel the stopped apply on `shipments`.
+Read **Waiting on an operator** first. In this example, you can resume
+or cancel the stopped apply on `shipments` from the CLI with control
+access. To do the same on the PR, you need permission to apply there.
 Rows under **Waiting on SchemaBot** normally clear on their own.
 
 An `_aggregate` row with `aggregate_rollup` summarizes the other rows.
@@ -310,9 +322,9 @@ or which writes are blocked. Use the steps for your engine.
 
 If a command has no effect, [check its outcome](#check-whether-a-command-took-effect).
 
-**For the database operator** — Check for lock waits and competing
-workloads on the affected target. Verify that application errors, write
-latency and replica lag return to normal.
+If you can inspect the target database, check for lock waits and competing
+workloads. Verify that application errors, write latency and replica lag
+return to normal.
 
 ### Progress is flat
 
@@ -370,8 +382,7 @@ To watch it end:
 
 Keep the lock in place. Record the apply ID, environment and last command.
 Run `schemabot logs <apply-id> -e <environment>` and save the output.
-The SchemaBot operator can use the apply ID to find the same change in
-the server logs.
+If you have access to the SchemaBot server logs, search for the apply ID.
 
 <details>
 <summary>Checks for the SchemaBot operator</summary>
@@ -385,7 +396,8 @@ curl -i --max-time 10 "<server-url>/health"
 curl -i --max-time 10 "<server-url>/tern-health/<deployment>/<environment>"
 ```
 
-- If `/livez` fails, verify connectivity. Restart only an unresponsive instance.
+- If `/livez` fails, verify connectivity. If you have deployment access,
+  restart only an unresponsive instance.
 - If `/livez` succeeds but `/health` returns 503, [restore storage access](storage-outage-behavior.md#probes-liveness-vs-readiness).
 - If `/tern-health` fails, check the deployment, environment and [gRPC connection](configuration.md#grpc-mode).
 - If the probes pass, check [how many applies the server can run](configuration.md#drivers).
@@ -451,11 +463,12 @@ blocked PR, [inspect its check](#find-out-why-a-pr-is-blocked).
 ### After GitHub accepts requests again
 
 1. **Recreate missing checks.** Wait for the API rate limit to reset if
-   necessary. Even a dry run uses GitHub requests. As an administrator,
-   start with the first environment in your rollout. The example scans PRs
-   updated in the last `2h`. Count back to the start of the outage each
-   time you run it. Omit `--last` to scan all open PRs. If one check covers all
-   environments, omit `-e <environment>` from the backfill commands.
+   necessary. Even a dry run requires SchemaBot admin access and uses
+   GitHub requests. Start with the first environment in your rollout.
+   The example scans PRs updated in the last `2h`. Count back to the
+   start of the outage each time you run it. Omit `--last` to scan all
+   open PRs. If one check covers all environments, omit `-e <environment>`
+   from the backfill commands.
 
    ```bash
    schemabot checks backfill <owner/repo> -e <environment> --last 2h --dry-run
