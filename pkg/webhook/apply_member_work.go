@@ -396,6 +396,7 @@ func (h *Handler) confirmationCoversMemberWork(ctx context.Context, confirm api.
 	if err != nil {
 		return false, "", fmt.Errorf("load confirmed plan %s: %w", confirm.PinnedPlanID, err)
 	}
+	// Unlike StoredPlan, a missing pinned plan refuses the apply rather than failing it.
 	if pinned == nil {
 		return false, "the confirmed plan no longer exists", nil
 	}

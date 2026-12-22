@@ -87,14 +87,12 @@ func (s *Service) ConfirmedConvergedTargetRound(ctx context.Context, confirm App
 // at confirm: rolloutAtConfirm says the environment still has several targets,
 // and a confirmed round that stored plans for other targets was a rollout's
 // even when the topology has since shrunk to the primary target alone. A
-// confirmation that neither marks as a rollout's was given for a single target,
-// whose re-plan runs under the single-target gates only while it still addresses
-// the reviewed member and each statement the confirmed plan also ran still acts
-// on the objects that plan recorded. A pinned or confirm-time
+// confirmation that neither marks as a rollout's was given for a single target
+// (see singleTargetDifference). A pinned or confirm-time
 // plan that no longer loads is an error: what the comment showed, or what the
-// apply would run, cannot be told. tables names the tables whose reviewed
-// statements now act on objects the confirmed plan did not record, so a
-// refusal over those objects can name them.
+// apply would run, cannot be told. tables is set only with WorkObjects: it
+// names the tables whose reviewed statements now act on objects the confirmed
+// plan did not record, so a refusal over those objects can name them.
 func (s *Service) ConfirmationCoversPrimaryTarget(ctx context.Context, confirm ApplyConfirm, rolloutAtConfirm bool) (difference WorkDifference, tables []string, err error) {
 	pinned, err := s.StoredPlan(ctx, confirm.PinnedPlanID, "confirmed plan")
 	if err != nil {
@@ -114,19 +112,31 @@ func (s *Service) ConfirmationCoversPrimaryTarget(ctx context.Context, confirm A
 			return WorkUnchanged, nil, fmt.Errorf("load member plans of the confirmed round %s: %w", confirm.PinnedPlanID, err)
 		}
 		if len(confirmedRound) == 0 {
-			if tables := ObjectsChangedSinceReview(pinned, current); len(tables) > 0 {
-				s.logger.Info("apply-confirm refused: a reviewed statement now acts on objects the confirmed plan did not record",
-					"database", pinned.Database, "environment", confirm.Environment, "pending_plan_id", confirm.PinnedPlanID, "plan_id", confirm.CurrentPlanID, "tables", tables)
-				return WorkObjects, tables, nil
-			}
-			s.logger.Debug("apply-confirm: the confirmed plan was reviewed for a single target, so its re-plan runs under the single-target gates",
-				"database", pinned.Database, "environment", confirm.Environment, "pending_plan_id", confirm.PinnedPlanID, "plan_id", confirm.CurrentPlanID)
-			return WorkUnchanged, nil, nil
+			difference, tables = s.singleTargetDifference(pinned, current, confirm)
+			return difference, tables, nil
 		}
 		s.logger.Info("apply-confirm: the confirmed round planned other targets that the rollout no longer has; comparing the primary target's re-plan with the confirmed plan",
 			"database", pinned.Database, "environment", confirm.Environment, "pending_plan_id", confirm.PinnedPlanID, "plan_id", confirm.CurrentPlanID, "confirmed_member_plans", len(confirmedRound))
 	}
-	return MemberWorkDifference(pinned, current), ObjectsChangedSinceReview(pinned, current), nil
+	if difference = MemberWorkDifference(pinned, current); difference != WorkObjects {
+		return difference, nil, nil
+	}
+	return difference, ObjectsChangedSinceReview(pinned, current), nil
+}
+
+// singleTargetDifference reports how a re-plan differs from a plan confirmed for
+// a single target. Its re-plan runs under the single-target gates only while
+// each statement the confirmed plan also ran still acts on the objects that
+// plan recorded.
+func (s *Service) singleTargetDifference(pinned, current *storage.Plan, confirm ApplyConfirm) (WorkDifference, []string) {
+	if tables := ObjectsChangedSinceReview(pinned, current); len(tables) > 0 {
+		s.logger.Info("apply-confirm refused: a reviewed statement now acts on objects the confirmed plan did not record",
+			"database", pinned.Database, "environment", confirm.Environment, "pending_plan_id", confirm.PinnedPlanID, "plan_id", confirm.CurrentPlanID, "tables", tables)
+		return WorkObjects, tables
+	}
+	s.logger.Debug("apply-confirm: the confirmed plan was reviewed for a single target, so its re-plan runs under the single-target gates",
+		"database", pinned.Database, "environment", confirm.Environment, "pending_plan_id", confirm.PinnedPlanID, "plan_id", confirm.CurrentPlanID)
+	return WorkUnchanged, nil
 }
 
 // LogConfirmedPrimaryTargetChanged logs an apply-confirm refused because the
