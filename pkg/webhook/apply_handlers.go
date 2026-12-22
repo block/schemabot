@@ -348,7 +348,10 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
 			commentData.ScopedDatabase = result.Database
 			commentData.DeploymentDrift = rolloutPreview
-			h.recordUpToDateRollout(ctx, client, repo, pr, schemaResult, planResp, environment, action.Apply, rollout)
+			if err := h.recordUpToDateRollout(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); err != nil {
+				h.logger.Error("apply found no changes but could not record the passing check; the aggregate check is left as it was",
+					"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planResp.PlanID, "error", err)
+			}
 			h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
 			return false, nil
 		}

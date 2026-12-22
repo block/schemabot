@@ -385,17 +385,14 @@ func (h *Handler) executeApply(
 		return
 	case api.RolloutUpToDate:
 		lockReleased, _ := h.restoreApplyLock(ctx, pin, "no changes to apply")
-		// The target already matches the PR schema — apply found nothing to do.
-		// Record the passing (no-change) check result and refresh the aggregate so
-		// the schema check reflects that the target is up to date, the same as the
-		// no-change plan path. A narrowed re-plan speaks for one target only, so
-		// it records nothing.
+		// A narrowed re-plan speaks for one target only, so it records nothing.
 		if planNarrowed(planResp) {
 			h.logger.Info("narrowed re-plan has no changes; stored check state is left unchanged",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
-		} else {
-			h.recordUpToDateRollout(ctx, client, repo, pr, schemaResult, planResp, environment, actionName, rollout)
+		} else if recordErr := h.recordUpToDateRollout(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); recordErr != nil {
+			h.logger.Error("re-plan found no changes but could not record the passing check; the aggregate check is left as it was",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "action", actionName, "plan_id", planResp.PlanID, "error", recordErr)
 		}
 		h.postComment(repo, pr, installationID, templates.RenderApplyConfirmNoChanges(database, environment, lockReleased))
 		return

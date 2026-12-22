@@ -168,21 +168,21 @@ func (h *Handler) recordPendingRollout(ctx context.Context, client *ghclient.Ins
 	return nil
 }
 
-// recordUpToDateRollout stores the passing check of a rollout that already has
-// the change on every target, and refreshes the aggregate from it, so the schema
-// check says the targets are up to date.
-func (h *Handler) recordUpToDateRollout(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, actionName string, outcome reviewDriftOutcome) {
+// recordUpToDateRollout stores the passing check of a rollout that has the change
+// on every target and refreshes the aggregate. A closed PR stores nothing; a failed
+// store is returned and leaves the aggregate as it was, never passing (MG-1).
+func (h *Handler) recordUpToDateRollout(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, outcome reviewDriftOutcome) error {
 	headSHA, err := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, outcome)
 	switch {
 	case errors.Is(err, errPRClosed):
 		h.logger.Info("no-changes check not stored because the PR is closed; the aggregate check is left alone",
-			"repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment, "action", actionName)
+			"repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment)
 	case err != nil:
-		h.logger.Error("failed to record no-changes check",
-			"repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment, "action", actionName, "error", err)
+		return fmt.Errorf("store the up-to-date rollout's check record for %s#%d environment %s database %s: %w", repo, pr, environment, schemaResult.Database, err)
 	case headSHA != "":
 		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
 	}
+	return nil
 }
 
 // memberWorkRefusal returns why the other targets' work in a rollout cannot run
