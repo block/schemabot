@@ -490,10 +490,7 @@ func (c *LocalClient) processPendingStartControlRequest(ctx context.Context, app
 		return true, fmt.Errorf("process pending start for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	if err != nil {
-		if failErr := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, err.Error()); failErr != nil {
-			return true, fmt.Errorf("process pending start for apply %s: %w, and failing the pending start request also failed: %w", apply.ApplyIdentifier, err, failErr)
-		}
-		return true, fmt.Errorf("process pending start for apply %s: %w", apply.ApplyIdentifier, err)
+		return true, c.answerFailedStart(ctx, apply, controlReq, err)
 	}
 	resp := started.response
 	if resp == nil || !resp.Accepted {
@@ -537,6 +534,87 @@ func (c *LocalClient) processPendingStartControlRequest(ctx context.Context, app
 	}
 	return true, ctx.Err()
 }
+
+// localStartSend is one send of a pending start request by a local drive.
+type localStartSend struct {
+	apply   *storage.Apply
+	request *storage.ApplyControlRequest
+	// operationID is the operation whose lease the drive holds alone, 0 for a
+	// drive of the whole apply. The request row keeps one unknown-outcome stamp
+	// per operation, because a start request is shared by a rollout's operations
+	// and each sends it on its own.
+	operationID int64
+	// unknownSince is when an earlier send for operationID lost its answer, zero
+	// when none did.
+	unknownSince time.Time
+}
+
+func newLocalStartSend(ctx context.Context, apply *storage.Apply, request *storage.ApplyControlRequest) (localStartSend, error) {
+	send := localStartSend{apply: apply, request: request}
+	if opLease, operationScoped := operationLeaseOnlyDrive(ctx); operationScoped {
+		send.operationID = opLease.OperationID
+	}
+	since, err := request.CutoverOutcomeUnknownSince(send.operationID)
+	if err != nil {
+		return localStartSend{}, err
+	}
+	send.unknownSince = since
+	return send, nil
+}
+
+// outcomeStillUnknown reports whether the send left its outcome unknown. The
+// engine says so for a send that lost its answer. Once an earlier send has,
+// every later error counts too, whatever its kind: none of them shows that the
+// earlier send did not begin the deploy.
+func (s localStartSend) outcomeStillUnknown(err error) bool {
+	return engine.IsOutcomeUnknown(err) || !s.unknownSince.IsZero()
+}
+
+// answerFailedStart answers a start the engine did not take and returns the
+// error the drive ends with, or nil while the request is held. A send whose
+// outcome is unknown keeps the request pending: failing it would tell the
+// operator the deploy did not start while it may be running. The first lost
+// answer is stamped on the request row, so the window survives a lease handover,
+// a later drive sends the start again, and the apply is left as it is for
+// progress to move on if the deploy began. Once the window closes the request is
+// failed as unconfirmed. Any other error fails the request at once.
+func (c *LocalClient) answerFailedStart(ctx context.Context, apply *storage.Apply, request *storage.ApplyControlRequest, sendErr error) error {
+	send, err := newLocalStartSend(ctx, apply, request)
+	if err != nil {
+		return fmt.Errorf("process pending start for apply %s: %w, and reading when an earlier send lost its answer also failed: %w", apply.ApplyIdentifier, sendErr, err)
+	}
+	if !send.outcomeStillUnknown(sendErr) {
+		if failErr := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, sendErr.Error()); failErr != nil {
+			return fmt.Errorf("process pending start for apply %s: %w, and failing the pending start request also failed: %w", apply.ApplyIdentifier, sendErr, failErr)
+		}
+		return fmt.Errorf("process pending start for apply %s: %w", apply.ApplyIdentifier, sendErr)
+	}
+	settle, err := holdControlRequestWithUnknownOutcome(ctx, c.storage, apply, send.request, send.operationID, send.unknownSince, time.Now(), sendErr, c.logger.With(apply.IdentityLogAttrs()...))
+	if err != nil {
+		return fmt.Errorf("process pending start for apply %s: %w (and %w)", apply.ApplyIdentifier, sendErr, err)
+	}
+	if !settle {
+		return nil
+	}
+	// Settle only the revision this send evaluated: a command re-armed on the
+	// same row meanwhile has its own window and is not failed with this one's.
+	settled, err := settleControlRequestRevisionIfCurrent(ctx, c.storage, c.logger.With(apply.IdentityLogAttrs()...), apply, send.request, storage.ControlRequestFailed, deferredStartUnconfirmedMessage)
+	if err != nil {
+		return fmt.Errorf("process pending start for apply %s: %s: %w", apply.ApplyIdentifier, deferredStartUnconfirmedMessage, err)
+	}
+	if !settled {
+		return fmt.Errorf("process pending start for apply %s: outcome unknown, and the request was settled or re-armed by another command: %w", apply.ApplyIdentifier, sendErr)
+	}
+	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
+		deferredStartUnconfirmedMessage, "", "")
+	return fmt.Errorf("process pending start for apply %s: %s", apply.ApplyIdentifier, deferredStartUnconfirmedMessage)
+}
+
+// deferredStartUnconfirmedMessage answers a local start of a deferred deploy
+// whose outcome was still unknown when the window closed. The apply waits for
+// its deploy rather than being stopped, so the message says what the operator
+// sees in that case. It does not claim the deploy failed.
+var deferredStartUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the start: %d minutes after it sent the deploy, it still could not tell whether the deploy began. The schema change's progress shows whether it did. If it still shows waiting for deploy, run start again.", int(startOutcomeUnknownWindow.Minutes()))
 
 // resumeApplySequential processes resumed tasks one at a time in sequence.
 // This preserves the sequential behavior of the original apply when --defer-cutover
