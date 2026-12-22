@@ -767,6 +767,20 @@ func registerPlanetScaleMTLS(cfg *api.ServerConfig, logger *slog.Logger) error {
 	return nil
 }
 
+// validateConfigForBuild runs the config checks Build makes before it opens
+// anything. A host that builds its config without the YAML loader skips
+// Validate, so these hold it to the same rules: the experimental Strata gate,
+// the storage retention windows, and the retired keys that fail startup.
+func validateConfigForBuild(cfg *api.ServerConfig) error {
+	if err := cfg.ValidateExperimentalStrata(); err != nil {
+		return err
+	}
+	if err := validateStorageRetentionWindows(cfg); err != nil {
+		return err
+	}
+	return cfg.ValidateRetiredKeys()
+}
+
 // Build constructs a SchemaBot server from cfg without opening any listener. It
 // resolves and migrates storage, constructs the service, registers
 // embedder-supplied engines, builds the webhook runtime and (when a target
@@ -777,10 +791,7 @@ func registerPlanetScaleMTLS(cfg *api.ServerConfig, logger *slog.Logger) error {
 //
 // Documented in docs/embedding.md (The embedding seam); update it in the same change.
 func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server, error) {
-	if err := cfg.ValidateExperimentalStrata(); err != nil {
-		return nil, err
-	}
-	if err := validateStorageRetentionWindows(cfg); err != nil {
+	if err := validateConfigForBuild(cfg); err != nil {
 		return nil, err
 	}
 	o := options{logger: slog.Default()}

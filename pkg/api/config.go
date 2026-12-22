@@ -896,6 +896,15 @@ type GitHubConfig struct {
 	// Supports secret references: env:VAR, file:/path, secretsmanager:name#key.
 	WebhookSecret string `yaml:"webhook-secret"`
 
+	// RetiredAppID, RetiredPrivateKey and RetiredWebhookSecret parse the
+	// first release's underscore spellings of app-id, private-key and
+	// webhook-secret. Ignoring them would start a server without the App
+	// credentials they name, so a config that sets one fails startup and says
+	// to rename it. Nothing reads their values.
+	RetiredAppID         string `yaml:"app_id,omitempty"`
+	RetiredPrivateKey    string `yaml:"private_key,omitempty"`
+	RetiredWebhookSecret string `yaml:"webhook_secret,omitempty"`
+
 	// PreviousWebhookSecret is the webhook secret being rotated out. While it
 	// is set, a delivery signed with it is accepted as well as one signed with
 	// WebhookSecret, so deliveries are not refused in the window between
@@ -1881,11 +1890,17 @@ type EnvironmentConfig struct {
 	// DSN is the vtgate MySQL endpoint for schema queries and SHOW VITESS_MIGRATIONS.
 	APIURL string `yaml:"api_url,omitempty"`
 
-	// TLS is retired. It held the certificate paths for this environment's
-	// PlanetScale connections, and planetscale.mtls replaced it. A config that
-	// still sets it fails startup, since ignoring it would connect without the
-	// certificates the operator chose. Nothing reads its contents.
+	// TLS is retired and ignored with a warning. It registered a named TLS
+	// config for the SQL driver that no PlanetScale connection ever used, so
+	// ignoring it changes no connection. Client certificates for PlanetScale
+	// come from planetscale.mtls. Nothing reads its contents.
 	TLS map[string]any `yaml:"tls,omitempty"`
+
+	// HaltOnFailure is retired: on_failure replaced it. Set to true it named
+	// the default and is ignored with a warning. Set to false it chose to keep
+	// rolling out after a failed deployment, so startup fails and names
+	// on_failure: continue.
+	HaltOnFailure *bool `yaml:"halt_on_failure,omitempty"`
 }
 
 // DirectExecutionConfig configures direct execution of engine-refused ALTER
@@ -2294,6 +2309,12 @@ type RepoConfig struct {
 	// base branch. That check is now always on, so the key is ignored with a
 	// warning.
 	RequireUpToDateWithBase *bool `yaml:"require_up_to_date_with_base,omitempty"`
+
+	// DefaultTernDeployment is retired: each database environment names its
+	// deployment instead. Ignoring it could route the repository's schema
+	// changes to a different deployment, so a config that sets it fails
+	// startup.
+	DefaultTernDeployment *string `yaml:"default_tern_deployment,omitempty"`
 
 	// ListenOnly makes SchemaBot read from this repository without ever
 	// writing to it: webhooks are processed and GitHub is read as for any
@@ -2895,11 +2916,7 @@ func (c *ServerConfig) Validate() error {
 			return err
 		}
 	}
-	if c.retiredCleanupKeepsCopies() {
-		return errors.New("pending_drops.cleanup_enabled is false, but nothing reads that key now, so expired copies would be dropped. " +
-			"To keep them, set pending_drops.dry_run to true, or set pending_drops.enabled to false to turn the quarantine off. Then delete cleanup_enabled")
-	}
-	if err := c.validateRetiredKeys(); err != nil {
+	if err := c.ValidateRetiredKeys(); err != nil {
 		return err
 	}
 	if c.BranchReconcile.Enabled {
