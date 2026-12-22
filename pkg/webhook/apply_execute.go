@@ -290,9 +290,7 @@ func (h *Handler) executeApply(
 	confirmedMemberWork := false
 	switch decision {
 	case api.RolloutRunsEveryTarget:
-		covered, reason, coverErr := h.confirmationCoversMemberWork(ctx, confirm, func() string {
-			return h.primaryTargetName(rollout.work, planResp, schemaResult.Database, environment)
-		})
+		uncovered, coverErr := h.service.ConfirmationCoversMemberWork(ctx, confirm)
 		if coverErr != nil {
 			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, storedPlan != nil, pin, planResp.PlanID,
 				"could not verify that the reviewed plans cover the other targets' work", coverErr,
@@ -330,6 +328,9 @@ func (h *Handler) executeApply(
 			h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, pin)
 			return
 		}
+		covered, reason := uncovered.Covered(), uncoveredWorkReason(uncovered, func() string {
+			return h.primaryTargetName(rollout.work, planResp, schemaResult.Database, environment)
+		})
 		if !covered && storedPlan != nil {
 			// The apply command posted every target's plan moments ago, and a
 			// target's schema changed before this re-plan. As with a primary
