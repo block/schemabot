@@ -67,6 +67,13 @@ func IsAggregate(check *storage.Check) bool {
 	return check.DatabaseType == AggregateSentinel && check.DatabaseName == AggregateSentinel
 }
 
+// IsPendingDatabase reports whether a database's stored row is a plan that
+// found changes no apply has made yet and nothing else blocks: the database
+// is waiting only for its apply.
+func IsPendingDatabase(check *storage.Check) bool {
+	return check.Status == StatusCompleted && check.Conclusion == ConclusionActionRequired && check.HasChanges && check.BlockingReason == "" && check.DatabaseType != AggregateSentinel
+}
+
 // Durable blocking reasons recorded on a check row. A writer sets one when the
 // block has to survive later writes that did not re-evaluate the condition, so
 // a non-empty value is always a deliberate decision to keep the gate closed.
