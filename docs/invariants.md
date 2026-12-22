@@ -305,6 +305,9 @@ not understand.
 Tolerance stops at the wire, deliberately. The HTTP JSON API and the server config both reject
 fields they do not recognize, because there an unknown field is a caller's mistake or an
 operator's typo rather than a peer on a different release, and ignoring it would swallow intent.
+A config key an earlier release accepted is not unknown: it is retired, parsed and ignored with
+a startup warning, unless ignoring it would replace a choice the operator made, and then startup
+fails naming the key and its remedy.
 *Enforced:* the additive-only proto and storage-schema rules, checked before a tag
 ([release.md](release.md)); strict decoding of the request body of every route `ConfigureRoutes` registers through
 `decodeStrictJSONBody` (`pkg/api/health_handlers.go`), whose strictness
