@@ -78,41 +78,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return h.resumeApplyCommand(ctx, client, repo, pr, installationID, requestedBy, schemaResult, result)
 	}
 
-	sharedSchemaPeers, blocked, gateErr := h.enforceSharedSchemaIgnoreLists(ctx, client, repo, pr, installationID, environment, requestedBy, action.Apply, schemaResult, result.SuppressRetryComments)
-	if gateErr != nil {
-		return true, fmt.Errorf("apply command shared schema ignore_tables check %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		h.logger.Info("apply refused: ignore_tables disagree with a database sharing the same schema", "repo", repo, "pr", pr, "environment", environment, "database", schemaResult.Database, "requested_by", requestedBy)
-		return false, nil
-	}
-
-	// Fix checks stuck at "in_progress" from crashed applies after the actor
-	// is authorized to run apply for this database.
-	if err := h.reconcileStaleChecks(ctx, client, repo, pr); err != nil {
-		h.logger.Error("failed to reconcile stale status checks", "repo", repo, "pr", pr, "error", err)
-		h.postApplyCommandError(cmd, "Failed to reconcile stale status checks. Retry, and see server logs if it persists.")
-		return true, fmt.Errorf("apply command reconcile stale checks %s#%d: %w", repo, pr, err)
-	}
-
-	// Tier 1: review gate (server-owned review policy for this database)
-	if blocked, gateErr := h.enforceReviewGate(ctx, client, repo, pr, installationID, schemaResult, environment, requestedBy, action.Apply, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply command review gate %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		h.logger.Info("apply blocked by review gate", "repo", repo, "pr", pr, "environment", environment, "requested_by", requestedBy)
-		return false, nil
-	}
-
-	// Tier 2: PR checks gate — block if non-SchemaBot checks are not passing
-	prInfo, err := client.FetchPullRequest(ctx, repo, pr)
-	if err != nil {
-		h.logger.Error("failed to fetch PR for checks gate", "repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment, "error", err)
-		h.postApplyCommandError(cmd, "Failed to fetch PR info. Retry, and see server logs if it persists.")
-		return true, fmt.Errorf("apply command fetch PR for checks gate %s#%d: %w", repo, pr, err)
-	}
-	if blocked, gateErr := h.enforcePassingChecks(ctx, client, repo, pr, installationID, prInfo.HeadSHA, environment, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply command checks gate %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		return false, nil
+	sharedSchemaPeers, prInfo, retry, err := h.admitApplyGates(ctx, client, cmd, schemaResult)
+	if prInfo == nil {
+		return retry, err
 	}
 
 	database := schemaResult.Database
@@ -138,21 +106,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 
 	if existingLock != nil {
 		if existingLock.Owner != lockOwner {
-			// Lock held by a different entity
-			h.logger.Info("apply blocked by lock conflict", "repo", repo, "pr", pr, "database", database, "lock_owner", existingLock.Owner)
-			h.postComment(repo, pr, installationID, templates.RenderApplyBlockedByOtherPR(templates.ApplyLockConflictData{
-				Database:     database,
-				DatabaseType: dbType,
-				Environment:  environment,
-				RequestedBy:  requestedBy,
-				LockOwner:    existingLock.Owner,
-				LockRepo:     existingLock.Repository,
-				LockPR:       existingLock.PullRequest,
-				LockCreated:  existingLock.CreatedAt,
-				CLIName:      h.cliName(),
-				Tenant:       h.deploymentTenant(),
-				LockedApply:  h.lockedDatabaseApplyForComment(ctx, repo, pr, environment, existingLock),
-			}))
+			h.postApplyLockConflict(ctx, cmd, existingLock, dbType)
 			return false, nil
 		}
 
@@ -991,46 +945,9 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 		return retry, err
 	}
 
-	sharedSchemaPeers, blocked, gateErr := h.enforceSharedSchemaIgnoreLists(ctx, client, repo, pr, installationID, environment, requestedBy, action.ApplyConfirm, schemaResult, result.SuppressRetryComments)
-	if gateErr != nil {
-		return true, fmt.Errorf("apply-confirm command shared schema ignore_tables check %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		h.logger.Info("apply-confirm refused: ignore_tables disagree with a database sharing the same schema", "repo", repo, "pr", pr, "environment", environment, "database", schemaResult.Database, "requested_by", requestedBy)
-		return false, nil
-	}
-
-	// Tier 1: review gate (re-check on confirm to prevent bypass)
-	if blocked, gateErr := h.enforceReviewGate(ctx, client, repo, pr, installationID, schemaResult, environment, requestedBy, action.ApplyConfirm, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply-confirm command review gate %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		h.logger.Info("apply-confirm blocked by review gate", "repo", repo, "pr", pr, "environment", environment, "requested_by", requestedBy)
-		return false, nil
-	}
-
-	// Tier 2: PR checks gate — re-check on confirm to prevent bypass.
-	//
-	// Use FetchPullRequestNoCache here — the whole point of re-checking on
-	// confirm is to use the *current* GitHub HEAD. The dedupe-friendly
-	// FetchPullRequest would return the cached HeadSHA populated by
-	// CreateSchemaRequestFromPR above, making enforcePassingChecks run
-	// against a stale HeadSHA if a new commit landed during this delivery.
-	confirmPRInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
-	if err != nil {
-		h.logger.Error("failed to fetch PR for checks gate", "repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment, "error", err)
-		h.postApplyCommandError(cmd, "Failed to fetch PR info. Retry, and see server logs if it persists.")
-		return true, fmt.Errorf("apply-confirm command fetch PR for checks gate %s#%d: %w", repo, pr, err)
-	}
-
-	if blocked, gateErr := h.enforcePRTargetSnapshot(ctx, client, repo, pr, installationID, confirmPRInfo, action.ApplyConfirm, environment, requestedBy, false, result.SuppressRetryComments); gateErr != nil {
-		return true, gateErr
-	} else if blocked {
-		return false, nil
-	}
-
-	if blocked, gateErr := h.enforcePassingChecks(ctx, client, repo, pr, installationID, confirmPRInfo.HeadSHA, environment, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply-confirm command checks gate %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		return false, nil
+	sharedSchemaPeers, confirmPRInfo, retry, err := h.admitApplyGates(ctx, client, cmd, schemaResult)
+	if confirmPRInfo == nil {
+		return retry, err
 	}
 
 	database := schemaResult.Database
@@ -1083,20 +1000,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	}
 
 	if existingLock.Owner != lockOwner {
-		h.logger.Info("apply-confirm blocked by lock conflict", "repo", repo, "pr", pr, "database", database, "lock_owner", existingLock.Owner)
-		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedByOtherPR(templates.ApplyLockConflictData{
-			Database:     database,
-			DatabaseType: dbType,
-			Environment:  environment,
-			RequestedBy:  requestedBy,
-			LockOwner:    existingLock.Owner,
-			LockRepo:     existingLock.Repository,
-			LockPR:       existingLock.PullRequest,
-			LockCreated:  existingLock.CreatedAt,
-			CLIName:      h.cliName(),
-			Tenant:       h.deploymentTenant(),
-			LockedApply:  h.lockedDatabaseApplyForComment(ctx, repo, pr, environment, existingLock),
-		}))
+		h.postApplyLockConflict(ctx, cmd, existingLock, dbType)
 		return false, nil
 	}
 	h.acknowledgeCommandActPoint(repo, pr, installationID, result)
