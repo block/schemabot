@@ -707,7 +707,7 @@ removing an emitted series breaks whatever consumes it, not because they are the
 pattern to follow.
 
 This is the reasoning behind the *Metrics are for what can go haywire* item in
-[AGENTS.md](../../AGENTS.md) § PR Self-Review Bar.
+the self-review bar of the [pull-requests skill](../../.agents/skills/pull-requests/SKILL.md).
 
 ### The recipe
 

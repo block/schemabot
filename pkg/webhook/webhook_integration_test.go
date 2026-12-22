@@ -979,7 +979,8 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 
 	// PR changed files — report schema files changed (in namespace subdir)
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, r *http.Request) {
-		if result.FailPRFilesAfterFirstFetch.Load() && result.prFilesRequests.Add(1) > 1 {
+		listings := result.prFilesRequests.Add(1)
+		if result.FailPRFilesAfterFirstFetch.Load() && listings > 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}

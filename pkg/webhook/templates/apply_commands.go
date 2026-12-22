@@ -946,7 +946,11 @@ func RenderApplyConfirmNoLock(database, environment string) string {
 
 // RenderApplyBlockedByPriorEnv renders a comment when an apply is blocked because
 // a prior environment has pending or failed changes.
-func RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, action string) string {
+func RenderApplyBlockedByPriorEnv(database, environment, priorEnv string, failed bool) string {
+	status, action := "has pending changes", "Apply "+priorEnv+" first"
+	if failed {
+		status, action = "failed", "Fix the issue and re-apply "+priorEnv
+	}
 	var sb strings.Builder
 
 	writeEnvironmentTitle(&sb, glyph.Refused+" Apply Blocked", environment)
