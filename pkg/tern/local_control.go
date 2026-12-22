@@ -549,7 +549,7 @@ func (c *LocalClient) processPendingCutoverControlRequest(ctx context.Context, a
 		logger.Info("completing pending cutover request whose cutover the engine is already running",
 			"requested_by", controlRequestCaller(controlReq),
 			"state", apply.State)
-		return completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCutover)
+		return settlePendingControlRequestRevision(ctx, c.storage, logger, apply, controlReq, storage.ControlRequestCompleted, "")
 	}
 	readyForCutover, err := applyReadyForCutoverRequest(ctx, c.storage, apply)
 	if err != nil {
@@ -3722,7 +3722,7 @@ func (c *LocalClient) boundCutoverRequestTurn(ctx context.Context, apply *storag
 		if cutoverAlreadyTaken(tasks) {
 			logger.Info("completing pending cutover request whose operation the engine is already cutting over",
 				"requested_by", controlRequestCaller(controlReq), "bound_operation_id", boundID)
-			return false, completePendingControlRequests(ctx, c.storage, apply, storage.ControlOperationCutover)
+			return false, settlePendingControlRequestRevision(ctx, c.storage, logger, apply, controlReq, storage.ControlRequestCompleted, "")
 		}
 		if !tasksParkedAtCutover(tasks) {
 			logger.Info("pending cutover request is waiting for its operation to park at the cutover",

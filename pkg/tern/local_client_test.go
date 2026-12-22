@@ -4019,7 +4019,34 @@ func TestLocalClient_ProcessPendingCutoverControlRequestCompletesARequestWhoseCu
 			assert.Equal(t, state.Apply.CuttingOver, fx.apply.State, "the apply stays cutting_over while the engine runs the cutover")
 			assert.False(t, hasLogMessageContaining(fx.logs.logs, "Cutover failed"), "a running cutover must not record a failure in the timeline")
 		})
+		t.Run(tc.name+": re-armed after the read", func(t *testing.T) {
+			fx := newUnknownCutoverFixture(t, tc.operationID)
+			fx.apply.State = state.Apply.CuttingOver
+			fx.task.State = state.Task.CuttingOver
+			fx.client.storage.(*exactProgressStorage).controlRequests = &reArmAfterReadControlRequestStore{testControlRequestStore: fx.controlRequests}
+
+			require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.task}))
+			require.Len(t, fx.controlRequests.requests, 1)
+			assert.Equal(t, storage.ControlRequestPending, fx.controlRequests.requests[0].Status, "a newer command re-armed on the row is left for the drive that reads it (CO-6)")
+		})
 	}
+}
+
+// reArmAfterReadControlRequestStore re-arms the request row for a newer
+// command right after the first pending read hands it out, standing in for an
+// operator's command accepted between a drive's read and its write.
+type reArmAfterReadControlRequestStore struct {
+	*testControlRequestStore
+	reArmed bool
+}
+
+func (s *reArmAfterReadControlRequestStore) GetPending(ctx context.Context, applyID int64, operation storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	req, err := s.testControlRequestStore.GetPending(ctx, applyID, operation)
+	if err == nil && req != nil && !s.reArmed {
+		s.reArmed = true
+		s.requests[0].Revision++
+	}
+	return req, err
 }
 
 // secondReadFailsTaskStore answers the first task read and fails every later
