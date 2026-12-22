@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/glyph"
+	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -78,11 +79,9 @@ func writePlanFreezes(sb *strings.Builder, environment string, notice *PlanFreez
 		}
 	}
 	if len(notice.Scheduled) > 0 {
-		subject := "A freeze is scheduled"
-		if len(notice.Scheduled) > 1 {
-			subject = "Freezes are scheduled"
-		}
-		fmt.Fprintf(sb, "%s **%s in %s.** Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs.\n\n", glyph.Frozen, subject, env)
+		count := len(notice.Scheduled)
+		fmt.Fprintf(sb, "%s **%s in %s.** %s\n\n", glyph.Frozen, presentation.ScheduledFreezesHeading(count), env,
+			presentation.ScheduledFreezesAdvice(count, notice.OffersOverride(), func(c string) string { return "`" + c + "`" }))
 		writeScheduledFreezes(sb, notice.Scheduled)
 	}
 }

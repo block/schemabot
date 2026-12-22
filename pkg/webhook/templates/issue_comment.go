@@ -587,7 +587,7 @@ func renderSupersededFold(headline, foldLabel, repo string, pr int, newCommentID
 }
 
 // Every rotation's headline describes the period the frozen comment covered
-// and names the event that ended it only after the dash. The frozen comment
+// first, and names the event that ended it in the sentence after. The frozen comment
 // sits above the operator command that caused the rotation, so a headline that
 // led with the event would announce the effect before its cause. Nothing parses
 // these rotation headlines: the observer stores the frozen body before it edits
@@ -600,7 +600,7 @@ func renderSupersededFold(headline, foldLabel, repo string, pr int, newCommentID
 // into a details block, with a pointer to the comment where progress
 // continues.
 func RenderResumeSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold("Progress before the stop — the schema change resumed in", "Progress before the stop",
+	return renderSupersededFold("Progress before the stop. The schema change resumed in", "Progress before the stop",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
 
@@ -610,7 +610,7 @@ func RenderResumeSupersededProgressComment(data SupersededProgressData) string {
 // into a details block, with a pointer to the comment where the revert is
 // tracked.
 func RenderRevertSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold("Progress before the revert — the revert is tracked in", "Progress before the revert",
+	return renderSupersededFold("Progress before the revert. The revert is tracked in", "Progress before the revert",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
 
@@ -620,7 +620,7 @@ func RenderRevertSupersededProgressComment(data SupersededProgressData) string {
 // collapsed into a details block, with a pointer to the comment where the
 // finalization is tracked.
 func RenderSkipRevertSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold("Progress before the revert was skipped — the schema change is finalizing in", "Progress before the revert was skipped",
+	return renderSupersededFold("Progress before the revert was skipped. The schema change is finalizing in", "Progress before the revert was skipped",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
 
@@ -630,7 +630,7 @@ func RenderSkipRevertSupersededProgressComment(data SupersededProgressData) stri
 // a record, collapsed into a details block, with a pointer to the comment
 // where progress is tracked.
 func RenderCutoverSupersededComment(data SupersededProgressData) string {
-	return renderSupersededFold("Cutover prompt — the cutover completed, and progress continues in", "Cutover prompt",
+	return renderSupersededFold("Cutover prompt. The cutover completed, and progress continues in", "Cutover prompt",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
 
@@ -640,7 +640,7 @@ func RenderCutoverSupersededComment(data SupersededProgressData) string {
 // waiting-for-cutover rendering stays on the PR as a record, collapsed into a
 // details block, with a pointer to the comment where the cutover is tracked.
 func RenderCutoverCommandSupersededProgressComment(data SupersededProgressData) string {
-	return renderSupersededFold("Progress before the cutover — the cutover is tracked in", "Progress before the cutover",
+	return renderSupersededFold("Progress before the cutover. The cutover is tracked in", "Progress before the cutover",
 		data.Repo, data.PR, data.NewCommentID, data.PreviousBody)
 }
 

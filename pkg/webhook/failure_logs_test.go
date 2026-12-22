@@ -206,7 +206,7 @@ func TestSummaryWithFailureLogsPointsTheGenericErrorAtTheFold(t *testing.T) {
 		func(apply *storage.Apply) string { return "Error: " + apply.ErrorMessage + "\n" })
 
 	assert.Contains(t, rendered, "Error: "+mysqlerr.GenericRenderedLogs+" (error 1265)")
-	assert.NotContains(t, rendered, "See the server logs for the reason")
+	assert.NotContains(t, rendered, "See the SchemaBot server log for the reason")
 	assert.Equal(t, mysqlerr.Generic+" (error 1265)", apply.ErrorMessage, "the stored error is the record of what the target reported")
 }
 
@@ -235,7 +235,7 @@ func TestSummaryWithFailureLogsKeepsTheServerLogsPointerWithoutAnEngineGroup(t *
 				func(apply *storage.Apply) string { return "Error: " + apply.ErrorMessage + "\n" })
 
 			assert.Contains(t, rendered, "Error: "+mysqlerr.Generic+" (error 1265)")
-			assert.NotContains(t, rendered, "in the logs below")
+			assert.NotContains(t, rendered, "The logs below show")
 			assert.Contains(t, rendered, "Apply failed", "the apply's own account still renders")
 			// The comment is nowhere near its size limit, so nothing about
 			// this path is a size-limit condition an operator should hear
@@ -301,7 +301,7 @@ func TestSummaryWithFailureLogsKeepsTheServerLogsPointerWhenTheFoldWouldNotFit(t
 	rendered := summaryWithFailureLogs(t.Context(), stor, engineLogs, failureLogsTestLogger(), apply, renderBody)
 
 	assert.Contains(t, rendered, mysqlerr.Generic+" (error 1265)")
-	assert.NotContains(t, rendered, "in the logs below", "the summary never promises a fold it does not carry")
+	assert.NotContains(t, rendered, "The logs below show", "the summary never promises a fold it does not carry")
 	assert.Contains(t, rendered, "<details>", "the fold the original body had room for still renders")
 	assert.Contains(t, rendered, "== engine logs: region-a ==", "the engine's lines render under the sentence that names the server logs")
 	assert.Contains(t, rendered, "[orders] unsafe warning 1265: Data truncated")
@@ -336,10 +336,8 @@ func TestSummaryCommentFromOpsReadsEachSectionOnce(t *testing.T) {
 
 	assert.Equal(t, 1, reads, "the settled control requests are read once however often the body renders")
 	assert.Contains(t, body, "the apply had already finished", "the notice survives the second render")
-	// The summary escapes the reason for markdown, so the rendered sentence is
-	// matched by the part of it that carries no apostrophe.
-	assert.Contains(t, body, "account of it is in the logs below.", "the second render is what points at the fold")
-	assert.NotContains(t, body, "See the server logs for the reason")
+	assert.Contains(t, body, "The logs below show the reason the engine gave.", "the second render is what points at the fold")
+	assert.NotContains(t, body, "See the SchemaBot server log for the reason")
 	assert.Contains(t, body, "== engine logs: region-a ==")
 }
 
@@ -372,7 +370,7 @@ func TestSummaryWithFailureLogsKeepsTheServerLogsPointerWhenTheBudgetDropsTheEng
 	rendered := summaryWithFailureLogs(t.Context(), stor, engineLogs, logger, apply, renderBody)
 
 	assert.Contains(t, rendered, mysqlerr.Generic+" (error 1265)")
-	assert.NotContains(t, rendered, "in the logs below", "the summary never promises an account the fold left out")
+	assert.NotContains(t, rendered, "The logs below show", "the summary never promises an account the fold left out")
 	assert.Contains(t, rendered, "Apply failed", "the apply's own account still renders")
 	assert.NotContains(t, rendered, engineLogGroupLabel(deployment, target))
 	assert.Contains(t, rendered, "1 source omitted to fit the comment size limit")
@@ -422,11 +420,11 @@ func TestSummaryWithFailureLogsKeepsTheEngineLinesThatFitUnderTheServerLogsSente
 	rendered := summaryWithFailureLogs(t.Context(), stor, engineLogs, logger, apply, renderBody)
 
 	assert.Contains(t, rendered, mysqlerr.Generic+" (error 1265)")
-	assert.NotContains(t, rendered, "in the logs below", "the sentence is chosen against the room it would leave")
+	assert.NotContains(t, rendered, "The logs below show", "the sentence is chosen against the room it would leave")
 	assert.Contains(t, rendered, "== "+engineLogGroupLabel(deployment, target)+" ==", "the fold keeps the account the original sentence's room holds")
-	// At the threshold the engine's share is the floor, so its line is cut
-	// after the timestamp and level; the account is present, not whole.
-	assert.Contains(t, rendered, "2026-07-12 16:32:01 UTC [WRN]")
+	// Near the threshold the engine's share is close to the floor, so its
+	// line is cut short. The account is present, not whole.
+	assert.Contains(t, rendered, "2026-07-12 16:32:01 UTC")
 	assert.NotContains(t, rendered, "source omitted")
 	assert.Empty(t, logger.warns, "the fold kept the engine's account, so no account was dropped")
 	assert.Empty(t, logger.errors)

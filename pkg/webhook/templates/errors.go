@@ -311,7 +311,7 @@ const repositoryTreeTruncatedTemplate = "## " + glyph.Attention + ` Repository T
 
 {{end}}{{end}}{{.Attribution}}
 
-GitHub returned a truncated repository tree, so SchemaBot could not search this repository for ` + "`schemabot.yaml`" + ` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server{{if .DatabaseName}}, and it has none it can search exhaustively for {{.DatabaseNameCode}}: the database is not configured on this instance, or its ` + "`allowed_dirs`" + ` leave the location of its config open{{else}} for this repository's databases, and those do not bound where every config may live{{end}}.
+GitHub returned a truncated repository tree, so SchemaBot could not search this repository for ` + "`schemabot.yaml`" + ` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server{{if .DatabaseName}}. For {{.DatabaseNameCode}}, those directories don't pin down where its config lives, either because the database is not configured on this instance or because its ` + "`allowed_dirs`" + ` leave the location open{{else}} for this repository's databases, and those do not bound where every config may live{{end}}.
 
 {{if .DatabaseName}}Give the database an ` + "`allowed_dirs`" + ` entry naming its schema directory in the server config, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves.{{else}}Give each of this repository's databases an ` + "`allowed_dirs`" + ` entry naming its schema directory in the server config.{{end}}`
 
@@ -583,6 +583,22 @@ func RenderUnmanagedSchemaConfigsNotice(environments []string, configs []Unmanag
 	return offerSupportChannel(sb.String())
 }
 
+// maxUnmanagedConfigsListed is how many unmanaged schema configs the passing
+// check summary names. The summary is informational, so a reader needs a
+// sample and a count, not every config.
+const maxUnmanagedConfigsListed = 20
+
+// maxUnmanagedConfigsSummaryBytes bounds the length of the passing check
+// summary, well under the Check Run text limit GitHub rejects a post over. The
+// database names and paths come from the PR and have no length limit, so a
+// config whose line would pass the bound is counted rather than named.
+const maxUnmanagedConfigsSummaryBytes = 16 << 10
+
+// unmanagedConfigsOmittedLine counts the configs the passing summary leaves
+// out and tells the reader where to find them, since on a deployment scoped to
+// one environment no other comment on the PR names them.
+const unmanagedConfigsOmittedLine = "- and %d more. Each is a directory with a `schemabot.yaml` file and a schema file this PR changes.\n"
+
 // RenderUnmanagedSchemaPassingCheck renders the title and summary of the
 // passing aggregate Check Run for a PR whose schema changes all sit under
 // configs this deployment does not manage. "No schema files changed" would be
@@ -590,7 +606,11 @@ func RenderUnmanagedSchemaConfigsNotice(environments []string, configs []Unmanag
 // environment names the environment the Check Run covers, empty for a
 // deployment serving every environment. The database names and paths come
 // from the PR's own schemabot.yaml files, so each renders as a code span it
-// cannot break out of.
+// cannot break out of. A PR can declare any number of configs, with names of
+// any length, so the summary names at most the first maxUnmanagedConfigsListed,
+// stops naming them once a line would take it past
+// maxUnmanagedConfigsSummaryBytes, and counts the rest. That keeps it inside
+// the Check Run text limit GitHub rejects a post over.
 func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSchemaConfigNoticeData) (title, summary string) {
 	scope := "in any environment"
 	title = "No schema changes managed by SchemaBot"
@@ -600,8 +620,17 @@ func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSc
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "This PR changes schema only under paths SchemaBot does not manage %s, so there is nothing to plan or apply %s:\n\n", scope, scope)
-	for _, cfg := range configs {
-		fmt.Fprintf(&sb, "- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
+	listed := 0
+	for _, cfg := range configs[:min(len(configs), maxUnmanagedConfigsListed)] {
+		line := fmt.Sprintf("- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
+		if sb.Len()+len(line) > maxUnmanagedConfigsSummaryBytes {
+			break
+		}
+		sb.WriteString(line)
+		listed++
+	}
+	if omitted := len(configs) - listed; omitted > 0 {
+		fmt.Fprintf(&sb, unmanagedConfigsOmittedLine, omitted)
 	}
 	return title, sb.String()
 }
