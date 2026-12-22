@@ -271,8 +271,9 @@ ready (`adoptDeployAfterError`, `pkg/engine/planetscale/branch.go`) and whose fa
 leaves that deploy request open for the recovery (`pkg/engine/planetscale/apply.go`), the
 PlanetScale engine's reading of a failed cutover call as an unknown outcome unless PlanetScale
 refused it (`cutoverRefusedByPlanetScale`, `pkg/engine/planetscale/control.go`), which the drive
-holds pending for a bounded window instead of failing (`holdCutoverRequestWithUnknownOutcome`,
-`pkg/tern/control_requests.go`), with the drive
+holds pending for a bounded window instead of failing, as it does a locally sent start of a deferred
+deploy whose outcome is unknown (`holdControlRequestWithUnknownOutcome`, `pkg/tern/control_requests.go`,
+and `answerFailedStart`, `pkg/tern/local_control_resume.go`), with the drive
 pausing an unknown outcome for recovery on every engine (`engine.OutcomeUnknownError`,
 `shouldRetryEngineError` in `pkg/tern/local_apply_sequential.go`).
 
@@ -1663,7 +1664,8 @@ runs only a plan the operator was asked to confirm. Each write is conditional on
 carrying the command's own plan, so a lock another command released or pinned again meanwhile is
 left alone. *Enforced:* `restoreApplyLock` (`pkg/webhook/apply_execute.go`), and the acquire in
 `applyCommandCore` (`pkg/webhook/apply_handlers.go`), which pins the command's plan only on the
-row it found and only while that row still carries the plan it found (`AcquireIfPendingPlanID`,
+row it found and only while that row still carries the plan it found (`PinConfirmation` in
+`pkg/api/confirmation_pin.go`, over `AcquireIfPendingPlanID` in
 `pkg/storage/internal/sqlstore/locks.go`).
 
 ## Control operations (CO)
@@ -2397,6 +2399,8 @@ statement, and every statement it still lists is the reviewed DDL of another tas
 apply operation on that table that is neither terminal nor in a revert phase — one that will
 still run it forward. A statement the re-plan still lists that only a terminal or revert-phase
 sibling was reviewed with refuses the resume instead, since nothing will run it forward.
+A resume that keeps a refused task because its stored resume state names a deploy request
+only reattaches to that request: it never deploys one that has not started.
 *Enforced:* `verifyMaterializedPlanMatchesLiveSchema`, `stampReplannedChanges` and
 `dispatchScopeForApply` on the apply path, and `verifyShardDispatchAgainstLiveSchema` for a
 shard dispatch attaching to an existing apply or creating one from a plan row already stored
@@ -2408,7 +2412,11 @@ again a task another run held the table from in `pkg/tern/local_apply_sequential
 `settleLostVerifiedTask` on the lost-work path (`pkg/tern/local_apply_sequential.go`, reached
 from the sequential and grouped drives). The resume, held-target and lost-work paths read the
 re-plan through `replanVerdictForTask` (`pkg/tern/local_control_resume.go`), which judges whether
-the re-plan speaks for a shard-tagged task at all. `remainingPlannedChanges` on the branch-resume
+the re-plan speaks for a shard-tagged task at all. A task kept by `keepRefusedTaskForAcceptedWork`
+sets `ReattachOnly`, which `resumeEngineOptions` (`pkg/tern/local_control_resume.go`) passes as
+`engine.ApplyOptionReattachOnly`, and `refuseNeverDeployedOnReattachOnly`
+(`pkg/engine/planetscale/apply.go`) then refuses and closes a deploy request that never deployed.
+`remainingPlannedChanges` on the branch-resume
 path of the PlanetScale engine (`pkg/engine/planetscale/apply.go`) runs only reviewed DDL for the
 tables the branch still lacks, refuses a branch that differs outside the reviewed DDL, and
 validates the branch against the declared schema before creating or adopting the deploy request.

@@ -353,25 +353,17 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		return false, nil
 	}
 
-	lock := &storage.Lock{
-		DatabaseName:  database,
-		DatabaseType:  dbType,
-		Owner:         lockOwner,
-		Repository:    repo,
-		PullRequest:   pr,
-		PendingPlanID: rollbackPendingPlanID(planResp.PlanID),
-	}
 	// The pin replaces only the intent this command read before planning, so
 	// a pin another command made meanwhile, such as one a confirmed rollback
-	// runs from, is never overwritten by a plan nobody confirmed.
+	// runs from, is never overwritten by a plan nobody confirmed, and a lock
+	// an operator released while it planned is not re-created.
 	observedPin := ""
 	if existingLock != nil {
 		observedPin = existingLock.PendingPlanID
-		// Only the row the rollback found is re-pinned: a lock an operator
-		// released while it planned is not re-created.
-		lock.ID = existingLock.ID
 	}
-	if err := lockStore.AcquireIfPendingPlanID(ctx, lock, observedPin); err != nil {
+	lock, err := h.service.PinConfirmation(ctx, api.ConfirmationPin{Database: database, DatabaseType: dbType, Repository: repo, PullRequest: pr,
+		PlanID: rollbackPendingPlanID(planResp.PlanID)}, existingLock)
+	if err != nil {
 		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
 		if errors.Is(err, storage.ErrLockIntentChanged) {
 			h.logger.Info("rollback plan not pinned: the lock was released or pinned to another plan while the rollback was planning; nothing was pinned",
