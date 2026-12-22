@@ -4710,11 +4710,14 @@ func isTerminalRemoteProgressError(err error) bool {
 	}
 
 	switch st.Code() {
-	case codes.InvalidArgument, codes.AlreadyExists, codes.PermissionDenied, codes.Unauthenticated,
-		codes.FailedPrecondition, codes.OutOfRange, codes.Unimplemented, codes.DataLoss:
+	case codes.InvalidArgument, codes.AlreadyExists, codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss:
 		return true
+	// The data plane never answers Progress with PermissionDenied, Unauthenticated, or
+	// Unimplemented. They come from the path to it, such as an expired certificate or a
+	// mesh policy change, and say nothing about the apply itself.
 	case codes.OK, codes.NotFound, codes.Internal, codes.Unknown, codes.Unavailable, codes.ResourceExhausted,
-		codes.Aborted, codes.Canceled, codes.DeadlineExceeded:
+		codes.Aborted, codes.Canceled, codes.DeadlineExceeded,
+		codes.PermissionDenied, codes.Unauthenticated, codes.Unimplemented:
 		return false
 	default:
 		return false
