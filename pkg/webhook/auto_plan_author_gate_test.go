@@ -17,36 +17,17 @@ import (
 // not about where the PR comes from pass it.
 const trustedCommenter = "MEMBER"
 
-// Auto-plan trusts a PR whose head branch lives in the repository it targets,
-// whoever wrote it, and a PR from a fork only when GitHub reports its author as
-// an owner, member, or collaborator. A fork that has been deleted has no head
-// repository, so only its author's association can make it trusted.
-func TestAutoPlanAuthorTrusted(t *testing.T) {
-	const repo = "octocat/hello-world"
-	cases := []struct {
-		name        string
-		headRepo    string
-		association string
-		want        bool
-	}{
-		{name: "same repository, member", headRepo: repo, association: "MEMBER", want: true},
-		{name: "same repository, outside contributor", headRepo: repo, association: "CONTRIBUTOR", want: true},
-		{name: "same repository named in another case", headRepo: "Octocat/Hello-World", association: "NONE", want: true},
-		{name: "fork, owner", headRepo: "stranger/hello-world", association: "OWNER", want: true},
-		{name: "fork, member", headRepo: "stranger/hello-world", association: "MEMBER", want: true},
-		{name: "fork, collaborator", headRepo: "stranger/hello-world", association: "COLLABORATOR", want: true},
-		{name: "fork, contributor", headRepo: "stranger/hello-world", association: "CONTRIBUTOR", want: false},
-		{name: "fork, first-time contributor", headRepo: "stranger/hello-world", association: "FIRST_TIME_CONTRIBUTOR", want: false},
-		{name: "fork, no association", headRepo: "stranger/hello-world", association: "NONE", want: false},
-		{name: "fork, association missing", headRepo: "stranger/hello-world", association: "", want: false},
-		{name: "deleted fork, member", headRepo: "", association: "MEMBER", want: true},
-		{name: "deleted fork, contributor", headRepo: "", association: "CONTRIBUTOR", want: false},
+// GitHub reports a PR's author as trusted only when they are an owner, member,
+// or collaborator of the repository. Where the PR comes from is decided by
+// api.PullRequest.FromTrustedSource.
+func TestPullRequestFactsAuthorTrusted(t *testing.T) {
+	cases := map[string]bool{
+		"OWNER": true, "MEMBER": true, "COLLABORATOR": true,
+		"CONTRIBUTOR": false, "FIRST_TIME_CONTRIBUTOR": false, "NONE": false, "": false,
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			info := &ghclient.PullRequestInfo{HeadRepo: tc.headRepo, BaseRepo: repo, AuthorAssociation: tc.association}
-			assert.Equal(t, tc.want, autoPlanAuthorTrusted(info))
-		})
+	for association, want := range cases {
+		info := &ghclient.PullRequestInfo{HeadRepo: "stranger/hello-world", BaseRepo: "octocat/hello-world", AuthorAssociation: association}
+		assert.Equal(t, want, pullRequestFacts(info).AuthorTrusted, association)
 	}
 }
 

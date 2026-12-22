@@ -1227,6 +1227,11 @@ func (h *Handler) storeApplyResult(ctx context.Context, repo string, pr int, app
 			"conclusion", check.Conclusion,
 			"blocking_reason", check.BlockingReason)...)
 	recordOutcome("success")
+	// A push that removed the schema change while this apply ran left the row
+	// blocked on the newer head. Now that the apply has settled, plan the
+	// target the same way push cleanup does, so the row passes if the target
+	// already matches the pull request.
+	h.planRemovedSchemaRows(apply.InstallationID, removedSchemaRowsAmong(repo, pr, check.HeadSHA, []*storage.Check{check}))
 	return true, nil
 }
 
