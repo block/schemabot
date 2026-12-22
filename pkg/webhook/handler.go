@@ -716,14 +716,65 @@ func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.
 
 // publishTerminalApplyOutcome publishes a terminal apply's stored outcome on
 // the PR's aggregate Check Run, then re-plans the PR when its head moved while
-// the apply held the check.
+// the apply held the check. A PR that closed while the apply ran is cleaned up
+// instead: its close kept the lock and check state for this apply, and nothing
+// else runs the cleanup again once the apply settles.
 func (h *Handler) publishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string, fields func() []any) {
-	checkRecord, prInfo, published := h.publishApplyAggregate(ctx, a, fields, false)
+	checkRecord, prInfo, published, shown := h.publishApplyAggregate(ctx, a, fields, false)
 	h.warnIfTerminalCheckRefreshTimedOut(ctx, a, logCtx, terminalCheckRefreshCutAfterStoredCheck, true)
 	if !published || prInfo == nil {
 		return
 	}
+	if prInfo.IsClosed() {
+		h.settleClosedPRAfterTerminalApply(ctx, a, prInfo, checkRecord, shown, fields)
+		return
+	}
 	h.replanAfterTerminalApply(a, checkRecord, prInfo)
+}
+
+// settleClosedPRAfterTerminalApply runs the close cleanup for a closed PR once
+// nothing it deletes is still needed, and then records the apply's outcome as
+// published. An outcome still owed a publish waits: a merged close deletes the
+// apply's row, and with it the record that reconciliation must publish the
+// outcome again. The outcome stays owed until the cleanup succeeds, so terminal
+// check reconciliation runs a failed cleanup again with its next publish.
+func (h *Handler) settleClosedPRAfterTerminalApply(ctx context.Context, a *storage.Apply, prInfo *github.PullRequestInfo, checkRecord *storage.Check, shown bool, fields func() []any) {
+	owed := checkRecord.OutcomePublishToken != ""
+	if owed && !shown {
+		h.logger.Info("close cleanup after the PR's apply settled waits until the Check Run shows the apply's outcome; terminal check reconciliation publishes it again and then runs the cleanup",
+			fields()...)
+		return
+	}
+	if h.cleanupClosedPRAfterTerminalApply(ctx, a, prInfo) && owed {
+		h.clearOutcomePublishToken(ctx, checkRecord, fields)
+	}
+}
+
+// cleanupClosedPRAfterTerminalApply runs the close cleanup for a PR that closed
+// while a's apply was in flight, and reports whether it finished. Cleanup keeps
+// a closed PR's stored check rows while any of its applies is non-terminal, and
+// releases each database's lock once no apply of the PR holds that database.
+// The close delivery does not run again, so each apply settling is when the
+// retention that apply caused can end. It is the same pass the close delivery
+// runs: it acts on a live read of the PR, and is safe to run on several pods
+// or beside a redelivered close. A cleanup that fails can leave part of the
+// PR's locks and check state behind.
+func (h *Handler) cleanupClosedPRAfterTerminalApply(ctx context.Context, a *storage.Apply, prInfo *github.PullRequestInfo) bool {
+	logFields := append(a.LogAttrs(), "pr_merged", prInfo.Merged)
+	ran, err := h.runPRCloseCleanup(ctx, a.Repository, a.PullRequest, a.InstallationID, prInfo.Merged)
+	switch {
+	case err != nil:
+		h.logger.Warn("close cleanup after the PR's apply settled did not finish, so some of the PR's locks and stored check state may remain; terminal check reconciliation runs it again while the apply's outcome is owed a publish",
+			append(logFields, "error", err)...)
+		return false
+	case !ran:
+		h.logger.Info("close cleanup after the PR's apply settled skipped because the PR is open again",
+			logFields...)
+	default:
+		h.logger.Info("ran close cleanup for a PR whose apply settled after it closed; the cleanup logs any lock or check state it kept for another apply",
+			logFields...)
+	}
+	return true
 }
 
 // republishAggregateForHeldCheck republishes the aggregate Check Run for an
@@ -755,26 +806,29 @@ func applyCheckLogFields(a *storage.Apply, logCtx string) func() []any {
 // re-plan is owed; prInfo is nil when the head could not be read and the
 // publish fell back to the apply's own commit. ownedOnly skips the publish when
 // the stored check state belongs to another apply. published is false when
-// nothing was published. The outcome publishes even when the PR closes while
-// it is being published, since it reports what the apply did (MG-11).
-func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, fields func() []any, ownedOnly bool) (checkRecord *storage.Check, prInfo *github.PullRequestInfo, published bool) {
+// nothing was published, and shown reports whether the Check Run now shows the
+// stored outcome. The outcome publishes even when the PR closes while it is
+// being published, since it reports what the apply did (MG-11). On a closed PR
+// the outcome publish token stays set even when the outcome is shown: the
+// terminal refresh clears it once the close cleanup succeeds.
+func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, fields func() []any, ownedOnly bool) (checkRecord *storage.Check, prInfo *github.PullRequestInfo, published, shown bool) {
 	ctx = withApplyOutcomePublication(ctx)
 	ghInstClient, err := h.clientForRepo(a.Repository, a.InstallationID)
 	if err != nil {
 		h.logger.Warn("observer: aggregate check not refreshed for apply; cannot resolve GitHub App client",
 			append(fields(), "error", err)...)
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	checkRecord, err = h.service.Storage().Checks().Get(ctx, a.Repository, a.PullRequest, a.Environment, a.DatabaseType, a.Database)
 	if err != nil {
 		h.logger.Warn("observer: aggregate check not refreshed for apply; failed to load stored check state",
 			append(fields(), "error", err)...)
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	if checkRecord == nil {
 		h.logger.Debug("observer: no stored check state for apply; nothing to refresh",
 			fields()...)
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	if ownedOnly && checkRecord.ApplyID != a.ID {
 		// Naming the owner costs a lookup, so it is paid only when the line is kept.
@@ -782,7 +836,7 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 			h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
 				append(fields(), "check_apply_id", h.checkOwnerApplyID(ctx, checkRecord, nil))...)
 		}
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	// The stored row names the commit the apply started on. Which commit
 	// carries the update, and whether a re-plan is owed, turn on where the PR
@@ -800,19 +854,22 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 		h.logger.Warn("apply's aggregate refresh targets the apply's commit and no re-plan is considered: could not read the PR head",
 			append(fields(), "check_head_sha", checkRecord.HeadSHA, "error", err)...)
 		h.updateAggregateCheck(ctx, ghInstClient, a.Repository, a.PullRequest, checkRecord.HeadSHA)
-		return checkRecord, nil, true
+		return checkRecord, nil, true, false
 	}
-	shown := h.foldAggregateForApplyOutcome(publishHeadCtx(ctx, a, prInfo), ghInstClient, a.Repository, a.PullRequest, aggregatePublishSHA(checkRecord, prInfo), checkRecord.Environment)
+	shown = h.foldAggregateForApplyOutcome(publishHeadCtx(ctx, a, prInfo), ghInstClient, a.Repository, a.PullRequest, aggregatePublishSHA(checkRecord, prInfo), checkRecord.Environment)
 	switch {
 	case checkRecord.OutcomePublishToken == "":
 		h.logger.Debug("observer: stored check state owes no outcome publish; nothing to clear", fields()...)
 	case !shown:
 		h.logger.Info("observer: aggregate fold left the Check Run without the stored outcome; terminal check reconciliation will publish it again",
 			append(fields(), "check_id", checkRecord.ID)...)
+	case prInfo.IsClosed():
+		h.logger.Debug("observer: the closed PR's stored outcome stays owed a publish until its close cleanup succeeds, so reconciliation retries a cleanup that fails",
+			append(fields(), "check_id", checkRecord.ID)...)
 	default:
 		h.clearOutcomePublishToken(ctx, checkRecord, fields)
 	}
-	return checkRecord, prInfo, true
+	return checkRecord, prInfo, true, shown
 }
 
 // foldAggregateForApplyOutcome folds the PR's aggregate as updateAggregateCheck
