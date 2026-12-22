@@ -280,13 +280,15 @@ func (h *Handler) executeApply(
 		h.restoreApplyLock(ctx, pin, reason)
 		h.refusePendingRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged)
 	}
-	runsMemberWork := rolloutRunsMemberWork(rollout, rolloutPreview)
+	decision := rolloutDecision(rollout, rolloutPreview, planResp)
+	runsMemberWork := decision == api.RolloutRunsEveryTarget
+	discarding := rolloutDisclosedCopies(planResp, rollout, runsMemberWork)
 	// confirmedMemberWork records that this apply was checked against every
 	// other target's work on the comment behind it, so apply creation may run
 	// the direct changes that comment disclosed under those targets.
 	confirmedMemberWork := false
-	switch {
-	case runsMemberWork:
+	switch decision {
+	case api.RolloutRunsEveryTarget:
 		covered, reason, coverErr := h.confirmationCoversMemberWork(ctx, expectedPendingPlanID, planResp.PlanID, environment, func() string {
 			return h.primaryTargetName(rollout.work, planResp, schemaResult.Database, environment)
 		})
@@ -351,8 +353,7 @@ func (h *Handler) executeApply(
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
 				return
 			}
-			disclosed := rolloutDisclosedCopies(planResp, rollout, runsMemberWork)
-			if err := h.repinPendingConfirmation(ctx, repo, pr, database, dbType, environment, actionName, expectedPendingPlanID, planResp.PlanID, disclosed); err != nil {
+			if err := h.repinPendingConfirmation(ctx, repo, pr, database, dbType, environment, actionName, expectedPendingPlanID, planResp.PlanID, discarding); err != nil {
 				if h.reportRepinRefused(err, repo, pr, installationID, repinRefusal) {
 					return
 				}
@@ -376,13 +377,13 @@ func (h *Handler) executeApply(
 		h.logger.Info("apply: running the reviewed plans of the other targets that still need the change",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 			"action", actionName, "plan_id", planResp.PlanID, "primary_target_converged", primaryTargetConverged, "pending_targets", rollout.work.names)
-	case rollout.blocks():
+	case api.RolloutBlocked:
 		refuseRollout("the rollout round could not confirm every target's plan")
 		return
-	case primaryTargetConverged && rolloutStillPending(rollout):
+	case api.RolloutPending:
 		refuseRollout("the rest of the rollout is not at the desired schema")
 		return
-	case primaryTargetConverged:
+	case api.RolloutUpToDate:
 		lockReleased, _ := h.restoreApplyLock(ctx, pin, "no changes to apply")
 		// The target already matches the PR schema — apply found nothing to do.
 		// Record the passing (no-change) check result and refresh the aggregate so
@@ -393,18 +394,12 @@ func (h *Handler) executeApply(
 			h.logger.Info("narrowed re-plan has no changes; stored check state is left unchanged",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "narrowed_to", planResp.NarrowedTo, "narrowed_to_shards", planResp.NarrowedToShards)
-		} else if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); errors.Is(checkErr, errPRClosed) {
-			h.logger.Info("no-changes check after apply not stored because the PR is closed; the aggregate check is left alone",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment)
-		} else if checkErr != nil {
-			h.logger.Error("failed to record no-changes check after apply",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", checkErr)
-		} else if headSHA != "" {
-			h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
+		} else {
+			h.recordUpToDateRollout(ctx, client, repo, pr, schemaResult, planResp, environment, actionName, rollout)
 		}
 		h.postComment(repo, pr, installationID, templates.RenderApplyConfirmNoChanges(database, environment, lockReleased))
 		return
-	default:
+	case api.RolloutRunsPrimary:
 		// The primary target's re-plan runs from this confirmation even when
 		// no other target has work left, so in a rollout it must be the work
 		// the confirmed comment showed. A rollout that has since shrunk to the
@@ -492,7 +487,7 @@ func (h *Handler) executeApply(
 				return
 			}
 			h.moveConfirmationToShownReplan(ctx, repo, pr, installationID, database, dbType, environment, actionName, requestedBy,
-				expectedPendingPlanID, planResp.PlanID, rolloutDisclosedCopies(planResp, rollout, runsMemberWork), repinRefusal,
+				expectedPendingPlanID, planResp.PlanID, discarding, repinRefusal,
 				"DDL drift", "The schema changes differ from the posted plan")
 			return
 		}
@@ -509,7 +504,7 @@ func (h *Handler) executeApply(
 				return
 			}
 			h.moveConfirmationToShownReplan(ctx, repo, pr, installationID, database, dbType, environment, actionName, requestedBy,
-				expectedPendingPlanID, planResp.PlanID, rolloutDisclosedCopies(planResp, rollout, runsMemberWork), repinRefusal,
+				expectedPendingPlanID, planResp.PlanID, discarding, repinRefusal,
 				"changed objects", "The objects some schema changes act on changed after the plan was posted")
 			return
 		}
@@ -544,7 +539,7 @@ func (h *Handler) executeApply(
 				return
 			}
 			h.moveConfirmationToShownReplan(ctx, repo, pr, installationID, database, dbType, environment, actionName, requestedBy,
-				expectedPendingPlanID, planResp.PlanID, rolloutDisclosedCopies(planResp, rollout, runsMemberWork), repinRefusal,
+				expectedPendingPlanID, planResp.PlanID, discarding, repinRefusal,
 				"newly-direct changes", "Some changes now run as direct execution")
 			return
 		}
@@ -563,7 +558,6 @@ func (h *Handler) executeApply(
 	// Consent is to the copies named, on the targets they were named on, so a
 	// copy the disclosure did not name stops the apply even when it named
 	// others.
-	discarding := rolloutDisclosedCopies(planResp, rollout, runsMemberWork)
 	if undisclosed := undisclosedDiscards(discarding, disclosedCopies); undisclosed > 0 {
 		h.logger.Info("apply stopped for confirmation: re-plan discards an existing copy the disclosure did not show",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,

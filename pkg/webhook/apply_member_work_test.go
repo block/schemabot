@@ -21,45 +21,30 @@ import (
 )
 
 // A PR apply runs the other targets' plans only when the rollout passed its
-// contract, a target other than the primary has work, and the comment
-// renders every target's plan. Anything else refuses, since the apply would
-// otherwise run statements its comment never showed.
-func TestRolloutRunsMemberWork(t *testing.T) {
-	pending := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 2, members: 3, others: 2, names: []string{"payments-002", "payments-003"}}}
-	targetPlans := func() *templates.DeploymentDriftData {
-		return &templates.DeploymentDriftData{
-			Computed: true, Clean: true, Independent: true,
-			Plans: []templates.DeploymentPlanGroup{
-				{Members: []string{"primary/payments-001"}, Primary: true},
-				{Members: []string{"primary/payments-002", "primary/payments-003"}, Changes: []templates.KeyspaceChangeData{{
-					Keyspace:   "payments",
-					Statements: []string{"ALTER TABLE `orders` ADD COLUMN `region` varchar(16)"},
-				}}},
-			},
-		}
-	}
+// contract, another target has work, and the comment renders every target's
+// plan. A blocked rollout refuses, work the comment cannot show on an empty
+// primary plan refuses, and otherwise the primary plan runs alone or there is
+// nothing to apply.
+func TestRolloutDecision(t *testing.T) {
+	pending := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 2, members: 3, others: 2}}
+	blocked := reviewDriftOutcome{state: driftBlocked, work: pending.work}
+	primaryOnly := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 1, members: 3}}
+	upToDate := reviewDriftOutcome{state: driftClean, work: memberWork{members: 3}}
+	everyPlan := &templates.DeploymentDriftData{Computed: true, Clean: true, Independent: true, Plans: []templates.DeploymentPlanGroup{{
+		Members: []string{"primary/payments-002"}, Changes: []templates.KeyspaceChangeData{{Keyspace: "payments", Statements: []string{"ALTER TABLE `orders` ADD COLUMN `region` varchar(16)"}}},
+	}}}
+	converged := &apitypes.PlanResponse{}
+	changed := &apitypes.PlanResponse{Changes: []*apitypes.SchemaChangeResponse{{TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders"}}}}}
 
-	assert.True(t, rolloutRunsMemberWork(pending, targetPlans()))
-
-	blocked := pending
-	blocked.state = driftBlocked
-	assert.False(t, rolloutRunsMemberWork(blocked, targetPlans()), "a blocked rollout never runs")
-
-	converged := reviewDriftOutcome{state: driftClean, work: memberWork{members: 3}}
-	assert.False(t, rolloutRunsMemberWork(converged, targetPlans()), "a rollout with no work left has nothing to run")
-
-	reviewedOnly := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 1, members: 3, names: []string{"payments-001"}}}
-	assert.False(t, rolloutRunsMemberWork(reviewedOnly, targetPlans()), "work on the primary target alone runs the primary target's plan")
-
-	assert.False(t, rolloutRunsMemberWork(pending, nil), "no preview means the comment showed no target's plan")
-
-	mirrored := targetPlans()
-	mirrored.Independent = false
-	assert.False(t, rolloutRunsMemberWork(pending, mirrored), "mirrored targets render the primary target's plan alone")
-
-	diverged := targetPlans()
-	diverged.Clean = false
-	assert.False(t, rolloutRunsMemberWork(pending, diverged), "a diverged rollout renders no target plans")
+	assert.Equal(t, []api.RolloutDecision{
+		api.RolloutRunsEveryTarget, api.RolloutBlocked, api.RolloutPending, api.RolloutRunsPrimary, api.RolloutUpToDate,
+	}, []api.RolloutDecision{
+		rolloutDecision(pending, everyPlan, converged),
+		rolloutDecision(blocked, everyPlan, converged),
+		rolloutDecision(pending, nil, converged),
+		rolloutDecision(primaryOnly, everyPlan, changed),
+		rolloutDecision(upToDate, everyPlan, converged),
+	})
 }
 
 // Confirming an apply covers the work its comment showed. A member planned
@@ -200,8 +185,8 @@ func TestMemberWorkOfCarriesAnotherTargetsDiscardedCopy(t *testing.T) {
 
 	primary := &apitypes.PlanResponse{}
 	outcome := reviewDriftOutcome{state: driftClean, work: got}
-	assert.Equal(t, 1, rolloutDiscardedCopies(primary, outcome, true), "the apply runs the member's plan, so its copy needs consent")
-	assert.Equal(t, 0, rolloutDiscardedCopies(primary, outcome, false), "an apply that runs only the primary plan discards nothing on the member")
+	assert.Len(t, rolloutDisclosedCopies(primary, outcome, true), 1, "the apply runs the member's plan, so its copy needs consent")
+	assert.Empty(t, rolloutDisclosedCopies(primary, outcome, false), "an apply that runs only the primary plan discards nothing on the member")
 
 	rollup.Entries[1].ExistingCopies = nil
 	assert.Empty(t, memberWorkOf(&rollup).discarded, "a member that reported a clean target discards nothing")
@@ -461,17 +446,6 @@ func TestChangedPrimaryIsRefusedBeforeMemberPlansAreRead(t *testing.T) {
 	require.ErrorContains(t, err, "member plan listing unavailable", "an unchanged primary still needs the member plans to decide")
 }
 
-// When the primary target has work too, the refusal counts every target that
-// needs the change, the primary included, and says the comment showed only
-// that target's plan.
-func TestPendingRolloutMessageNamesTheTargetsThatNeedTheChange(t *testing.T) {
-	outcome := reviewDriftOutcome{state: driftClean, work: memberWork{pending: 2, members: 2, others: 1, names: []string{"eu", "us"}, primary: "eu"}}
-
-	assert.Equal(t,
-		"Targets `eu`, `us` need this change. The comment this apply acts on showed only the plan of target `eu`, so nothing was applied. Run apply again for this environment to review and confirm each target's own plan.",
-		pendingRolloutMessage(outcome, false, "eu"))
-}
-
 // Every refusal of a pending rollout names the target the apply's own plan
 // was planned against, as the plan comment names it. The comment never calls
 // a target "the primary", so neither does the refusal.
@@ -489,10 +463,6 @@ func TestPendingRolloutMessageNamesThePrimaryTarget(t *testing.T) {
 		"converged, rollout blocked": {
 			outcome: reviewDriftOutcome{state: driftBlocked, summary: "deployment us could not be diffed", work: pending}, converged: true,
 			want: "Target `eu` already has this schema, but SchemaBot could not confirm that the other targets do (deployment us could not be diffed)",
-		},
-		"primary with work": {
-			outcome: reviewDriftOutcome{state: driftClean, work: pending},
-			want:    "The comment this apply acts on showed only the plan of target `eu`",
 		},
 	}
 	for name, tc := range cases {

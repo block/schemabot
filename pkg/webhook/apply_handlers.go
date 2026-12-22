@@ -293,9 +293,10 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	}
 
 	primaryTargetConverged := !planResp.HasChanges()
-	runsMemberWork := rolloutRunsMemberWork(rollout, rolloutPreview)
-	switch {
-	case runsMemberWork:
+	decision := rolloutDecision(rollout, rolloutPreview, planResp)
+	runsMemberWork := decision == api.RolloutRunsEveryTarget
+	switch decision {
+	case api.RolloutRunsEveryTarget:
 		// Record the pending work on the check before anything else can end
 		// this apply: the preflight, the plan's own gates, the lock acquire, and
 		// the fresh-HEAD gate below all have exits of their own, and the stored
@@ -332,20 +333,25 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			"plan_id", planResp.PlanID, "primary_target_converged", primaryTargetConverged,
 			"targets_pending", rollout.work.pending, "targets", rollout.work.members,
 			"pending_targets", rollout.work.names)
-	case rollout.blocks():
+	case api.RolloutBlocked, api.RolloutPending:
 		// A target that diverged or could not be planned has no plan the apply
-		// could run for it.
+		// could run for it. Pending work on an empty primary plan cannot be
+		// shown on a comment rendering every target's plan, so there is nothing
+		// to confirm.
 		h.refusePendingRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, action.Apply, rollout, primaryTargetConverged)
 		return false, nil
-	case primaryTargetConverged && rolloutStillPending(rollout):
-		// The primary plan is empty and the pending work cannot be shown on a
-		// comment rendering every target's plan, so there is nothing to confirm.
-		h.refusePendingRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, action.Apply, rollout, primaryTargetConverged)
-		return false, nil
-	case !primaryTargetConverged:
+	case api.RolloutRunsPrimary:
 		h.logger.Debug("apply: only the primary target's own plan runs",
 			"repo", repo, "pr", pr, "database", database, "environment", environment, "plan_id", planResp.PlanID)
-	case planNarrowed(planResp):
+	case api.RolloutUpToDate:
+		if !planNarrowed(planResp) {
+			commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
+			commentData.ScopedDatabase = result.Database
+			commentData.DeploymentDrift = rolloutPreview
+			h.recordUpToDateRollout(ctx, client, repo, pr, schemaResult, planResp, environment, action.Apply, rollout)
+			h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
+			return false, nil
+		}
 		// The named target already has the change. Its empty plan says nothing
 		// about the other targets, so it records no stored check state.
 		h.logger.Info("apply: the target the apply was narrowed to has no changes; posting its plan without updating stored check state",
@@ -354,21 +360,6 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		commentData := h.commandPlanCommentData(schemaResult, planResp, nil, environment, requestedBy, result)
 		commentData.ScopedDatabase = result.Database
 		narrowPlanComment(&commentData, planResp, result.Target)
-		h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
-		return false, nil
-	default:
-		commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
-		commentData.ScopedDatabase = result.Database
-		commentData.DeploymentDrift = rolloutPreview
-		if headSHA, checkErr := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout); errors.Is(checkErr, errPRClosed) {
-			h.logger.Info("no-changes check for apply command not stored because the PR is closed; the aggregate check is left alone",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment)
-		} else if checkErr != nil {
-			h.logger.Error("failed to record no-changes check for apply command",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "error", checkErr)
-		} else if headSHA != "" {
-			h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
-		}
 		h.postComment(repo, pr, installationID, templates.RenderPlanComment(commentData))
 		return false, nil
 	}
@@ -577,7 +568,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// two-step confirm against the locked comment that discloses what is being
 	// thrown away: the operator spends the hours, so the operator decides, and
 	// there is no flag that converts an automatic apply into that consent.
-	if discarded := rolloutDiscardedCopies(planResp, rollout, runsMemberWork); discarded > 0 {
+	if discarded := len(rolloutDisclosedCopies(planResp, rollout, runsMemberWork)); discarded > 0 {
 		h.logger.Info("automatic apply downgraded: applying discards an existing copy",
 			"repo", repo, "pr", pr, "database", database, "environment", environment,
 			"discarded_copies", discarded)
