@@ -2118,7 +2118,10 @@ func (c *GRPCClient) Start(ctx context.Context, req *ternv1.StartRequest) (*tern
 
 // remoteStartCommandID names the operator command a pending start request
 // carries, the same on every send of it, as remoteCutoverCommandID does for a
-// cutover.
+// cutover. A caller may hold a request it read before the operator issued the
+// start again. Its send then carries the older revision's id, which the data
+// plane reads as a delayed send of that command and joins to the newer pending
+// request, so the stale id never revives or refuses the newer start.
 func remoteStartCommandID(controlReq *storage.ApplyControlRequest) string {
 	return storage.NewControlCommandID(controlReq.ID, controlReq.Revision)
 }
@@ -2132,7 +2135,11 @@ func remoteStartAnswer(resp *ternv1.StartResponse, err error) error {
 		return err
 	}
 	if !resp.GetAccepted() {
-		return fmt.Errorf("the data plane did not accept the start: %s", resp.GetErrorMessage())
+		reason := resp.GetErrorMessage()
+		if reason == "" {
+			reason = "it gave no reason. The cause is in the data plane's server log"
+		}
+		return fmt.Errorf("the data plane did not accept the start: %s", reason)
 	}
 	return nil
 }

@@ -29,6 +29,18 @@ func pendingStartCommand(applyID int64) *storage.ApplyControlRequest {
 	}
 }
 
+// A data plane that refuses a start without saying why still gives the
+// operator something to act on: the refusal says where the cause is logged
+// instead of ending on a blank reason.
+func TestRemoteStartRefusalWithNoReasonSaysWhereTheCauseIs(t *testing.T) {
+	err := remoteStartAnswer(&ternv1.StartResponse{Accepted: false}, nil)
+	require.Error(t, err)
+	assert.Equal(t, "the data plane did not accept the start: it gave no reason. The cause is in the data plane's server log", err.Error())
+
+	err = remoteStartAnswer(&ternv1.StartResponse{Accepted: false, ErrorMessage: startCommandRefusal}, nil)
+	require.EqualError(t, err, "the data plane did not accept the start: "+startCommandRefusal)
+}
+
 // Every send of one operator start carries the same command id, so a data
 // plane that already failed the start answers a re-send with that failure
 // instead of trying it again. The control plane reads the answer as a refusal:
