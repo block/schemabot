@@ -273,9 +273,11 @@ func rolloutMemberNoun(groups []presentation.Group) presentation.Noun {
 }
 
 // cutoverKeyLine tells the operator that Enter runs the next deployment's
-// cutover, where this watcher may send it, and is empty everywhere else.
+// cutover, where this watcher may send it, and is empty everywhere else. An
+// apply that runs its own cutovers says so in the rollout footer, so the line
+// is left out there too.
 func (m WatchModel) cutoverKeyLine() string {
-	if !m.allowControlActions || !state.IsState(m.state, state.Apply.WaitingForCutover) {
+	if !m.allowControlActions || !m.deferCutover || !state.IsState(m.state, state.Apply.WaitingForCutover) {
 		return ""
 	}
 	if m.lastProgress != nil {

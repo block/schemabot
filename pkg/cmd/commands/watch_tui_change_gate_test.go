@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -141,6 +142,11 @@ func TestWatchModel_OtherCutoverErrorShowsTheErrorAndReleasesTheCutoverLock(t *t
 	updated, _ := m.Update(progressMsg{state: state.Apply.WaitingForCutover})
 	m = updated.(WatchModel)
 	assert.Contains(t, stripANSI(m.View().Content), "✗ The cutover request failed: connection reset. Press Enter to try again.")
+
+	// In a narrow window the error wraps rather than running off the edge, so
+	// the next step stays on screen.
+	updated, _ = m.Update(tea.WindowSizeMsg{Width: 30, Height: 40})
+	assert.Contains(t, stripANSI(updated.(WatchModel).changeGateFooter()), "\nconnection reset. Press Enter\nto try again.")
 }
 
 // The answer to an earlier cutover request can arrive after a later Enter has

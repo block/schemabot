@@ -142,6 +142,15 @@ func TestWatchModel_RolloutFooterSaysEnterRunsTheNextCutover(t *testing.T) {
 	readOnly := NewWatchModel("https://schemabot.example", "inventory2", "staging", false)
 	readOnly = pollRollout(readOnly, completed, waiting, "")
 	assert.NotContains(t, stripANSI(readOnly.View().Content), "Press Enter")
+
+	// An apply that runs its own cutovers can be polled while it waits for
+	// one. Its footer says SchemaBot runs the cutover, so Enter is not offered.
+	progress := twoDeploymentRollout(state.Apply.WaitingForCutover, completed, waiting)
+	progress.Options = map[string]string{}
+	updated, _ := waitingWatchModel(state.Apply.WaitingForCutover).Update(parseProgressResult(progress))
+	automatic := stripANSI(updated.(WatchModel).View().Content)
+	assert.NotContains(t, automatic, "Press Enter")
+	assert.Contains(t, automatic, "no action needed")
 }
 
 // A cutover the apply refused leaves it waiting for cutover with the request
