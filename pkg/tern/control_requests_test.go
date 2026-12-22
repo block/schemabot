@@ -331,12 +331,12 @@ func TestSettlePendingRequestsForTerminalApplySettlesRevertPhaseByOutcome(t *tes
 			wantStatus: storage.ControlRequestCompleted},
 		{name: "revert outrun by completion", operation: storage.ControlOperationRevert, applyState: state.Apply.Completed,
 			wantStatus: storage.ControlRequestFailed,
-			wantError:  "the schema change completed before the revert could take effect; the change is live on the target",
-			wantEvent:  "Revert did not take effect: the schema change completed before the revert could take effect; the change is live on the target (caller: cli:alice)"},
+			wantError:  "the schema change completed before the revert could take effect. The change is live on the target",
+			wantEvent:  "Revert did not take effect: the schema change completed before the revert could take effect. The change is live on the target (caller: cli:alice)"},
 		{name: "revert outrun by a proto-form completed state", operation: storage.ControlOperationRevert, applyState: "STATE_COMPLETED",
 			wantStatus: storage.ControlRequestFailed,
-			wantError:  "the schema change completed before the revert could take effect; the change is live on the target",
-			wantEvent:  "Revert did not take effect: the schema change completed before the revert could take effect; the change is live on the target (caller: cli:alice)"},
+			wantError:  "the schema change completed before the revert could take effect. The change is live on the target",
+			wantEvent:  "Revert did not take effect: the schema change completed before the revert could take effect. The change is live on the target (caller: cli:alice)"},
 		{name: "revert outrun by failure", operation: storage.ControlOperationRevert, applyState: state.Apply.Failed,
 			wantStatus: storage.ControlRequestFailed,
 			wantError:  "the schema change reached Failed before the revert could take effect",
@@ -488,12 +488,12 @@ func TestSettlePendingRequestsForTerminalApplyFailsAnOutrunCancel(t *testing.T) 
 	require.NoError(t, err)
 	require.NotNil(t, settled)
 	assert.Equal(t, storage.ControlRequestFailed, settled.Status)
-	assert.Equal(t, "the schema change completed before the cancel could take effect; the change is live on the target",
+	assert.Equal(t, "the schema change completed before the cancel could take effect. The change is live on the target",
 		settled.ErrorMessage)
 
 	require.Len(t, logs.logs, 1, "settling a mooted cancel must record exactly one apply event")
 	assert.Equal(t, storage.LogLevelWarn, logs.logs[0].Level)
-	assert.Equal(t, "Cancel did not take effect: the schema change completed before the cancel could take effect; the change is live on the target (caller: armand)",
+	assert.Equal(t, "Cancel did not take effect: the schema change completed before the cancel could take effect. The change is live on the target (caller: armand)",
 		logs.logs[0].Message)
 }
 

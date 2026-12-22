@@ -134,6 +134,21 @@ def fail(msg):
     sys.exit(1)
 
 
+def prdemo_comments(test, scenario):
+    """Render one recording's PR comments with its test in pkg/cmd/prdemo."""
+    with tempfile.TemporaryDirectory() as out:
+        cmd = ["go", "test", "./pkg/cmd/prdemo", "-run", f"^{test}$", "-count=1", "-args", "-prdemo.dir", out]
+        try:
+            subprocess.run(cmd, cwd=REPO_ROOT, check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as e:
+            fail(f"{test} in pkg/cmd/prdemo failed: {(e.stdout + e.stderr).strip()}")
+        path = os.path.join(out, f"{scenario}.json")
+        if not os.path.exists(path):
+            fail(f"{test} in pkg/cmd/prdemo wrote no {scenario}.json")
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+
 def load_sections():
     """Map every TEMPLATES.md anchor to its markdown body."""
     if not os.path.exists(TEMPLATES):

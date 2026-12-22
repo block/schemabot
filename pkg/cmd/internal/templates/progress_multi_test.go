@@ -42,7 +42,7 @@ func TestWriteProgressMultiDeploymentRendersAggregateAndSections(t *testing.T) {
 	assert.Contains(t, output, "Deployments:")
 	assert.Contains(t, output, "1 completed · 1 halted · 1 failed")
 	assert.Contains(t, output, "First failure: region-b — duplicate column name 'region'")
-	assert.True(t, strings.HasSuffix(output, presentation.RetryLabel+":\n  "+ANSICyan()+"schemabot apply -s <schema_dir> -e staging"+ANSIReset()+"\n"),
+	assert.True(t, strings.HasSuffix(output, presentation.RetryLabel("")+":\n  "+ANSICyan()+"schemabot apply -s <schema_dir> -e staging"+ANSIReset()+"\n"),
 		"the one next command closes the output:\n%s", output)
 	assert.NotContains(t, output, "schemabot stop", "a failed apply refuses stop, so none is offered")
 	assertLess(t, output, "✅ region-a — completed", "❌ region-b — failed")
@@ -213,7 +213,7 @@ func TestWriteProgressMultiDeploymentContinueFailureShowsRunningDegraded(t *test
 	assert.Contains(t, output, "running (degraded)")
 	assert.Contains(t, output, "1 running · 1 failed")
 	assert.Contains(t, output, "First failure: region-a — duplicate column name 'region'")
-	assert.NotContains(t, output, "To retry")
+	assert.NotContains(t, output, "retry with:")
 	assert.Contains(t, output, "schemabot stop apply-degraded -e production")
 }
 
@@ -233,12 +233,12 @@ func TestWriteProgressMultiDeploymentReleasedPauseRendersDegradedNotPaused(t *te
 	}
 
 	paused := captureStdout(t, func() { WriteProgress(data) })
-	assert.Contains(t, paused, "paused — region-a failed; release or stop")
+	assert.Contains(t, paused, "paused — region-a failed. Release or stop the rollout")
 
 	data.State = state.Apply.RunningDegraded
 	data.Released = true
 	released := captureStdout(t, func() { WriteProgress(data) })
-	assert.NotContains(t, released, "paused — region-a failed; release or stop")
+	assert.NotContains(t, released, "paused — region-a failed. Release or stop the rollout")
 	assert.Contains(t, released, "running (degraded)")
 }
 

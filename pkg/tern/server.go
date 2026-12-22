@@ -59,6 +59,8 @@ func WithStorageSchemaService(service StorageSchemaService) ServerOption {
 // plane sends here runs on one of these drivers, so the control plane refuses
 // a deferred apply that could never have all its operations here waiting at
 // once.
+//
+// Documented in docs/embedding.md (Resolve targets); update it in the same change.
 func WithDriverCapacity(servers storage.DriverPoolStore, maxDriversPerApply int) ServerOption {
 	return func(s *Server) {
 		s.driverCapacity = &driverCapacitySource{servers: servers, maxDriversPerApply: maxDriversPerApply}
@@ -129,7 +131,7 @@ func storageSchemaStatus(err error, summary string) error {
 	if errors.Is(err, ErrInvalidStorageSchemaRequest) {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
-	return status.Errorf(codes.Internal, "%s; see data plane logs", summary)
+	return status.Errorf(codes.Internal, "%s. See data plane logs", summary)
 }
 
 // errStorageSchemaUnsupported is what an endpoint without a storage-schema
@@ -138,7 +140,7 @@ func storageSchemaStatus(err error, summary string) error {
 // that never wired the adapter is in exactly the same position as one running
 // a release from before the RPC existed.
 var errStorageSchemaUnsupported = status.Error(codes.Unimplemented,
-	"this deployment does not serve storage schema requests; it is running a release that predates them, or its embedder did not register the storage schema service")
+	"this deployment does not serve storage schema requests. It is running a release that predates them, or its embedder did not register the storage schema service")
 
 // refuseStorageSchema records a storage-schema RPC arriving at an endpoint
 // with no adapter, and returns the refusal. The caller's Unimplemented branch

@@ -43,5 +43,5 @@ func TestIntegratedStorageCreationErrors(t *testing.T) {
 // state database.
 func TestIntegratedStorageCreationErrorNamesTheRuntimeThatOwnsIt(t *testing.T) {
 	err := integratedStorageCreationError(&pgconn.PgError{Code: "42P04"}, func() string { return "local" })
-	require.EqualError(t, err, `the schemabot database on this server already holds the state of runtime "local", and a runtime keeps one state database. Pass --runtime local to add this database to that runtime: database error 42P04`)
+	require.EqualError(t, err, `the schemabot database on this server already holds the state of runtime "local", and a runtime keeps one state database (database error 42P04). Pass --runtime local to add this database to that runtime`)
 }

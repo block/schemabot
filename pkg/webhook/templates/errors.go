@@ -275,7 +275,7 @@ const databaseNotConfiguredTemplate = "## " + glyph.Attention + ` Database Not C
 
 This SchemaBot instance has no {{.DatabaseNameCode}} entry under ` + "`databases`" + ` in its server configuration, so it cannot plan or apply schema changes for it. A ` + "`schemabot.yaml`" + ` declaring {{.DatabaseDeclarationCode}} is not enough on its own: the database also has to be configured on the SchemaBot server.
 
-Check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves, or ask whoever runs SchemaBot to configure the database.`
+Check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves, or add the database to the server config.`
 
 const databaseNotRegisteredTemplate = "## " + glyph.Attention + ` {{if .MultipleUnregisteredConfigs}}Databases Not Registered{{else}}Database Not Registered{{end}}
 
@@ -289,9 +289,9 @@ const databaseNotRegisteredTemplate = "## " + glyph.Attention + ` {{if .Multiple
 
 {{range .UnregisteredConfigLines}}- {{.}}
 {{end}}
-For each database that is new to SchemaBot, ask whoever runs SchemaBot to register it with its schema directory. For each one already registered, move its ` + "`schemabot.yaml`" + ` and schema files under the schema directory registered for it.{{else}}{{.DeploymentSubject}} has no {{.DatabaseNameCode}} entry under ` + "`databases`" + `, and this schema directory is not under any path it expects another deployment to report on.
+For each database that is new to SchemaBot, register it with its schema directory in the server config. For each one already registered, move its ` + "`schemabot.yaml`" + ` and schema files under the schema directory registered for it.{{else}}{{.DeploymentSubject}} has no {{.DatabaseNameCode}} entry under ` + "`databases`" + `, and this schema directory is not under any path it expects another deployment to report on.
 
-If {{.DatabaseNameCode}} is new to SchemaBot, ask whoever runs SchemaBot to register it with this schema directory. If it is already registered, move the ` + "`schemabot.yaml`" + ` and its schema files under the schema directory registered for it.{{end}}`
+If {{.DatabaseNameCode}} is new to SchemaBot, register it with this schema directory in the server config. If it is already registered, move the ` + "`schemabot.yaml`" + ` and its schema files under the schema directory registered for it.{{end}}`
 
 const databaseRepoNotAllowedTemplate = "## " + glyph.Attention + ` Database Not Available to This Repository
 
@@ -301,7 +301,7 @@ const databaseRepoNotAllowedTemplate = "## " + glyph.Attention + ` Database Not 
 
 The SchemaBot server configures {{.DatabaseNameCode}} to accept schema changes from other repositories only: this repository is not in the database's ` + "`allowed_repos`" + `, so no ` + "`schemabot.yaml`" + ` in it can manage the database and none was searched.
 
-Ask whoever runs SchemaBot to add this repository to the database's ` + "`allowed_repos`" + ` if it should manage the database, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, names the right database.`
+Add this repository to the database's ` + "`allowed_repos`" + ` in the server config if it should manage the database, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, names the right database.`
 
 const repositoryTreeTruncatedTemplate = "## " + glyph.Attention + ` Repository Too Large to Search
 
@@ -311,9 +311,9 @@ const repositoryTreeTruncatedTemplate = "## " + glyph.Attention + ` Repository T
 
 {{end}}{{end}}{{.Attribution}}
 
-GitHub returned a truncated repository tree, so SchemaBot could not search this repository for ` + "`schemabot.yaml`" + ` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server{{if .DatabaseName}}, and it has none it can search exhaustively for {{.DatabaseNameCode}}: the database is not configured on this instance, or its ` + "`allowed_dirs`" + ` leave the location of its config open{{else}} for this repository's databases, and those do not bound where every config may live{{end}}.
+GitHub returned a truncated repository tree, so SchemaBot could not search this repository for ` + "`schemabot.yaml`" + ` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server{{if .DatabaseName}}. For {{.DatabaseNameCode}}, those directories don't pin down where its config lives, either because the database is not configured on this instance or because its ` + "`allowed_dirs`" + ` leave the location open{{else}} for this repository's databases, and those do not bound where every config may live{{end}}.
 
-{{if .DatabaseName}}Ask whoever runs SchemaBot to configure the database with an ` + "`allowed_dirs`" + ` entry naming its schema directory, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves.{{else}}Ask whoever runs SchemaBot to give each of this repository's databases an ` + "`allowed_dirs`" + ` entry naming its schema directory.{{end}}`
+{{if .DatabaseName}}Give the database an ` + "`allowed_dirs`" + ` entry naming its schema directory in the server config, or check that the database name, from ` + "`-d`" + ` or from ` + "`schemabot.yaml`" + `, matches one this instance serves.{{else}}Give each of this repository's databases an ` + "`allowed_dirs`" + ` entry naming its schema directory in the server config.{{end}}`
 
 const invalidConfigTemplate = "## " + glyph.Attention + ` No Valid SchemaBot Configuration Found
 
@@ -386,7 +386,7 @@ SchemaBot found a ` + "`schemabot.yaml`" + ` configuration, but {{.DeploymentSub
 
 **Schema directory**: {{.SchemaPathCode}}
 
-Ask whoever runs SchemaBot to add this directory to {{.AllowedDirsKey}} in the server config, or move the schema config and files under an allowed directory.`
+Add this directory to {{.AllowedDirsKey}} in the server config, or move the schema config and files under an allowed directory.`
 
 const unmanagedSchemaConfigsNoticeTemplate = "## " + glyph.Attention + ` Schema Changes Not Managed by SchemaBot
 {{with .Environments}}
@@ -399,7 +399,7 @@ This PR changes schema under the following path(s), which SchemaBot is not confi
 {{end}}
 These schema changes will **not** be planned or applied in any environment, and the SchemaBot checks on this PR do not cover them.
 
-If SchemaBot should manage them, ask whoever runs SchemaBot to add the directory to the database's ` + "`allowed_dirs`" + ` in the server config. Otherwise, remove these schema changes from this PR.`
+If SchemaBot should manage them, add the directory to the database's ` + "`allowed_dirs`" + ` in the server config. Otherwise, remove these schema changes from this PR.`
 
 const multipleConfigsTemplate = "## " + glyph.Attention + ` Multiple Databases Detected
 
@@ -438,6 +438,17 @@ const nothingToControlTemplate = "## " + glyph.Info + ` Nothing to {{.CommandNam
 
 {{.ErrorDetail}}`
 
+// commandOutcomeUnknownTemplate answers a command whose driver stopped before
+// it recorded what the command did. The command may have finished, so the
+// heading claims no failure.
+const commandOutcomeUnknownTemplate = "## " + glyph.Attention + ` {{.CommandName}} Outcome Unknown
+
+{{with .EnvironmentHeader}}{{.}}
+
+{{end}}{{.Attribution}}
+
+{{.ErrorDetail}}`
+
 const genericErrorTemplate = commandFailedHeaderTemplate + `
 
 ### Error
@@ -460,6 +471,7 @@ var (
 	tmplGenericError          = template.Must(template.New("genericError").Parse(genericErrorTemplate))
 	tmplCommandFailedHeader   = template.Must(template.New("commandFailedHeader").Parse(commandFailedHeaderTemplate))
 	tmplNothingToControl      = template.Must(template.New("nothingToControl").Parse(nothingToControlTemplate))
+	tmplCommandOutcomeUnknown = template.Must(template.New("commandOutcomeUnknown").Parse(commandOutcomeUnknownTemplate))
 )
 
 // RenderDatabaseNotFound renders the "database not found" error comment. When
@@ -528,7 +540,7 @@ func RenderConfigNotAuthorizedLine(database, schemaPath string) string {
 	return strings.Join([]string{
 		"SchemaBot found a `schemabot.yaml` configuration, but this SchemaBot deployment is not configured to manage its schema directory.",
 		"Schema directory: " + ui.CodeSpan(schemaPath) + ".",
-		"Ask whoever runs SchemaBot to add this directory to " + allowedDirsKey(database) + " in the server config, or move the schema config and files under an allowed directory.",
+		"Add this directory to " + allowedDirsKey(database) + " in the server config, or move the schema config and files under an allowed directory.",
 	}, " ")
 }
 
@@ -590,6 +602,22 @@ func RenderUnmanagedSchemaConfigsNotice(environments []string, configs []Unmanag
 	return offerSupportChannel(sb.String())
 }
 
+// maxUnmanagedConfigsListed is how many unmanaged schema configs the passing
+// check summary names. The summary is informational, so a reader needs a
+// sample and a count, not every config.
+const maxUnmanagedConfigsListed = 20
+
+// maxUnmanagedConfigsSummaryBytes bounds the length of the passing check
+// summary, well under the Check Run text limit GitHub rejects a post over. The
+// database names and paths come from the PR and have no length limit, so a
+// config whose line would pass the bound is counted rather than named.
+const maxUnmanagedConfigsSummaryBytes = 16 << 10
+
+// unmanagedConfigsOmittedLine counts the configs the passing summary leaves
+// out and tells the reader where to find them, since on a deployment scoped to
+// one environment no other comment on the PR names them.
+const unmanagedConfigsOmittedLine = "- and %d more. Each is a directory with a `schemabot.yaml` file and a schema file this PR changes.\n"
+
 // RenderUnmanagedSchemaPassingCheck renders the title and summary of the
 // passing aggregate Check Run for a PR whose schema changes all sit under
 // configs this deployment does not manage. "No schema files changed" would be
@@ -597,7 +625,11 @@ func RenderUnmanagedSchemaConfigsNotice(environments []string, configs []Unmanag
 // environment names the environment the Check Run covers, empty for a
 // deployment serving every environment. The database names and paths come
 // from the PR's own schemabot.yaml files, so each renders as a code span it
-// cannot break out of.
+// cannot break out of. A PR can declare any number of configs, with names of
+// any length, so the summary names at most the first maxUnmanagedConfigsListed,
+// stops naming them once a line would take it past
+// maxUnmanagedConfigsSummaryBytes, and counts the rest. That keeps it inside
+// the Check Run text limit GitHub rejects a post over.
 func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSchemaConfigNoticeData) (title, summary string) {
 	scope := "in any environment"
 	title = "No schema changes managed by SchemaBot"
@@ -607,8 +639,17 @@ func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSc
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "This PR changes schema only under paths SchemaBot does not manage %s, so there is nothing to plan or apply %s:\n\n", scope, scope)
-	for _, cfg := range configs {
-		fmt.Fprintf(&sb, "- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
+	listed := 0
+	for _, cfg := range configs[:min(len(configs), maxUnmanagedConfigsListed)] {
+		line := fmt.Sprintf("- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
+		if sb.Len()+len(line) > maxUnmanagedConfigsSummaryBytes {
+			break
+		}
+		sb.WriteString(line)
+		listed++
+	}
+	if omitted := len(configs) - listed; omitted > 0 {
+		fmt.Fprintf(&sb, unmanagedConfigsOmittedLine, omitted)
 	}
 	return title, sb.String()
 }
@@ -680,6 +721,15 @@ func RenderNothingToControl(data SchemaErrorData) string {
 	data.CommandName = capitalizeFirst(data.CommandName)
 	data.ErrorDetail = errorDetailMarkdown(sanitizeCommentError(data.ErrorDetail))
 	return renderTemplate(tmplNothingToControl, data)
+}
+
+// RenderCommandOutcomeUnknown answers a command SchemaBot stopped driving
+// before it recorded an outcome, so it cannot say whether the command ran.
+// ErrorDetail is the line that says what to check before running it again.
+func RenderCommandOutcomeUnknown(data SchemaErrorData) string {
+	data.CommandName = capitalizeFirst(data.CommandName)
+	data.ErrorDetail = errorDetailMarkdown(sanitizeCommentError(data.ErrorDetail))
+	return renderTemplate(tmplCommandOutcomeUnknown, data)
 }
 
 // renderPlanRefusal lists the statements a refused plan names, with where each

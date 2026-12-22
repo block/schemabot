@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/block/schemabot/pkg/checkstate"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -21,17 +22,13 @@ type pendingDatabaseDetails struct {
 	Databases   []string `json:"databases"`
 }
 
-func isPendingDatabase(c *storage.Check) bool {
-	return c.Status == checkStatusCompleted && c.Conclusion == checkConclusionActionRequired && c.HasChanges && c.BlockingReason == "" && c.DatabaseType != aggregateSentinel
-}
-
 func pendingDatabaseMarker(checks []*storage.Check, tenant string) string {
 	d := pendingDatabaseDetails{Tenant: tenant}
 	for _, c := range checks {
 		if c.Conclusion == checkConclusionSuccess {
 			continue
 		}
-		if !isPendingDatabase(c) || (len(d.Databases) > 0 && c.Environment != d.Environment) {
+		if !checkstate.IsPendingDatabase(c) || (len(d.Databases) > 0 && c.Environment != d.Environment) {
 			return ""
 		}
 		d.Environment = c.Environment

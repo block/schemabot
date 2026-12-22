@@ -15,6 +15,7 @@
 - [Workflow: cleanup](#workflow-cleanup)
 - [Decision: the quarantine is an engine capability](#decision-the-quarantine-is-an-engine-capability)
 - [Decision: roll out by deployment, not by database](#decision-roll-out-by-deployment-not-by-database)
+- [Workflow: roll back a drop](#workflow-roll-back-a-drop)
 - [Plans never show the quarantine](#plans-never-show-the-quarantine)
 - [Invariants](#invariants)
 - [Non-goals](#non-goals)
@@ -624,6 +625,81 @@ Production waits for three gates:
 3. **A plan blocks dropping a referenced parent.** MySQL renames a table other
    tables reference, and the references then block its final drop.
 
+## Workflow: roll back a drop
+
+Apply `apply-7f3c` drops `orders`, and the PR rolls it back. Without pending drops, the
+rollback can only plan `CREATE TABLE orders`, which brings the table back empty. With the
+copy still in quarantine, the rollback restores it, rows included:
+
+```
+ rollback plan                           rollback apply
+ ┌──────────────────────────────────┐    ┌──────────────────────────────────┐
+ │ read apply-7f3c's drops          │    │ hold app's apply target          │
+ │ orders: drop-3e9b, quarantined   │    │ refuse while an apply can run    │
+ │                                  │    │ restore drop-3e9b: check, rename │
+ │ withhold orders from the DDL     │───►│ release the target               │
+ │ record: restore drop-3e9b        │    │                                  │
+ │ plan the rest (ALTER on users)   │    │ admit the apply: ALTER on users  │
+ └──────────────────────────────────┘    └──────────────────────────────────┘
+```
+
+- **The plan decides, from storage.** For each table the source apply dropped, the rollback
+  plan reads the pending drop recorded for that apply and table. When every copy of it is
+  quarantined, the plan withholds the table from its DDL, the way it withholds a table the
+  apply never changed, and records the restore with the drop ID, the copy's size, and when it
+  expires. The data plane's re-plan of the dispatch then matches, because the table is
+  withheld there too.
+- **Otherwise the table comes back empty, and the plan says so.** A copy that expired or was
+  dropped, a drop with no record, and a deployment with the quarantine off all keep the
+  `CREATE TABLE`. A copy that was already restored keeps it only when a later apply dropped
+  the restored table again; while the restored table is live, the diff has no `CREATE TABLE`
+  for it and the table keeps its rows. The plan names each table that comes back empty and
+  why it comes back without its rows.
+- **The restore runs before the apply exists.** The confirmed rollback restores through the
+  path `pending-drops restore` uses: it holds the database's apply target, refuses while any
+  apply of the database can still run, checks the copy, and renames it back. Only then is the
+  rollback apply admitted for the remaining changes. The rule that a restore never runs while
+  an apply can still drop the table needs no exception, because no rollback apply is running
+  yet.
+- **A refused restore refuses the rollback.** If the copy expired since the plan, or the
+  table's name is taken, no apply is admitted. The restores are not one transaction: when
+  the apply dropped several tables, each table restored before the refusal stays restored,
+  with its rows. The refusal names the table that was not restored. Planning the rollback
+  again finds the restored tables in place, restores the rest, and plans what is left.
+- **A retry starts from a fresh plan.** A rollback whose apply was not admitted after its
+  restore landed, for example because another apply started in between, finishes when the
+  operator plans it again: the new plan reads the restored table as it is now. Confirming
+  the old plan again refuses when the restore finds the copy already renamed back, because
+  an apply since may have dropped the table again, and the old plan would withhold it from
+  its DDL and finish with the table missing. Here the rollback reads the restore's answer the
+  opposite way from `pending-drops restore`: the CLI reports a copy already renamed back as
+  success ("was already restored"), while the rollback treats that same answer as a refusal.
+- **A rollback that only restores is stored as a completed apply.** It has nothing for a
+  drive to run, so after the restores it is stored already completed, with no tasks. It then
+  takes the steps a drive's terminal tail takes for a completed rollback: it records the
+  merge gate request, which fences plans read before the restores and re-plans the target's
+  other PRs (MG-1), and refreshes the PR check, which a completed rollback leaves
+  `action_required` (MG-7). The restores run first, because an apply stored before them
+  would claim a change a failed restore never made. From the CLI, its result is the
+  restore's and the rollback's lock is released. From a PR comment, the confirm posts one
+  comment naming the restored tables and releases the lock itself. A confirm that stops
+  after storing the apply but before releasing the lock leaves the lock pinning the plan,
+  so the next confirm finishes it: it releases the lock and names the restored tables.
+- **A PR rollback that restores blocks the check first.** Before it restores anything, the
+  confirm writes `action_required` to the stored check state and the Check Run (MG-7),
+  whether or not the rollback has statements left to run. Either kind of rollback could
+  restore and then fail to store its apply, which would leave no apply to move the check. The write is conditioned on no newer apply of the PR, so
+  a rollback planned before one refuses and restores nothing. A restart after the write
+  leaves the check blocking, never green, and a refused restore leaves it blocking with a
+  comment that says the rollback stopped.
+- **A rollback that stops part-way names what it restored.** Restores are not undone, so a
+  rollback refused on a later table, or one whose apply fails to store, answers with its
+  cause followed by the tables already back, on the PR as from the CLI.
+- **Rollback runs on one target.** Rollback is refused for an apply in an environment with
+  several targets, so a rollback restores one copy on one target.
+- **Both quarantine engines share the decision.** MySQL and PostgreSQL differ only in the
+  rename each target runs. Vitess keeps its own table lifecycle and is unchanged.
+
 ## Plans never show the quarantine
 
 `_pending_drops` is a reserved namespace. Pull skips it, and a plan diffs only
@@ -668,4 +744,5 @@ pins it: a target that holds copies never shows a `_pending_drops` table.
 - Retrying a restore until it succeeds. The operator decides whether to run it
   again.
 - Restoring rows into a table that already exists. A restore renames the copy
-  back or refuses.
+  back or refuses. A rollback whose table the restore cannot put back refuses
+  rather than creating an empty one in its place.

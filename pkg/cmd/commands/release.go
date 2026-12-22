@@ -51,7 +51,7 @@ func (cmd *ReleaseCmd) Run(ctx context.Context, g *Globals) error {
 		return err
 	}
 
-	if err := checkAccepted(releaseResponseWrapper{releaseResult}, "release"); err != nil {
+	if err := checkAccepted(controlResponseWrapper{releaseResult}, "release"); err != nil {
 		return err
 	}
 

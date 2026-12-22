@@ -399,12 +399,12 @@ func TestLintPostgresSchema_UnlintableEntries(t *testing.T) {
 		{
 			name:       "DROP TABLE alongside the table",
 			ddl:        `CREATE TABLE orders (id bigint PRIMARY KEY); DROP TABLE legacy;`,
-			wantDetail: "statement 2 is DROP TABLE; a multi-statement DDL script must be a CREATE TABLE followed only by CREATE INDEX statements on that table",
+			wantDetail: "statement 2 is DROP TABLE. A multi-statement DDL script must be a CREATE TABLE followed only by CREATE INDEX statements on that table",
 		},
 		{
 			name:       "two CREATE TABLE statements",
 			ddl:        `CREATE TABLE a (id bigint PRIMARY KEY); CREATE TABLE b (id bigint PRIMARY KEY);`,
-			wantDetail: "statement 2 is CREATE TABLE; a multi-statement DDL script must be a CREATE TABLE followed only by CREATE INDEX statements on that table",
+			wantDetail: "statement 2 is CREATE TABLE. A multi-statement DDL script must be a CREATE TABLE followed only by CREATE INDEX statements on that table",
 		},
 		{
 			name:       "only an index",
@@ -414,7 +414,7 @@ func TestLintPostgresSchema_UnlintableEntries(t *testing.T) {
 		{
 			name:       "index before its table",
 			ddl:        `CREATE INDEX orders_id_idx ON orders (id); CREATE TABLE orders (id bigint PRIMARY KEY);`,
-			wantDetail: "statement 1 is CREATE INDEX; a multi-statement DDL script must start with CREATE TABLE",
+			wantDetail: "statement 1 is CREATE INDEX. A multi-statement DDL script must start with CREATE TABLE",
 		},
 		{
 			name:       "index on another relation",

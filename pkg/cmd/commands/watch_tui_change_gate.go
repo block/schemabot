@@ -52,7 +52,8 @@ func (m WatchModel) changeGateLines(operation string, err error) ([]string, bool
 }
 
 // changeGateFooter renders the gate's last answer below the keys the footer
-// offers, its first line in the error color.
+// offers, its first line in the error color. Each line is wrapped to the
+// window, so a long reason never pushes the next step off the screen.
 func (m WatchModel) changeGateFooter() string {
 	if len(m.changeGateAnswer) == 0 {
 		return ""
@@ -60,9 +61,9 @@ func (m WatchModel) changeGateFooter() string {
 	errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 	var b strings.Builder
 	b.WriteString("\n")
-	b.WriteString(errStyle.Render(m.changeGateAnswer[0]) + "\n")
+	b.WriteString(errStyle.Render(m.wrapToWindow(m.changeGateAnswer[0])) + "\n")
 	for _, line := range m.changeGateAnswer[1:] {
-		b.WriteString(line + "\n")
+		b.WriteString(m.wrapToWindow(line) + "\n")
 	}
 	return b.String()
 }

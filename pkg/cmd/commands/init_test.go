@@ -29,7 +29,7 @@ func TestPublishInitSchemaPreservesExistingFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(stage, "schemabot.yaml"), []byte("verified"), 0600))
 	require.NoError(t, publishInitSchema(stage, root))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "schemabot.yaml"), []byte("user edits"), 0600))
-	require.ErrorContains(t, publishInitSchema(stage, root), "existing files were preserved")
+	require.ErrorContains(t, publishInitSchema(stage, root), "Existing files were preserved")
 	data, err := os.ReadFile(filepath.Join(root, "schemabot.yaml"))
 	require.NoError(t, err)
 	require.Equal(t, "user edits", string(data))
@@ -84,13 +84,13 @@ func TestInitSnapshotRejectsOversizedDirectory(t *testing.T) {
 	require.NoError(t, f.Truncate(initSnapshotMaxBytes+1))
 	require.NoError(t, f.Close())
 	_, err = initSchemaSnapshot(root)
-	require.ErrorContains(t, err, "choose a dedicated schema directory")
+	require.ErrorContains(t, err, "Choose a dedicated schema directory")
 }
 
 func TestInitPublicationPreflight(t *testing.T) {
 	require.NoError(t, checkInitPublication(t.TempDir(), renameInitSchema))
 	unsupported := errors.New("operation not supported")
-	require.ErrorContains(t, checkInitPublication(t.TempDir(), func(string, string) error { return unsupported }), "choose --schema-dir")
+	require.ErrorContains(t, checkInitPublication(t.TempDir(), func(string, string) error { return unsupported }), "Choose --schema-dir")
 }
 
 func TestInitEmptyDestinationAndUnrelatedFiles(t *testing.T) {
@@ -205,7 +205,7 @@ func TestInitReuseRejectsInvalidRootBeforeRegistration(t *testing.T) {
 				cmd.Database = "other"
 			}
 			_, err := cmd.initialize(t.Context(), &Globals{})
-			require.ErrorContains(t, err, "cannot reuse schema directory")
+			require.ErrorContains(t, err, "cannot be reused (")
 			require.NotContains(t, err.Error(), "connection environment")
 			require.NoDirExists(t, filepath.Join(home, ".schemabot", "runtimes", "local"))
 		})
@@ -255,7 +255,7 @@ func TestInitStepBeforeRegistrationTellsAnInterruptFromAFailure(t *testing.T) {
 	stderr := captureStderr(t, func() { status = initStopped(err) })
 	require.Equal(t, ExitInterrupted, ExitCodeFor(status))
 	require.ErrorIs(t, status, ErrSilent)
-	require.Equal(t, fmt.Sprintf("Setup cancelled while preparing the schemabot database on your server; the runtime was not registered. Run `%s init` again: it finishes the setup, or says how to continue if the database was already created.\n", cliname.Name()), stderr)
+	require.Equal(t, fmt.Sprintf("Setup cancelled while preparing the schemabot database on your server. The runtime was not registered. Run `%s init` again: it finishes the setup, or says how to continue if the database was already created.\n", cliname.Name()), stderr)
 
 	timedOut := fmt.Errorf("could not connect to your application server: %w", context.DeadlineExceeded)
 	for name, tc := range map[string]struct {
@@ -288,7 +288,7 @@ func TestInitInterruptAfterRegistrationExitsInterrupted(t *testing.T) {
 	require.ErrorIs(t, status, ErrSilent)
 	require.ErrorIs(t, status, context.Canceled)
 	require.Equal(t, ExitInterrupted, ExitCodeFor(status))
-	require.Equal(t, fmt.Sprintf("Setup cancelled; runtime registration is retained for retry. Run `%s init` again with the same flags to finish it.\n", cliname.Name()), stderr)
+	require.Equal(t, fmt.Sprintf("Setup cancelled. Runtime registration is retained for retry. Run `%s init` again with the same flags or answers to finish it.\n", cliname.Name()), stderr)
 }
 
 // A setup that fails after registering its runtime exits 1 with its error and
@@ -310,7 +310,8 @@ func TestInitFailureAfterRegistrationExitsOne(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := retainedInitError(tc.ctx, tc.cause)
 			require.ErrorIs(t, err, tc.cause)
-			require.ErrorContains(t, err, "initialization incomplete; runtime registration is retained for retry")
+			require.ErrorContains(t, err, "initialization did not finish (")
+			require.ErrorContains(t, err, "). Runtime registration is retained for retry.")
 			require.NotErrorIs(t, err, ErrSilent)
 			require.Equal(t, 1, ExitCodeFor(err))
 			require.Nil(t, initStopped(err))
@@ -331,12 +332,12 @@ func TestSchemaDriftDoesNotSuggestRetry(t *testing.T) {
 func TestWithOtherBuildRemedyNamesTheStopCommand(t *testing.T) {
 	refusal := fmt.Errorf("update runtime config: %w", &localruntime.OtherBuildError{ID: "orders-dev"})
 	err := withOtherBuildRemedy(refusal)
-	assert.EqualError(t, err, "update runtime config: local runtime orders-dev is running another SchemaBot build; once no apply is running on it, run `"+
+	assert.EqualError(t, err, "update runtime config: local runtime orders-dev is running another SchemaBot build. Once no apply is running on it, run `"+
 		localruntime.StopCommand(cliname.Name(), "orders-dev")+"`, then run init again")
 	_, ok := errors.AsType[*localruntime.OtherBuildError](err)
 	assert.True(t, ok, "the remedy keeps the typed refusal")
 
-	other := errors.New("runtime is stopping; existing work was left running")
+	other := errors.New("runtime is stopping. Existing work was left running")
 	assert.Same(t, other, withOtherBuildRemedy(other))
 }
 
@@ -370,6 +371,6 @@ func TestWithStorageRemedyNamesTheWayForward(t *testing.T) {
 		})
 	}
 
-	other := errors.New("runtime is stopping; existing work was left running")
+	other := errors.New("runtime is stopping. Existing work was left running")
 	assert.Same(t, other, cmd.withStorageRemedy(other))
 }

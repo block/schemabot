@@ -139,14 +139,14 @@ func (p *progressPoller) next(onRetry func(progressRetry)) (*apitypes.ProgressRe
 // apply at that point, so the message claims nothing about its state and
 // points at the commands that will show it.
 func progressGiveUpMessage(applyID, environment string, failures int) string {
-	return fmt.Sprintf("could not fetch progress for apply %s after %d consecutive attempts; this watch does not affect the apply; %s",
+	return fmt.Sprintf("could not fetch progress for apply %s after %d consecutive attempts. This watch does not affect the apply. %s",
 		ui.TerminalSafeLine(applyID), failures, resumeWatchHint(applyID, environment))
 }
 
 // progressStoppedMessage is what every non-interactive watch reports when the
 // operator stops it with Ctrl-C. Only the watch ends; the apply carries on.
 func progressStoppedMessage(applyID, environment string) string {
-	return fmt.Sprintf("Stopped watching apply %s; stopping the watch does not affect the apply; %s",
+	return fmt.Sprintf("Stopped watching apply %s. Stopping the watch does not affect the apply. %s",
 		ui.TerminalSafeLine(applyID), resumeWatchHint(applyID, environment))
 }
 
@@ -155,7 +155,7 @@ func progressStoppedMessage(applyID, environment string) string {
 // this watch was an apply, a rollback, or a cutover, and running that again
 // would submit a second one rather than show the first.
 func resumeWatchHint(applyID, environment string) string {
-	return fmt.Sprintf("watch it again with '%s'", templates.ProgressCommand(applyID, environment))
+	return fmt.Sprintf("Watch it again with '%s'", templates.ProgressCommand(applyID, environment))
 }
 
 // isRetryableFetchError reports whether a failed progress fetch is worth
@@ -291,7 +291,7 @@ func applyEndExit(applyState string) error {
 // outcomes are already rendered.
 func terminalWatchExit(result *apitypes.ProgressResponse) error {
 	if state.IsState(result.State, state.Apply.Stopped) {
-		return fmt.Errorf("apply %s was stopped, so the schema change is not on the target; to resume from where it stopped, run '%s'",
+		return fmt.Errorf("apply %s was stopped, so the schema change is not on the target. To resume from where it stopped, run '%s'",
 			result.ApplyID, startCommand(result.ApplyID, result.Environment))
 	}
 	return applyEndExit(result.State)
@@ -321,6 +321,6 @@ func controlCommandIn(verb, applyID, environment string) string {
 // this answer means the watcher never saw how the apply ended; it fails rather
 // than guessing, and points at a command that will show the apply.
 func noActiveChangeError(applyID, environment string) error {
-	return fmt.Errorf("progress for apply %s reported no active schema change, so this watch cannot tell how the apply ended; check '%s'",
+	return fmt.Errorf("progress for apply %s reported no active schema change, so this watch cannot tell how the apply ended. Check '%s'",
 		ui.TerminalSafeLine(applyID), templates.ProgressCommand(applyID, environment))
 }
