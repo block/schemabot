@@ -89,7 +89,7 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewUnsafeAllowed, templates.PreviewLintAll:
 		templates.PreviewCLIOutput(previewType)
 	// Comment template types
-	case templates.PreviewCommentPlan, templates.PreviewCommentPlanBlocked,
+	case templates.PreviewCommentPlan, templates.PreviewCommentPlanBlocked, templates.PreviewCommentPlanBlockedPrivilege,
 		templates.PreviewCommentPlanBlockedPostgres,
 		templates.PreviewCommentPlanIgnoredNamespaces, templates.PreviewCommentPlanExemptTables,
 		templates.PreviewCommentPlanUnmanagedNamespace,
@@ -108,7 +108,7 @@ func (cmd *PreviewCmd) Run(g *Globals) error {
 		templates.PreviewCommentApplyBlockedRejected,
 		templates.PreviewCommentPlanTenant,
 		templates.PreviewCommentPlanColumnOnlyAlter, templates.PreviewCommentPlanManyTables,
-		templates.PreviewCommentPlanCollationChanges,
+		templates.PreviewCommentPlanCollationChanges, templates.PreviewCommentPlanAcrossSchemas,
 		templates.PreviewCommentPlanEmpty,
 		templates.PreviewCommentNoManagedSchema,
 		templates.PreviewCommentReconcileInProgress,
@@ -304,6 +304,7 @@ Comment Templates (GitHub PR comments):
   comment_plan                  Plan comment with DDL changes + lint violations
   comment_plan_blocked          Plan with a statement the engine refuses (blocked verdict)
   comment_plan_blocked_postgres PostgreSQL plan with a refused statement carrying two causes
+  comment_plan_blocked_privilege Plan with a new table whose foreign key needs a privilege the target's user lacks
   comment_plan_direct           Locked plan with a statement routed to direct execution
   comment_apply_blocked_rejected Apply rejected: plan contains engine-blocked statements
   comment_plan_tenant           Tenant-targeted plan comment

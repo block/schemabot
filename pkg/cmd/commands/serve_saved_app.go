@@ -49,7 +49,7 @@ func useSavedGitHubApp(cfg *api.ServerConfig, credentialsDir func() (string, err
 		return nil
 	case 1:
 	default:
-		return fmt.Errorf("%d GitHub Apps are saved in %s (%s) and the server config names none; set app-id, private-key and webhook-secret in its github: section to name the one to use, or app-id: \"0\" to run without GitHub", len(saved), root, savedSlugs(saved))
+		return fmt.Errorf("%d GitHub Apps are saved in %s (%s) and the server config names none. Set app-id, private-key and webhook-secret in its github: section to name the one to use, or app-id: \"0\" to run without GitHub", len(saved), root, savedSlugs(saved))
 	}
 
 	app := saved[0]

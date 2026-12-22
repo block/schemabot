@@ -63,7 +63,9 @@ calls fail at the connection level for the duration. That is honest — those
 requests need storage — and visible: GitHub marks each delivery as failed so an
 operator can redeliver it after recovery (GitHub App webhooks are never
 redelivered automatically), and the reconciling pollers converge poll-driven
-state on their next pass.
+state on their next pass. After the outage, the webhook reconciler plans any open
+PR head whose delivery was lost, within its lookback. See
+[Webhook recovery](webhook-recovery.md).
 
 ## What happens to an in-flight apply
 

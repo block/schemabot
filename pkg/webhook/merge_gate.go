@@ -848,6 +848,23 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 	}
 
 	if !replanAllowed {
+		// A PR the gate would not re-plan anyway still gets the words that
+		// name its way out: a fork PR from an outside author is re-planned
+		// only by someone commenting the plan command (AZ-16). Both blocks keep
+		// the sibling from merging, so when the PR cannot be read it gets the
+		// plan comment wording, which holds for any PR, rather than retrying
+		// the request for wording alone.
+		trusted, err := h.siblingAuthorTrusted(prCtx, client, req, check)
+		if err != nil {
+			h.logger.Warn("merge gate could not read a sibling PR's author past the re-plan cap; blocking it with the plan comment wording, which holds for any PR",
+				"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+				"check_head_sha", check.HeadSHA, "environment", req.Environment,
+				"database_type", req.DatabaseType, "database", req.DatabaseName, "error", err)
+			return h.deferUntrustedForkReplan(prCtx, client, req, check)
+		}
+		if !trusted {
+			return h.deferUntrustedForkReplan(prCtx, client, req, check)
+		}
 		return h.deferSiblingReplan(prCtx, client, req, check)
 	}
 
@@ -859,6 +876,14 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		if !gated {
 			return nil
 		}
+	}
+
+	trusted, err := h.siblingAuthorTrusted(prCtx, client, req, check)
+	if err != nil {
+		return err
+	}
+	if !trusted {
+		return h.deferUntrustedForkReplan(prCtx, client, req, check)
 	}
 
 	schemaResult, err := h.createManagedSchemaRequestFromPR(prCtx, client, repo, pr, req.Environment, req.DatabaseName, action.Plan)
@@ -1132,7 +1157,7 @@ func (h *Handler) failStoredCheckClosed(ctx context.Context, req *storage.MergeG
 		"requested_by", req.RequestedBy, "error", cause)
 
 	flipped, err := h.storeMergeGateBlock(ctx, req, check, schemaChangedReplanFailedBlock, fmt.Sprintf(
-		"schema for %s in %s changed (apply %s); re-plan failed — see server logs",
+		"schema for %s in %s changed (apply %s), and re-planning failed. See the server logs",
 		req.DatabaseName, req.Environment, req.ApplyIdentifier))
 	if err != nil {
 		return false, fmt.Errorf("fail stored check closed after re-plan failure: %w", err)
@@ -1164,7 +1189,7 @@ func (h *Handler) deferSiblingReplan(ctx context.Context, client *ghclient.Insta
 		return h.publishMergeGateBlock(ctx, client, req, check)
 	}
 	flipped, err := h.storeMergeGateBlock(ctx, req, check, schemaChangedReplanDeferredBlock, fmt.Sprintf(
-		"schema for %s in %s changed (apply %s); re-run this check to re-plan",
+		"schema for %s in %s changed (apply %s). Re-run this check to re-plan",
 		req.DatabaseName, req.Environment, req.ApplyIdentifier))
 	if err != nil {
 		return fmt.Errorf("defer re-plan past the re-plan cap: %w", err)
@@ -1178,6 +1203,57 @@ func (h *Handler) deferSiblingReplan(ctx context.Context, client *ghclient.Insta
 		"check_head_sha", check.HeadSHA, "environment", req.Environment,
 		"database_type", req.DatabaseType, "database", req.DatabaseName,
 		"conclusion", check.Conclusion, "replan_cap", mergeGateReplanCap)
+	return h.publishMergeGateBlock(ctx, client, req, check)
+}
+
+// siblingAuthorTrusted reports whether the merge gate may re-plan a sibling PR
+// on its own: SchemaBot plans a PR without being asked only when the
+// repository trusts its author (AZ-16). A GitHub failure returns an error and
+// never a guess. A caller about to re-plan keeps the request retryable, and a
+// caller that blocks either way blocks with wording that holds for any PR.
+func (h *Handler) siblingAuthorTrusted(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, check *storage.Check) (bool, error) {
+	prInfo, err := client.FetchPullRequest(ctx, check.Repository, check.PullRequest)
+	if err != nil {
+		return false, fmt.Errorf("read PR author for merge gate of %s#%d (target %s/%s in %s, apply %s): %w",
+			check.Repository, check.PullRequest, req.DatabaseType, req.DatabaseName, req.Environment, req.ApplyIdentifier, err)
+	}
+	if pullRequestFacts(prInfo).FromTrustedSource() {
+		return true, nil
+	}
+	h.logger.Warn("merge gate not re-planning a sibling PR: it comes from a fork whose author is not an owner, member, or collaborator of the repository",
+		"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+		"head_sha", prInfo.HeadSHA, "check_head_sha", check.HeadSHA,
+		"author", prInfo.User, "author_association", prInfo.AuthorAssociation, "head_repo", prInfo.HeadRepo,
+		"environment", req.Environment, "database_type", req.DatabaseType, "database", req.DatabaseName)
+	return false, nil
+}
+
+// deferUntrustedForkReplan blocks a sibling PR's check in place of the re-plan
+// the merge gate does not run for a PR from an untrusted fork author. The
+// block stands until a maintainer comments `schemabot plan`.
+func (h *Handler) deferUntrustedForkReplan(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, check *storage.Check) error {
+	if deferredByThisRequest(check, req) {
+		h.logger.Info("merge gate publishing a sibling PR block an earlier attempt of this request stored",
+			"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+			"check_head_sha", check.HeadSHA, "environment", req.Environment,
+			"database_type", req.DatabaseType, "database", req.DatabaseName)
+		return h.publishMergeGateBlock(ctx, client, req, check)
+	}
+	flipped, err := h.storeMergeGateBlock(ctx, req, check, untrustedForkReplanDeferredBlock, fmt.Sprintf(
+		"schema for %s in %s changed (apply %s). Comment schemabot plan to re-plan",
+		req.DatabaseName, req.Environment, req.ApplyIdentifier))
+	if err != nil {
+		return fmt.Errorf("defer re-plan of a PR from an untrusted fork author: %w", err)
+	}
+	if !flipped {
+		return nil
+	}
+	metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeDeferredReplan)
+	h.logger.Info("merge gate blocked a sibling PR's check instead of re-planning it; the check blocks until a maintainer comments schemabot plan",
+		"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+		"check_head_sha", check.HeadSHA, "environment", req.Environment,
+		"database_type", req.DatabaseType, "database", req.DatabaseName,
+		"conclusion", check.Conclusion)
 	return h.publishMergeGateBlock(ctx, client, req, check)
 }
 

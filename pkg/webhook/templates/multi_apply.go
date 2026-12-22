@@ -34,6 +34,10 @@ type MultiDeploymentApplyData struct {
 	// operator stopped it or it is not stopped.
 	StoppedByFreeze *apitypes.FreezeStopRef
 
+	// CutoverFreeze says whether a freeze holds the cutover the footer offers,
+	// for a rollout waiting for its next cutover command.
+	CutoverFreeze CutoverFreeze
+
 	// Environment is the rollout environment, shown in the header and used to
 	// format the next-action commands. Always set: a non-empty environment is
 	// enforced when the apply is created.
@@ -484,7 +488,7 @@ func rolloutStopAction(footer ApplyStatusCommentData) (string, string, bool) {
 // rolloutFooterData is the apply-wide comment data the rollout footer renders
 // its commands from. It is not a member section, so its footer actions render.
 func rolloutFooterData(data MultiDeploymentApplyData) ApplyStatusCommentData {
-	footer := ApplyStatusCommentData{State: data.Model.State, ApplyID: data.ApplyID, Environment: data.Environment, Tenant: data.Tenant}
+	footer := ApplyStatusCommentData{State: data.Model.State, ApplyID: data.ApplyID, Environment: data.Environment, Tenant: data.Tenant, CutoverFreeze: data.CutoverFreeze}
 	// The members of one apply change one database, so they share its engine
 	// and its cutover option; the first member with detail speaks for all.
 	// Every member's tables feed the footer, so a table retrying on any target
@@ -517,14 +521,19 @@ func writeAggregateNextAction(sb *strings.Builder, data MultiDeploymentApplyData
 		// and offering the command would contradict that.
 		if !rolloutOptions(data.Details).DeferCutover {
 			sb.WriteString("\n---\n\n")
-			fmt.Fprintf(sb, "SchemaBot will run the cutover for %s next — no action needed.\n", ui.CodeSpan(na.Name))
+			fmt.Fprintf(sb, "SchemaBot will run the cutover for %s next. No action is needed.\n", ui.CodeSpan(na.Name))
 			return
 		}
-		writeFooterAction(sb,
-			fmt.Sprintf("To run the cutover for %s:", ui.CodeSpan(na.Name)),
-			AppendTenantFlag(fmt.Sprintf("schemabot cutover %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+		writeCutoverFooterAction(sb, fmt.Sprintf("To run the cutover for %s:", ui.CodeSpan(na.Name)),
+			"the cutover for "+ui.CodeSpan(na.Name), data.ApplyID, data.Environment, data.Tenant, data.CutoverFreeze)
 	case presentation.NextActionResume:
-		writeFooterAction(sb, "Paused — to resume from where it stopped:", AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+		note := presentation.ReadResumeWindow(rolloutResumeWindow(data.Details), presentation.ResumeWindowClock{Now: NowFunc()})
+		command := stoppedNextCommand(note, data.ApplyID, data.Environment, data.Tenant)
+		if note.IsZero() {
+			writeFooterAction(sb, pausedStartLabel, command)
+			return
+		}
+		writeFooterAction(sb, resumeWindowMarkdown(note), command)
 	case presentation.NextActionReviewFailure:
 		// revert applies only to a deployment still in its post-cutover revert
 		// window, not to a failure; the recovery path for a failed apply is a
@@ -532,11 +541,24 @@ func writeAggregateNextAction(sb *strings.Builder, data MultiDeploymentApplyData
 		// is terminal a new apply is refused, so writeRolloutFooter offers
 		// stop instead.
 		if data.Model.OffersRetry() {
-			writeFooterAction(sb, presentation.RetryLabel+":", AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
+			writeFooterAction(sb, presentation.RetryLabel("")+":", AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
 		}
 	case presentation.NextActionNone:
 		// No operator action is pending; nothing to render.
 	}
+}
+
+// rolloutResumeWindow is the window the rollout's one start command is bound
+// by: presentation.RolloutResumeWindow over the windows of its stopped
+// members, read at the time the comment is drawn, as the CLI reads it.
+func rolloutResumeWindow(details []*ApplyStatusCommentData) apitypes.ResumeWindow {
+	windows := make([]apitypes.ResumeWindow, 0, len(details))
+	for _, detail := range details {
+		if detail != nil && state.IsState(detail.State, state.Apply.Stopped) {
+			windows = append(windows, detail.ResumeWindow)
+		}
+	}
+	return presentation.RolloutResumeWindow(windows, NowFunc())
 }
 
 // rolloutOptions returns the options the apply was started with. The members
@@ -648,7 +670,7 @@ func writeDeploymentDetailSections(sb *strings.Builder, data MultiDeploymentAppl
 			fmt.Fprintf(sb, "\n<details%s>\n<summary>%s — %s</summary>\n<dl><dd>\n\n", openAttr,
 				glyphTag(g.Lead.Emoji, html.EscapeString(flattenIdentifier(g.Deployment))), groupCountsLabel(data.Model, g))
 			if changingMembers(data.Model, g) == 0 {
-				sb.WriteString("_Every target already had this schema; nothing ran._\n")
+				sb.WriteString("_Every target already had this schema, so nothing ran._\n")
 			} else {
 				writeTargetRollup(sb, data, g, budget)
 			}

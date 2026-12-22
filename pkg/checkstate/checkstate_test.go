@@ -254,16 +254,37 @@ func TestDiagnoseTellsARollupGuardBlockToReverifyThePullRequest(t *testing.T) {
 }
 
 // A stopped apply keeps its check in progress deliberately and settles only
-// when an operator starts or cancels it, so it is never something to wait out.
+// when an operator starts it, cancels it, or applies the pull request's current
+// schema over it, so it is never something to wait out. The remedy names the
+// exact command for each of the three.
 func TestDiagnoseReadsAStoppedApplyAsOperatorOwned(t *testing.T) {
 	t.Parallel()
 
-	check := &storage.Check{HeadSHA: headSHA, ApplyID: 42, Status: StatusInProgress}
-	got := Diagnose(check, headSHA, &storage.Apply{State: "stopped"}, "", "")
+	check := &storage.Check{HeadSHA: headSHA, ApplyID: 42, Status: StatusInProgress, Environment: "staging", DatabaseName: "shipments"}
+	got := Diagnose(check, headSHA, &storage.Apply{State: "stopped", ApplyIdentifier: "apply-81"}, "", "")
 	assert.Equal(t, ReasonApplyStopped, got.Reason)
 	assert.True(t, got.Blocking)
 	assert.False(t, got.SelfConverging)
-	assert.Contains(t, got.Remedy, "cancel")
+	assert.Equal(t, "Run one of these. To resume the stopped apply, run `schemabot start apply-81 -e staging`. "+
+		"To end it, run `schemabot cancel apply-81 -e staging`. "+
+		"To apply the pull request's current schema instead, comment `schemabot apply -e staging` on the pull request. "+
+		"If the pull request changes more than one database, add `-d shipments` to apply only this one. "+
+		"The new apply takes over the stopped copy, and asks before it throws one away. "+
+		"The apply does not settle on its own, and a plan does not clear this row.", got.Remedy)
+}
+
+// A stopped apply's row that does not name its environment, database or apply
+// identifier still gets runnable commands, with placeholders where a value is
+// missing, and a tenant reaches the apply comment.
+func TestDiagnoseNamesPlaceholdersForAStoppedApplyWithoutDetails(t *testing.T) {
+	t.Parallel()
+
+	check := &storage.Check{HeadSHA: headSHA, ApplyID: 42, Status: StatusInProgress}
+	got := Diagnose(check, headSHA, &storage.Apply{State: "stopped"}, "", "acme")
+	assert.Contains(t, got.Remedy, "`schemabot start <apply-id> -e <environment>`")
+	assert.Contains(t, got.Remedy, "`schemabot cancel <apply-id> -e <environment>`")
+	assert.Contains(t, got.Remedy, "`schemabot apply -e <environment> --tenant acme`")
+	assert.Contains(t, got.Remedy, "add `-d <database>`")
 }
 
 // An apply that owns a row but could not be read leaves the one question that
@@ -508,5 +529,25 @@ func TestMatchTargetRemedyNamesTheNonceEditForAComparison(t *testing.T) {
 		"Then comment `schemabot plan -e staging` on the pull request. "+
 		"The plan clears this block once the two match, and otherwise lists what still differs. "+
 		"With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. "+
-		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again; an empty plan means the two match.", got)
+		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again. An empty plan means the two match.", got)
+}
+
+// A database's row is pending only when its plan found changes, nothing else
+// blocks it, and it is not the rollup.
+func TestIsPendingDatabase(t *testing.T) {
+	pending := func() *storage.Check {
+		return &storage.Check{Status: StatusCompleted, Conclusion: ConclusionActionRequired, HasChanges: true, DatabaseType: "mysql"}
+	}
+	assert.True(t, IsPendingDatabase(pending()))
+	for name, edit := range map[string]func(*storage.Check){
+		"no changes":      func(c *storage.Check) { c.HasChanges = false },
+		"blocking reason": func(c *storage.Check) { c.BlockingReason = "reconciliation_required" },
+		"aggregate row":   func(c *storage.Check) { c.DatabaseType = AggregateSentinel },
+		"still running":   func(c *storage.Check) { c.Status = StatusInProgress },
+		"failed":          func(c *storage.Check) { c.Conclusion = ConclusionFailure },
+	} {
+		c := pending()
+		edit(c)
+		assert.False(t, IsPendingDatabase(c), name)
+	}
 }

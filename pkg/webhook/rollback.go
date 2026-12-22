@@ -28,14 +28,6 @@ const (
 	rollbackLockReleaseTimeout = 5 * time.Second
 )
 
-// handleRollbackCommand handles the "schemabot rollback <apply-id> -e <env>"
-// PR comment command. It is the synchronous goSafe entry point: it runs
-// rollbackCommandCore and discards the durability disposition, which only a
-// durable issue_comment driver consumes.
-func (h *Handler) handleRollbackCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.rollbackCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
-}
-
 // rollbackCommandCore looks up the specified apply, generates a rollback plan
 // from its captured original schema, acquires a lock, and posts the plan for
 // confirmation. It returns a durability disposition for a durable
@@ -78,10 +70,10 @@ func (h *Handler) handleRollbackCommand(repo string, pr int, installationID int6
 // terminal answer if every attempt fails.
 //
 // The parent context scopes the command beyond its own timeout: the
-// synchronous wrapper passes context.Background(), while the durable driver
+// request path passes context.Background(), while the durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
 //
-// The core logs each failure at its site, so the synchronous wrapper can
+// The core logs each failure at its site, so the request path can
 // discard the result without losing observability.
 func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel := h.commandContext(parent, commandTimeout)
@@ -375,6 +367,9 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	observedPin := ""
 	if existingLock != nil {
 		observedPin = existingLock.PendingPlanID
+		// Only the row the rollback found is re-pinned: a lock an operator
+		// released while it planned is not re-created.
+		lock.ID = existingLock.ID
 	}
 	if err := lockStore.AcquireIfPendingPlanID(ctx, lock, observedPin); err != nil {
 		releaseErr := h.releaseRollbackLockAfterRejectedPlan(ctx, database, dbType, lockOwner, lockAcquiredByCommand)
@@ -776,6 +771,7 @@ func (h *Handler) rollbackCommentData(database, dbType, environment, sourceApply
 	commentData.Changes = rollbackKeyspaceChanges(planResp.Changes, planResp.Shards)
 	commentData.RollbackKeeps = rollbackKept(planResp)
 	commentData.RollbackRestores = planResp.RollbackRestores
+	commentData.RollbackEmptyTables = planResp.RollbackEmptyTables
 	commentData.DirectChanges = planDirectChanges(planResp)
 	if unsafe := planUnsafeChanges(planResp); len(unsafe) > 0 {
 		commentData.HasUnsafeChanges = true
@@ -1031,14 +1027,6 @@ func (h *Handler) logRollbackLockReleaseFailure(repo string, pr int, database, d
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "owner", lockOwner, "error", err)
 }
 
-// handleRollbackConfirmCommand handles the "schemabot rollback-confirm -e <env>"
-// PR comment command. It is the synchronous goSafe entry point: it runs
-// rollbackConfirmCommandCore and discards the durability disposition, which
-// only a durable issue_comment driver consumes.
-func (h *Handler) handleRollbackConfirmCommand(repo string, pr int, environment string, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.rollbackConfirmCommandCore(context.Background(), repo, pr, environment, installationID, requestedBy, result)
-}
-
 // rollbackConfirmRejectionError marks a deterministic rollback-confirm
 // rejection inside the pinned-plan resolution: the message is the command's
 // answer, so a durable driver must not re-drive the delivery, while plain
@@ -1122,10 +1110,10 @@ func isRollbackConfirmRejection(err error) bool {
 // the apply has none.
 //
 // The parent context scopes the command beyond its own timeout: the
-// synchronous wrapper passes context.Background(), while the durable driver
+// request path passes context.Background(), while the durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
 //
-// The core logs each failure at its site, so the synchronous wrapper can
+// The core logs each failure at its site, so the request path can
 // discard the result without losing observability.
 func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string, pr int, environment string, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel, client, err := h.commandBootstrap(parent, repo, installationID)
@@ -1380,7 +1368,7 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 			// The durable driver re-drives a cancelled run, so a failure
 			// comment here would be followed by the re-drive's answer naming
 			// the rollback apply this dispatch may have stored. The
-			// synchronous wrapper's context is never cancelled.
+			// request path's context is never cancelled.
 			h.logger.Warn("rollback-confirm run was cancelled while dispatching the rollback apply; withholding the failure comment because the driver re-drives the command, which answers with the rollback apply if one was stored",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 				"environment", environment, "plan_id", rollbackPlan.PlanIdentifier,

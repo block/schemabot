@@ -194,7 +194,7 @@ func (m WatchModel) progressSections() (string, string) {
 			errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 			f.WriteString(errStyle.Render("Error: "+m.errorMsg) + "\n\n")
 		}
-		f.WriteString(templates.FormatApplyFailed(m.rollback))
+		f.WriteString(templates.FormatApplyFailed(m.rollback, m.tables))
 		f.WriteString("\n")
 		m.writeLeftConstraints(&f, false)
 	case state.IsState(m.state, state.Apply.Cancelled):
@@ -232,10 +232,16 @@ func (m WatchModel) progressSections() (string, string) {
 		if text := templates.StoppedByFreezeText(m.stoppedByFreeze, m.applyID, m.environment); text != "" {
 			f.WriteString(m.wrapToWindow("⏹️ "+text) + "\n")
 		}
-		if m.applyID != "" {
-			f.WriteString(templates.FormatNextCommand(templates.ResumeLabel, templates.ControlCommand("start", m.applyID, m.environment)))
-		} else {
+		resumeWindow := templates.StoppedResumeWindow(m.state, m.applyID, m.metadata)
+		window := templates.FormatResumeWindow(resumeWindow)
+		if window != "" {
+			f.WriteString(m.wrapToWindow(window) + "\n")
+		}
+		switch {
+		case m.applyID == "":
 			fmt.Fprintf(&f, "Use '%s' to find the apply ID.\n", cliname.Command("status", "-d", m.database, "-e", ui.TerminalSafeLine(m.environment)))
+		case templates.StoppedCanStart(resumeWindow):
+			f.WriteString(templates.FormatStoppedStartCommand(window != "", templates.ControlCommand("start", m.applyID, m.environment)))
 		}
 	case isCuttingOver:
 		// During cutover, show minimal footer - no detach/stop allowed
@@ -284,7 +290,7 @@ func (m WatchModel) progressSections() (string, string) {
 	case state.IsState(m.state, state.Apply.Recovering):
 		f.WriteString("\n\n")
 		if pct, ok := recoveringCopyPercent(m.tables); ok {
-			fmt.Fprintf(&f, "SchemaBot is recovering after restart.\nRow copy is in progress (%s); once recovery completes, progress returns to the normal row-copy view. (ESC to detach)\n", pct)
+			fmt.Fprintf(&f, "SchemaBot is recovering after restart.\nRow copy is in progress (%s). Once recovery completes, progress returns to the normal row-copy view. (ESC to detach)\n", pct)
 		} else {
 			f.WriteString("SchemaBot is recovering after restart.\n")
 			f.WriteString("Cutover will be available once recovery completes. (ESC to detach)\n")

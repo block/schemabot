@@ -530,7 +530,7 @@ func TestFormatApplyStatusComment_MultiKeyspaceRendersKeyspaceSections(t *testin
 	assert.Contains(t, out, "#### Keyspace `contacts_lookup`")
 	assert.Contains(t, out, "#### Keyspace `contacts_sharded`")
 	assert.Contains(t, out, "**Shards**:", "the histogram spans every keyspace's shards")
-	assert.Contains(t, out, "**Status**: In Progress — 1 of 4 changes applied",
+	assert.Contains(t, out, "**Status**: In Progress · 1 of 4 changes applied",
 		"three table units plus the VSchema update make four changes, one landed")
 	assert.Contains(t, out, "**`entries`**: ✅ Complete", "each keyspace section renders its tables")
 	assert.Contains(t, out, "**`entries_lookup`**: 🔄 Row copy in progress")
@@ -1362,4 +1362,17 @@ func TestShardedTableStatusesReadATableFromItsReportedShardsThenItsPlan(t *testi
 	assert.True(t, tables[0].CopiesNoRows, "the shard without tasks does not outvote the instant ALTER")
 	assert.Equal(t, "mutes", tables[1].Table)
 	assert.True(t, tables[1].CopiesNoRows, "with no tasks yet, the planned CREATE TABLE decides")
+}
+
+// A single-shard apply parked at a deferred cutover reads like a MySQL apply,
+// footer included: while a freeze holds the cutover, its command carries the
+// --override placeholder.
+func TestFormatApplyComment_SingleShardOffersTheOverrideWhileAFreezeHoldsTheCutover(t *testing.T) {
+	apply, ops, tasks := singleShardStrataApply(state.Apply.WaitingForCutover, state.ApplyOperation.WaitingForCutover, state.ApplyOperation.Pending)
+	apply.SetOptions(storage.ApplyOptions{DeferCutover: true})
+	tasks[0].State = state.Task.WaitingForCutover
+	freezes := &applyFreezeFacts{Cutover: templates.CutoverFreeze{Held: true, OverrideOnReason: true}}
+	status := formatApplyStatusComment(apply, ops, false, tasks, nil, nil, finalizesOnly("shop_001"), "", "", freezes, 0, 0)
+	assert.Contains(t, status, "A freeze holds this cutover. Wait for the freeze to end, or if the cutover can't wait, run it with your reason:\n"+
+		"```\nschemabot cutover apply-s1 -e staging --override \"<why it can't wait>\"\n```", status)
 }

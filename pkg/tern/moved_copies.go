@@ -355,7 +355,7 @@ func (q *quarantineCopies) fence(ctx context.Context, quarantine engine.PendingD
 		task.MovedCopies = c.withExpiry([]engine.MovedCopy{movedCopyOf(result.Copy)})
 		if err := c.storage.Tasks().Update(ctx, task); err != nil {
 			task.MovedCopies = nil
-			return false, fmt.Errorf("record the copy %s.%s that DROP task %s moved after its task settled; the copy stays unmarked and nothing expires it: %w",
+			return false, fmt.Errorf("record the copy %s.%s that DROP task %s moved after its task settled (the copy stays unmarked and nothing expires it): %w",
 				result.Copy.QuarantineNamespace, result.Copy.Table, task.TaskIdentifier, err)
 		}
 		c.logger.Warn("a DROP's move landed between its task's read and its settled write; recorded the copy on the settled task", attrs...)

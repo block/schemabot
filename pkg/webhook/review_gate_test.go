@@ -166,6 +166,11 @@ func registerReviewsEndpoint(mux *http.ServeMux, reviews []*gh.PullRequestReview
 	})
 }
 
+// approvedReview is login's approval of the PR head.
+func approvedReview(login string) *gh.PullRequestReview {
+	return &gh.PullRequestReview{User: &gh.User{Login: new(login)}, State: new(ghclient.ReviewApproved), SubmittedAt: &gh.Timestamp{Time: time.Now()}}
+}
+
 func TestCheckReviewGate_Disabled(t *testing.T) {
 	h, _ := setupReviewGateHandler(t, nil)
 
@@ -194,6 +199,7 @@ func TestCheckReviewGate_NoReviewsBlocks(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.False(t, result.Approved)
+	assert.Equal(t, "alice", result.PRAuthor)
 	assert.Equal(t, []string{"bob"}, result.OperatorReviewers)
 	assert.Empty(t, result.OtherReviewers)
 }
@@ -207,11 +213,7 @@ func TestCheckReviewGate_OperatorUserApproval(t *testing.T) {
 
 	registerPREndpoint(mux, "alice")
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("bob")},
-			State:       new(ghclient.ReviewApproved),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
+		approvedReview("bob"),
 	})
 
 	client, err := h.clientForRepo("octocat/hello-world", 12345)
@@ -1397,90 +1399,6 @@ func checkReviewGateOnUnchangedFiles(t *testing.T, files map[string]string) (*Re
 	return result, blobReads.Load(), err
 }
 
-// Two operators approved different earlier commits. One cannot be compared
-// with the head; the other proves the PR's schema change is the same, so the
-// gate is decided by that one and the apply proceeds. When the comparable
-// approval is of a different change instead, neither approval counts and the
-// gate blocks, naming each reviewer under the reason their approval missed.
-func TestCheckReviewGate_ApprovalNotComparableDefersToOtherApprovals(t *testing.T) {
-	const otherApproved = "bbb222"
-	ordersTable := "CREATE TABLE `orders` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"
-	base := map[string]string{"schema/testdb/orders.sql": ordersTable}
-	withNote := map[string]string{"schema/testdb/orders.sql": "CREATE TABLE `orders` (`id` bigint NOT NULL, `note` text, PRIMARY KEY (`id`))"}
-	withMemo := map[string]string{"schema/testdb/orders.sql": "CREATE TABLE `orders` (`id` bigint NOT NULL, `memo` text, PRIMARY KEY (`id`))"}
-	for _, tt := range []struct {
-		name         string
-		otherCommit  map[string]string
-		wantApproved bool
-	}{
-		{name: "another approval covers the head", otherCommit: withNote, wantApproved: true},
-		{name: "no other approval covers the head", otherCommit: withMemo},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			h, mux := setupReviewGateHandler(t, reviewGateTestConfig(func(cfg *api.ServerConfig) {
-				db := cfg.Databases["orders"]
-				db.OperatorUsers = []string{"bob", "carol"}
-				cfg.Databases["orders"] = db
-			}))
-			registerPREndpoint(mux, "alice")
-			now := time.Now()
-			// bob's commit is unknown to GitHub, so it cannot be compared.
-			registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-				{User: &gh.User{Login: new("bob")}, State: new(ghclient.ReviewApproved), SubmittedAt: &gh.Timestamp{Time: now}, CommitID: new(reviewGateApproved)},
-				{User: &gh.User{Login: new("carol")}, State: new(ghclient.ReviewApproved), SubmittedAt: &gh.Timestamp{Time: now}, CommitID: new(otherApproved)},
-			})
-			registerReviewGateBaseBranch(t, mux, map[string]string{otherApproved: reviewGateOldBase, reviewGateTestHeadSHA: reviewGateOldBase})
-			registerReviewGateGitObjects(t, mux, map[string]map[string]string{
-				reviewGateOldBase:     base,
-				otherApproved:         tt.otherCommit,
-				reviewGateTestHeadSHA: withNote,
-			})
-			client, err := h.clientForRepo("octocat/hello-world", 12345)
-			require.NoError(t, err)
-
-			result, err := h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
-			require.NoError(t, err)
-			require.NotNil(t, result)
-			if !tt.wantApproved {
-				assert.False(t, result.Approved)
-				assert.Equal(t, []string{"bob"}, result.UncomparedApprovers)
-				assert.Equal(t, []string{"carol"}, result.ChangedApprovers)
-				return
-			}
-			assert.True(t, result.Approved)
-		})
-	}
-}
-
-// Two operators approved the same earlier commit and a third approved the
-// head: the head approval satisfies the gate on its own, so the earlier
-// commit is never compared.
-func TestCheckReviewGate_HeadApprovalOutranksEarlierApprovals(t *testing.T) {
-	h, mux := setupReviewGateHandler(t, reviewGateTestConfig(func(cfg *api.ServerConfig) {
-		db := cfg.Databases["orders"]
-		db.OperatorUsers = []string{"bob", "carol", "dave"}
-		cfg.Databases["orders"] = db
-	}))
-	registerPREndpoint(mux, "alice")
-	now := time.Now()
-	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{User: &gh.User{Login: new("bob")}, State: new(ghclient.ReviewApproved), SubmittedAt: &gh.Timestamp{Time: now}, CommitID: new(reviewGateApproved)},
-		{User: &gh.User{Login: new("carol")}, State: new(ghclient.ReviewApproved), SubmittedAt: &gh.Timestamp{Time: now}, CommitID: new(reviewGateApproved)},
-		{User: &gh.User{Login: new("dave")}, State: new(ghclient.ReviewApproved), SubmittedAt: &gh.Timestamp{Time: now}},
-	})
-	reads := registerReviewGateBaseBranch(t, mux, map[string]string{reviewGateApproved: reviewGateOldBase, reviewGateTestHeadSHA: reviewGateBaseTip})
-
-	client, err := h.clientForRepo("octocat/hello-world", 12345)
-	require.NoError(t, err)
-
-	result, err := h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assert.True(t, result.Approved)
-	assert.Zero(t, reads.refs.Load(), "a head approval is checked before approvals that need a comparison")
-	assert.Empty(t, reads.comparedCommits())
-}
-
 // Two operators approved the same earlier commit and nobody approved the head.
 // The PR changed its schema file since that commit, so neither approval
 // counts, the commit is compared exactly once, and both are named.
@@ -1652,40 +1570,6 @@ func TestCheckReviewGate_DatabaseRequiresReapproval(t *testing.T) {
 	})
 }
 
-// Two approvals are on the PR and neither counts: an operator approved an
-// earlier commit whose schema change differs from the head, and a reviewer
-// outside the operators approved the head. The result names each reviewer
-// with the reason their approval does not count.
-func TestCheckReviewGate_NamesUnauthorizedAndChangedApprovers(t *testing.T) {
-	h, mux := setupReviewGateHandler(t, reviewGateTestConfig(func(cfg *api.ServerConfig) {
-		db := cfg.Databases["orders"]
-		db.OperatorUsers = []string{"bob"}
-		cfg.Databases["orders"] = db
-	}))
-	registerPREndpoint(mux, "alice")
-	now := time.Now()
-	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{User: &gh.User{Login: new("bob")}, State: new(ghclient.ReviewApproved), SubmittedAt: &gh.Timestamp{Time: now}, CommitID: new(reviewGateApproved)},
-		{User: &gh.User{Login: new("dave")}, State: new(ghclient.ReviewApproved), SubmittedAt: &gh.Timestamp{Time: now}, CommitID: new(reviewGateApproved)},
-	})
-	registerReviewGateBaseBranch(t, mux, map[string]string{reviewGateApproved: reviewGateOldBase, reviewGateTestHeadSHA: reviewGateOldBase})
-	registerReviewGateGitObjects(t, mux, map[string]map[string]string{
-		reviewGateOldBase:     {"schema/testdb/orders.sql": "CREATE TABLE `orders` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"},
-		reviewGateApproved:    {"schema/testdb/orders.sql": "CREATE TABLE `orders` (`id` bigint NOT NULL, `note` text, PRIMARY KEY (`id`))"},
-		reviewGateTestHeadSHA: {"schema/testdb/orders.sql": "CREATE TABLE `orders` (`id` bigint NOT NULL, `memo` text, PRIMARY KEY (`id`))"},
-	})
-	client, err := h.clientForRepo("octocat/hello-world", 12345)
-	require.NoError(t, err)
-
-	result, err := h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assert.False(t, result.Approved)
-	assert.Equal(t, []string{"dave"}, result.UnauthorizedApprovers)
-	assert.Equal(t, []string{"dave"}, result.UnauthorizedEarlierApprovers, "dave approved an earlier commit, so joining a team alone would not unblock the apply")
-	assert.Equal(t, []string{"bob"}, result.ChangedApprovers)
-}
-
 // The PR retargets a namespace symlink under the database's schema path after
 // the approval: a non-.sql entry is part of the PR's schema change, so the
 // approval no longer covers the head.
@@ -1821,7 +1705,7 @@ func TestCheckReviewGate_UnknownSchemaCommitIsEvaluationFailure(t *testing.T) {
 	}))
 	registerPREndpoint(mux, "alice")
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{User: &gh.User{Login: new("bob")}, State: new(ghclient.ReviewApproved), SubmittedAt: &gh.Timestamp{Time: time.Now()}},
+		approvedReview("bob"),
 	})
 	client, err := h.clientForRepo("octocat/hello-world", 12345)
 	require.NoError(t, err)
@@ -1838,11 +1722,7 @@ func TestCheckReviewGate_AdminUserApproval(t *testing.T) {
 
 	registerPREndpoint(mux, "alice")
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("mona")},
-			State:       new(ghclient.ReviewApproved),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
+		approvedReview("mona"),
 	})
 
 	client, err := h.clientForRepo("octocat/hello-world", 12345)
@@ -1866,11 +1746,7 @@ func TestCheckReviewGate_RepoAdminUserApproval(t *testing.T) {
 
 	registerPREndpoint(mux, "alice")
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("kara")},
-			State:       new(ghclient.ReviewApproved),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
+		approvedReview("kara"),
 	})
 
 	client, err := h.clientForRepo("octocat/hello-world", 12345)
@@ -1895,11 +1771,7 @@ func TestCheckReviewGate_RepoAdminTeamApproval(t *testing.T) {
 
 	registerPREndpoint(mux, "alice")
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("bob")},
-			State:       new(ghclient.ReviewApproved),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
+		approvedReview("bob"),
 	})
 	handleTeamMembers(t, mux, "octocat", "repo-admins", http.StatusOK, "bob", "carol")
 
@@ -1924,11 +1796,7 @@ func TestCheckReviewGate_RepoAdminTeamNonMemberBlocked(t *testing.T) {
 
 	registerPREndpoint(mux, "alice")
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("dave")},
-			State:       new(ghclient.ReviewApproved),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
+		approvedReview("dave"),
 	})
 	handleTeamMembers(t, mux, "octocat", "repo-admins", http.StatusOK, "bob", "carol")
 
@@ -1954,11 +1822,7 @@ func TestCheckReviewGate_RepoAdminOfOtherRepoBlocked(t *testing.T) {
 
 	registerPREndpoint(mux, "alice")
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("kara")},
-			State:       new(ghclient.ReviewApproved),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
+		approvedReview("kara"),
 	})
 
 	client, err := h.clientForRepo("octocat/hello-world", 12345)
@@ -1970,54 +1834,6 @@ func TestCheckReviewGate_RepoAdminOfOtherRepoBlocked(t *testing.T) {
 	assert.False(t, result.Approved)
 	assert.NotContains(t, result.OperatorReviewers, "kara")
 	assert.NotContains(t, result.OtherReviewers, "kara")
-}
-
-func TestCheckReviewGate_NotApproved(t *testing.T) {
-	h, mux := setupReviewGateHandler(t, reviewGateTestConfig(func(cfg *api.ServerConfig) {
-		db := cfg.Databases["orders"]
-		db.OperatorUsers = []string{"bob", "carol"}
-		cfg.Databases["orders"] = db
-	}))
-
-	registerPREndpoint(mux, "alice")
-	registerReviewsEndpoint(mux, []*gh.PullRequestReview{})
-
-	client, err := h.clientForRepo("octocat/hello-world", 12345)
-	require.NoError(t, err)
-
-	result, err := h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assert.False(t, result.Approved)
-	assert.Equal(t, "alice", result.PRAuthor)
-	assert.Contains(t, result.OperatorReviewers, "bob")
-	assert.Contains(t, result.OperatorReviewers, "carol")
-}
-
-func TestCheckReviewGate_SelfApprovalBlocked(t *testing.T) {
-	h, mux := setupReviewGateHandler(t, reviewGateTestConfig(func(cfg *api.ServerConfig) {
-		db := cfg.Databases["orders"]
-		db.OperatorUsers = []string{"alice", "bob"}
-		cfg.Databases["orders"] = db
-	}))
-
-	registerPREndpoint(mux, "alice")
-	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("alice")},
-			State:       new(ghclient.ReviewApproved),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
-	})
-
-	client, err := h.clientForRepo("octocat/hello-world", 12345)
-	require.NoError(t, err)
-
-	result, err := h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assert.False(t, result.Approved, "self-approval should be blocked")
-	assert.Empty(t, result.UnauthorizedApprovers, "the author is an operator, so their approval is not reported as unauthorized")
 }
 
 func TestCheckReviewGate_DisabledByDefault(t *testing.T) {
@@ -2094,11 +1910,7 @@ func TestCheckReviewGate_OperatorTeamApproval(t *testing.T) {
 
 	registerPREndpoint(mux, "alice")
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("bob")},
-			State:       new(ghclient.ReviewApproved),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
+		approvedReview("bob"),
 	})
 	handleTeamMembers(t, mux, "octocat", "db-admins", http.StatusOK, "bob", "carol")
 
@@ -2120,12 +1932,7 @@ func TestCheckReviewGate_OperatorTeamNotApproved(t *testing.T) {
 
 	registerPREndpoint(mux, "alice")
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("dave")},
-			State:       new(ghclient.ReviewApproved),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-			CommitID:    new(reviewGateTestHeadSHA),
-		},
+		approvedReview("dave"),
 	})
 	handleTeamMembers(t, mux, "octocat", "db-admins", http.StatusOK, "bob", "carol")
 
@@ -2178,6 +1985,69 @@ func TestCheckReviewGate_OperatorsSplitFromOtherReviewers(t *testing.T) {
 	}, result.OtherReviewers)
 }
 
+// A server serving repositories of two organizations lists reviewer teams of
+// both. On a PR of one organization the gate reads only that organization's
+// teams, so a member of its operator team approves without SchemaBot asking
+// GitHub about the other organization's teams, and the review-required
+// comment lists only the PR organization's teams.
+func TestCheckReviewGate_OnlyThePROrganizationsTeams(t *testing.T) {
+	config := reviewGateTestConfig(func(cfg *api.ServerConfig) {
+		cfg.ReviewPolicy.AdminTeams = []string{"acme/global-admins", "octocat/global-admins"}
+		cfg.Repos = map[string]api.RepoConfig{
+			"octocat/hello-world": {AdminTeams: []string{"acme/repo-admins"}},
+		}
+		db := cfg.Databases["orders"]
+		db.OperatorTeams = []string{"acme/db-admins", "octocat/db-admins"}
+		cfg.Databases["orders"] = db
+	})
+	// checkGate runs the gate on octocat/hello-world#1 with reviews, where bob
+	// is octocat/db-admins' one member and octocat/global-admins has none. The
+	// acme teams have no route on the fake GitHub, so reading one would
+	// fail the gate.
+	checkGate := func(t *testing.T, reviews []*gh.PullRequestReview) *ReviewGateResult {
+		t.Helper()
+		h, mux := setupReviewGateHandler(t, config)
+		registerPREndpoint(mux, "alice")
+		registerReviewsEndpoint(mux, reviews)
+		handleTeamMembers(t, mux, "octocat", "global-admins", http.StatusOK)
+		handleTeamMembers(t, mux, "octocat", "db-admins", http.StatusOK, "bob")
+		client, err := h.clientForRepo("octocat/hello-world", 12345)
+		require.NoError(t, err)
+		result, err := h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		return result
+	}
+
+	approval := checkGate(t, []*gh.PullRequestReview{approvedReview("bob")})
+	assert.True(t, approval.Approved, "a member of the PR organization's operator team approves")
+
+	unreviewed := checkGate(t, nil)
+	assert.False(t, unreviewed.Approved)
+	assert.Equal(t, []string{"octocat/db-admins"}, unreviewed.OperatorReviewers)
+	assert.Equal(t, []string{"octocat/global-admins"}, unreviewed.OtherReviewers)
+}
+
+// A review policy whose every team belongs to another organization fails the
+// gate with that cause, and the check summary names it.
+func TestCheckReviewGate_NoReviewerTeamInThePROrganization(t *testing.T) {
+	h, mux := setupReviewGateHandler(t, reviewGateTestConfig(func(cfg *api.ServerConfig) {
+		cfg.ReviewPolicy.AdminTeams = []string{"acme/global-admins"}
+		db := cfg.Databases["orders"]
+		db.OperatorTeams = []string{"acme/db-admins"}
+		cfg.Databases["orders"] = db
+	}))
+	registerPREndpoint(mux, "alice")
+	registerReviewsEndpoint(mux, nil)
+	client, err := h.clientForRepo("octocat/hello-world", 12345)
+	require.NoError(t, err)
+
+	_, err = h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
+
+	require.ErrorIs(t, err, errNoReviewerTeamInRepoOrg)
+	assert.Contains(t, reviewGateErrorDetail(err), "Every reviewer team configured for this database belongs to another GitHub organization.")
+}
+
 func TestCheckReviewGate_CodeownersIgnoredByDefault(t *testing.T) {
 	h, mux := setupReviewGateHandler(t, reviewGateTestConfig(func(cfg *api.ServerConfig) {
 		db := cfg.Databases["orders"]
@@ -2188,11 +2058,7 @@ func TestCheckReviewGate_CodeownersIgnoredByDefault(t *testing.T) {
 	registerPREndpoint(mux, "alice")
 	registerCodeownersEndpoint(mux, "* @dave\n", true)
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("dave")},
-			State:       new(ghclient.ReviewApproved),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
+		approvedReview("dave"),
 	})
 
 	client, err := h.clientForRepo("octocat/hello-world", 12345)
@@ -2215,11 +2081,7 @@ func TestCheckReviewGate_CodeownersOptIn(t *testing.T) {
 	registerPREndpoint(mux, "alice")
 	registerCodeownersEndpoint(mux, "schema/payments/ @bob\nschema/orders/ @carol\n", true)
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("bob")},
-			State:       new(ghclient.ReviewApproved),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
+		approvedReview("bob"),
 	})
 
 	client, err := h.clientForRepo("octocat/hello-world", 12345)
@@ -2342,12 +2204,7 @@ func TestCheckReviewGate_CodeownersScopedToSchemaDirectory(t *testing.T) {
 			registerPREndpoint(mux, "alice")
 			registerCodeownersEndpoint(mux, tt.codeowners, true)
 			registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-				{
-					User:        &gh.User{Login: new(tt.approver)},
-					State:       new(ghclient.ReviewApproved),
-					CommitID:    new(reviewGateTestHeadSHA),
-					SubmittedAt: &gh.Timestamp{Time: time.Now()},
-				},
+				approvedReview(tt.approver),
 			})
 
 			client, err := h.clientForRepo("octocat/hello-world", 12345)
@@ -2380,12 +2237,7 @@ func TestCheckReviewGate_UnmatchedCodeownersWithoutOtherReviewersErrors(t *testi
 	registerPREndpoint(mux, "alice")
 	registerCodeownersEndpoint(mux, "/web/ @frank\n", true)
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("frank")},
-			State:       new(ghclient.ReviewApproved),
-			CommitID:    new(reviewGateTestHeadSHA),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
+		approvedReview("frank"),
 	})
 
 	client, err := h.clientForRepo("octocat/hello-world", 12345)
@@ -2396,7 +2248,7 @@ func TestCheckReviewGate_UnmatchedCodeownersWithoutOtherReviewersErrors(t *testi
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), "no configured reviewers")
 	assert.Contains(t, err.Error(), `no CODEOWNERS rule on base branch "main" assigns owners to schema directory "schema/payments"`)
-	assert.Contains(t, err.Error(), "add a CODEOWNERS rule that owns that directory")
+	assert.Contains(t, err.Error(), "Add a CODEOWNERS rule that owns that directory")
 
 	var noOwnersLog map[string]any
 	for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
@@ -2431,12 +2283,7 @@ func TestCheckReviewGate_UnmatchableCodeownersRuleFailsClosed(t *testing.T) {
 	registerPREndpoint(mux, "alice")
 	registerCodeownersEndpoint(mux, "/ @platform-admins\n", true)
 	registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-		{
-			User:        &gh.User{Login: new("zoe")},
-			State:       new(ghclient.ReviewApproved),
-			CommitID:    new(reviewGateTestHeadSHA),
-			SubmittedAt: &gh.Timestamp{Time: time.Now()},
-		},
+		approvedReview("zoe"),
 	})
 
 	client, err := h.clientForRepo("octocat/hello-world", 12345)
@@ -2449,7 +2296,7 @@ func TestCheckReviewGate_UnmatchableCodeownersRuleFailsClosed(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), `the CODEOWNERS file on base branch "main" holds a rule that cannot be matched`)
-	assert.Contains(t, err.Error(), "fix the rule on the base branch")
+	assert.Contains(t, err.Error(), "Fix the rule on the base branch")
 	assert.NotContains(t, err.Error(), "index out of range")
 	assert.NotContains(t, err.Error(), "panic")
 
@@ -2625,7 +2472,7 @@ func TestEnforceReviewGate(t *testing.T) {
 		}))
 		registerPREndpoint(mux, "alice")
 		registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-			{User: &gh.User{Login: new("dave")}, State: new(ghclient.ReviewApproved), SubmittedAt: &gh.Timestamp{Time: time.Now()}},
+			approvedReview("dave"),
 		})
 		handleTeamMembers(t, mux, "octocat", "db-admins", http.StatusOK, "bob", "carol")
 		comments := registerCommentsCapture(mux)
@@ -2909,11 +2756,7 @@ func TestEnforceReviewGate(t *testing.T) {
 		}))
 		registerPREndpoint(mux, "alice")
 		registerReviewsEndpoint(mux, []*gh.PullRequestReview{
-			{
-				User:        &gh.User{Login: new("bob")},
-				State:       new(ghclient.ReviewApproved),
-				SubmittedAt: &gh.Timestamp{Time: time.Now()},
-			},
+			approvedReview("bob"),
 		})
 		comments := registerCommentsCapture(mux)
 

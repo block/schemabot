@@ -17,6 +17,7 @@ import (
 
 	"github.com/alecthomas/kong"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/cmd/client"
 	"github.com/block/schemabot/pkg/cmd/cliname"
 	"github.com/block/schemabot/pkg/cmd/commands"
@@ -339,13 +340,24 @@ func jsonErrorFormatFor(ctx *kong.Context) jsonErrorFormat {
 // expects JSON. Code is the API's error code when the server gave one, or the
 // command's own when it decided the failure itself, such as an absence or an
 // unsafe change run without --allow-unsafe; it is empty for any other error.
+//
+// A change gate refusal also carries what refused the change and the override
+// request SchemaBot recorded, under the names the API's own error response
+// gives them, so a script acts on them without parsing the message. They are
+// the server's data as it sent them, as every --json answer is; only the
+// message is cleaned, since it is the text the person at the terminal reads.
+// A lock refusal carries the lock another owner holds, under the name the
+// API's lock conflict gives it, so a script learns who holds the database.
 type jsonError struct {
 	Error jsonErrorBody `json:"error"`
 }
 
 type jsonErrorBody struct {
-	Code    string `json:"code,omitempty"`
-	Message string `json:"message"`
+	Code            string                          `json:"code,omitempty"`
+	Message         string                          `json:"message"`
+	Blockers        []apitypes.ChangeGateBlocker    `json:"blockers,omitempty"`
+	OverrideRequest *apitypes.FreezeOverrideRequest `json:"override_request,omitempty"`
+	CurrentLock     *client.LockInfo                `json:"current_lock,omitempty"`
 }
 
 // writeJSONError writes err to w as a jsonError in the given format. Like
@@ -354,14 +366,25 @@ type jsonErrorBody struct {
 func writeJSONError(w io.Writer, format jsonErrorFormat, err error) {
 	body := jsonErrorBody{Message: ui.TerminalSafe(displayText(err))}
 	var coded interface{ ErrorCode() string }
-	var apiErr *client.APIError
+	apiErr, fromAPI := errors.AsType[*client.APIError](err)
 	switch {
 	case errors.As(err, &coded):
 		body.Code = coded.ErrorCode()
-	case errors.As(err, &apiErr):
+	case fromAPI:
 		body.Code = apiErr.ErrorCode
 	}
+	if fromAPI {
+		body.Blockers = apiErr.Blockers
+		body.OverrideRequest = apiErr.OverrideRequest
+	}
+	if locked, ok := errors.AsType[*commands.DatabaseLockedError](err); ok {
+		body.CurrentLock = locked.Lock
+	}
 	enc := json.NewEncoder(w)
+	// The message quotes commands such as --override "<reason>", which a
+	// reader copies from the terminal, and the output is never embedded in
+	// HTML, so it keeps its angle brackets rather than \u003c escapes.
+	enc.SetEscapeHTML(false)
 	if format == jsonErrorDocument {
 		enc.SetIndent("", "  ")
 	}

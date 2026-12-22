@@ -40,10 +40,7 @@ func TestE2EAutoPlanTellsUnauthorizedAuthorWhoCanApply(t *testing.T) {
 		db.OperatorTeams = []string{"octocat/orders-operators"}
 		config.Databases[dbName] = db
 
-		mux := http.NewServeMux()
-		server := httptest.NewServer(mux)
-		t.Cleanup(server.Close)
-		client := newFakeGitHubClient(t, server.URL)
+		mux, client := newFakeGitHub(t)
 
 		result := setupFakeGitHubForPlan(t, mux, map[string]string{
 			"orders.sql": "CREATE TABLE `orders` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `total_cents` bigint NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",

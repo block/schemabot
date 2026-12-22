@@ -20,11 +20,11 @@ type PlansCmd struct {
 	Database    string `short:"d" help:"Database filter"`
 	Environment string `short:"e" help:"Environment filter"`
 	Repository  string `help:"Repository filter (owner/name)"`
-	PR          int    `help:"Pull request filter; requires --repository" name:"pr"`
-	Last        string `help:"Only show plans created within this window, for example 6h or 2d; by default the list is bounded by --limit alone"`
+	PR          int    `help:"Pull request filter. Requires --repository" name:"pr"`
+	Last        string `help:"Only show plans created within this window, for example 6h or 2d. By default the list is bounded by --limit alone"`
 	Limit       int    `short:"n" help:"Maximum recent plans to show (default 20, max 200)"`
-	After       string `help:"Show the page that follows this plan ID, the last one a previous page showed; repeat that page's filters"`
-	All         bool   `help:"List every matching plan, requesting each page in turn; with --json the pages merge into one plans array"`
+	After       string `help:"Show the page that follows this plan ID, the last one a previous page showed. Repeat that page's filters"`
+	All         bool   `help:"List every matching plan, requesting each page in turn. With --json the pages merge into one plans array"`
 	JSON        bool   `help:"Output as JSON"`
 }
 
@@ -41,7 +41,7 @@ func (cmd *PlansCmd) Run(g *Globals) error {
 
 	if cmd.PlanIDArg != "" {
 		if cmd.After != "" || cmd.All {
-			return fmt.Errorf("--after and --all page the plan list; drop them to show one plan")
+			return fmt.Errorf("--after and --all page the plan list. Drop them to show one plan")
 		}
 		return showStoredPlan(ep, cmd.PlanIDArg, cmd.Environment, cmd.JSON)
 	}
@@ -81,7 +81,7 @@ func (cmd *PlansCmd) Run(g *Globals) error {
 		return err
 	}
 	if result.StartingAfter != cmd.After {
-		return fmt.Errorf("the server did not continue after plan %s; it predates paging, so it cannot show the next page", cmd.After)
+		return fmt.Errorf("the server did not continue after plan %s. It predates paging, so it cannot show the next page", cmd.After)
 	}
 
 	if cmd.JSON {
@@ -135,7 +135,7 @@ func getAllPlansPages(endpoint string, opts client.PlansOptions) (*apitypes.Plan
 			return nil, fmt.Errorf("fetch the plans page after plan %s: %w", opts.After, err)
 		}
 		if page.StartingAfter != opts.After {
-			return nil, fmt.Errorf("the server did not continue after plan %s; it predates paging, so --all cannot list every plan", opts.After)
+			return nil, fmt.Errorf("the server did not continue after plan %s. It predates paging, so --all cannot list every plan", opts.After)
 		}
 		merged.Plans = append(merged.Plans, page.Plans...)
 	}
@@ -176,6 +176,7 @@ func showStoredPlan(endpoint, planID, environment string, outputJSON bool) error
 		writePlanBody(result.Plan, environment, false)
 	}
 	templates.WriteStoredRollbackRestores(result.Plan)
+	templates.WriteRollbackEmptyTables(result.Plan)
 	return nil
 }
 
@@ -204,7 +205,7 @@ func checkStoredPlanEnvironment(plan *apitypes.StoredPlanResponse, environment s
 	if environment == "" || storage.CanonicalKey(plan.Environment) == storage.CanonicalKey(environment) {
 		return nil
 	}
-	return fmt.Errorf("plan %s was made for environment %q, not %q; rerun with -e %s", plan.PlanID, plan.Environment, environment, plan.Environment)
+	return fmt.Errorf("plan %s was made for environment %q, not %q. Rerun with -e %s", plan.PlanID, plan.Environment, environment, plan.Environment)
 }
 
 // planSource renders a plan's provenance the way the status list renders an

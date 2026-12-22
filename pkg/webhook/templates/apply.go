@@ -131,19 +131,9 @@ func progressUnit(tables []TableProgressData) string {
 	return "statement"
 }
 
-// changesTable reports whether a row's statement changes a table. A row with
-// no recorded action predates the action column and is read as a table, as it
-// always was.
+// changesTable reports whether a row's statement changes a table.
 func changesTable(t TableProgressData) bool {
-	if t.ChangeType == "" {
-		return true
-	}
-	switch ddl.OpToStatementType(t.ChangeType) {
-	case ddl.StatementCreateTable, ddl.StatementAlterTable, ddl.StatementDropTable,
-		ddl.StatementRenameTable, ddl.StatementTruncateTable:
-		return true
-	}
-	return false
+	return presentation.ChangesTable(t.ChangeType)
 }
 
 // countReadyForCutover returns how many rows are parked at the cutover
@@ -239,6 +229,13 @@ type ApplyStatusCommentData struct {
 	// Empty outside the revert window or for engines without one.
 	RevertExpiresAt string
 
+	// ResumeWindow is how long a stopped apply can wait and still resume from
+	// where it stopped, as its engine read it when the stop took effect. The
+	// stopped footer states it, and offers a new apply once the window has
+	// closed, since SchemaBot refuses a start then. Zero when the engine
+	// reported none.
+	ResumeWindow apitypes.ResumeWindow
+
 	// Tenant is the deployment's tenant identity, appended as --tenant to every
 	// pasteable command hint so copied commands address this deployment in
 	// tenant mode. Empty on single-tenant deployments, leaving hints unchanged.
@@ -270,6 +267,10 @@ type ApplyStatusCommentData struct {
 	// operator stopped it or it is not stopped. A stopped comment says so
 	// above its resume command.
 	StoppedByFreeze *apitypes.FreezeStopRef
+
+	// CutoverFreeze says whether a freeze holds the cutover the footer offers,
+	// for an apply waiting for its cutover command.
+	CutoverFreeze CutoverFreeze
 
 	// SkipRevert reports whether the apply was started with --skip-revert (the
 	// apply's durable skip-revert option). Before cutover it is listed on the
@@ -1632,18 +1633,18 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 	}
 	switch data.State {
 	case state.Apply.WaitingForDeploy:
-		writeFooterAction(sb, "To deploy:", AppendTenantFlag(fmt.Sprintf("schemabot cutover %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+		writeCutoverFooterAction(sb, "To deploy:", "this cutover", data.ApplyID, data.Environment, data.Tenant, data.CutoverFreeze)
 	case state.Apply.WaitingForCutover:
 		if data.DeferCutover {
-			writeFooterAction(sb, "To proceed with cutover:", AppendTenantFlag(fmt.Sprintf("schemabot cutover %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+			writeCutoverFooterAction(sb, "To proceed with cutover:", "this cutover", data.ApplyID, data.Environment, data.Tenant, data.CutoverFreeze)
 		} else {
 			sb.WriteString("\n---\n\n")
-			sb.WriteString("SchemaBot triggers cutover automatically — no action needed.\n")
+			sb.WriteString("SchemaBot runs the cutover automatically. No action is needed.\n")
 		}
 	case state.Apply.Recovering:
 		sb.WriteString("\n---\n\n")
 		if pct, ok := recoveringCopyPercent(data.Tables); ok {
-			fmt.Fprintf(sb, "Recovering after restart. Row copy is in progress (%s); once recovery completes, progress returns to the normal row-copy view.\n", pct)
+			fmt.Fprintf(sb, "Recovering after restart. Row copy is in progress (%s). Once recovery completes, progress returns to the normal row-copy view.\n", pct)
 		} else {
 			sb.WriteString("Recovering after restart. Cutover will be available once recovery completes.\n")
 		}
@@ -1668,8 +1669,7 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 		writeStopOrCancelFooterAction(sb, data,
 			retryInterruptedNote+" To stop retrying:", retryInterruptedNote+" To cancel it:", retryInterruptedNote)
 	case state.Apply.Stopped:
-		writeStoppedByFreeze(sb, data.StoppedByFreeze)
-		writeMemberFooterAction(sb, data, "Paused — to resume from where it stopped:", AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+		writeStoppedFooter(sb, data)
 	case state.Apply.Cancelled:
 		sb.WriteString("\n---\n\n")
 		sb.WriteString("This schema change was cancelled and cannot be resumed. Open a new schema change to apply it again.\n")
@@ -1681,7 +1681,7 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 		fmt.Fprintf(sb, "\nTo revert:\n```\n%s\n```\n", AppendTenantFlag(fmt.Sprintf("schemabot revert %s -e %s", data.ApplyID, data.Environment), data.Tenant))
 	case state.Apply.SkippingRevert:
 		sb.WriteString("\n---\n\n")
-		sb.WriteString("Skip-revert was requested — closing the revert window and making this schema change permanent. This can no longer be reverted.\n")
+		sb.WriteString("Skip-revert was requested. SchemaBot is closing the revert window and making this schema change permanent. This can no longer be reverted.\n")
 	}
 }
 
@@ -1753,9 +1753,9 @@ func writeSummaryCompleted(sb *strings.Builder, data ApplyStatusCommentData, tot
 func completedOutcomeMessage(singular, rollback bool) string {
 	if rollback {
 		if singular {
-			return "Rolled back successfully — the schema change has been reverted."
+			return "Rolled back successfully. The schema change has been reverted."
 		}
-		return "Rolled back successfully — the schema changes have been reverted."
+		return "Rolled back successfully. The schema changes have been reverted."
 	}
 	if singular {
 		return "Applied successfully — your schema change is live!"
@@ -1806,18 +1806,34 @@ const failedRollbackFooterLabel = presentation.RollbackFailedLeftInPlace +
 	" Push, then run:"
 
 // failedFooterLabel is the label over the command that recovers a failed
-// apply: a retry, or for a rollback the steps that finish the undo.
-func failedFooterLabel(rollback bool) string {
+// apply: a retry, or for a rollback the steps that finish the undo. rows say
+// what the failed apply already changed; nil leaves that out.
+func failedFooterLabel(rollback bool, rows []presentation.RetryRow) string {
 	if rollback {
 		return failedRollbackFooterLabel
 	}
-	return presentation.RetryLabel + ":"
+	return presentation.RetryLabel(presentation.RetryScope(rows, ui.CodeSpan)) + ":"
+}
+
+// retryRows reads the comment's tables for the retry guidance. A table
+// whose constraints were removed is not done: its change is not whole.
+func retryRows(tables []TableProgressData) []presentation.RetryRow {
+	rows := make([]presentation.RetryRow, len(tables))
+	for i, t := range tables {
+		rows[i] = presentation.RetryRow{
+			Namespace:  t.Namespace,
+			Table:      t.TableName,
+			ChangeType: t.ChangeType,
+			Done:       state.NormalizeTaskStatus(t.Status) == state.Task.Completed && !t.ConstraintsRemoved,
+		}
+	}
+	return rows
 }
 
 // writeFailedFooterAction writes the command that recovers a failed apply.
 func writeFailedFooterAction(sb *strings.Builder, data ApplyStatusCommentData) {
 	command := AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant)
-	writeMemberFooterAction(sb, data, failedFooterLabel(data.Rollback), command)
+	writeMemberFooterAction(sb, data, failedFooterLabel(data.Rollback, retryRows(data.Tables)), command)
 }
 
 // writeTablesStoppedAtCutover explains, under a failed apply's error, the
@@ -1838,8 +1854,52 @@ func writeSummaryStopped(sb *strings.Builder, data ApplyStatusCommentData, compl
 	}
 
 	writeSummaryTableList(sb, data, budget)
+	writeStoppedFooter(sb, data)
+}
+
+// pausedStartLabel introduces the start command of a stopped apply whose
+// engine reported no window to resume.
+const pausedStartLabel = "Paused — to resume from where it stopped:"
+
+// writeStoppedFooter writes a stopped apply's footer: the freeze that stopped
+// it, then the start command introduced by how long the apply can wait and
+// still resume. The comment is not updated while the apply stays stopped, so
+// the deadline is given as a time rather than a countdown that would go stale,
+// and in UTC, since its readers share no time zone. A comment drawn after the
+// deadline says the checkpoint expired.
+func writeStoppedFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 	writeStoppedByFreeze(sb, data.StoppedByFreeze)
-	writeMemberFooterAction(sb, data, "Paused — to resume from where it stopped:", AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", data.ApplyID, data.Environment), data.Tenant))
+	note := presentation.ReadResumeWindow(data.ResumeWindow, presentation.ResumeWindowClock{Now: NowFunc()})
+	command := stoppedNextCommand(note, data.ApplyID, data.Environment, data.Tenant)
+	if note.IsZero() {
+		writeMemberFooterAction(sb, data, pausedStartLabel, command)
+		return
+	}
+	line := resumeWindowMarkdown(note)
+	if data.InRolloutSection {
+		// A rollout member's section carries no command: the rollout's own
+		// footer offers the one start command for the whole apply.
+		fmt.Fprintf(sb, "\n%s\n", line)
+		return
+	}
+	writeFooterAction(sb, line, command)
+}
+
+// stoppedNextCommand is the command under a stopped apply: start, which
+// resumes it, or a new apply once its checkpoint has expired, since SchemaBot
+// refuses the start then and the new apply takes the stopped one's copy over.
+func stoppedNextCommand(note presentation.ResumeWindowNote, applyID, environment, tenant string) string {
+	if note.Expired {
+		return TenantCommand("schemabot apply", environment, tenant)
+	}
+	return AppendTenantFlag(fmt.Sprintf("schemabot start %s -e %s", applyID, environment), tenant)
+}
+
+// resumeWindowMarkdown renders a stopped apply's window to resume as one
+// markdown line: the deadline in bold, and the checkpoint linked to the page
+// that explains it.
+func resumeWindowMarkdown(n presentation.ResumeWindowNote) string {
+	return "**" + n.Lead + "**" + n.Before + "[" + n.LinkText + "](" + ui.ResumeWindowDocURL + ")" + n.After
 }
 
 // writeSummaryCancelled renders the terminal summary for a cancelled schema
@@ -2213,6 +2273,11 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		SkipRevert:   resp.Options["skip_revert"] == "true",
 	}
 	data.RevertExpiresAt = resp.Metadata["revert_expires_at"]
+	if window, err := apitypes.ParseResumeWindow(resp.Metadata); err != nil {
+		slog.Warn("progress comment omits the resume window because the progress metadata is malformed", "apply_id", resp.ApplyID, "error", err)
+	} else {
+		data.ResumeWindow = window
+	}
 	if step, err := apitypes.ParseProgressStep(resp.Metadata); err != nil {
 		slog.Warn("progress comment omits the statement position because the progress metadata is malformed", "apply_id", resp.ApplyID, "error", err)
 	} else {
@@ -2239,30 +2304,9 @@ func ApplyStatusFromProgress(resp *apitypes.ProgressResponse, requestedBy string
 		if t.TableName == "" {
 			continue
 		}
-		row := TableProgressData{
-			TableName:       t.TableName,
-			Namespace:       t.Keyspace,
-			DDL:             t.DDL,
-			Status:          shownStatuses[i],
-			RowsCopied:      t.RowsCopied,
-			RowsTotal:       t.RowsTotal,
-			PercentComplete: int(t.PercentComplete),
-			ETASeconds:      t.ETASeconds,
-			IsInstant:       t.IsInstant,
-			ChangeType:      t.ChangeType,
-			EstimatedBytes:  t.EstimatedBytes,
-			EstimatedRows:   t.EstimatedRows,
-
-			RowsTotalPlanned:    t.RowsTotalPlanned,
-			ChecksumRowsChecked: t.ChecksumRowsChecked,
-			ChecksumRowsTotal:   t.ChecksumRowsTotal,
-			Throttled:           t.Throttled,
-			ThrottleReason:      t.ThrottleReason,
-			ConstraintsRemoved:  t.ConstraintsRemoved,
-			Shards:              shardProgressFromResponse(t.Shards),
-			PlannedShards:       int(t.PlannedShards),
-			Started:             t.StartedAt != "",
-		}
+		row := TableProgressFromResponse(t)
+		row.Status = shownStatuses[i]
+		row.Shards = shardProgressFromResponse(t.Shards)
 		rows, err := RowsPerStatement(resp.DatabaseType, t.TableName, row)
 		if err != nil {
 			slog.Warn("progress comment renders a table as one row: its DDL could not be read as one row per statement",

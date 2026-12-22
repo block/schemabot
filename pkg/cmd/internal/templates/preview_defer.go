@@ -166,10 +166,11 @@ func previewDeferStoppedOutput() {
 	// In defer-cutover (atomic) mode, when stopped ALL tables show as stopped
 	// because they all share the same atomic state - no individual completion
 	data := ProgressData{
-		State:     state.Apply.Stopped,
-		Engine:    "Spirit",
-		ApplyID:   "apply-a1b2c3d4e5f6",
-		StartedAt: previewTime.Add(-8 * time.Minute).Format(time.RFC3339),
+		State:       state.Apply.Stopped,
+		Engine:      "Spirit",
+		ApplyID:     "apply-a1b2c3d4e5f6",
+		Environment: "staging",
+		StartedAt:   previewTime.Add(-8 * time.Minute).Format(time.RFC3339),
 		Tables: []TableProgress{
 			{
 				TableName:       "orders",
@@ -201,8 +202,6 @@ func previewDeferStoppedOutput() {
 		},
 	}
 	WriteProgress(data)
-
-	fmt.Print(FormatNextCommand(ResumeLabel, ControlCommand("start", "<apply_id>", "staging")))
 }
 
 func previewDeferDetachedOutput() {

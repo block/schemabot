@@ -229,7 +229,17 @@ databases:
 ```
 
 This enables command permissions: `myorg/db-admins` can operate any database,
-and `myorg/payments-operators` can operate `payments`.
+and `myorg/payments-operators` can operate `payments`. The control commands use
+the same check as apply; [Who can run control commands](#control-commands)
+compares this with the CLI and API.
+
+One server can serve repositories in several GitHub organizations and list
+teams from each. A PR uses only the teams of its own repository's
+organization: they decide who may run commands and approve, and they are the
+only teams its comments list. SchemaBot reads team membership through the
+repository's installation, which can read only its own organization's teams.
+[Example: repositories in two GitHub organizations](#example-repositories-in-two-github-organizations)
+shows the configuration.
 
 You can configure two separate checks:
 
@@ -353,6 +363,60 @@ where a database's schema may be declared, not who may edit application code.
 Use GitHub review rules or CODEOWNERS for code ownership. The operator grant
 is per database, not per directory or environment; it covers that database's
 configured environments. Keep review requirements separate from the grant.
+
+#### Example: repositories in two GitHub organizations
+
+Suppose one server serves `acme/payments` and `octocat/storefront`, the
+GitHub App is installed in both organizations, and both repositories change
+the `orders` database. Each list a PR uses names a team from each
+organization, so a PR of either one has teams it can check:
+
+```yaml
+repos:
+  acme/payments:
+    admin_teams: [acme/payments-maintainers]
+  octocat/storefront:
+    admin_teams: [octocat/storefront-maintainers]
+
+pr_command_authorization:
+  enabled: true
+  admin_teams: [acme/db-admins, octocat/db-admins]
+
+review_policy:
+  enabled: true
+  admin_teams: [acme/db-admins, octocat/db-admins]
+
+freeze:
+  github_teams: [acme/incident-commanders, octocat/incident-commanders]
+
+databases:
+  orders:
+    type: mysql
+    allowed_repos: [acme/payments, octocat/storefront]
+    operator_teams: [acme/orders-operators, octocat/orders-operators]
+    environments:
+      staging:
+        dsn: "env:ORDERS_STAGING_DSN"
+```
+
+On every PR, SchemaBot keeps the teams whose organization is the
+repository's owner and skips the rest. An `octocat/storefront` PR checks
+`octocat/db-admins`, `octocat/storefront-maintainers`,
+`octocat/orders-operators`, and `octocat/incident-commanders`, and its
+comments name only those teams. Users are not tied to an organization, so
+`admin_users` and `operator_users` count on every PR.
+
+| Situation | Result |
+|---|---|
+| An `octocat/orders-operators` member comments `schemabot apply` on an `octocat/storefront` PR | The operator grant allows the command |
+| An `acme/db-admins` member, in no `octocat` team, comments on the same PR | Command authorization denies it: `acme` teams are not checked on `octocat` PRs |
+| `orders` and every admin list name only `acme` teams | A command on an `octocat` PR is denied with a reply that says every allowed team belongs to another organization, and the review gate's check says the same |
+| `freeze.github_teams` names only `acme` teams | Nobody can approve a freeze override from an `octocat` PR, and the reply says so |
+| `repos.octocat/storefront.admin_teams` names an `acme` team | The server refuses to start, because that team could never act on the repository's PRs |
+
+The deployment-wide lists and a database's `operator_teams` may mix
+organizations. A repository's `admin_teams` may not: they apply only to that
+repository's PRs, so every team in them must belong to its organization.
 
 ### Check the GitHub connection
 
@@ -698,7 +762,7 @@ In this example:
 - Other users cannot write unless you [grant database access](#per-database-operator-scoping)
 
 To limit readers too, put their group names in `read_groups`. Members of
-`write_groups` or any database's `operator_groups` also have read access;
+`write_groups` or any database's `operator_groups` or `control_groups` also have read access;
 you do not need to list them twice. Read access covers the entire deployment,
 not just the databases a team may change.
 
@@ -723,13 +787,16 @@ identity and port-forwarding considerations.
 
 ### What read and write access include
 
-Before granting access, choose what the caller needs to do. The API has two
+Before granting access, choose what the caller needs to do. The API has three
 permission levels, called **tiers** in configuration and logs:
 
 | Access | Operations |
 |---|---|
 | Read | List databases, pull live schemas, view stored plans, status, progress, logs, history, locks, and environment freezes |
-| Write | Create plans, apply changes, stop or resume work, run a cutover, cancel, revert, skip revert, roll back, acquire or release locks, set or lift environment freezes, change settings, run check or webhook maintenance, and inspect or converge SchemaBot's own storage schema |
+| Control | Stop or resume work, run a cutover, cancel, release a paused rollout, revert, and skip the revert, all on a change that was already applied |
+| Write | Create plans, apply changes, everything in Control, roll back, acquire or release locks, set or lift environment freezes, change settings, run check or webhook maintenance, and inspect or converge SchemaBot's own storage schema |
+
+Each level includes the ones above it.
 
 Creating a plan requires write access because it stages a change. Reading a
 plan that already exists requires only read access.
@@ -743,7 +810,8 @@ restricted to one database. Per-database and per-environment permissions apply
 to writes under `forward_auth`.
 
 In the route rules, `GET` and `HEAD` requests are reads, as is `POST /api/pull`.
-Other requests require write access by default.
+`POST` to `/api/stop`, `/api/start`, `/api/cutover`, `/api/cancel`,
+`/api/release`, `/api/revert`, and `/api/skip-revert` is control. Other requests require write access by default.
 
 `POST /api/storage/schema/plan` reads without changing anything, and still
 requires write access under that default. It reports the internal shape of
@@ -797,6 +865,81 @@ There are two details to account for:
   operator can release a lock only when it was taken by a member of one of
   their operator groups for that database; any other lock, and forcing a
   release, requires an admin.
+
+<a id="per-database-control"></a>
+
+### Let a team control its own changes
+
+A team that cannot apply from the CLI may still need to stop its own schema
+change when it strains the database, or start it again later. Add the team's
+group to the database's `control_groups`:
+
+```yaml
+databases:
+  payments:
+    type: mysql
+    control_groups: [myorg/payments-oncall]
+```
+
+Members can run every [control command](#control-commands) on `payments`
+changes in every environment the database has, and can read everything other
+readers can. They cannot plan, apply, or roll back, and they cannot control
+another database's changes. Every change they control was already reviewed and
+applied, so the grant needs no `operator_environments` entry.
+
+Two of the commands reach further than a stop. `release` lets a rollout that
+paused after a failed deployment go on to its remaining deployments, which
+applies the reviewed DDL to more targets. `skip-revert` gives up the revert
+window for good. Grant `control_groups` to a team you trust with both.
+
+A group can be in both `operator_groups` and `control_groups`. It then plans
+and applies only in the `operator_environments`, and runs the control commands
+on the database's changes in every environment:
+
+```yaml
+databases:
+  payments:
+    type: mysql
+    operator_groups: [myorg/payments-team]
+    control_groups: [myorg/payments-team]
+```
+
+The grant needs an identity the proxy verified. A request with
+caller-supplied identity headers, such as one through a port-forward, cannot
+use it. Configuring `control_groups` with another auth type is a startup error.
+
+<a id="control-commands"></a>
+
+### Who can run control commands
+
+The control commands act on a schema change that was already reviewed and
+applied: `stop`, `start`, `cutover`, `cancel`, `release` (let a rollout paused
+by a failed deployment go on), `revert`, and `skip-revert`. None of them brings
+in a change that was not reviewed. `rollback` plans a new change, so it is not
+a control command: it needs the same access as plan and apply.
+
+A control command reaches SchemaBot through a PR comment or through the CLI
+and API, and each path has its own check:
+
+| | PR comment | CLI and API |
+|---|---|---|
+| Identity checked | The comment author's GitHub account | The caller's identity from the server's `auth` settings |
+| Who may run it | Whoever may apply on the PR: `pr_command_authorization` admin teams and users, the repository's admins, and the database's `operator_teams` and `operator_users`. An App runs it only when the database lists it in `command_apps`. | Anyone with write access (`write_groups`, an OIDC admin group, a write token); a database's `operator_groups` in its `operator_environments`; a database's `control_groups` in every environment |
+| Which apply | One recorded on that PR, named by its apply ID | Any apply, named by its apply ID, checked against the database and environment it ran in |
+| With no check configured | With `pr_command_authorization` off, anyone who can comment on the PR | With `auth.type: none`, anyone who can reach the server |
+
+The PR path has no separate control level: a team that can stop a change on a
+PR can also apply there. The CLI and API path does, so a team can be allowed to
+control its database's changes without being allowed to plan or apply. See
+[Let a team control its own changes](#per-database-control).
+
+Locks are not control commands. Releasing a lock decides whose change goes
+next, so it stays with the people who can apply; see
+[Lock through the interface that owns the change](locks.md#lock-through-the-interface-that-owns-the-change).
+
+Configure the path your teams use, and both if they use both. A GitHub team
+in `operator_teams` grants nothing through the CLI, and a proxy group in
+`control_groups` grants nothing on a PR.
 
 <a id="calling-schemabot-as-a-service"></a>
 
@@ -1010,8 +1153,10 @@ Use these counters to see which requests are allowed or denied. The
 
 Filter by `decision` and `reason` to investigate denials. For example,
 `decision=deny` with `reason=not_admin` on the API auth counter means callers
-lacked admin access. These are metric attributes; the query syntax depends on
-your monitoring system.
+lacked admin access. On the [control commands](#control-commands), a denial
+reports `reason=not_controller` instead: the caller is in no write group,
+operator group, or control group. These are metric attributes; the query
+syntax depends on your monitoring system.
 
 Use the matching server logs to investigate individual requests. Some
 requests are denied before SchemaBot knows the target database, so that
@@ -1135,4 +1280,4 @@ API authentication does not cover every connection to SchemaBot:
 If you use gRPC mode, SchemaBot connects to the data planes listed in
 `tern_deployments` without adding authentication or encryption itself. Use
 network restrictions and, where needed, a service mesh with mTLS to protect
-those connections. See [configuration](configuration.md) for deployment modes.
+those connections. See [Connecting through a service mesh or gateway](configuration.md#connecting-through-a-service-mesh-or-gateway) for what the client sends, and [configuration](configuration.md) for deployment modes.

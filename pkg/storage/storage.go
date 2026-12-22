@@ -212,7 +212,10 @@ type LockStore interface {
 	// one intent can never overwrite an intent another command pinned since.
 	// A lock released since a non-empty observedPendingPlanID was observed
 	// also returns ErrLockIntentChanged and re-creates nothing: the pin the
-	// caller planned against is gone.
+	// caller planned against is gone. A non-zero lock.ID names the row the
+	// caller observed: only that row is re-pinned, and a lock released or
+	// replaced since returns ErrLockIntentChanged and is never re-created,
+	// whatever pin was observed.
 	AcquireIfPendingPlanID(ctx context.Context, lock *Lock, observedPendingPlanID string) error
 
 	// Release releases a lock. Only succeeds if caller is the owner.
@@ -380,9 +383,23 @@ type CheckStore interface {
 	// hold the values stored.
 	BlockStaleStartedApply(ctx context.Context, check *Check, headSHA string) (bool, error)
 
+	// SettleRemovedSchemaWithNoOpPlan passes the row of an apply that settled
+	// after the pull request stopped changing its database, once a plan of
+	// the database at check.HeadSHA found the target matches what the pull
+	// request declares. It writes only while the row is still that block:
+	// completed with SchemaRemovedAfterApplyStartedBlockingReason, on
+	// check.HeadSHA, owned by applyID. Any other write that landed since the
+	// caller read the row wins, and an ordered plan older than the row's
+	// stored position is refused (MG-4). The settled row releases the apply's
+	// ownership and records no change, like a plan-only row the pull request
+	// no longer changes. Returns true when the row was settled.
+	SettleRemovedSchemaWithNoOpPlan(ctx context.Context, check *Check, applyID int64, order PlanOrder) (bool, error)
+
 	// MarkPlanPending inserts a blocking placeholder or invalidates a successful
 	// result before retrying a failed plan. Existing blocking state and apply
 	// ownership are preserved; only a replacement result may restore success.
+	// The placeholder's summary is check.ChangeSummary when it is set, and
+	// PlanPendingSummary otherwise.
 	MarkPlanPending(ctx context.Context, check *Check) error
 
 	// ClearAggregateBlock clears the blocking reason on stored aggregate check
@@ -1036,8 +1053,13 @@ type WebhookEventStore interface {
 	// reopenTerminalWebhookEvent), so this sweep is the automatic complement: it
 	// terminalizes rows nobody redelivered, emitting each as a durable failure
 	// (for metrics/alerting) and draining the stuck-processing gauge without
-	// operator action. Returns the number of rows terminated.
-	TerminateStuckProcessing(ctx context.Context, reason string) (int64, error)
+	// operator action. Returns exactly the rows this call terminated, as they
+	// were read just before the update, so the caller can answer a command that
+	// would otherwise never hear back. A row that another caller terminated or a
+	// redelivery reopened first is not returned, so one row is handed to one
+	// caller. When it fails part-way, the rows already terminated are returned
+	// together with the error.
+	TerminateStuckProcessing(ctx context.Context, reason string) ([]*WebhookEvent, error)
 
 	// DeleteTerminalOlderThan deletes at most limit rows that are in a terminal
 	// state (WebhookEventStatesTerminal) and were received more than age ago,
@@ -2053,6 +2075,8 @@ type TaskStore interface {
 	// fails closed with ErrApplyLeaseLost. On conflict the row is rewritten
 	// through Update: identity is preserved, and the statement text follows
 	// the caller's task like every other mutable column.
+	// Documented in docs/storage-schema.md (What the `tasks.shard` column holds);
+	// update it in the same change.
 	UpsertShardProgress(ctx context.Context, task *Task) error
 
 	// GetByApplyID returns all tasks for an apply, in creation order — the

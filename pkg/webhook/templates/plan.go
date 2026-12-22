@@ -51,6 +51,18 @@ type LintViolationData struct {
 	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
 	// finding was raised in, set when the plan covers more than one.
 	Namespace string
+	// Namespaces names every namespace that raised the finding, once the
+	// section has folded the copies each namespace raised into one finding.
+	Namespaces []string
+	// TotalNamespaces is how many namespaces the plan's findings can be raised
+	// in, when the finding's line names the namespaces it holds in: a plan in
+	// which one target runs work in several namespaces. Zero otherwise, as in
+	// a plan whose targets each run it in a namespace of their own, where the
+	// targets a finding names already say where it holds.
+	TotalNamespaces int
+	// namespaceNoun is what the plan calls its namespaces, set with
+	// TotalNamespaces.
+	namespaceNoun presentation.Noun
 	// TieValues lists, for a finding that stands for a whole cross-table tie,
 	// each value the column takes with the tables that take it. The section
 	// sets it when it folds a tie; it is empty otherwise.
@@ -68,7 +80,7 @@ func foldLintTies(warnings []LintViolationData) []LintViolationData {
 				Table:     w.Table,
 				Column:    w.Column,
 				Context:   w.Context,
-				Namespace: w.Namespace,
+				Namespace: lintNamespacesKey(w),
 				Scope:     fmt.Sprintf("%d:%s", w.TotalTargets, strings.Join(w.Targets, ",")),
 			}
 		},
@@ -111,6 +123,55 @@ type UnsafeChangeData struct {
 	// VSchemaNamespace names the namespace whose VSchema this change alters.
 	// Empty for a change to a table.
 	VSchemaNamespace string
+	// Namespace is the namespace whose plan carries this change. Empty when
+	// unknown.
+	Namespace string
+	// Namespaces names every namespace whose plan carries this same change,
+	// once FoldUnsafeNamespaces merged their copies, so a change a database
+	// runs in each of its schemas is listed once.
+	Namespaces []string
+	// TotalNamespaces is how many namespaces the plan changes, so the line
+	// reads "in all 8 schemas" or "in 3 of 8 schemas". Zero when the plan
+	// changes one namespace, whose name the line leaves out.
+	TotalNamespaces int
+	// NamespaceNoun is what the plan calls its namespaces, set with
+	// TotalNamespaces.
+	NamespaceNoun presentation.Noun
+}
+
+// NamespaceNounFor is what a plan calls its namespaces: the schemas of a
+// MySQL or PostgreSQL database, the keyspaces of a Vitess or Strata one.
+func NamespaceNounFor(isMySQL bool, databaseType string) presentation.Noun {
+	if isMySQL {
+		return presentation.SchemaNoun
+	}
+	return presentation.NamespaceNounFor(databaseType)
+}
+
+// FoldUnsafeNamespaces merges the unsafe changes that differ only in their
+// namespace into one change naming each namespace that carries it. total is
+// how many namespaces the plan changes; when it is one or fewer, no line
+// names a namespace and the changes are returned as they are.
+func FoldUnsafeNamespaces(changes []UnsafeChangeData, noun presentation.Noun, total int) []UnsafeChangeData {
+	if total <= 1 {
+		return changes
+	}
+	folds := presentation.FoldNamespaces(changes,
+		func(c UnsafeChangeData) string { return c.Namespace },
+		func(c UnsafeChangeData) string {
+			return fmt.Sprintf("%q %q %q %q %q %d %q %d %q", c.Table, c.Reason, c.DDL, c.ChangeType, c.Shards, c.TotalShards, c.Targets, c.TotalTargets, c.VSchemaNamespace)
+		})
+	folded := make([]UnsafeChangeData, 0, len(folds))
+	for _, fold := range folds {
+		c := fold.Item
+		if len(fold.Namespaces) > 0 {
+			c.Namespaces = fold.Namespaces
+			c.TotalNamespaces = total
+			c.NamespaceNoun = noun
+		}
+		folded = append(folded, c)
+	}
+	return folded
 }
 
 // BlockedChangeData is a planned change the engine deterministically refuses:
@@ -150,6 +211,12 @@ type BlockedChangeData struct {
 	// (apitypes.BlockedChange.WithoutStatement), which the plan summary counts
 	// as refused changes.
 	WithoutStatement int
+	// Namespaces, TotalNamespaces, and NamespaceNoun mirror
+	// DirectChangeData's, so the two disclosures keep one shape. A refused
+	// change leaves them empty and names its namespace in Table.
+	Namespaces      []string
+	TotalNamespaces int
+	NamespaceNoun   presentation.Noun
 }
 
 // DirectChangeData is a planned change the database's direct execution policy
@@ -184,6 +251,50 @@ type DirectChangeData struct {
 	Statements       []string
 	Unrefused        int
 	WithoutStatement int
+	// Namespaces names every namespace whose plan runs this same change
+	// directly, once FoldDirectNamespaces merged their copies, so a change a
+	// database runs in each of its schemas is listed once.
+	Namespaces []string
+	// TotalNamespaces is how many namespaces the plan changes, so the line
+	// reads "in all 8 schemas" or "in 3 of 8 schemas". Zero when the line
+	// names no namespace.
+	TotalNamespaces int
+	// NamespaceNoun is what the plan calls its namespaces, set with
+	// TotalNamespaces.
+	NamespaceNoun presentation.Noun
+}
+
+// FoldDirectNamespaces merges the direct changes that differ only in their
+// namespace into one change naming each namespace that runs it, as
+// FoldUnsafeNamespaces does for unsafe changes. total is how many namespaces
+// the plan changes. Changes that all hold in one namespace are returned as
+// they are, since their table needs no namespace beside it.
+func FoldDirectNamespaces(changes []DirectChangeData, noun presentation.Noun, total int) []DirectChangeData {
+	if !directChangesSpanNamespaces(changes) {
+		return changes
+	}
+	folds := presentation.FoldNamespaces(changes,
+		func(c DirectChangeData) string { return c.Namespace },
+		func(c DirectChangeData) string {
+			return fmt.Sprintf("%q %q %d %q %d %q %d", c.Table, c.Reason, max(c.Steps, 1), c.Shards, c.TotalShards, c.Targets, c.TotalTargets)
+		})
+	folded := make([]DirectChangeData, 0, len(folds))
+	for _, fold := range folds {
+		c := fold.Item
+		c.Namespaces = fold.Namespaces
+		c.TotalNamespaces = max(total, len(fold.Namespaces))
+		c.NamespaceNoun = noun
+		folded = append(folded, c)
+	}
+	return folded
+}
+
+// directChangesSpanNamespaces reports whether the changes are read from more
+// than one namespace.
+func directChangesSpanNamespaces(changes []DirectChangeData) bool {
+	return slices.ContainsFunc(changes, func(c DirectChangeData) bool {
+		return c.Namespace != changes[0].Namespace
+	})
 }
 
 // AttributedChangeData is a table carrying a planned destructive change that
@@ -423,6 +534,9 @@ type PlanCommentData struct {
 	// rollback restores from quarantine, rows included, before it runs
 	// anything else.
 	RollbackRestores []*apitypes.RollbackRestore
+	// RollbackEmptyTables lists, on a rollback plan comment only, the dropped
+	// tables the rollback creates again without their rows, and why.
+	RollbackEmptyTables []*apitypes.RollbackEmptyTable
 
 	// ApplyAuthorization lists who may run the apply the comment offers. Nil
 	// when PR command authorization is off or the reader may run the apply.
@@ -1044,7 +1158,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 		// A plan with nothing to run can still carry a finding, such as an
 		// enum label the file dropped that stays on the type, and the reader
 		// needs it most when the plan otherwise reads as matching the file.
-		if lint := planLint(data.LintViolations, data.DeploymentDrift); !data.IsLocked && len(lint) > 0 {
+		if lint := planLint(data); !data.IsLocked && len(lint) > 0 {
 			sb.WriteString("\n")
 			writeLintViolationsWithin(&sb, lint, budget, planCommandFor(data.CLIName, data.Environment))
 		}
@@ -1131,7 +1245,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// locked apply comment where they are noise (the operator already reviewed
 	// them at plan time).
 	if !data.IsLocked {
-		writePlanWideLint(&sb, data.LintViolations, data.DeploymentDrift, budget, data.CLIName, data.Environment)
+		writePlanWideLint(&sb, data, budget)
 	}
 	writeRelatedGuidance(&sb, data.disclosesEverySeverity())
 
@@ -1342,7 +1456,7 @@ func writeWhoCanApply(sb *strings.Builder, database string, auth *ApplyAuthoriza
 	}
 	operators, others := auth.OperatorPrincipals, auth.OtherPrincipals
 	if len(operators) == 0 && len(others) == 0 {
-		fmt.Fprintf(sb, "\n🔐 No team or user can run `schemabot apply` for %s yet. Ask a SchemaBot admin to configure its operators.\n", ui.CodeSpan(database))
+		fmt.Fprintf(sb, "\n🔐 No team or user can run `schemabot apply` for %s yet. Name its `operator_teams` or `operator_users` in the server config.\n", ui.CodeSpan(database))
 		return
 	}
 	fmt.Fprintf(sb, "\n🔐 %s\n", whoCanApplySentence(database, auth.DeniedReader, append(append([]string{}, operators...), others...)))
@@ -2291,7 +2405,7 @@ func writeMultiEnvLint(sb *strings.Builder, data MultiEnvPlanCommentData, budget
 // one has something for the reader to act on.
 func AnyEnvHasLintFindings(data MultiEnvPlanCommentData) bool {
 	for _, plan := range data.Plans {
-		if plan != nil && len(planLint(plan.LintViolations, plan.DeploymentDrift)) > 0 {
+		if plan != nil && len(planLint(*plan)) > 0 {
 			return true
 		}
 	}
@@ -2315,7 +2429,7 @@ func multiEnvPlanLint(data MultiEnvPlanCommentData, env string) []LintViolationD
 	if !ok || plan == nil {
 		return nil
 	}
-	return planLint(plan.LintViolations, plan.DeploymentDrift)
+	return planLint(*plan)
 }
 
 // sameAttributedLintFinding reports whether two findings say the same thing
@@ -2778,30 +2892,30 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 		singleKeyspace = true
 	}
 
+	noun := NamespaceNounFor(data.IsMySQL, data.DatabaseType)
+	folds := foldKeyspaceChanges(data.Changes, !data.IsMySQL)
+
 	// The VSchema diff budget is per comment, not per keyspace: split it
-	// across the keyspaces that will render a diff so a multi-keyspace plan
-	// stays bounded.
+	// across the diffs that will render, one per fold of keyspaces sharing a
+	// diff, so a multi-keyspace plan stays bounded.
 	diffCount := 0
-	for _, ks := range data.Changes {
-		if ks.VSchemaChanged && !data.IsMySQL && ks.VSchemaDiff != "" {
+	for _, fold := range folds {
+		if ks := fold.Item; ks.VSchemaChanged && !data.IsMySQL && ks.VSchemaDiff != "" {
 			diffCount++
 		}
 	}
 	diffBudget := vschemaDiffBudget(diffCount)
-
-	for _, ks := range data.Changes {
+	total := 0
+	for _, fold := range folds {
+		total += len(fold.Namespaces)
+	}
+	for _, fold := range folds {
+		ks := fold.Item
 		hasVSchemaChanges := ks.VSchemaChanged && !data.IsMySQL
-		hasDDLChanges := len(ks.Statements) > 0 || len(ks.Shards) > 0
-		if !hasDDLChanges && !hasVSchemaChanges && !ks.Finalize {
-			continue
-		}
+		hasDDLChanges := keyspaceHasDDL(ks)
 
 		if !singleKeyspace {
-			label := "Keyspace"
-			if schemaNamespaces {
-				label = "Schema Name"
-			}
-			writeNamespaceLabel(sb, data, label, ui.CodeSpan(ks.Keyspace))
+			writeKeyspaceFoldLabel(sb, data, fold.Namespaces, presentation.NamespaceScope{Noun: noun, Total: total})
 		}
 
 		if hasVSchemaChanges {
@@ -2827,6 +2941,83 @@ func writeKeyspaceChanges(sb *strings.Builder, data PlanCommentData, budget *ddl
 	}
 }
 
+// foldKeyspaceChanges folds the keyspaces whose changes render identically,
+// so a database split into many schemas that runs the same change in each
+// shows that change once, headed by the schemas it runs in, and a schema whose
+// change differs stands on its own rather than among copies of the rest.
+// Keyspaces with nothing to render are left out; vschema says whether the
+// plan renders VSchema changes. countPlanDDLBlocks folds with this too, so
+// the DDL budget is shared across exactly the blocks the comment renders.
+func foldKeyspaceChanges(changes []KeyspaceChangeData, vschema bool) []presentation.NamespaceFold[KeyspaceChangeData] {
+	var withWork []KeyspaceChangeData
+	for _, ks := range changes {
+		if keyspaceHasWork(ks, vschema) {
+			withWork = append(withWork, ks)
+		}
+	}
+	return presentation.FoldNamespaces(withWork,
+		func(ks KeyspaceChangeData) string { return ks.Keyspace },
+		keyspaceWorkKey)
+}
+
+// keyspaceHasWork reports whether a keyspace has anything to render: DDL, a
+// VSchema change when the plan renders them, or a finalize.
+func keyspaceHasWork(ks KeyspaceChangeData, vschema bool) bool {
+	if keyspaceHasDDL(ks) || ks.Finalize {
+		return true
+	}
+	return vschema && ks.VSchemaChanged
+}
+
+// keyspaceHasDDL reports whether a keyspace has DDL to render, in its own
+// statements or on any of its shards.
+func keyspaceHasDDL(ks KeyspaceChangeData) bool {
+	return len(ks.Statements) > 0 || len(ks.Shards) > 0
+}
+
+// keyspaceWorkKey is everything the comment renders for a keyspace's changes
+// except the keyspace's name: its statements, what each is labelled with,
+// its shards, and its VSchema change. Two keyspaces with the same key render
+// the same blocks. Table sizes and collation changes are left out: they
+// render in sections of their own, which name each keyspace.
+func keyspaceWorkKey(ks KeyspaceChangeData) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "statements %q\n", ks.Statements)
+	for _, sh := range ks.Shards {
+		fmt.Fprintf(&b, "shard %q %t %q\n", sh.Shard, sh.Satisfied, sh.Statements)
+	}
+	for _, stmt := range keyspaceStatements(ks) {
+		fmt.Fprintf(&b, "statement %q table %q catalog %t refused %t notes %q\n",
+			stmt, ks.Tables[stmt], ks.CatalogOnly[stmt], ks.Refused[stmt], ks.Notes[stmt])
+	}
+	fmt.Fprintf(&b, "vschema %t %q finalize %t\n", ks.VSchemaChanged, ks.VSchemaDiff, ks.Finalize)
+	return b.String()
+}
+
+// writeKeyspaceFoldLabel labels the changes of a fold of keyspaces: by name
+// for one keyspace, as a list for a few, and for many as how many of the
+// plan's total they are, with the names in a collapsed grid beneath.
+func writeKeyspaceFoldLabel(sb *strings.Builder, data PlanCommentData, namespaces []string, scope presentation.NamespaceScope) {
+	label := "Keyspace"
+	if scope.Noun == presentation.SchemaNoun {
+		label = "Schema Name"
+	}
+	if len(namespaces) == 1 {
+		writeNamespaceLabel(sb, data, label, ui.CodeSpan(namespaces[0]))
+		return
+	}
+	label = "Keyspaces"
+	if scope.Noun == presentation.SchemaNoun {
+		label = "Schema Names"
+	}
+	if len(namespaces) <= shardNamesInlineLimit {
+		writeNamespaceLabel(sb, data, label, strings.Join(inlineCodeList(namespaces), ", "))
+		return
+	}
+	writeNamespaceLabel(sb, data, label, presentation.CoveragePhrase(scope.Noun, len(namespaces), scope.Total))
+	writeCollapsedNameGrid(sb, "", label, namespaces)
+}
+
 // keyspaceFinalizeNote is the plan comment's line for a keyspace whose only
 // work is the finalize the engine asked for. What finalizing does
 // is the engine's; the comment only says that it runs and when.
@@ -2836,10 +3027,12 @@ const keyspaceFinalizeNote = "_Finalized by the engine once every shard's DDL ha
 // changes — one per unsharded keyspace with statements and one per group of
 // shards that share a change — so the comment's DDL budget is shared across
 // exactly those sections. A section renders its statements as separate
-// blocks, but they draw on the section's share together.
-func countPlanDDLBlocks(changes []KeyspaceChangeData) int {
+// blocks, but they draw on the section's share together. isMySQL is the
+// plan's, so the keyspaces fold exactly as writeKeyspaceChanges folds them.
+func countPlanDDLBlocks(changes []KeyspaceChangeData, isMySQL bool) int {
 	count := 0
-	for _, ks := range changes {
+	for _, fold := range foldKeyspaceChanges(changes, !isMySQL) {
+		ks := fold.Item
 		if len(ks.Shards) == 0 {
 			if len(ks.Statements) > 0 {
 				count++
@@ -2855,41 +3048,40 @@ func countPlanDDLBlocks(changes []KeyspaceChangeData) int {
 	return count
 }
 
-// tableSizeEntry is one line of the size section: the table's display name,
-// qualified with its keyspace when the plan spans several, and its sizes.
+// tableSizeEntry is one line of the size section: the table's display name
+// and its sizes.
 type tableSizeEntry struct {
 	name string
-	// size is the table's estimate on a single-target plan.
+	// namespace names the one namespace the line's table is in, on a plan
+	// that sizes tables in several, and namespaceNoun is what the plan calls
+	// it. Empty otherwise.
+	namespace     string
+	namespaceNoun presentation.Noun
+	// size is the table's estimate when the line has one copy of the table.
 	size TableSizeData
-	// perTarget is each rollout target's estimate for the table, in rollout
-	// order, on a multi-target plan. Nil on a single-target plan, which names
-	// no target.
-	perTarget []TargetTableSize
+	// members is the table's estimate on each copy the line covers, in plan
+	// order: each rollout target that changes it on a multi-target plan, or
+	// each namespace that sizes it on a plan of several namespaces. Nil when
+	// the line has one copy, which names no member.
+	members []presentation.MemberTableSize
+	// memberNoun is what members are called, set with members.
+	memberNoun presentation.Noun
 }
 
-// multiTarget reports that the line is for a table a rollout changes.
-func (e tableSizeEntry) multiTarget() bool {
-	return e.perTarget != nil
+// coversMembers reports that the line covers the table on several targets or
+// in several namespaces, so its size clause names them.
+func (e tableSizeEntry) coversMembers() bool {
+	return e.members != nil
 }
 
-// memberSizes is each target's estimate for the table, in rollout order, in
-// the shape the shared size formatter takes.
-func (e tableSizeEntry) memberSizes() []presentation.MemberTableSize {
-	sizes := make([]presentation.MemberTableSize, len(e.perTarget))
-	for i, ts := range e.perTarget {
-		sizes[i] = presentation.MemberTableSize{Member: ts.Target, EstimatedBytes: ts.Size.EstimatedBytes}
-	}
-	return sizes
-}
-
-// rankBytes is the figure the section ranks the table by: its estimate, or on
-// a multi-target plan the total across the targets that report one. Nil when
-// no estimate is known.
+// rankBytes is the figure the section ranks the table by: its estimate, or,
+// for a line that covers several members, the total across the members that
+// report one. Nil when no estimate is known.
 func (e tableSizeEntry) rankBytes() *int64 {
-	if !e.multiTarget() {
+	if !e.coversMembers() {
 		return e.size.EstimatedBytes
 	}
-	total, sized := presentation.SumTableSizeBytes(e.memberSizes())
+	total, sized := presentation.SumTableSizeBytes(e.members)
 	if sized == 0 {
 		return nil
 	}
@@ -2897,12 +3089,12 @@ func (e tableSizeEntry) rankBytes() *int64 {
 }
 
 // hasAnyEstimate reports whether the line carries a byte estimate for at
-// least one target.
+// least one member.
 func (e tableSizeEntry) hasAnyEstimate() bool {
-	if !e.multiTarget() {
+	if !e.coversMembers() {
 		return hasSizeEstimate(e.size)
 	}
-	_, sized := presentation.SumTableSizeBytes(e.memberSizes())
+	_, sized := presentation.SumTableSizeBytes(e.members)
 	return sized > 0
 }
 
@@ -2913,9 +3105,9 @@ func (e tableSizeEntry) hasAnyEstimate() bool {
 // metadata-only statements renders no section at all, and neither does a plan
 // where no table has an estimate: an engine that does not estimate sizes
 // would otherwise show "unavailable" on every line, which reads as a failed
-// probe when none ran. Table names carry
-// their keyspace when the plan spans more than one keyspace with sizes, so a
-// shared table name stays unambiguous.
+// probe when none ran. When the plan sizes tables in more than one keyspace,
+// a table is listed once with its size in each keyspace that holds it, so a
+// table every schema changes reads as one line rather than one per schema.
 //
 // Up to presentation.TableSizesInlineLimit tables are listed in plan order;
 // past that the section collapses and lists the largest tables first. A rollout whose
@@ -2934,7 +3126,7 @@ func writeTableSizesSection(sb *strings.Builder, data PlanCommentData) {
 	if data.applyingWithoutConfirmation() {
 		return
 	}
-	entries := tableSizeEntries(data.Changes)
+	entries := tableSizeEntries(data.Changes, NamespaceNounFor(data.IsMySQL, data.DatabaseType))
 	var drift *DeploymentDriftData
 	switch {
 	case data.DeploymentDrift != nil && len(data.DeploymentDrift.TableSizes) > 0:
@@ -3015,25 +3207,74 @@ func primaryTargetSizeScope(drift *DeploymentDriftData, code func(string) string
 
 // tableSizeEntries flattens every keyspace's sized tables into section lines,
 // in plan order.
-func tableSizeEntries(changes []KeyspaceChangeData) []tableSizeEntry {
+//
+// When more than one keyspace sizes tables, a table held in several of them is
+// one line carrying its size in each, named with noun, and a table held in
+// one names that keyspace. A table on a sharded keyspace keeps a line of its
+// own, so its shard count stays beside its size.
+func tableSizeEntries(changes []KeyspaceChangeData, noun presentation.Noun) []tableSizeEntry {
 	keyspacesWithSizes := 0
 	for _, ks := range changes {
 		if len(ks.TableSizes) > 0 {
 			keyspacesWithSizes++
 		}
 	}
-	qualify := keyspacesWithSizes > 1
 	var entries []tableSizeEntry
-	for _, ks := range changes {
-		for _, ts := range ks.TableSizes {
-			name := ts.Table
-			if qualify {
-				name = ks.Keyspace + "." + ts.Table
+	if keyspacesWithSizes <= 1 {
+		for _, ks := range changes {
+			for _, ts := range ks.TableSizes {
+				entries = append(entries, tableSizeEntry{name: ts.Table, size: ts})
 			}
-			entries = append(entries, tableSizeEntry{name: name, size: ts})
 		}
+		return entries
+	}
+	for _, copies := range tableCopiesAcrossKeyspaces(changes) {
+		entries = append(entries, namespacedTableSizeEntry(copies, noun))
 	}
 	return entries
+}
+
+// keyspaceTableSize is one keyspace's size for a table.
+type keyspaceTableSize struct {
+	keyspace string
+	size     TableSizeData
+}
+
+// tableCopiesAcrossKeyspaces groups the sized tables by name, in the order
+// each name first appears, so a table every keyspace holds is one group. A
+// table on a sharded keyspace is a group of its own.
+func tableCopiesAcrossKeyspaces(changes []KeyspaceChangeData) [][]keyspaceTableSize {
+	at := make(map[string]int)
+	var groups [][]keyspaceTableSize
+	for _, ks := range changes {
+		for _, ts := range ks.TableSizes {
+			c := keyspaceTableSize{keyspace: ks.Keyspace, size: ts}
+			i, seen := at[ts.Table]
+			if seen && ts.ShardCount == 0 {
+				groups[i] = append(groups[i], c)
+				continue
+			}
+			groups = append(groups, []keyspaceTableSize{c})
+			if ts.ShardCount == 0 {
+				at[ts.Table] = len(groups) - 1
+			}
+		}
+	}
+	return groups
+}
+
+// namespacedTableSizeEntry is the section line for one table's copies on a
+// plan that sizes tables in several namespaces.
+func namespacedTableSizeEntry(copies []keyspaceTableSize, noun presentation.Noun) tableSizeEntry {
+	first := copies[0]
+	if len(copies) == 1 {
+		return tableSizeEntry{name: first.size.Table, namespace: first.keyspace, namespaceNoun: noun, size: first.size}
+	}
+	members := make([]presentation.MemberTableSize, len(copies))
+	for i, c := range copies {
+		members[i] = presentation.MemberTableSize{Member: c.keyspace, EstimatedBytes: c.size.EstimatedBytes}
+	}
+	return tableSizeEntry{name: first.size.Table, members: members, memberNoun: noun}
 }
 
 // targetTableSizeEntries groups every target's sizes into one section line per
@@ -3058,26 +3299,35 @@ func targetTableSizeEntries(sizes []TargetTableSize) []tableSizeEntry {
 			}
 			i = len(entries)
 			at[key] = i
-			entries = append(entries, tableSizeEntry{name: name, perTarget: []TargetTableSize{}})
+			entries = append(entries, tableSizeEntry{name: name, members: []presentation.MemberTableSize{}, memberNoun: presentation.TargetNoun})
 		}
-		entries[i].perTarget = append(entries[i].perTarget, ts)
+		entries[i].members = append(entries[i].members, presentation.MemberTableSize{Member: ts.Target, EstimatedBytes: ts.Size.EstimatedBytes})
 	}
 	return entries
 }
 
 func writeTableSizeLines(sb *strings.Builder, entries []tableSizeEntry) {
 	for _, e := range entries {
-		fmt.Fprintf(sb, "- %s: %s\n", ui.CodeSpan(e.name), formatTableSizeEntry(e))
+		fmt.Fprintf(sb, "- %s: %s\n", e.label(), formatTableSizeEntry(e))
 	}
 }
 
-// formatTableSizeEntry renders a section line's size clause. On a multi-target
-// plan the clause is the shared rollout size clause, with each target in code.
+// label names the line's table, with its namespace when the line names one.
+func (e tableSizeEntry) label() string {
+	if e.namespace == "" {
+		return ui.CodeSpan(e.name)
+	}
+	return fmt.Sprintf("%s in %s %s", ui.CodeSpan(e.name), e.namespaceNoun.Singular, ui.CodeSpan(e.namespace))
+}
+
+// formatTableSizeEntry renders a section line's size clause. A line that
+// covers several targets or namespaces uses the shared rollout size clause,
+// with each member in code.
 func formatTableSizeEntry(e tableSizeEntry) string {
-	if !e.multiTarget() {
+	if !e.coversMembers() {
 		return formatTableSize(e.size)
 	}
-	return presentation.FormatMemberTableSize(presentation.TargetNoun, e.memberSizes(), ui.CodeSpan)
+	return presentation.FormatMemberTableSize(e.memberNoun, e.members, ui.CodeSpan)
 }
 
 // hasSizeEstimate reports that the table's on-disk footprint is known. The
@@ -3385,14 +3635,14 @@ func writeNamespaceLabel(sb *strings.Builder, data PlanCommentData, label, value
 // When the targets run the plan under schemas of their own, namespaces names
 // each one's, parallel to members, and the names are listed beside them
 // instead (writeTargetSchemaNames).
-func writeTargetGroupHeading(sb *strings.Builder, level string, members, namespaces []string, total int) {
+func writeTargetGroupHeading(sb *strings.Builder, level string, members []string, namespaces [][]string, total int) {
 	if len(members) == 1 {
 		fmt.Fprintf(sb, "%s Target %s\n\n", level, ui.CodeSpan(members[0]))
 		return
 	}
 	count := presentation.CoveragePhrase(targetNoun, len(members), total)
 	if len(members) == total {
-		count = fmt.Sprintf("%d %s", total, targetNoun.Plural)
+		count = fmt.Sprintf("All %d %s", total, targetNoun.Plural)
 	}
 	fmt.Fprintf(sb, "%s %s\n\n", level, count)
 	if len(namespaces) > 0 {
@@ -3409,23 +3659,39 @@ func writeTargetGroupHeading(sb *strings.Builder, level string, members, namespa
 	writeCollapsedNameGrid(sb, "", "Target names", members)
 }
 
-// writeTargetSchemaNames lists each target of a group beside the schema it
+// writeTargetSchemaNames lists each target of a group beside the schemas it
 // runs the group's plan under, as a table, collapsed when there are too many
-// targets to read inline. The group's DDL is the same on every target, so the
-// comment shows it once and this table says where it runs.
-func writeTargetSchemaNames(sb *strings.Builder, members, namespaces []string) {
-	collapsed := len(members) > shardNamesInlineLimit
-	if collapsed {
-		sb.WriteString("<details>\n<summary>Schema Name of each target</summary>\n\n")
+// rows to read inline. The group's DDL is the same on every target, so the
+// comment shows it once and this table says where it runs. A run of targets
+// whose names and schema names count up together reads as one row of ranges.
+func writeTargetSchemaNames(sb *strings.Builder, members []string, namespaces [][]string) {
+	label := "Schema Name"
+	if slices.ContainsFunc(namespaces, func(ns []string) bool { return len(ns) > 1 }) {
+		label = "Schema Names"
 	}
-	sb.WriteString("| Target | Schema Name |\n|---|---|\n")
-	for i, member := range members {
-		fmt.Fprintf(sb, "| %s | %s |\n", inlineCodeCell(member), inlineCodeCell(namespaces[i]))
+	rows := presentation.FoldTargetSchemaRuns(members, namespaces)
+	collapsed := len(rows) > shardNamesInlineLimit
+	if collapsed {
+		fmt.Fprintf(sb, "<details>\n<summary>%s of each target</summary>\n\n", label)
+	}
+	fmt.Fprintf(sb, "| Target | %s |\n|---|---|\n", label)
+	for _, row := range rows {
+		fmt.Fprintf(sb, "| %s | %s |\n", inlineCodeCell(row.Target), tableCellText(targetSchemaCell(row)))
 	}
 	sb.WriteString("\n")
 	if collapsed {
 		sb.WriteString("</details>\n\n")
 	}
+}
+
+// targetSchemaCell is a row's schemas, saying how many targets share each
+// schema when a run maps several to one.
+func targetSchemaCell(row presentation.TargetSchemaRow) string {
+	cell := strings.Join(inlineCodeList(row.Namespaces), ", ")
+	if row.TargetsPerNamespace > 1 {
+		cell += fmt.Sprintf(", %d targets each", row.TargetsPerNamespace)
+	}
+	return cell
 }
 
 func writeGroupHeading(sb *strings.Builder, noun presentation.Noun, members []string, total int) {
@@ -3443,6 +3709,16 @@ const nameGridWidth = 80
 
 // nameGridGap separates the grid's columns.
 const nameGridGap = "  "
+
+// writeNamespaceNameGrid lists, collapsed under an item, the namespaces its
+// line counts rather than names (presentation.NamesSomeOfMany), so a reader
+// can still find which namespaces the item holds in. It writes nothing when
+// the line already names them or says all of them.
+func writeNamespaceNameGrid(sb *strings.Builder, indent string, scope presentation.NamespaceScope, namespaces []string) {
+	if presentation.NamesSomeOfMany(namespaces, scope.Total) {
+		writeCollapsedNameGrid(sb, indent, presentation.NamespaceListTitle(scope.Noun), namespaces)
+	}
+}
 
 // writeCollapsedNameGrid writes members' names as a grid behind a collapsed
 // block whose summary line is summary, every line prefixed with indent so the
@@ -3587,7 +3863,7 @@ func writeDeploymentDrift(sb *strings.Builder, drift *DeploymentDriftData, revie
 	}
 
 	if !drift.Computed {
-		sb.WriteString(glyph.Attention + " **Could not verify deployment drift** — the plan check is failing closed until it can be confirmed.\n\n")
+		sb.WriteString(glyph.Attention + " **Could not verify deployment drift.** The plan check is failing closed until it can be confirmed.\n\n")
 		return
 	}
 
@@ -3627,9 +3903,9 @@ func writeDeploymentDrift(sb *strings.Builder, drift *DeploymentDriftData, revie
 		// only mirrored members can be out of agreement with each other. Calling
 		// an independent environment's failure "drift" would send an operator to
 		// reconcile targets that are supposed to differ.
-		sb.WriteString(glyph.Attention + " **Some targets could not be planned** — every target must have a plan before an apply can run, so the plan check is failing closed:\n\n")
+		sb.WriteString(glyph.Attention + " **Some targets could not be planned.** Every target must have a plan before an apply can run, so the plan check is failing closed:\n\n")
 	default:
-		sb.WriteString(glyph.Attention + " **Deployment drift detected** — some deployments no longer match this plan, so the plan check is failing closed:\n\n")
+		sb.WriteString(glyph.Attention + " **Deployment drift detected.** Some deployments no longer match this plan, so the plan check is failing closed:\n\n")
 	}
 	// A clean rollup has nothing more to say unless some member will refuse a
 	// change at apply, which the per-member list below is the only place to
@@ -3859,6 +4135,10 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 		writeTargetPlanRows(sb, data, plans, level, budget)
 		return
 	}
+	if sections, ok := targetStatementSections(data, plans); ok {
+		targetPlanWriter{sb: sb, data: data, level: level, namespaceLabelsInline: namespaceLabelsInline, budget: budget, collapse: collapse}.writeTargetStatementSections(plans, sections)
+		return
+	}
 	for _, g := range plans {
 		if !g.showsPlan() {
 			if g.Primary {
@@ -3868,11 +4148,11 @@ func writeTargetPlans(sb *strings.Builder, data PlanCommentData, budget *ddlBloc
 		}
 		switch {
 		case headed:
-			writeTargetGroupHeading(sb, level, g.Members, g.MemberNamespaces, changingTargetCount(drift))
+			writeTargetGroupHeading(sb, level, g.Members, eachAlone(g.MemberNamespaces), changingTargetCount(drift))
 		case len(g.MemberNamespaces) > 0:
 			// A sole plan has no heading to list its targets under, so the
 			// schema each runs it under is listed above its DDL.
-			writeTargetSchemaNames(sb, g.Members, g.MemberNamespaces)
+			writeTargetSchemaNames(sb, g.Members, eachAlone(g.MemberNamespaces))
 		}
 		group := data
 		group.namespaceLabelsInline = namespaceLabelsInline
@@ -4340,12 +4620,12 @@ func combinedTargetPlanChanges(data PlanCommentData) []KeyspaceChangeData {
 // primary plan's, or every target plan's when the rollout renders them.
 func countCommentDDLBlocks(data PlanCommentData) int {
 	if !RendersTargetPlans(data.DeploymentDrift) {
-		return countPlanDDLBlocks(data.Changes)
+		return countPlanDDLBlocks(data.Changes, data.IsMySQL)
 	}
 	count := 0
 	for _, g := range data.DeploymentDrift.Plans {
 		if !g.Empty() {
-			count += countPlanDDLBlocks(targetPlanChanges(g, data))
+			count += countPlanDDLBlocks(targetPlanChanges(g, data), data.IsMySQL)
 		}
 	}
 	return count
@@ -4456,42 +4736,30 @@ func blockedChangeLabel(c BlockedChangeData) string {
 	return fmt.Sprintf("%s (%s)", ui.CodeSpan(c.Table), strings.Join(details, "; "))
 }
 
-// directMySQLConsequence is the MySQL consequence sentence of the
-// direct-execution disclosure.
-const directMySQLConsequence = "If a transaction holds a table's metadata lock past a short wait, SchemaBot kills it and tries again, " +
-	"for a limited number of attempts ([how it works](" + ui.DirectExecutionDocURL + ")). " +
-	"It never kills a `LOCK TABLES` session, a transaction too large to roll back, or a session it is not permitted to end. " +
-	"When the attempts run out or it meets one of those blockers, the apply fails as busy. " +
-	"Writes to each table are blocked until its statement finishes."
-
-// directDisclosureCopy returns the header noun and the consequence sentence for
-// the direct-execution disclosure, keyed by database type. What a
-// direct statement does to the table while it runs is engine-specific — an
-// engine that adopts direct execution adds its own copy here rather than
+// directDisclosureCopy returns the direct-execution disclosure's label, how its
+// header says the changes run, and the footer under the list, keyed by database
+// type.
+// What a direct statement does to the table while it runs is engine-specific:
+// an engine that adopts direct execution adds its own copy here rather than
 // inheriting another engine's semantics.
 //
-// The consequence states only what sets a direct statement apart from the
-// rest of the plan. Undoing one is the same inverse schema change as for any other
-// MySQL change, none of which has a revert window, so the MySQL copy does not
-// warn about reverting.
-//
-// The MySQL copy names the limits of the lock kill, so a reader does not take
-// it as a promise that every blocker is ended: the kill waits first, retries a
-// bounded number of times, and spares sessions it is unsafe or not permitted to
-// end. Running out of attempts and meeting a spared blocker both fail the
-// apply as busy. It leaves out the wait and the attempt count, which the
-// policy and the engine own, and links to the documentation that states them.
-func directDisclosureCopy(databaseType string, isMySQL bool) (headerNoun, consequence string) {
+// The MySQL label links to the documentation, which states how a direct
+// statement takes its metadata lock, the limits of the session kill, and when
+// the apply fails as busy, so the comment carries no footer. Undoing a direct
+// statement is the same inverse schema change as for any other MySQL change,
+// none of which has a revert window, so the MySQL copy does not warn about
+// reverting.
+func directDisclosureCopy(databaseType string, isMySQL bool) (label, runsAs, consequence string) {
 	// Strata is sharded MySQL: a direct statement there is the same native
 	// MySQL DDL, executed per shard.
 	databaseType = strings.TrimSpace(databaseType)
 	if databaseType == storage.DatabaseTypeMySQL || databaseType == storage.DatabaseTypeStrata || isMySQL {
-		return "native MySQL DDL, not through Spirit", directMySQLConsequence
+		return "[Direct execution](" + ui.DirectExecutionDocURL + ")", "native MySQL DDL, not through Spirit", ""
 	}
 	// Deliberately conservative fallback for an engine that emits direct
 	// verdicts without registering its own copy above: disclose the broadest
 	// impact rather than understate what the change does.
-	return "native DDL",
+	return "Direct execution", "native DDL",
 		"Each table is unavailable until its statement finishes, and the change is **not revertible**."
 }
 
@@ -4529,20 +4797,26 @@ func unsafeChangesNotShownHeading(data PlanCommentData) string {
 
 // writeDirectChanges writes the section for statements the direct execution
 // policy routes to native DDL, naming each table and the planner's reason
-// (the table's measured size). The footer says what running them does to the
-// table. It mentions --defer-cutover only when the flag is or can still be in
-// play: a direct statement has no cutover, so the flag leaves these statements
-// alone even though it defers the rest of the plan's.
+// (the table's measured size). The footer, when there is one, says what running
+// them does to the table. It mentions --defer-cutover only when the flag is or
+// can still be in play: a direct statement has no cutover, so the flag leaves
+// these statements alone even though it defers the rest of the plan's.
 func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databaseType string, isMySQL, deferCutover bool) {
-	headerNoun, consequence := directDisclosureCopy(databaseType, isMySQL)
-	footer := consequence
+	label, runsAs, consequence := directDisclosureCopy(databaseType, isMySQL)
+	var footer []string
+	if consequence != "" {
+		footer = append(footer, consequence)
+	}
 	if deferCutover {
-		footer += " `--defer-cutover` does not apply to these direct statements: they have no cutover to defer."
+		footer = append(footer, "`--defer-cutover` does not apply to these direct statements: they have no cutover to defer.")
 	}
 	n := len(changes)
-	fmt.Fprintf(sb, "⚙️ **Direct execution**: %d %s will run as %s\n", n, pluralize("change", n), headerNoun)
+	fmt.Fprintf(sb, "⚙️ **%s**: %d %s will run as %s\n", label, n, pluralize("change", n), runsAs)
 	for _, c := range changes {
 		table := ui.CodeSpan(c.Table)
+		if len(c.Namespaces) > 0 {
+			table += " in " + presentation.NamespacesPhrase(c.NamespaceNoun, c.Namespaces, c.TotalNamespaces, ui.CodeSpan)
+		}
 		if len(c.Shards) > 0 {
 			table = fmt.Sprintf("%s (%s)", table, planShardList(c.Shards, c.TotalShards))
 		}
@@ -4550,8 +4824,12 @@ func writeDirectChanges(sb *strings.Builder, changes []DirectChangeData, databas
 			table = fmt.Sprintf("%s on %s", table, planGroupList(targetNoun, c.Targets, c.TotalTargets))
 		}
 		writeEngineReasonItem(sb, table, c.Reason)
+		writeNamespaceNameGrid(sb, "  ", presentation.NamespaceScope{Noun: c.NamespaceNoun, Total: c.TotalNamespaces}, c.Namespaces)
 	}
-	sb.WriteString("\n" + footer + "\n\n")
+	if len(footer) > 0 {
+		sb.WriteString("\n" + strings.Join(footer, " ") + "\n")
+	}
+	sb.WriteString("\n")
 }
 
 // writeBlockedChangeItem lists one blocked change under label. A table that
@@ -4756,6 +5034,9 @@ func splitDestructiveDrops(changes []UnsafeChangeData, databaseType string) (dro
 // targets that carry it when that is not all of them.
 func unsafeChangeLabel(c UnsafeChangeData) string {
 	table := ui.CodeSpan(c.Table)
+	if c.TotalNamespaces > 0 && len(c.Namespaces) > 0 {
+		table += " in " + presentation.NamespacesPhrase(c.NamespaceNoun, c.Namespaces, c.TotalNamespaces, ui.CodeSpan)
+	}
 	if len(c.Shards) > 0 {
 		table = fmt.Sprintf("%s (%s)", table, planShardList(c.Shards, c.TotalShards))
 	}
@@ -4830,12 +5111,6 @@ func (n *unsafeAttribution) noteFor(c UnsafeChangeData, finding string) string {
 		return "changed by open PR " + refs[0]
 	}
 	return "changed by open PRs " + ui.JoinWithAnd(refs)
-}
-
-// carriesNote reports whether any finding of a change carries an attribution
-// note.
-func (n *unsafeAttribution) carriesNote(c UnsafeChangeData) bool {
-	return slices.ContainsFunc(unsafeFindings(c), func(f string) bool { return n.noteFor(c, f) != "" })
 }
 
 // unsafeFindings is the findings of a change's unsafe reason, or one empty
@@ -5228,7 +5503,7 @@ func writeLintLeftOut(sb *strings.Builder, leftOut int, listAll string) {
 	if !strings.HasSuffix(sb.String(), "\n\n") {
 		sb.WriteString("\n")
 	}
-	fmt.Fprintf(sb, "_%d more %s did not fit GitHub's comment size limit; %s lists every finding._\n", leftOut, pluralize("finding", leftOut), listAll)
+	fmt.Fprintf(sb, "_%d more %s did not fit GitHub's comment size limit. %s lists every finding._\n", leftOut, pluralize("finding", leftOut), listAll)
 }
 
 // writeLintTableGroups writes folded findings under a bold heading per table.
@@ -5357,6 +5632,7 @@ func writeLintLine(sb *strings.Builder, list *lintList, table string, w LintViol
 	if w.Suggestion != "" {
 		fmt.Fprintf(sb, "%s*%s*\n", indent, markdownReason(w.Suggestion))
 	}
+	writeNamespaceNameGrid(sb, indent, presentation.NamespaceScope{Noun: w.namespaceNoun, Total: w.TotalNamespaces}, w.Namespaces)
 	if len(w.Targets) > shardNamesInlineLimit {
 		writeCollapsedNameGrid(sb, indent, "Target names", w.Targets)
 	}
@@ -5368,6 +5644,14 @@ func lintLabel(table string, w LintViolationData) string {
 	var label string
 	if table != "" {
 		label = ui.CodeSpan(table)
+	}
+	if w.TotalNamespaces > 0 && len(w.Namespaces) > 0 {
+		namespaces := presentation.NamespacesPhrase(w.namespaceNoun, w.Namespaces, w.TotalNamespaces, ui.CodeSpan)
+		if label == "" {
+			label = "in " + namespaces
+		} else {
+			label += " in " + namespaces
+		}
 	}
 	if len(w.Targets) == 0 {
 		return label
@@ -5387,8 +5671,8 @@ func lintLabel(table string, w LintViolationData) string {
 // The section draws on what the comment's budget leaves for lint, and names
 // the CLI plan for the environment as the place every finding is listed: a
 // stored plan does not keep its lint findings.
-func writePlanWideLint(sb *strings.Builder, own []LintViolationData, drift *DeploymentDriftData, budget *ddlBlockBudget, cliName, environment string) {
-	writeLintViolationsWithin(sb, planLint(own, drift), budget, planCommandFor(cliName, environment))
+func writePlanWideLint(sb *strings.Builder, plan PlanCommentData, budget *ddlBlockBudget) {
+	writeLintViolationsWithin(sb, planLint(plan), budget, planCommandFor(plan.CLIName, plan.Environment))
 }
 
 // planCommandFor is the CLI plan for an environment, the place a lint section
@@ -5402,15 +5686,17 @@ func planCommandFor(cliName, environment string) string {
 // or not any target has work: a target already at the desired schema can
 // still raise one, such as an enum label the file dropped that stays on its
 // type. Any other plan carries its own.
-func planLint(own []LintViolationData, drift *DeploymentDriftData) []LintViolationData {
-	if drift == nil || len(drift.Plans) == 0 {
-		return own
+func planLint(plan PlanCommentData) []LintViolationData {
+	drift := plan.DeploymentDrift
+	lint := plan.LintViolations
+	if drift != nil && len(drift.Plans) > 0 {
+		lint = targetLint(drift)
 	}
-	return targetLint(drift)
+	return foldLintNamespaces(lint, NamespaceNounFor(plan.IsMySQL, plan.DatabaseType), lintNamespaceTotal(plan.Changes, drift, lint))
 }
 
-// targetLint merges the target groups' lint findings into one list, sorted by
-// table so a table's findings sit together. A finding every target with work
+// targetLint merges the target groups' lint findings into one list, in
+// presentation.CompareLintFindings order so a table's findings sit together. A finding every target with work
 // raised names no targets, reading as a single-target plan's would. One only
 // some targets raised, as drift in a table's other columns or a table's own
 // AUTO_INCREMENT counter can cause, names them in rollout order. A target
@@ -5423,7 +5709,7 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 	var raisers [][]string
 	for _, g := range drift.Plans {
 		for _, f := range g.LintViolations {
-			i := slices.IndexFunc(merged, func(m LintViolationData) bool { return sameLintFinding(m, f) })
+			i := slices.IndexFunc(merged, func(m LintViolationData) bool { return sameFindingInAnyNamespace(m, f) })
 			if i < 0 {
 				merged = append(merged, LintViolationData{
 					Message:    f.Message,
@@ -5438,6 +5724,7 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 				raisers = append(raisers, nil)
 				i = len(merged) - 1
 			}
+			merged[i].Namespaces = appendMissing(merged[i].Namespaces, groupLintNamespaces(g, f))
 			raisers[i] = append(raisers[i], groupLintRaisers(g, f)...)
 		}
 	}
@@ -5451,8 +5738,42 @@ func targetLint(drift *DeploymentDriftData) []LintViolationData {
 		merged[i].Targets = slices.Compact(targets)
 		merged[i].TotalTargets = len(drift.Deployments)
 	}
-	slices.SortStableFunc(merged, func(a, b LintViolationData) int { return strings.Compare(a.Table, b.Table) })
+	slices.SortStableFunc(merged, func(a, b LintViolationData) int {
+		return presentation.CompareLintFindings(
+			presentation.LintFindingKey{Table: a.Table, Column: a.Column, Linter: a.LinterName, Message: a.Message},
+			presentation.LintFindingKey{Table: b.Table, Column: b.Column, Linter: b.LinterName, Message: b.Message})
+	})
 	return merged
+}
+
+// appendMissing appends each of values that list does not already hold.
+func appendMissing(list, values []string) []string {
+	for _, v := range values {
+		if !slices.Contains(list, v) {
+			list = append(list, v)
+		}
+	}
+	return list
+}
+
+// groupLintNamespaces is the namespaces a group's finding was raised in. A
+// group whose members each hold its plan under a schema of their own lists
+// its findings in its first member's schema, so a finding in that schema was
+// raised in the own schema of each member that raised it.
+func groupLintNamespaces(g DeploymentPlanGroup, f LintViolationData) []string {
+	if f.Namespace == "" {
+		return nil
+	}
+	if len(g.MemberNamespaces) != len(g.Members) || f.Namespace != g.MemberNamespaces[0] {
+		return []string{f.Namespace}
+	}
+	var namespaces []string
+	for _, target := range groupLintRaisers(g, f) {
+		if i := slices.Index(g.Members, target); i >= 0 {
+			namespaces = append(namespaces, g.MemberNamespaces[i])
+		}
+	}
+	return namespaces
 }
 
 // groupLintRaisers names the group's targets that raised a finding: those it
@@ -5489,7 +5810,144 @@ func describesLiveSchema(f LintViolationData) bool {
 }
 
 func sameLintFinding(a, b LintViolationData) bool {
-	return a.Namespace == b.Namespace && a.Table == b.Table && a.Message == b.Message
+	return slices.Equal(a.Namespaces, b.Namespaces) && a.Table == b.Table && a.Message == b.Message
+}
+
+// sameFindingInAnyNamespace reports whether two findings say the same thing
+// about the same table, whichever namespace each was raised in. A database
+// split into schemas raises the same finding in every schema that runs the
+// same change, and the section lists it once, naming those schemas.
+func sameFindingInAnyNamespace(a, b LintViolationData) bool {
+	return a.Table == b.Table && a.Column == b.Column && a.Message == b.Message
+}
+
+// foldLintNamespaces folds the copies of a finding that each namespace raised
+// into one finding that names them. total is how many namespaces the plan's
+// findings can be raised in, which the finding's line counts its namespaces
+// against, or zero when its line names none (see TotalNamespaces). Findings a
+// target group already folded keep the namespaces it gathered.
+func foldLintNamespaces(warnings []LintViolationData, noun presentation.Noun, total int) []LintViolationData {
+	folds := presentation.FoldNamespaces(warnings,
+		func(w LintViolationData) string { return w.Namespace },
+		func(w LintViolationData) string {
+			return fmt.Sprintf("%q %q %q %q %d %q", w.Table, w.Column, w.Message, w.Targets, w.TotalTargets, w.Namespaces)
+		})
+	folded := make([]LintViolationData, 0, len(folds))
+	for _, fold := range folds {
+		w := fold.Item
+		if len(w.Namespaces) == 0 {
+			w.Namespaces = fold.Namespaces
+		}
+		w.TotalNamespaces = total
+		w.namespaceNoun = noun
+		folded = append(folded, w)
+	}
+	return folded
+}
+
+// lintNamespaceTotal is how many namespaces a plan's lint findings can be
+// raised in when the findings' lines should name theirs: when the plan, or
+// one target group's plan, has work in more than one namespace. It counts
+// every namespace with work and every namespace a finding names. Zero when
+// each plan has work in one namespace at most, where a finding's table, and
+// the targets it names, already say where it holds.
+func lintNamespaceTotal(changes []KeyspaceChangeData, drift *DeploymentDriftData, lint []LintViolationData) int {
+	namespaces := make(map[string]bool)
+	several := countKeyspacesWithWork(changes, namespaces)
+	if drift != nil {
+		several = countDriftNamespaces(drift, namespaces) || several
+	} else {
+		several = several || lintSpansSeveralNamespaces(lint)
+	}
+	if !several {
+		return 0
+	}
+	for _, w := range lint {
+		addNamespaces(namespaces, append([]string{w.Namespace}, w.Namespaces...))
+	}
+	return len(namespaces)
+}
+
+// countKeyspacesWithWork adds to namespaces each keyspace a plan has work in,
+// and reports whether it has work in more than one.
+func countKeyspacesWithWork(plan []KeyspaceChangeData, namespaces map[string]bool) bool {
+	work := make([]presentation.NamespaceWork, len(plan))
+	for i, ks := range plan {
+		work[i] = presentation.NamespaceWork{Namespace: ks.Keyspace, DDL: keyspaceHasDDL(ks), VSchemaChange: ks.VSchemaChanged, Finalize: ks.Finalize}
+	}
+	return presentation.CountNamespacesWithWork(work, namespaces)
+}
+
+// countDriftNamespaces adds to namespaces every namespace a target group has
+// work in or holds its plan under, and reports whether one group's plan has
+// work in more than one namespace or one target raised findings in more than
+// one.
+func countDriftNamespaces(drift *DeploymentDriftData, namespaces map[string]bool) bool {
+	several := false
+	for _, g := range drift.Plans {
+		several = countKeyspacesWithWork(g.Changes, namespaces) || several
+		addNamespaces(namespaces, g.MemberNamespaces)
+		several = several || oneTargetRaisedLintInSeveralNamespaces(g)
+	}
+	return several
+}
+
+// addNamespaces adds each named namespace to the set.
+func addNamespaces(set map[string]bool, namespaces []string) {
+	for _, ns := range namespaces {
+		if ns != "" {
+			set[ns] = true
+		}
+	}
+}
+
+// oneTargetRaisedLintInSeveralNamespaces reports whether a target of the group
+// raised findings in more than one namespace, so its findings need to say
+// which namespace each holds in.
+func oneTargetRaisedLintInSeveralNamespaces(g DeploymentPlanGroup) bool {
+	for _, findings := range lintByRaiser(g) {
+		if lintSpansSeveralNamespaces(findings) {
+			return true
+		}
+	}
+	return false
+}
+
+// lintByRaiser is the group's findings keyed by each target that raised them.
+func lintByRaiser(g DeploymentPlanGroup) map[string][]LintViolationData {
+	byTarget := make(map[string][]LintViolationData)
+	for _, f := range g.LintViolations {
+		for _, target := range groupLintRaisers(g, f) {
+			byTarget[target] = append(byTarget[target], f)
+		}
+	}
+	return byTarget
+}
+
+// lintSpansSeveralNamespaces reports whether findings were raised in more than
+// one namespace.
+func lintSpansSeveralNamespaces(findings []LintViolationData) bool {
+	first := ""
+	for _, f := range findings {
+		if f.Namespace == "" {
+			continue
+		}
+		if first == "" {
+			first = f.Namespace
+		} else if f.Namespace != first {
+			return true
+		}
+	}
+	return false
+}
+
+// lintNamespacesKey identifies the namespaces a finding holds in, so findings
+// fold into one cross-table tie only when they hold in the same namespaces.
+func lintNamespacesKey(w LintViolationData) string {
+	if len(w.Namespaces) > 0 {
+		return strings.Join(w.Namespaces, ",")
+	}
+	return w.Namespace
 }
 
 // groupLintWarningsByTable groups warnings by table in first-appearance order,
@@ -5883,7 +6341,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	if totalChanges == 0 && len(plan.BlockedChanges) == 0 {
 		if targetPlans {
 			writeTableSizesSection(sb, summary)
-			writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
+			writePlanWideLint(sb, *plan, budget)
 			writePlanSummary(sb, summary, summaryStatements, summaryKeyspaceUpdates)
 			if plan.MemberApplyRefusal != "" {
 				writeMemberApplyRefusal(sb, plan.MemberApplyRefusalTarget, plan.MemberApplyRefusal)
@@ -5894,7 +6352,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 		sb.WriteString(noChangesDetected + "\n\n")
 		// A plan with nothing to run can still carry a finding, such as an
 		// enum label the file dropped that stays on the type.
-		writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
+		writePlanWideLint(sb, *plan, budget)
 		writeIgnoredNamespaces(sb, plan.IgnoredNamespaces)
 		writeExemptTables(sb, plan.ExemptTables, plan.Environment)
 		writeUnmatchedDropTables(sb, *plan)
@@ -5948,7 +6406,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	}
 
 	// Lint violations.
-	writePlanWideLint(sb, plan.LintViolations, plan.DeploymentDrift, budget, plan.CLIName, plan.Environment)
+	writePlanWideLint(sb, *plan, budget)
 
 	// Errors
 	if len(plan.Errors) > 0 {

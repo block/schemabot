@@ -112,10 +112,7 @@ func TestE2EFanOutRollbackOwnerActsSiblingSilent(t *testing.T) {
 		return state.IsState(apply.State, state.Apply.Completed)
 	}, 30*time.Second, 500*time.Millisecond, "apply should complete")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	ownerGitHub := setupFakeGitHubForPlan(t, mux, map[string]string{
