@@ -1720,10 +1720,13 @@ which answers them through the drive tail's own terminal sweep
 (`SettlePendingRequestsForTerminalApply`, `pkg/tern/control_requests.go`),
 the once-per-command recording of a command its caller can send more than once, which answers a
 re-send of a command that already settled instead of re-arming it (`RequestPendingCommand`,
-`pkg/storage/internal/sqlstore/control_requests.go`, reached from the cutover intake in
-`pkg/tern/local_control.go` and from the start, release, cutover, revert and skip-revert intakes
-in `pkg/api/control_handlers.go`, where a start, release, cutover, revert or skip-revert PR comment
-arrives named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
+`pkg/storage/internal/sqlstore/control_requests.go`, reached from the data plane's cutover and
+start intakes in `pkg/tern/local_control.go` and `pkg/tern/local_control_resume.go`, whose
+command ids the control plane sends on every send of a cutover or start and whose refusal it
+reads as final (`pkg/tern/grpc_client.go`, `pkg/tern/grpc_dispatch_after_stop.go`), and from
+the start, release, cutover, revert and skip-revert intakes in `pkg/api/control_handlers.go`,
+where a start, release, cutover, revert or skip-revert PR comment arrives named by its apply and
+comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
 a start, release or cutover command that finds an earlier request of its kind pending, a release
 only while the rollout is still paused, is recorded on it without re-arming it, even when that
 request has settled since (`joinPendingControlCommand`, `joinPendingCutoverCommand`, which record it
