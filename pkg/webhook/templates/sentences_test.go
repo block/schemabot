@@ -96,8 +96,9 @@ const maxClauseBreaks = 3
 var (
 	// sentenceEnd splits a line into sentences.
 	sentenceEnd = regexp.MustCompile(`([.!?])\s+`)
-	// clauseSeparator splits a sentence at each colon, semicolon and comma.
-	clauseSeparator = regexp.MustCompile(`[,:;]`)
+	// clauseSeparator splits a sentence at each colon, semicolon and comma,
+	// and at a spaced dash, which joins two clauses as a colon does.
+	clauseSeparator = regexp.MustCompile(`[,:;]|\s[—–]\s`)
 	// markdownLink keeps a link's text and drops its target.
 	markdownLink = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
 	// parenthetical drops an aside, whose commas do not join clauses.
@@ -142,12 +143,14 @@ func TestCrowdedSentencesCountsClausesNotListItems(t *testing.T) {
 		"> ❌ **Error:** table orders failed: preflight check failed: values are unsafe: keep their order, and append new ones",
 		"SchemaBot refuses the apply: the freeze is active, and this work must wait, until the freeze ends, before you try again.",
 		"45% copied · SchemaBot refuses the apply: the freeze is active, and this work must wait, until it ends, before you try again.",
+		"SchemaBot stopped the apply — the freeze started, and this work must wait, until it ends, before you retry.",
 	}, "\n")
 	assert.Equal(t, []string{
 		"Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a § or § the change still needs.",
 		"SchemaBot refuses the apply: the freeze is active, and this work must wait, until the freeze ends, before you try again.",
 		"SchemaBot refuses the apply: the freeze is active, and this work must wait, until it ends, before you try again.",
-	}, crowdedSentences(markdown), "a clause before a colon is not a label, and a middle dot on the line does not hide a crowded sentence")
+		"SchemaBot stopped the apply — the freeze started, and this work must wait, until it ends, before you retry.",
+	}, crowdedSentences(markdown), "a clause before a colon is not a label, a middle dot on the line does not hide a crowded sentence, and a spaced dash joins clauses")
 }
 
 // crowdedSentences returns each sentence of markdown, outside code fences,

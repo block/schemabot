@@ -740,7 +740,7 @@ func TestFormatRolloutFooter_TerminalFailureOffersRetryThatResumes(t *testing.T)
 	})
 
 	out := renderRollout(t, data)
-	assert.True(t, strings.HasSuffix(out, "To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:\n  schemabot apply -s <schema_dir> -e production\n"),
+	assert.True(t, strings.HasSuffix(out, "A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:\n  schemabot apply -s <schema_dir> -e production\n"),
 		"the retry closes the footer:\n%s", out)
 	assert.NotContains(t, out, "schemabot stop")
 	assert.NotContains(t, out, presentation.RetryOnceSettledNote)

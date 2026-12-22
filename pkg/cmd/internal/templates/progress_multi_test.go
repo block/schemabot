@@ -213,7 +213,7 @@ func TestWriteProgressMultiDeploymentContinueFailureShowsRunningDegraded(t *test
 	assert.Contains(t, output, "running (degraded)")
 	assert.Contains(t, output, "1 running · 1 failed")
 	assert.Contains(t, output, "First failure: region-a — duplicate column name 'region'")
-	assert.NotContains(t, output, "To retry")
+	assert.NotContains(t, output, "retry with:")
 	assert.Contains(t, output, "schemabot stop apply-degraded -e production")
 }
 

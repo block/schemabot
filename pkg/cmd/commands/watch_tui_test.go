@@ -478,7 +478,7 @@ func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
 	failed := render(state.Apply.Failed, state.ApplyOperation.Failed)
 	assert.True(t, strings.HasSuffix(failed, "schemabot apply -s <schema_dir> -e production"+templates.ANSIReset()+"\n\n"),
 		"the retry command closes the view:\n%s", failed)
-	assert.Contains(t, failed, "To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:\n")
+	assert.Contains(t, failed, "A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:\n")
 	assert.Equal(t, 1, strings.Count(failed, "plans again from the live schema and runs only what is not applied yet"), "the retry guidance is said once:\n%s", failed)
 
 	stopped := render(state.Apply.Stopped, state.ApplyOperation.Stopped)

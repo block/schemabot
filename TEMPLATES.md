@@ -4696,7 +4696,7 @@ ALTER TABLE `orders`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -7588,7 +7588,7 @@ schemabot apply -e staging
 
 @mona is not authorized to run `schemabot apply` for this database.
 
-**Operators of `orders`** — members of these teams, or these users, can run it:
+**Operators of `orders`** can run it:
 - @acme/orders-operators
 
 **Other authorized teams and users**:
@@ -7712,7 +7712,7 @@ ALTER TABLE `users`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -8770,7 +8770,7 @@ ALTER TABLE `products`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -8820,7 +8820,7 @@ ALTER TABLE `orders`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -8870,7 +8870,7 @@ ALTER TABLE `products`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -9897,7 +9897,7 @@ ALTER TABLE `products`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -9947,7 +9947,7 @@ ALTER TABLE `orders`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10076,7 +10076,7 @@ ALTER TABLE sessions
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10132,7 +10132,7 @@ ALTER TABLE sessions
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10373,7 +10373,7 @@ ALTER TABLE `notifications`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10449,7 +10449,7 @@ ALTER TABLE `events`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -13467,7 +13467,7 @@ _No details available yet._
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e production
 ```
@@ -13844,7 +13844,7 @@ _No details available yet._
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14269,7 +14269,7 @@ ALTER TABLE `mutes`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14329,7 +14329,7 @@ ALTER TABLE `mutes`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14673,7 +14673,7 @@ ALTER TABLE `mutes`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14706,7 +14706,7 @@ ALTER TABLE `mutes`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14748,7 +14748,7 @@ ALTER TABLE `mutes`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14791,7 +14791,7 @@ ALTER TABLE `products`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -14918,7 +14918,7 @@ To stop this schema change:
            ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:
   schemabot apply -s <schema_dir> -e production
 
 ```

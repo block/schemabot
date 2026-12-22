@@ -125,7 +125,7 @@ func TestRenderMultiDeploymentApplyComment_TerminalFailureOffersRetry(t *testing
 	})
 
 	footer := out[strings.LastIndex(out, "\n---\n"):]
-	assert.Contains(t, footer, "To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:\n```\nschemabot apply -e production\n```\n")
+	assert.Contains(t, footer, "A new apply plans again from the live schema and runs only what is not applied yet. Once the failure above is fixed, retry with:\n```\nschemabot apply -e production\n```\n")
 	assert.NotContains(t, out, "schemabot stop")
 	assert.NotContains(t, out, "schemabot revert")
 	assert.NotContains(t, out, presentation.RetryOnceSettledNote)
@@ -579,7 +579,7 @@ func TestRenderMultiDeploymentApplyComment_NoNextActionWhenCompleted(t *testing.
 	assert.NotContains(t, out, "schemabot cutover")
 	assert.NotContains(t, out, "schemabot revert")
 	assert.NotContains(t, out, "To resume:")
-	assert.NotContains(t, out, "To retry")
+	assert.NotContains(t, out, "retry with:")
 	assert.NotContains(t, out, "Last updated")
 }
 

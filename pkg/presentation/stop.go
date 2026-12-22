@@ -28,8 +28,9 @@ const RollbackFailedRecovery = RollbackFailedLeftInPlace + "\n" +
 
 // RetryLabel introduces the command that retries a failed apply. It says that
 // the new apply plans again and contains only the remaining work, which is
-// what decides whether the operator retries or investigates first.
-const RetryLabel = "To retry once the failure above is resolved — a new apply " + NewApplyRunsWhatRemains
+// what decides whether the operator retries or investigates first, then when
+// to retry. The surface adds the colon that leads into the command.
+const RetryLabel = "A new apply " + NewApplyRunsWhatRemains + ". Once the failure above is fixed, retry with"
 
 // RetryOnceSettledNote follows stop while a failure waits on a rollout that
 // is still active, where a new apply for the same targets is refused.

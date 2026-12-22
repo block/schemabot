@@ -119,7 +119,7 @@ func RenderPRCommandNotAuthorized(data ActorAuthorizationCommentData) string {
 	hasOthers := len(data.OtherPrincipals) > 0
 	switch {
 	case hasOperators:
-		fmt.Fprintf(&sb, "**Operators of `%s`** — members of these teams, or these users, can run it:\n", data.Database)
+		fmt.Fprintf(&sb, "**Operators of `%s`** can run it:\n", data.Database)
 		writeMentionList(&sb, data.OperatorPrincipals)
 		if hasOthers {
 			sb.WriteString("\n**Other authorized teams and users**:\n")
@@ -127,7 +127,7 @@ func RenderPRCommandNotAuthorized(data ActorAuthorizationCommentData) string {
 		}
 		writeAskPrincipalsGuidance(&sb, data.OperatorPrincipals, data.OtherPrincipals)
 	case hasOthers:
-		sb.WriteString("**Who can run this command** — members of these teams, or these users:\n")
+		sb.WriteString("**Who can run this command**:\n")
 		writeMentionList(&sb, data.OtherPrincipals)
 		writeAskPrincipalsGuidance(&sb, data.OtherPrincipals)
 	case data.RepoOrgWithoutTeams != "":
