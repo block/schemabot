@@ -99,18 +99,31 @@ func (e rollbackRestoreEntry) label() string {
 	return e.namespace + "." + e.Table
 }
 
+// rollbackDropPlan is what a rollback does with the tables the rolled-back
+// apply dropped: it restores those whose copies are still quarantined, and
+// creates the rest again without their rows.
+type rollbackDropPlan struct {
+	restores rollbackRestores
+	empty    rollbackEmptyTables
+}
+
+// rollbackEmptyTables are the dropped tables a rollback creates again without
+// their rows (apitypes.PlanResponse.RollbackEmptyTables).
+type rollbackEmptyTables []*apitypes.RollbackEmptyTable
+
 // rollbackRestoresFor returns the tables a rollback planned with drops
-// restores from quarantine: none when it plans every drop as a CREATE.
-func (s *Service) rollbackRestoresFor(ctx context.Context, drops rollbackDrops, apply *storage.Apply, source *storage.Plan, full rollbackPlannedChanges) (rollbackRestores, error) {
+// restores from quarantine and those it creates again empty: nothing when it
+// plans every drop as a CREATE, since its client shows neither.
+func (s *Service) rollbackRestoresFor(ctx context.Context, drops rollbackDrops, apply *storage.Apply, source *storage.Plan, full rollbackPlannedChanges) (rollbackDropPlan, error) {
 	if drops != rollbackRestoresDrops {
 		s.logger.Debug("rollback plans every dropped table as a create; restores are not offered on this path", apply.LogAttrs()...)
-		return nil, nil
+		return rollbackDropPlan{}, nil
 	}
-	restores, err := s.quarantinedDropsToRestore(ctx, apply, source, full)
+	dropPlan, err := s.quarantinedDropsToRestore(ctx, apply, source, full)
 	if err != nil {
-		return nil, fmt.Errorf("find the tables a rollback of apply %s restores from quarantine: %w", apply.ApplyIdentifier, err)
+		return rollbackDropPlan{}, fmt.Errorf("find the tables a rollback of apply %s restores from quarantine: %w", apply.ApplyIdentifier, err)
 	}
-	return restores, nil
+	return dropPlan, nil
 }
 
 // quarantinedDropsToRestore finds the tables a rollback restores from
@@ -119,68 +132,156 @@ func (s *Service) rollbackRestoresFor(ctx context.Context, drops rollbackDrops, 
 // The records decide, so the plan states what an apply of it will try; the
 // apply checks every target again before it renames anything. A dropped table
 // whose copy is gone, or that was dropped with no copy kept, stays a CREATE
-// TABLE and comes back empty. So does a dropped table whose name the rollback
-// also changes in another namespace: the rollback withholds a restored table
-// by its name alone, which would withhold that other table's change too.
-func (s *Service) quarantinedDropsToRestore(ctx context.Context, apply *storage.Apply, source *storage.Plan, full rollbackPlannedChanges) (rollbackRestores, error) {
+// TABLE and comes back empty, and is returned with the reason. So does a
+// dropped table whose name the rollback also changes in another namespace:
+// the rollback withholds a restored table by its name alone, which would
+// withhold that other table's change too.
+func (s *Service) quarantinedDropsToRestore(ctx context.Context, apply *storage.Apply, source *storage.Plan, full rollbackPlannedChanges) (rollbackDropPlan, error) {
 	recreated := rollbackRecreatedDrops(full, source)
 	if len(recreated) == 0 {
-		return nil, nil
+		return rollbackDropPlan{}, nil
 	}
 	drops, err := s.storage.PendingDrops().ListByApply(ctx, apply.ID)
 	if err != nil {
-		return nil, fmt.Errorf("list the pending drops of apply %s: %w", apply.ApplyIdentifier, err)
+		return rollbackDropPlan{}, fmt.Errorf("list the pending drops of apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	restores := rollbackRestores{}
+	out := rollbackDropPlan{restores: rollbackRestores{}}
+	recorded := make(map[rollbackTableKey]bool)
 	changed := rollbackChangedTableNamespaces(full)
 	for _, drop := range drops {
-		key := rollbackTableKey{namespace: drop.SchemaName, table: drop.TableName}
-		dropped, ok := s.recreatedDropToRestore(apply, drop, recreated, changed)
+		dropped, ok := s.recreatedDrop(apply, drop, recreated)
 		if !ok {
 			continue
 		}
-		targets, err := s.storage.PendingDrops().ListTargets(ctx, drop.ID)
+		recorded[rollbackTableKey{namespace: drop.SchemaName, table: drop.TableName}] = true
+		restore, empty, err := s.planRecordedDrop(ctx, apply, drop, dropped, changed)
 		if err != nil {
-			return nil, fmt.Errorf("list the copies of pending drop %s (%s.%s): %w", drop.DropIdentifier, key.namespace, key.table, err)
+			return rollbackDropPlan{}, err
 		}
-		if reason := unrestorableCopiesReason(targets); reason != "" {
-			s.logger.Info("rollback plan creates a dropped table empty because its copy cannot be restored",
-				append(apply.LogAttrs(), "drop_id", drop.DropIdentifier, "namespace", key.namespace, "table", key.table, "reason", reason)...)
-			continue
-		}
-		restores[key.namespace] = append(restores[key.namespace], storage.PlanRestore{
-			Table:          key.table,
-			DropID:         drop.DropIdentifier,
-			SourceApply:    apply.ApplyIdentifier,
-			EstimatedRows:  dropped.EstimatedRows,
-			EstimatedBytes: dropped.EstimatedBytes,
-			ExpiresAt:      earliestCopyExpiry(targets),
-		})
+		out.add(drop.SchemaName, restore, empty)
 	}
-	if len(restores) == 0 {
-		return nil, nil
+	out.empty = append(out.empty, s.droppedWithoutRecord(apply, recreated, recorded)...)
+	out.empty.sort()
+	if len(out.restores) == 0 {
+		out.restores = nil
 	}
-	return restores, nil
+	return out, nil
 }
 
-// recreatedDropToRestore returns the source plan's DROP TABLE change for the
-// table of drop when the rollback may restore it rather than create it: the
-// rollback creates the table, and changes no table of the same name in
-// another namespace.
-func (s *Service) recreatedDropToRestore(apply *storage.Apply, drop *storage.PendingDrop, recreated map[rollbackTableKey]storage.TableChange, changed rollbackTableNamespaces) (storage.TableChange, bool) {
-	key := rollbackTableKey{namespace: drop.SchemaName, table: drop.TableName}
-	dropped, ok := recreated[key]
+// sort orders the tables by namespace, then table.
+func (e rollbackEmptyTables) sort() {
+	slices.SortFunc(e, func(a, b *apitypes.RollbackEmptyTable) int {
+		return cmp.Or(strings.Compare(a.Namespace, b.Namespace), strings.Compare(a.Table, b.Table))
+	})
+}
+
+// stored keys the tables by namespace, as a stored plan records them.
+func (e rollbackEmptyTables) stored() map[string][]storage.PlanEmptyTable {
+	if len(e) == 0 {
+		return nil
+	}
+	stored := make(map[string][]storage.PlanEmptyTable)
+	for _, table := range e {
+		stored[table.Namespace] = append(stored[table.Namespace], storage.PlanEmptyTable{Table: table.Table, Reason: table.Reason})
+	}
+	return stored
+}
+
+// storedRollbackEmptyTables reads back the tables a stored rollback plan
+// creates again empty, in the order the fresh plan listed them.
+func storedRollbackEmptyTables(stored map[string][]storage.PlanEmptyTable) rollbackEmptyTables {
+	var empty rollbackEmptyTables
+	for namespace, tables := range stored {
+		for _, table := range tables {
+			empty = append(empty, &apitypes.RollbackEmptyTable{Namespace: namespace, Table: table.Table, Reason: table.Reason})
+		}
+	}
+	empty.sort()
+	return empty
+}
+
+// droppedWithoutRecord lists the recreated tables the source apply dropped
+// with no pending drop recorded, such as while the quarantine was off. No copy
+// of them is recorded, so the rollback creates them again empty.
+func (s *Service) droppedWithoutRecord(apply *storage.Apply, recreated map[rollbackTableKey]storage.TableChange, recorded map[rollbackTableKey]bool) rollbackEmptyTables {
+	var empty rollbackEmptyTables
+	for key := range recreated {
+		if recorded[key] {
+			continue
+		}
+		s.logger.Info("rollback plan creates a dropped table empty because no copy of it was recorded",
+			append(apply.LogAttrs(), "namespace", key.namespace, "table", key.table)...)
+		empty = append(empty, &apitypes.RollbackEmptyTable{Namespace: key.namespace, Table: key.table, Reason: apitypes.RollbackEmptyNoCopy})
+	}
+	return empty
+}
+
+// add records what the rollback does with one dropped table of namespace:
+// restore it, or create it again empty.
+func (p *rollbackDropPlan) add(namespace string, restore *storage.PlanRestore, empty *apitypes.RollbackEmptyTable) {
+	if empty != nil {
+		p.empty = append(p.empty, empty)
+		return
+	}
+	p.restores[namespace] = append(p.restores[namespace], *restore)
+}
+
+// recreatedDrop returns the source plan's DROP TABLE change for the table of
+// drop when the rollback creates that table again.
+func (s *Service) recreatedDrop(apply *storage.Apply, drop *storage.PendingDrop, recreated map[rollbackTableKey]storage.TableChange) (storage.TableChange, bool) {
+	dropped, ok := recreated[rollbackTableKey{namespace: drop.SchemaName, table: drop.TableName}]
 	if !ok {
 		s.logger.Debug("rollback plan does not create the table of this pending drop, so it has nothing to restore",
-			append(apply.LogAttrs(), "drop_id", drop.DropIdentifier, "namespace", key.namespace, "table", key.table)...)
-		return storage.TableChange{}, false
+			append(apply.LogAttrs(), "drop_id", drop.DropIdentifier, "namespace", drop.SchemaName, "table", drop.TableName)...)
+	}
+	return dropped, ok
+}
+
+// planRecordedDrop decides what the rollback does with a table it creates
+// again whose drop the apply recorded: restore it from its quarantined copy,
+// or create it empty and say why. It is created empty when its copy cannot
+// be restored, or when the rollback also changes a table of the same name in
+// another namespace, since the rollback withholds a restored table by its
+// name alone and would withhold that other table's change too. A copy that is
+// gone is named before the shared name, so the plan never suggests a copy it
+// could restore. A copy not yet confirmed in quarantine is named only after
+// the name check passes, since planning again once it is confirmed restores
+// the rows only when nothing else keeps the table out.
+func (s *Service) planRecordedDrop(ctx context.Context, apply *storage.Apply, drop *storage.PendingDrop, dropped storage.TableChange, changed rollbackTableNamespaces) (*storage.PlanRestore, *apitypes.RollbackEmptyTable, error) {
+	key := rollbackTableKey{namespace: drop.SchemaName, table: drop.TableName}
+	targets, err := s.storage.PendingDrops().ListTargets(ctx, drop.ID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list the copies of pending drop %s (%s.%s): %w", drop.DropIdentifier, key.namespace, key.table, err)
+	}
+	reason, detail := unrestorableCopies(targets)
+	copyStillExpected := reason == apitypes.RollbackEmptyCopyUnconfirmed
+	if reason != "" && !copyStillExpected {
+		return nil, s.emptyBecauseOfCopies(apply, drop, reason, detail), nil
 	}
 	if other := changed.otherNamespace(key); other != "" {
 		s.logger.Info("rollback plan creates a dropped table empty because it also changes a table of the same name in another namespace",
 			append(apply.LogAttrs(), "drop_id", drop.DropIdentifier, "namespace", key.namespace, "table", key.table, "other_namespace", other)...)
-		return storage.TableChange{}, false
+		return nil, &apitypes.RollbackEmptyTable{Namespace: key.namespace, Table: key.table, Reason: apitypes.RollbackEmptyNameShared}, nil
 	}
-	return dropped, true
+	if copyStillExpected {
+		return nil, s.emptyBecauseOfCopies(apply, drop, reason, detail), nil
+	}
+	return &storage.PlanRestore{
+		Table:          key.table,
+		DropID:         drop.DropIdentifier,
+		SourceApply:    apply.ApplyIdentifier,
+		EstimatedRows:  dropped.EstimatedRows,
+		EstimatedBytes: dropped.EstimatedBytes,
+		ExpiresAt:      earliestCopyExpiry(targets),
+	}, nil, nil
+}
+
+// emptyBecauseOfCopies logs and names a dropped table the rollback creates
+// empty because its copies cannot be restored, for reason.
+func (s *Service) emptyBecauseOfCopies(apply *storage.Apply, drop *storage.PendingDrop, reason, detail string) *apitypes.RollbackEmptyTable {
+	s.logger.Info("rollback plan creates a dropped table empty because its copy cannot be restored",
+		append(apply.LogAttrs(), "drop_id", drop.DropIdentifier, "namespace", drop.SchemaName, "table", drop.TableName, "reason", detail)...)
+	return &apitypes.RollbackEmptyTable{Namespace: drop.SchemaName, Table: drop.TableName, Reason: reason}
 }
 
 // rollbackRecreatedDrops is the source plan's DROP TABLE changes for the
@@ -257,20 +358,47 @@ func addCreatedTables(created map[rollbackTableKey]bool, namespace string, chang
 	}
 }
 
-// unrestorableCopiesReason says why a drop's copies cannot be restored, or
-// returns empty when every copy is quarantined. A restore renames every copy
-// or none, so one copy in any other state keeps the whole table out.
-func unrestorableCopiesReason(targets []*storage.PendingDropTarget) string {
+// unrestorableCopies says why a drop's copies cannot be restored, as an
+// apitypes.RollbackEmpty reason and a detail for the log, or returns empty
+// when every copy is quarantined. A restore renames every copy or none, so one
+// copy in any other state keeps the whole table out. A copy that is gone for
+// good wins over one not yet confirmed in quarantine, since waiting for the
+// second one restores nothing while the first stays gone.
+func unrestorableCopies(targets []*storage.PendingDropTarget) (reason, detail string) {
 	if len(targets) == 0 {
-		return "no copy is recorded"
+		return apitypes.RollbackEmptyNoCopy, "no copy is recorded"
 	}
 	for _, target := range targets {
 		if target.State == storage.PendingDropTargetQuarantined {
 			continue
 		}
-		return fmt.Sprintf("the copy on %s/%s is %s", target.Deployment, target.Target, target.State)
+		copyReason := rollbackEmptyReasonForCopy(target.State)
+		copyDetail := fmt.Sprintf("the copy on %s/%s is %s", target.Deployment, target.Target, target.State)
+		if copyReason != apitypes.RollbackEmptyCopyUnconfirmed {
+			return copyReason, copyDetail
+		}
+		if reason == "" {
+			reason, detail = copyReason, copyDetail
+		}
 	}
-	return ""
+	return reason, detail
+}
+
+// rollbackEmptyReasonForCopy is the reason a copy in state keeps its table
+// from being restored.
+func rollbackEmptyReasonForCopy(state storage.PendingDropTargetState) string {
+	switch state {
+	case storage.PendingDropTargetRestored:
+		return apitypes.RollbackEmptyCopyRestored
+	case storage.PendingDropTargetDropped:
+		return apitypes.RollbackEmptyCopyDropped
+	case storage.PendingDropTargetMissing:
+		return apitypes.RollbackEmptyCopyMissing
+	case storage.PendingDropTargetNeverMoved:
+		return apitypes.RollbackEmptyCopyNeverMoved
+	default:
+		return apitypes.RollbackEmptyCopyUnconfirmed
+	}
 }
 
 // earliestCopyExpiry is the earliest time a copy is due to be dropped for

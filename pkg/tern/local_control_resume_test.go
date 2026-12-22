@@ -832,7 +832,7 @@ func TestResumeStoppedApplyRefusesAStartOverAFailedTask(t *testing.T) {
 	err := client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, nil, false, false)
 
 	require.NoError(t, err)
-	want := "start refused: table orders failed before the apply was stopped (" + duplicateKeyFailureMessage + "); plan the schema change again and apply the new plan"
+	want := "start refused: table orders failed before the apply was stopped (" + duplicateKeyFailureMessage + "). Plan the schema change again and apply the new plan"
 	assert.Equal(t, state.Apply.Failed, applyStore.apply.State)
 	assert.Equal(t, want, applyStore.apply.ErrorMessage)
 	assert.Equal(t, state.Task.Failed, tasks[0].State, "the stopped sibling settles with the apply rather than staying resumable")
@@ -891,7 +891,7 @@ func TestResumeStoppedOperationRefusesAStartOverAFailedTaskWithoutWritingThePare
 	err := client.resumeApplyWithTasks(ctx, apply, nil, tasks, nil, false, false)
 
 	require.NoError(t, err)
-	want := "start refused: table orders failed before the apply was stopped (" + duplicateKeyFailureMessage + "); plan the schema change again and apply the new plan"
+	want := "start refused: table orders failed before the apply was stopped (" + duplicateKeyFailureMessage + "). Plan the schema change again and apply the new plan"
 	assert.Equal(t, state.Task.Failed, tasks[0].State, "the operation's stopped task settles failed for the operator to derive the operation row from")
 	assert.Equal(t, want, tasks[0].ErrorMessage)
 	assert.Equal(t, duplicateKeyFailureMessage, tasks[1].ErrorMessage)
@@ -2218,6 +2218,8 @@ type acceptedCutoverEngine struct {
 	afterOutage   []*engine.ProgressResult
 	progressCalls int
 	reattached    []*engine.ResumeState
+	// reattachOptions holds the options each reattach was handed, in order.
+	reattachOptions []map[string]string
 }
 
 func (e *acceptedCutoverEngine) Name() string { return "accepted-cutover" }
@@ -2232,6 +2234,7 @@ func (e *acceptedCutoverEngine) Apply(_ context.Context, req *engine.ApplyReques
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.reattached = append(e.reattached, req.ResumeState)
+	e.reattachOptions = append(e.reattachOptions, req.Options)
 	return &engine.ApplyResult{Accepted: true, ResumeState: req.ResumeState}, nil
 }
 
@@ -2338,6 +2341,7 @@ func TestResumeReplanReattachesToAnAcceptedCutover(t *testing.T) {
 	require.Len(t, eng.reattached, 1, "the resume reattaches to the engine instead of settling the tables from the re-plan")
 	require.NotNil(t, eng.reattached[0])
 	assert.Equal(t, deployRequestResumeMetadata, eng.reattached[0].Metadata, "the engine is handed the stored deploy request")
+	assert.NotContains(t, eng.reattachOptions[0], engine.ApplyOptionReattachOnly, "a resume with no drift lets the engine start a deploy that never began")
 	assert.Contains(t, taskStore.states, state.Task.RevertWindow, "the reattached drive records the revert window")
 	assert.Less(t, slices.Index(taskStore.states, state.Task.RevertWindow), slices.Index(taskStore.states, state.Task.Completed),
 		"the tables complete only after the revert window, from engine progress")
@@ -2543,6 +2547,126 @@ func TestResumeReplanKeepsLandedStatementActiveForAcceptedWork(t *testing.T) {
 	}
 }
 
+// driftedOrdersPlan is a re-plan whose statement for orders is not the one the
+// task was reviewed with: the live schema differs from the reviewed plan.
+func driftedOrdersPlan() *engine.PlanResult {
+	return &engine.PlanResult{Changes: []engine.SchemaChange{{
+		Namespace:    "appdb",
+		TableChanges: []engine.TableChange{{Table: "orders", DDL: "ALTER TABLE `orders` ADD COLUMN `region` varchar(8)"}},
+	}}}
+}
+
+// A resume re-plan that finds a task's table drifted from the reviewed plan
+// refuses the task, because applying the re-planned statement would run DDL
+// nobody reviewed. When the task's stored resume state names a deploy request,
+// the engine already accepted the reviewed DDL and the request keeps running at
+// the provider, so the resume keeps the task active as stored with its reviewed
+// DDL and reattaches to the request instead of refusing. Without a deploy
+// request in the resume state, or on an engine that does not reattach, the
+// drift is still refused.
+func TestResumeReplanDriftKeepsTaskWithAcceptedDeployRequestActive(t *testing.T) {
+	cases := []struct {
+		name         string
+		databaseType string
+		metadata     string
+		wantActive   bool
+	}{
+		{"vitess task with a deploy request reattaches", storage.DatabaseTypeVitess, deployRequestResumeMetadata, true},
+		{"vitess task whose resume state names only a branch is refused", storage.DatabaseTypeVitess, branchOnlyResumeMetadata, false},
+		{"vitess task with no stored resume state is refused", storage.DatabaseTypeVitess, "", false},
+		{"spirit task is refused even with a deploy request in its resume state", storage.DatabaseTypeMySQL, deployRequestResumeMetadata, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, apply, tasks, _ := acceptedCutoverFixture(tc.databaseType, tc.metadata, state.Task.FailedRetryable, &acceptedCutoverEngine{})
+			orders := tasks[0]
+			reviewedDDL := orders.DDL
+			eng := &replanTargetEngine{plan: driftedOrdersPlan()}
+			client.planetscaleEngine = eng
+			client.spiritEngine = eng
+
+			rp, err := client.replanAndFilterTasks(t.Context(), apply, []*storage.Task{orders}, &storage.Plan{ID: 7})
+
+			if !tc.wantActive {
+				require.Error(t, err)
+				assert.False(t, engine.IsRetryable(err), "the drift refusal is permanent")
+				assert.Contains(t, err.Error(), "local schema has drifted from the reviewed plan")
+				return
+			}
+			require.NoError(t, err)
+			assert.Zero(t, rp.CompletedCount)
+			assert.Equal(t, []*storage.Task{orders}, rp.ActiveTasks)
+			assert.Equal(t, reviewedDDL, orders.DDL, "the task keeps its reviewed DDL, never the re-planned statement")
+			assert.Equal(t, state.Task.FailedRetryable, orders.State)
+			assert.True(t, rp.ReattachOnly, "the engine may only reattach to a deploy request that has started")
+		})
+	}
+}
+
+// The refused task stays active only when its resume state can be read and
+// names a deploy request, and only for a permanent refusal. A resume state
+// that cannot be read is reported as unavailable, so the recovery leaves the
+// apply as found instead of failing it over work it cannot rule out. A refusal
+// that is not permanent goes back to the caller, which pauses the apply for a
+// retry.
+func TestResumeReplanRefusalIsKeptOnlyForAReadablePermanentRefusal(t *testing.T) {
+	t.Run("an unreadable resume state is reported as unavailable", func(t *testing.T) {
+		client, apply, tasks, _ := acceptedCutoverFixture(storage.DatabaseTypeVitess, `{"deploy_request_id":`, state.Task.FailedRetryable, &acceptedCutoverEngine{})
+		client.planetscaleEngine = &replanTargetEngine{plan: driftedOrdersPlan()}
+
+		_, err := client.replanAndFilterTasks(t.Context(), apply, []*storage.Task{tasks[0]}, &storage.Plan{ID: 7})
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errGroupedResumeStateUnavailable)
+	})
+	t.Run("a refusal that is not permanent is returned as retryable", func(t *testing.T) {
+		client, apply, tasks, _ := acceptedCutoverFixture(storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.FailedRetryable, &acceptedCutoverEngine{})
+		tasks[0].DDL = "ALTER TABLE `orders` ADD COLUMN ("
+		client.planetscaleEngine = &replanTargetEngine{plan: driftedOrdersPlan()}
+
+		_, err := client.replanAndFilterTasks(t.Context(), apply, []*storage.Task{tasks[0]}, &storage.Plan{ID: 7})
+
+		require.Error(t, err)
+		assert.True(t, engine.IsRetryable(err), "a refusal that is not permanent is returned to the caller")
+	})
+}
+
+// A Vitess apply whose driver went away while PlanetScale was deploying is
+// recovered by the next claim. The live schema of orders has since changed
+// outside the reviewed plan, so the recovery re-plan describes DDL nobody
+// reviewed. The accepted deploy request is still running at the provider, so
+// the recovery must not fail the apply and abandon it: it reattaches to the
+// stored deploy request and the apply ends as the provider reports.
+func TestRecoveryReattachesToDeployRequestWhenReplanFindsDrift(t *testing.T) {
+	eng := &acceptedCutoverEngine{afterOutage: []*engine.ProgressResult{{State: engine.StateCompleted}}}
+	client, apply, tasks, applies := acceptedCutoverFixture(storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.FailedRetryable, eng)
+	apply.State = state.Apply.FailedRetryable
+	applies.stored = *apply
+	client.planetscaleEngine = &driftedPlanEngine{acceptedCutoverEngine: eng, plan: driftedOrdersPlan()}
+
+	require.NoError(t, client.resumeApplyWithTasks(t.Context(), apply, nil, tasks, map[string]string{}, false, false))
+
+	require.Len(t, eng.reattached, 1, "the recovery reattaches to the deploy request")
+	assert.Equal(t, deployRequestResumeMetadata, eng.reattached[0].Metadata, "the engine is handed the stored deploy request")
+	assert.Equal(t, "true", eng.reattachOptions[0][engine.ApplyOptionReattachOnly],
+		"the engine may only reattach, so a deploy request that never started is not started on the drifted target")
+	assert.Equal(t, state.Apply.Completed, applies.stored.State, "the apply ends as the provider reports")
+	for _, task := range tasks {
+		assert.Equal(t, state.Task.Completed, task.State, "table %s", task.TableName)
+	}
+}
+
+// driftedPlanEngine answers every re-plan with a fixed plan and leaves the rest
+// of the accepted-cutover engine's behavior alone.
+type driftedPlanEngine struct {
+	*acceptedCutoverEngine
+	plan *engine.PlanResult
+}
+
+func (e *driftedPlanEngine) Plan(context.Context, *engine.PlanRequest) (*engine.PlanResult, error) {
+	return e.plan, nil
+}
+
 // A terminal task is never reattached to, whatever its stored resume state
 // records. A cancelled task whose change the re-plan finds landed is the one
 // terminal state that reaches the reattach decision, and it must not return to
@@ -2687,9 +2811,12 @@ func TestResumeApplyPermanentReplanRefusalFailsTheApply(t *testing.T) {
 // A running apply whose table was changed by hand since the plan was reviewed
 // fails at once: the re-plan now lists a statement no task was reviewed with,
 // and resume refuses to run unreviewed DDL. Every retry would re-plan to the
-// same drift, so the refusal does not spend the recovery budget.
+// same drift, so the refusal does not spend the recovery budget. No deploy
+// request is recorded in the resume state, so nothing the engine accepted is
+// left running that the failure would abandon.
 func TestResumeApplyHandDriftFailsTheApply(t *testing.T) {
 	client, apply, tasks, applyStore := recoveryPlanLoadFixture(&scriptedPlanStore{plan: &storage.Plan{ID: 5}})
+	client.storage.(*exactProgressStorage).applyOperations = &exactProgressApplyOperationStore{}
 	client.planetscaleEngine = &replanRefusingEngine{plan: &engine.PlanResult{
 		Changes: []engine.SchemaChange{{
 			Namespace:    "commerce",

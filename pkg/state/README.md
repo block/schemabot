@@ -78,7 +78,7 @@ stateDiagram-v2
 - `running_degraded`: Projected (not engine-reported) apply state for a multi-deployment rollout that is still in flight after a deployment failed under `on_failure: continue`. It is non-terminal and active — recovery can reclaim a stale degraded parent, and the one-active-apply overlap invariant keeps the whole target set reserved while it holds. It is unreachable for single-operation applies (one failed operation is already terminal, so the apply settles straight to `failed`); it only appears once an apply owns more than one operation. The `continue` policy governs rollout continuation, not the pass/fail verdict, so the apply still settles to `failed` once every sibling reaches a terminal state.
 - `resuming`: A stopped apply that has been claimed to process a queued start. Storage moves the apply to `resuming` at claim time — before the data-plane start is attempted — and holds it there until the data plane reports leaving the stopped state. This keeps `/api/status` and `/api/progress/apply/{id}` consistent for remote (gRPC) engines, where live progress can still report `stopped` for a short window after the start is accepted; both endpoints serve `resuming` from storage instead of one showing `running`. It is non-terminal and active, so the one-active-apply overlap invariant keeps the target reserved and recovery can reclaim a stale resuming apply. It advances to `running` once the data plane leaves stopped; remote-engine resumes fall back to `stopped` if the data plane stays stopped past the start grace window.
 - `recovering`: Temporary restart recovery. Current MySQL/Spirit deferred-cutover recovery enters this state only after durable storage had already reached `waiting_for_cutover`. That stored cutover-ready state is authoritative: recovery must not move durable storage backward to `running` if Spirit reports row-copy progress after reattaching. Row-copy counters can still be displayed while storage remains `recovering`. Recovery exits to `waiting_for_cutover` only after cutover readiness is proven again, or to `completed` when live-schema reconciliation proves the data plane already reached the desired schema. Control operations that require a later phase are blocked while recovery is active.
-- `revert_window`: Only with `--enable-revert`. Spirit auto-advances through it; PlanetScale holds until expiry or user action. Maps from PlanetScale's `complete_pending_revert` deploy state
+- `revert_window`: Only for a PlanetScale deploy request. The apply holds here until the window expires or an operator runs `revert` or `skip-revert`. With `--skip-revert`, SchemaBot asks the engine to close the window as soon as it opens: a failed request is retried on the next progress tick, and a refused one is not sent again by the same drive: SchemaBot asks once more only when the apply is picked up again, such as after a restart, and otherwise the window stays open until an operator closes or reverts it. Maps from PlanetScale's `complete_pending_revert` deploy state
 - `stopped`: Spirit only — resumable via `schemabot start`. Spirit checkpoints progress for resume.
 - `failed_retryable`: transient engine failure. Scheduler drivers retry while the retry budget remains, then move the apply to `failed`.
 - `cancelled`: PlanetScale only — permanent. Cancels the deploy request; the underlying Vitess migrations are cancelled. Not resumable — start a new apply instead.
@@ -213,7 +213,7 @@ stateDiagram-v2
     ready_to_complete --> complete
 ```
 
-7 core states from `schema.OnlineDDLStatus` plus derived `ready_to_complete`.
+7 core states from Vitess's `OnlineDDLStatus` values plus derived `ready_to_complete`.
 
 ### Shard lifecycle
 
@@ -302,7 +302,7 @@ Two normalization layers:
 
 1. **`NormalizeTaskStatus()`** (this package) — maps engine-specific strings to canonical Task constants. Called at the parsing boundary so rendering code can compare against `Task.*` directly.
 
-2. **`NormalizeState()`** (`pkg/cmd/internal/templates/progress_parse.go`) — strips the `STATE_` prefix and lowercases (`STATE_RUNNING` → `running`). The prefix exists because protobuf enums require a common prefix by convention (see `State` enum in `tern.proto`: `STATE_PENDING`, `STATE_RUNNING`, etc.). Applied to the apply-level state and per-table status during `ParseProgressResponse()`.
+2. **`NormalizeState()`** (`pkg/state/resolve.go`) — strips the `STATE_` prefix and lowercases (`STATE_RUNNING` → `running`). The prefix exists because protobuf enums require a common prefix by convention (see `State` enum in `tern.proto`: `STATE_PENDING`, `STATE_RUNNING`, etc.). Applied to the apply-level state and per-table status during `ParseProgressResponse()` in `pkg/cmd/internal/templates/progress_parse.go`.
 
 The rendering layer (`WriteProgress`) uses normalized states to select progress bar styles and display labels (`StateLabel()`). Each state maps to a color:
 
@@ -467,7 +467,7 @@ The same logical states exist in four representations across different layers:
 | Layer | Type | Format | Example | Package |
 |-------|------|--------|---------|---------|
 | Engine | `engine.State` | lowercase | `"completed"` | `pkg/engine` |
-| Storage | `storage.TaskState` | UPPERCASE | `"COMPLETED"` | `pkg/storage` |
+| Storage | `storage.Task.State` | UPPERCASE | `"COMPLETED"` | `pkg/storage` |
 | Proto (gRPC) | `ternv1.State` | enum with `STATE_` prefix | `STATE_COMPLETED` | `pkg/proto/ternv1` |
 | Canonical | `state.Apply` / `state.Task` | lowercase | `"completed"` / `"complete"` | `pkg/state` |
 
@@ -488,7 +488,7 @@ DB.
 
 Engines report their own native states (Spirit camelCase, Vitess lowercase). The engine adapter
 (`pkg/engine/spirit`, `pkg/engine/planetscale`) translates these into `engine.State` values. From
-there, `state_converters.go` maps to the UPPERCASE `storage.TaskState` for DB persistence. Applies
+there, `state_converters.go` maps to the UPPERCASE `storage.Task.State` string for DB persistence. Applies
 store state as lowercase strings directly from `state.Apply.*`.
 
 `NormalizeTaskStatus()` in this package handles the reverse direction — raw engine strings arriving

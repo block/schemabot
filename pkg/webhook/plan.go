@@ -28,7 +28,7 @@ import (
 
 // handlePlanCommand handles the "schemabot plan -e <env>" command. A non-empty
 // target narrows the plan to that one rollout member of the environment.
-func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, environment, databaseName, target string, shards []string, tenant string, installationID int64, deliveryID, requestedBy string, commentID int64) {
+func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, environment, databaseName, target string, shards []string, tenant string, installationID int64, deliveryID, requestedBy, commenterAssociation string, commentID int64) {
 	ctx, cancel, client, err := h.commandBootstrap(context.Background(), repo, installationID)
 	if err != nil {
 		h.logger.Error("plan: failed to bootstrap command", "error", err)
@@ -127,7 +127,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 
 	// A user-issued plan reads the resolved database's live schema, so it
 	// requires that database's configured principals.
-	if h.planForResolvedDatabaseBlocked(ctx, repo, pr, installationID, requestedBy, schemaResult.Database, environment) {
+	if h.planForResolvedDatabaseBlocked(ctx, client, repo, pr, installationID, requestedBy, commenterAssociation, schemaResult.Database, environment) {
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "plan blocked by actor authorization"})
 		return
 	}
@@ -189,7 +189,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		// alone, so its failure (an unknown target or a refused narrowing
 		// included) answers on the comment and leaves the environment's check
 		// as its last plan of everything recorded it.
-		api.PlanFailureLog(h.logger, err)("narrowed plan failed; leaving the environment's check unchanged",
+		api.PlanFailureLog(h.logger, err)("narrowed plan failed, so the environment's check is left unchanged",
 			"repo", repo, "pr", pr, "head_sha", schemaResult.HeadSHA, "database", schemaResult.Database, "database_type", schemaResult.Type,
 			"deployment", deployment, "environment", environment, "target", target, "shards", shards, "error", err)
 		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, schemaResult.Type, err)
@@ -549,9 +549,13 @@ func (h *Handler) recordPlanFailuresAndFold(ctx context.Context, client *ghclien
 // instance admins. A plan that resolves no managed database (the stuck-check
 // rescue on a PR with no schema changes) never reaches this gate, and databases
 // not configured on this deployment defer to the downstream ownership
-// handling so fan-out deployments stay silent. When blocked, the
-// authorization path has already posted the rejection comment.
-func (h *Handler) planForResolvedDatabaseBlocked(ctx context.Context, repo string, pr int, installationID int64, requestedBy, databaseName, environment string) bool {
+// handling so fan-out deployments stay silent. On a PR from a fork whose
+// author is not trusted, the commenter must be an owner, member, or
+// collaborator (enforceTrustedForkPlan), whether or not
+// PR command authorization is on. commenterAssociation is the comment's
+// author_association. When blocked, the gate that blocked has already posted
+// the rejection comment.
+func (h *Handler) planForResolvedDatabaseBlocked(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, requestedBy, commenterAssociation, databaseName, environment string) bool {
 	if databaseName == "" {
 		h.logger.Debug("plan resolved no database; no authorization gate", "repo", repo, "pr", pr)
 		return false
@@ -561,6 +565,9 @@ func (h *Handler) planForResolvedDatabaseBlocked(ctx context.Context, repo strin
 		h.logger.Debug("plan database is not configured on this deployment; deferring to downstream ownership handling",
 			"repo", repo, "pr", pr, "database", databaseName)
 		return false
+	}
+	if h.enforceTrustedForkPlan(ctx, client, repo, pr, installationID, environment, databaseName, requestedBy, commenterAssociation) {
+		return true
 	}
 	authzClient, err := h.actorAuthorizationClient(repo, pr, installationID, requestedBy, databaseName, environment, action.Plan, false)
 	if err != nil {
@@ -598,7 +605,7 @@ func (h *Handler) planForResolvedDatabaseBlocked(ctx context.Context, repo strin
 // only an auto-plan reads it. unmanagedSchema lists the schema configs the PR
 // also changes that this environment-scoped deployment does not manage; the
 // comment names them, and posts even when it has no plan to show.
-func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant string, installationID int64, requestedBy string, isAutoPlan bool, commandScopeDatabases int, postPlanComment bool, commentID int64, unmanagedSchema []templates.UnmanagedSchemaConfigNoticeData, queued prSchemaAdmission) {
+func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant string, installationID int64, requestedBy, commenterAssociation string, isAutoPlan bool, commandScopeDatabases int, postPlanComment bool, commentID int64, unmanagedSchema []templates.UnmanagedSchemaConfigNoticeData, queued prSchemaAdmission) {
 	ctx, cancel, client, err := h.commandBootstrap(context.Background(), repo, installationID)
 	if err != nil {
 		h.logger.Error("multi-env plan: failed to bootstrap command", "error", err)
@@ -715,7 +722,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 	// A user-issued plan reads the resolved database's live schema, so it
 	// requires that database's configured principals. Auto-plans are
 	// system-triggered with no actor to authorize.
-	if !isAutoPlan && h.planForResolvedDatabaseBlocked(ctx, repo, pr, installationID, requestedBy, schemaDatabase, "") {
+	if !isAutoPlan && h.planForResolvedDatabaseBlocked(ctx, client, repo, pr, installationID, requestedBy, commenterAssociation, schemaDatabase, "") {
 		return
 	}
 
@@ -1386,8 +1393,8 @@ func shardedUnsafeChanges(shards []*apitypes.ShardPlanResponse) []templates.Unsa
 	if len(shards) == 0 {
 		return nil
 	}
-	total := plannedShardCount(shards)
-	type key struct{ table, reason string }
+	totals := plannedShardCounts(shards)
+	type key struct{ namespace, table, reason string }
 	var order []key
 	byKey := make(map[key]*templates.UnsafeChangeData)
 	for _, sp := range shards {
@@ -1399,10 +1406,10 @@ func shardedUnsafeChanges(shards []*apitypes.ShardPlanResponse) []templates.Unsa
 			if !ok {
 				continue
 			}
-			k := key{table: unsafeChange.Table, reason: unsafeChange.Reason}
+			k := key{namespace: sp.Namespace, table: unsafeChange.Table, reason: unsafeChange.Reason}
 			uc := byKey[k]
 			if uc == nil {
-				uc = &templates.UnsafeChangeData{Table: unsafeChange.Table, Reason: unsafeChange.Reason, DDL: unsafeChange.DDL, ChangeType: unsafeChange.ChangeType, TotalShards: total}
+				uc = &templates.UnsafeChangeData{Namespace: sp.Namespace, Table: unsafeChange.Table, Reason: unsafeChange.Reason, DDL: unsafeChange.DDL, ChangeType: unsafeChange.ChangeType, TotalShards: totals[sp.Namespace]}
 				byKey[k] = uc
 				order = append(order, k)
 			}
@@ -1464,6 +1471,7 @@ func planUnsafeChanges(planResp *apitypes.PlanResponse) []templates.UnsafeChange
 		for _, t := range sc.TableChanges {
 			if uc, ok := t.DisclosedUnsafeChange(); ok {
 				unsafe = append(unsafe, templates.UnsafeChangeData{
+					Namespace:  sc.Namespace,
 					Table:      uc.Table,
 					Reason:     uc.Reason,
 					DDL:        uc.DDL,
@@ -1476,6 +1484,7 @@ func planUnsafeChanges(planResp *apitypes.PlanResponse) []templates.UnsafeChange
 	for i := range unsafe {
 		unsafe[i].FindingColumns = columns[unsafe[i].Table]
 	}
+	unsafe = templates.FoldUnsafeNamespaces(unsafe, templates.NamespaceNounFor(planResp.DatabaseType == storage.DatabaseTypeMySQL, planResp.DatabaseType), planResp.NamespacesWithTableChanges())
 	for _, sc := range planResp.Changes {
 		if sc == nil {
 			continue
@@ -1540,17 +1549,18 @@ func unsafeFindingColumns(planResp *apitypes.PlanResponse) map[string]map[string
 	return columns
 }
 
-// plannedShardCount counts the shards the plan actually covers, so a shard
-// list rendered against it states coverage over what was planned rather than
-// over slots that carried no plan.
-func plannedShardCount(shards []*apitypes.ShardPlanResponse) int {
-	total := 0
+// plannedShardCounts counts, per namespace, the shards the plan covers. An
+// entry that lists the shards one namespace changes counts them against that
+// namespace's shards, so a change on every shard of two keyspaces reads as
+// every shard rather than as half of both keyspaces' shards together.
+func plannedShardCounts(shards []*apitypes.ShardPlanResponse) map[string]int {
+	totals := make(map[string]int)
 	for _, sp := range shards {
 		if sp != nil {
-			total++
+			totals[sp.Namespace]++
 		}
 	}
-	return total
+	return totals
 }
 
 // msgDeferCutoverAllDirect rejects --defer-cutover on a plan whose every
@@ -1603,24 +1613,31 @@ func planDirectChanges(planResp *apitypes.PlanResponse) []templates.DirectChange
 				continue
 			}
 			direct = append(direct, templates.DirectChangeData{
-				Table:  t.TableName,
-				Reason: t.ModeReason,
+				Namespace: sc.Namespace,
+				Table:     t.TableName,
+				Reason:    t.ModeReason,
 			})
 		}
 	}
-	return direct
+	// A plan whose direct changes span several namespaces names the
+	// namespaces each one runs in, as its unsafe changes do, so a change every
+	// schema runs is listed once and two tables that share a name read apart.
+	noun := templates.NamespaceNounFor(planResp.DatabaseType == storage.DatabaseTypeMySQL, planResp.DatabaseType)
+	return templates.FoldDirectNamespaces(direct, noun, planResp.NamespacesWithTableChanges())
 }
 
 // shardedDirectChanges collects direct-execution per-shard changes, grouped by
-// (table, reason) so a change present on several shards lists them together
-// rather than repeating. Returns nil when the plan carries no per-shard
-// changes (the non-sharded path uses the namespace-level view instead).
+// (namespace, table, reason) so a change present on several shards of one
+// namespace lists them together rather than repeating, and counts each
+// group's shards against its own namespace's, as the unsafe disclosure does.
+// Returns nil when the plan carries no per-shard changes (the non-sharded
+// path uses the namespace-level view instead).
 func shardedDirectChanges(shards []*apitypes.ShardPlanResponse) []templates.DirectChangeData {
 	if len(shards) == 0 {
 		return nil
 	}
-	total := plannedShardCount(shards)
-	type key struct{ table, reason string }
+	totals := plannedShardCounts(shards)
+	type key struct{ namespace, table, reason string }
 	var order []key
 	byKey := make(map[key]*templates.DirectChangeData)
 	for _, sp := range shards {
@@ -1631,10 +1648,10 @@ func shardedDirectChanges(shards []*apitypes.ShardPlanResponse) []templates.Dire
 			if !t.DirectExecution() {
 				continue
 			}
-			k := key{table: t.TableName, reason: t.ModeReason}
+			k := key{namespace: sp.Namespace, table: t.TableName, reason: t.ModeReason}
 			dc := byKey[k]
 			if dc == nil {
-				dc = &templates.DirectChangeData{Table: t.TableName, Reason: t.ModeReason, TotalShards: total}
+				dc = &templates.DirectChangeData{Namespace: sp.Namespace, Table: t.TableName, Reason: t.ModeReason, TotalShards: totals[sp.Namespace]}
 				byKey[k] = dc
 				order = append(order, k)
 			}
@@ -2205,7 +2222,7 @@ func (h *Handler) settleStaleChecksForEnvironmentPlan(ctx context.Context, repo 
 	h.logger.Info("environment plan runs the stale-check cleanup a push runs, for databases the PR no longer plans",
 		"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment,
 		"planned_databases", checkDatabaseKeyStrings(planned), "candidate_rows", candidates)
-	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, planned, environment)
+	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, planned, staleCleanupScope{environment: environment})
 }
 
 // multiEnvPlanIDs names the stored plan each environment of a combined plan

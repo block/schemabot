@@ -100,9 +100,9 @@ func TestLocal_SchemaBot_Health(t *testing.T) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/health", nil)
 	require.NoError(t, err, "create request")
-	resp, err := http.DefaultClient.Do(req) //nolint:bodyclose // closed below
+	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err, "GET /health")
-	defer utils.CloseAndLog(resp.Body)
+	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(resp.Body)
 	require.Equal(t, http.StatusOK, resp.StatusCode, "health check status: %s", string(body))

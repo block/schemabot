@@ -289,7 +289,7 @@ func (h *Handler) compareBaseSchemas(ctx context.Context, client *ghclient.Insta
 	prInfo, err := client.FetchPullRequest(ctx, repo, pr)
 	if err != nil {
 		for headSHA, envs := range envsByHead {
-			report("plan comment will say the base branch could not be checked for newer schema changes: fetch PR failed; apply checks again before it runs",
+			report("plan comment will say the base branch could not be checked for newer schema changes: fetch PR failed. Apply checks again before it runs",
 				append(baseSchemaLogAttrs(repo, pr, headSHA, envs, schemas), "error", err)...)
 			unverified("", envs)
 		}
@@ -311,7 +311,7 @@ func (h *Handler) compareBaseSchemas(ctx context.Context, client *ghclient.Insta
 		// files to merge are.
 		changed, _, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, headSHA, paths)
 		if err != nil && len(changed) == 0 {
-			report("plan comment will say the base branch could not be checked for newer schema changes; apply checks again before it runs",
+			report("plan comment will say the base branch could not be checked for newer schema changes. Apply checks again before it runs",
 				append(logAttrs, "error", err)...)
 			unverified(prInfo.BaseRef, envs)
 			continue
@@ -326,7 +326,7 @@ func (h *Handler) compareBaseSchemas(ctx context.Context, client *ghclient.Insta
 			if err != nil && len(envChanged) == 0 {
 				// A later path failed to read before this environment's paths
 				// were all checked, so nothing proves it current.
-				report("plan comment will say the base branch could not be checked for newer schema changes: a schema path failed to read; apply checks again before it runs",
+				report("plan comment will say the base branch could not be checked for newer schema changes: a schema path failed to read. Apply checks again before it runs",
 					append(logAttrs, "environment", env, "error", err)...)
 				unverified(prInfo.BaseRef, []string{env})
 				continue
@@ -338,7 +338,7 @@ func (h *Handler) compareBaseSchemas(ctx context.Context, client *ghclient.Insta
 					// failed to read; the branch is stale either way.
 					attrs = append(attrs, "unchecked_paths_error", err)
 				}
-				report("plan is of a branch missing newer schema changes from its base branch; the plan comment says so and apply is blocked until the branch has them", attrs...)
+				report("plan is of a branch missing newer schema changes from its base branch. The plan comment says so and apply is blocked until the branch has them", attrs...)
 			}
 			results[env] = &templates.BaseSchemaData{BaseBranch: prInfo.BaseRef, ChangedPaths: envChanged}
 		}

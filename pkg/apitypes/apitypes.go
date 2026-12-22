@@ -120,6 +120,7 @@ const (
 	ErrCodeLockNotOwned            = "lock_not_owned"            // Lock release denied because the caller is not the owner
 	ErrCodeLockInUse               = "lock_in_use"               // Lock release pinned to a lock row refused: an apply that can still change records that row as its lock; lock_holder names it
 	ErrCodeLockReplaced            = "lock_replaced"             // Lock release pinned to a lock row refused: a different lock now holds the database; nothing was released
+	ErrCodeDatabaseLocked          = "database_locked"           // Lock acquire refused: another owner holds the database lock; current_lock names it
 	ErrCodeRateLimited             = "rate_limited"              // Caller or target exceeded its request budget; retry after the advertised delay
 	ErrCodeUnsafeOptInRequired     = "unsafe_opt_in_required"    // Plan carries an unsafe change. Retry with allow_unsafe=true to consent to it
 	ErrCodePlanBlocked             = "plan_blocked"              // Plan carries a change the engine refuses; no retry or option can apply it
@@ -127,6 +128,7 @@ const (
 	ErrCodeAlreadyStopped          = "already_stopped"           // Stop refused: the schema change is already stopped and no start is queued behind it
 	ErrCodeAlreadyFinished         = "already_finished"          // Stop or cancel refused: the schema change already finished, so the command has nothing to act on
 	ErrCodeStoppedAfterStart       = "stopped_after_start"       // Start refused: a stop sent after it keeps the schema change stopped; send a new start to resume it
+	ErrCodeCheckpointExpired       = "checkpoint_expired"        // Start refused: the stopped schema change's checkpoint expired. Start a new apply, which begins the row copy over
 	ErrCodeStopUnsupportedCancel   = "stop_unsupported_cancel"   // Stop refused: the engine can't pause this schema change; cancel ends it
 	ErrCodeStopUnsupportedFinishes = "stop_unsupported_finishes" // Stop refused: the engine can't pause this schema change, which finishes on its own; follow its progress
 	ErrCodeStopUnsupported         = "stop_unsupported"          // Stop refused: the engine can't pause this schema change; cancel ends it, and progress follows it if it finishes on its own
@@ -182,6 +184,7 @@ var authoredErrorCodes = map[string]bool{
 	ErrCodeRateLimited:             true,
 	ErrCodeAlreadyFinished:         true,
 	ErrCodeStoppedAfterStart:       true,
+	ErrCodeCheckpointExpired:       true,
 	ErrCodeStopUnsupportedCancel:   true,
 	ErrCodeStopUnsupportedFinishes: true,
 	ErrCodeStopUnsupported:         true,
@@ -293,6 +296,11 @@ type ChangeGateBlocker struct {
 	// EndsAt is when the blocker ends on its own. Empty when it ends only
 	// when someone lifts it.
 	EndsAt *time.Time `json:"ends_at,omitempty"`
+	// Deployments and Databases narrow what the blocker covers in its
+	// environment. Both empty means the whole environment, and so does a
+	// server that predates them, which a refusal then words as before.
+	Deployments []string `json:"deployments,omitempty"`
+	Databases   []string `json:"databases,omitempty"`
 }
 
 // RetryAfter reports whether a client should retry this error and how long it
@@ -1283,7 +1291,52 @@ type PlanResponse struct {
 	// renames each copy back before it runs anything else. Empty on every
 	// other plan.
 	RollbackRestores []*RollbackRestore `json:"rollback_restores,omitempty"`
+	// RollbackEmptyTables lists, on a rollback plan only, the tables the apply
+	// being rolled back dropped that the rollback creates again without their
+	// rows, because no copy of them can be restored, each with the reason.
+	// The plan's CREATE TABLE statements bring them back. Empty on every other
+	// plan.
+	RollbackEmptyTables []*RollbackEmptyTable `json:"rollback_empty_tables,omitempty"`
 }
+
+// RollbackEmptyTable is a dropped table a rollback creates again without its
+// rows (PlanResponse.RollbackEmptyTables).
+type RollbackEmptyTable struct {
+	Namespace string `json:"namespace"`
+	Table     string `json:"table"`
+	// Reason says why no copy can be restored: one of the RollbackEmpty
+	// reasons.
+	Reason string `json:"reason"`
+}
+
+// Reasons a rollback creates a dropped table again without its rows
+// (RollbackEmptyTable.Reason).
+const (
+	// RollbackEmptyNoCopy means no copy of the table is recorded for the
+	// apply, such as when it dropped the table while the quarantine was off.
+	// A copy a release that does not record copies made may still sit in the
+	// quarantine, unrecorded.
+	RollbackEmptyNoCopy = "no_copy"
+	// RollbackEmptyCopyDropped means the copy was dropped from the quarantine,
+	// past its retention or otherwise.
+	RollbackEmptyCopyDropped = "copy_dropped"
+	// RollbackEmptyCopyMissing means the copy is no longer in the quarantine,
+	// and neither a restore nor a drop of it is recorded.
+	RollbackEmptyCopyMissing = "copy_missing"
+	// RollbackEmptyCopyRestored means the copy was already restored.
+	RollbackEmptyCopyRestored = "copy_restored"
+	// RollbackEmptyCopyNeverMoved means the drop never moved the table into
+	// quarantine, so no copy of it exists and none will.
+	RollbackEmptyCopyNeverMoved = "copy_never_moved"
+	// RollbackEmptyCopyUnconfirmed means the copy is not yet confirmed in
+	// quarantine. Planning the rollback again once it is restores the rows. It
+	// is given only when no other reason keeps the table out.
+	RollbackEmptyCopyUnconfirmed = "copy_unconfirmed"
+	// RollbackEmptyNameShared means the rollback also changes a table of the
+	// same name in another namespace, and restoring this one would hold that
+	// change back.
+	RollbackEmptyNameShared = "name_shared"
+)
 
 // RollbackRestore is a table a rollback restores from quarantine
 // (PlanResponse.RollbackRestores, ApplyResponse.Restored).
@@ -1357,6 +1410,11 @@ type PlanRolloutResponse struct {
 	// some of the members with changes did. Empty for a mirrored rollout,
 	// whose lint is the response's own.
 	LintResults []*LintViolationResponse `json:"lint_results,omitempty"`
+	// LintInSeveralNamespaces is set when one member raised LintResults
+	// findings in more than one namespace, so each finding's line names the
+	// namespaces it holds in. LintResults cannot say this on its own, since a
+	// finding names its namespaces and its members without pairing them.
+	LintInSeveralNamespaces bool `json:"lint_in_several_namespaces,omitempty"`
 }
 
 // PlanMemberTableSizeResponse is one rollout member's plan-time size estimate
@@ -1536,17 +1594,63 @@ func (r *PlanResponse) RolloutHasChanges() bool {
 func (r *PlanResponse) RolloutUnsafeChanges() []UnsafeChange {
 	var result []UnsafeChange
 	seen := make(map[string]bool)
-	for _, plan := range r.MemberPlans() {
+	// A change listed once across groups holds in namespaces of several
+	// groups' plans, so it is counted against every namespace the rollout
+	// changes a table in, not against one group's.
+	namespaces := make(map[string]bool)
+	rollout := r.WholeRollout()
+	for i, plan := range r.MemberPlans() {
+		var group *PlanMemberGroupResponse
+		if rollout != nil && i < len(rollout.Groups) {
+			group = rollout.Groups[i]
+		}
+		groupNamespaces := make(map[string]bool)
+		plan.addNamespacesWithTableChanges(groupNamespaces)
+		for namespace := range groupNamespaces {
+			for _, own := range group.membersOwnNamespaces(namespace) {
+				namespaces[own] = true
+			}
+		}
 		plan.eachUnsafeChange((*TableChangeResponse).UnsafeChange, func(namespace string, c UnsafeChange) {
-			key := strings.Join([]string{namespace, c.Table, c.DDL, c.Reason}, "\x00")
-			if seen[key] {
+			if c.ChangeType == VSchemaChangeType {
+				// A VSchema change's Table already names its keyspace, so it
+				// carries no namespace of its own and no schema count.
+				key := strings.Join([]string{c.Table, c.DDL, c.Reason}, "\x00")
+				if !seen[key] {
+					seen[key] = true
+					result = append(result, c)
+				}
 				return
 			}
-			seen[key] = true
-			result = append(result, c)
+			for _, own := range group.membersOwnNamespaces(namespace) {
+				key := strings.Join([]string{own, c.Table, c.DDL, c.Reason}, "\x00")
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				c.Namespace = own
+				result = append(result, c)
+			}
 		})
 	}
+	for i := range result {
+		if result[i].ChangeType != VSchemaChangeType {
+			result[i].PlanNamespaces = len(namespaces)
+		}
+	}
 	return result
+}
+
+// membersOwnNamespaces is the namespaces a group's change in namespace holds
+// in on its members. A group whose members hold its plan under schemas of
+// their own names its changes in its first member's schema, so a change there
+// holds in each member's own schema. Any other namespace, or a group without
+// per-member schemas, is the namespace itself.
+func (g *PlanMemberGroupResponse) membersOwnNamespaces(namespace string) []string {
+	if g == nil || len(g.MemberNamespaces) != len(g.Members) || len(g.MemberNamespaces) == 0 || namespace != g.MemberNamespaces[0] {
+		return []string{namespace}
+	}
+	return slices.Compact(slices.Sorted(slices.Values(g.MemberNamespaces)))
 }
 
 // RollbackKeptChange is one change of a rolled-back apply that the rollback
@@ -1855,6 +1959,17 @@ type UnsafeChange struct {
 	Reasons    []string `json:",omitempty"`
 	DDL        string
 	ChangeType string
+	// Namespace is the namespace whose table the change alters, set when the
+	// change was read from a plan. Empty for a VSchema change, whose Table
+	// already names its namespace.
+	Namespace string `json:",omitempty"`
+	// PlanNamespaces is how many namespaces the plan the change was read from
+	// changes a table in, so a renderer can say a change it lists once runs in
+	// "all 8 schemas". Zero when the change was not read from a plan.
+	PlanNamespaces int `json:",omitempty"`
+	// PlanDatabaseType is the database type of the plan the change was read
+	// from, which decides whether its namespaces are schemas or keyspaces.
+	PlanDatabaseType string `json:",omitempty"`
 }
 
 // UnsafeChanges returns all changes marked as unsafe across all namespaces:
@@ -1905,6 +2020,7 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 	}
 	type statement struct{ namespace, table, ddl string }
 	seen := make(map[statement]struct{})
+	planNamespaces := r.NamespacesWithTableChanges()
 	add := func(namespace string, t *TableChangeResponse) {
 		unsafeChange, ok := view(t)
 		if !ok {
@@ -1915,6 +2031,9 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 			return
 		}
 		seen[key] = struct{}{}
+		unsafeChange.Namespace = namespace
+		unsafeChange.PlanNamespaces = planNamespaces
+		unsafeChange.PlanDatabaseType = r.DatabaseType
 		fn(namespace, unsafeChange)
 	}
 	for _, sc := range r.Changes {
@@ -1934,6 +2053,29 @@ func (r *PlanResponse) eachUnsafeChange(view func(*TableChangeResponse) (UnsafeC
 		}
 		for _, t := range sp.Changes {
 			add(sp.Namespace, t)
+		}
+	}
+}
+
+// NamespacesWithTableChanges counts the namespaces the plan changes a table
+// in, from either the namespace or the per-shard view.
+func (r *PlanResponse) NamespacesWithTableChanges() int {
+	namespaces := make(map[string]bool)
+	r.addNamespacesWithTableChanges(namespaces)
+	return len(namespaces)
+}
+
+// addNamespacesWithTableChanges adds to namespaces each namespace the plan
+// changes a table in.
+func (r *PlanResponse) addNamespacesWithTableChanges(namespaces map[string]bool) {
+	for _, sc := range r.Changes {
+		if sc != nil && len(sc.TableChanges) > 0 {
+			namespaces[sc.Namespace] = true
+		}
+	}
+	for _, sp := range r.Shards {
+		if sp != nil && len(sp.Changes) > 0 {
+			namespaces[sp.Namespace] = true
 		}
 	}
 }
@@ -2688,6 +2830,10 @@ type LintViolationResponse struct {
 	// Namespace is the MySQL schema, Vitess keyspace, or Postgres schema the
 	// finding was raised in, set when the plan covers more than one.
 	Namespace string `json:"namespace,omitempty"`
+	// Namespaces names every namespace that raised the finding, set only in a
+	// rollout's lint results, which list a finding raised in several
+	// namespaces once. Namespace is then the first of them.
+	Namespaces []string `json:"namespaces,omitempty"`
 	// Targets names the rollout members that raised the finding, set only in
 	// a rollout's lint results when some members with changes did not.
 	Targets []string `json:"targets,omitempty"`
@@ -2781,12 +2927,9 @@ type StartResponse struct {
 	StartedCount int64  `json:"started_count"`
 }
 
-// ReleaseResponse is the HTTP response for POST /api/release.
-type ReleaseResponse struct {
-	Accepted     bool   `json:"accepted"`
-	ErrorMessage string `json:"error_message,omitempty"`
-	Status       string `json:"status,omitempty"`
-}
+// ReleaseResponse is the HTTP response for POST /api/release, which answers
+// like the other control endpoints.
+type ReleaseResponse = ControlResponse
 
 // ProgressResponse is the HTTP response for GET /api/progress/apply/{apply_id}.
 type ProgressResponse struct {

@@ -66,11 +66,7 @@ func TestE2EDirectPlanAppliesInOneStep(t *testing.T) {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": pkSwapSchema}, schemabotConfig, dbName)
@@ -97,7 +93,7 @@ func TestE2EDirectPlanAppliesInOneStep(t *testing.T) {
 		select {
 		case body := <-result.comments:
 			assert.NotContains(t, body, "**Confirmation required**", "a direct change needs no apply-confirm")
-			if strings.Contains(body, "⚙️ **Direct execution**") {
+			if strings.Contains(body, "⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**") {
 				sawDisclosure = true
 				assert.Contains(t, body, "will run as native MySQL DDL, not through Spirit")
 			}
@@ -144,11 +140,7 @@ func TestE2EDeferCutoverRejectedOnAllDirectPlan(t *testing.T) {
 	svc := setupE2EServiceOpts(t, dbName, e2eServiceOpts{engineMetadata: directPolicyMetadata})
 	seedPKSwapTargetTable(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": pkSwapSchema}, schemabotConfig, dbName)
@@ -205,11 +197,7 @@ func setupNewlyDirectFixtureWithStorage(t *testing.T, dbName string, wrapStorage
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": pkSwapSchema}, schemabotConfig, dbName)
@@ -302,6 +290,20 @@ func (f *newlyDirectFixture) awaitComment(t *testing.T, want string) string {
 	}
 }
 
+// awaitPendingPlanMovedOff waits for the pending confirmation to leave plan.
+// The stop posts its comment before it re-pins the confirmation onto the
+// re-plan that comment shows, so the move can land after the comment does.
+func (f *newlyDirectFixture) awaitPendingPlanMovedOff(t *testing.T, plan, msg string) {
+	t.Helper()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		lock, err := f.svc.Storage().Locks().Get(t.Context(), f.dbName, "mysql")
+		require.NoError(c, err)
+		require.NotNil(c, lock, "the paused apply keeps the database locked for this PR")
+		assert.Equal(c, "octocat/hello-world#1", lock.Owner)
+		assert.NotEqual(c, plan, lock.PendingPlanID)
+	}, webhookIntegrationPollDeadline, 100*time.Millisecond, msg)
+}
+
 func (f *newlyDirectFixture) pendingPlanID(t *testing.T) string {
 	t.Helper()
 	lock, err := f.svc.Storage().Locks().Get(t.Context(), f.dbName, "mysql")
@@ -317,7 +319,7 @@ func requireNewlyDirectDisclosure(t *testing.T, body string) {
 	t.Helper()
 	assert.Contains(t, body, "Changes run differently from the plan this apply was started from")
 	assert.Contains(t, body, "`users` now runs as direct execution")
-	assert.Contains(t, body, "⚙️ **Direct execution**: 1 change will run as native MySQL DDL, not through Spirit",
+	assert.Contains(t, body, "⚙️ **[Direct execution](https://github.com/block/schemabot/blob/main/docs/direct-execution.md)**: 1 change will run as native MySQL DDL, not through Spirit",
 		"the paused comment discloses the native DDL the earlier comment never showed")
 	assert.Contains(t, body, "**Confirmation required** — review the plan above, then confirm manually:\n")
 }
@@ -345,7 +347,7 @@ func TestE2EReplanNewlyDirectDowngradesToConfirm(t *testing.T) {
 	requireNoApplies(t, f.svc, f.dbName)
 	assert.Equal(t, []string{"id"}, appPrimaryKeyColumns(t, f.dbName, "users"),
 		"the stopped apply left the primary key unchanged")
-	assert.NotEqual(t, f.directPlan.PlanID, f.pendingPlanID(t),
+	f.awaitPendingPlanMovedOff(t, f.directPlan.PlanID,
 		"the pending confirmation moved onto the re-plan the paused comment renders")
 }
 
@@ -381,7 +383,7 @@ func TestE2EReplanWithChangedObjectsStopsAndConfirmApplies(t *testing.T) {
 	assert.Contains(t, body, "add `--allow-unsafe` to confirm 1 unsafe change on `users`:\n```\nschemabot apply-confirm -e staging\n```\n")
 	assert.NotContains(t, body, "schemabot apply-confirm -e staging --allow-unsafe")
 	requireNoApplies(t, f.svc, f.dbName)
-	assert.NotEqual(t, f.directPlan.PlanID, f.pendingPlanID(t),
+	f.awaitPendingPlanMovedOff(t, f.directPlan.PlanID,
 		"the pending confirmation moved onto the re-plan the paused comment renders")
 
 	f.comment(t, "schemabot apply-confirm -e staging --allow-unsafe")
@@ -426,7 +428,7 @@ func TestE2EReplanWithDDLDriftStopsAndConfirmApplies(t *testing.T) {
 		"the unsafe statement acts on another object than the one the opt-in was given for")
 	assert.NotContains(t, body, "schemabot apply-confirm -e staging --allow-unsafe")
 	requireNoApplies(t, f.svc, f.dbName)
-	assert.NotEqual(t, f.directPlan.PlanID, f.pendingPlanID(t),
+	f.awaitPendingPlanMovedOff(t, f.directPlan.PlanID,
 		"the pending confirmation moved onto the re-plan the paused comment renders")
 
 	f.comment(t, "schemabot apply-confirm -e staging --allow-unsafe")
@@ -452,7 +454,7 @@ func TestE2EApplyConfirmStopsWhenAChangeNewlyRunsDirect(t *testing.T) {
 	requireNoApplies(t, f.svc, f.dbName)
 	assert.Equal(t, []string{"id"}, appPrimaryKeyColumns(t, f.dbName, "users"),
 		"the stopped confirm left the primary key unchanged")
-	assert.NotEqual(t, shown.PlanIdentifier, f.pendingPlanID(t),
+	f.awaitPendingPlanMovedOff(t, shown.PlanIdentifier,
 		"the pending confirmation moved onto the re-plan that discloses the direct change")
 
 	f.comment(t, "schemabot apply-confirm -e staging --allow-unsafe")
@@ -538,11 +540,7 @@ func TestE2EAutomaticApplyDoesNotDispatchWhenCheckStateCannotBeStored(t *testing
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": pkSwapSchema}, schemabotConfig, dbName)

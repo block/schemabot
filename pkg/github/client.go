@@ -296,6 +296,9 @@ func (c *Client) jwtClient() (*gh.Client, error) {
 // fetchAppSlug fetches the app slug from GitHub via GET /app, bounded by ctx
 // and the App client's own timeout. On failure, logs an error and leaves
 // appSlug empty.
+// Documented in docs/github-app-setup.md (Rotating the Private Key);
+// update it in the same change.
+// Its log messages are quoted there and checked by TestKeyRotationLogLinesAreDocumented.
 func (c *Client) fetchAppSlug(ctx context.Context) {
 	c.slugFetchMu.Lock()
 	c.lastSlugAttempt = time.Now()
@@ -954,6 +957,9 @@ func isGitHubUnavailable(err error) bool {
 	if isTruncatedJSONBody(err) {
 		return true
 	}
+	if isAbortedHTTP2Answer(err) {
+		return true
+	}
 
 	var ghErr *gh.ErrorResponse
 	if errors.As(err, &ghErr) && ghErr.Response != nil {
@@ -1199,10 +1205,23 @@ type PullRequestInfo struct {
 	// State "closed", so callers that message operators differently for a
 	// merged PR versus an abandoned one must consult this alongside IsClosed.
 	Merged bool
+	// Draft reports whether the PR is a draft. A draft PR is open, so callers
+	// that refuse work on drafts must consult this alongside IsClosed.
+	Draft bool
 	// BaseSHA is the base branch commit GitHub recorded for the PR. GitHub
 	// does not advance it as the base branch moves, so it is not the base
 	// branch's tip.
 	BaseSHA string
+	// AuthorAssociation is how GitHub relates the PR author to the
+	// repository the PR targets, such as "OWNER", "MEMBER", "COLLABORATOR",
+	// "CONTRIBUTOR", or "NONE".
+	AuthorAssociation string
+	// HeadRepo is the owner/name of the repository the head branch lives in.
+	// It differs from BaseRepo for a PR from a fork, and is empty when that
+	// fork has been deleted.
+	HeadRepo string
+	// BaseRepo is the owner/name of the repository the PR targets.
+	BaseRepo string
 }
 
 // OpenPullRequest holds the PR metadata needed for operator scans.
@@ -1639,14 +1658,18 @@ func (ic *InstallationClient) fetchPullRequest(ctx context.Context, repo string,
 // must come from the pull request response itself, never from another read.
 func pullRequestInfoFromGitHub(ghPR *gh.PullRequest) PullRequestInfo {
 	info := PullRequestInfo{
-		HeadRef:       ghPR.GetHead().GetRef(),
-		HeadSHA:       ghPR.GetHead().GetSHA(),
-		BaseRef:       ghPR.GetBase().GetRef(),
-		DefaultBranch: ghPR.GetBase().GetRepo().GetDefaultBranch(),
-		User:          ghPR.GetUser().GetLogin(),
-		State:         ghPR.GetState(),
-		Merged:        ghPR.GetMerged(),
-		BaseSHA:       ghPR.GetBase().GetSHA(),
+		HeadRef:           ghPR.GetHead().GetRef(),
+		HeadSHA:           ghPR.GetHead().GetSHA(),
+		BaseRef:           ghPR.GetBase().GetRef(),
+		DefaultBranch:     ghPR.GetBase().GetRepo().GetDefaultBranch(),
+		User:              ghPR.GetUser().GetLogin(),
+		State:             ghPR.GetState(),
+		Merged:            ghPR.GetMerged(),
+		Draft:             ghPR.GetDraft(),
+		BaseSHA:           ghPR.GetBase().GetSHA(),
+		AuthorAssociation: ghPR.GetAuthorAssociation(),
+		HeadRepo:          ghPR.GetHead().GetRepo().GetFullName(),
+		BaseRepo:          ghPR.GetBase().GetRepo().GetFullName(),
 	}
 	for _, label := range ghPR.Labels {
 		info.labels = append(info.labels, label.GetName())

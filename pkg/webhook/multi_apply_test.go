@@ -66,7 +66,7 @@ func TestFormatApplyStatusComment_CutoverNextActionFollowsDeferCutover(t *testin
 	}
 
 	automatic := formatApplyStatusComment(runningApply(), ops, false, nil, nil, nil, nil, "", "", nil, 0, 0)
-	assert.Contains(t, automatic, "SchemaBot will run the cutover for `eu` next — no action needed.")
+	assert.Contains(t, automatic, "SchemaBot will run the cutover for `eu` next. No action is needed.")
 	assert.NotContains(t, automatic, "schemabot cutover")
 
 	deferred := runningApply()
@@ -88,10 +88,10 @@ func TestFormatApplyStatusComment_ReleasedPauseRendersDegradedNotPaused(t *testi
 	}
 
 	paused := formatApplyStatusComment(runningApply(), ops, false, nil, nil, nil, nil, "", "", nil, 0, 0)
-	assert.Contains(t, paused, "paused — eu failed; release or stop")
+	assert.Contains(t, paused, "paused — eu failed. Release or stop the rollout")
 
 	released := formatApplyStatusComment(runningApply(), ops, true, nil, nil, nil, nil, "", "", nil, 0, 0)
-	assert.NotContains(t, released, "paused — eu failed; release or stop")
+	assert.NotContains(t, released, "paused — eu failed. Release or stop the rollout")
 }
 
 func completedApply() *storage.Apply {

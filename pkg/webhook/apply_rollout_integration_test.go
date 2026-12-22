@@ -58,12 +58,19 @@ func runRolloutCommandWithFiles(t *testing.T, svc *api.Service, dbName, command 
 // state of another pull request, or sets how the fake GitHub answers.
 func runRolloutWebhookWithFiles(t *testing.T, svc *api.Service, dbName string, req *http.Request, files map[string]string, register ...func(*http.ServeMux, *planFlowResult)) *planFlowResult {
 	t.Helper()
+	h, result := newRolloutHandler(t, svc, dbName, files, register...)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+	return result
+}
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
+// newRolloutHandler is the handler runRolloutWebhookWithFiles sends its
+// request to, for a test that drives a command's core itself.
+func newRolloutHandler(t *testing.T, svc *api.Service, dbName string, files map[string]string, register ...func(*http.ServeMux, *planFlowResult)) (*Handler, *planFlowResult) {
+	t.Helper()
 
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, files, schemabotConfig, dbName)
@@ -73,11 +80,7 @@ func runRolloutWebhookWithFiles(t *testing.T, svc *api.Service, dbName string, r
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	h := NewHandler(svc, &fakeClientFactory{client: ghclient.NewInstallationClient(client, logger)}, nil, logger, WithInsecureSkipSignatureVerification())
-
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	require.Equal(t, http.StatusOK, rr.Code)
-	return result
+	return h, result
 }
 
 // awaitRolloutApply waits for the command to create an apply on the rollout
@@ -316,7 +319,7 @@ func TestE2EApplyRunsAnotherTargetsDisclosedDirectChange(t *testing.T) {
 	runRolloutCommandWithFiles(t, svc, dbName, "schemabot plan -e "+driftEnv, files)
 
 	apply := runRolloutCommandWithFiles(t, svc, dbName, "schemabot apply -e "+driftEnv+" --allow-unsafe", files)
-	body := awaitCommentContaining(t, apply, "**Direct execution**")
+	body := awaitCommentContaining(t, apply, "[Direct execution](")
 	assert.Contains(t, body, " · rolling out to both targets\n", "the direct change is disclosed on the plan every target runs")
 
 	created := awaitRolloutApply(t, svc, dbName, apply)
@@ -426,7 +429,9 @@ const usersWithTenantIndexSchema = "CREATE TABLE `users` (\n" +
 // the reshaped key and needs only the index, which the schema change engine
 // copies and cuts over. --defer-cutover has us's cutover to defer, so the apply
 // runs every target in one step and keeps the flag, though the primary plan
-// alone has nothing to defer.
+// alone has nothing to defer. Until a SchemaBot server reports its drivers, no
+// driver could wait at that cutover, so the apply command refuses the flag
+// before it takes the lock.
 func TestE2EApplyKeepsDeferCutoverForAnotherTargetsCutover(t *testing.T) {
 	dbName := "webhook_rollout_mixed_defer"
 	usersWithTenantIndexLive := strings.Replace(strings.TrimSuffix(usersWithTenantIndexSchema, ";"),
@@ -438,11 +443,16 @@ func TestE2EApplyKeepsDeferCutoverForAnotherTargetsCutover(t *testing.T) {
 	t.Cleanup(func() {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
-	registerLiveDriverPool(t, svc, dbName)
 	files := map[string]string{"users.sql": usersWithTenantIndexSchema}
 
+	refused := runRolloutCommandWithFiles(t, svc, dbName, "schemabot apply -e "+driftEnv+" --allow-unsafe --defer-cutover", files)
+	awaitCommentContaining(t, refused, "defer its cutover: no SchemaBot server running drivers has checked in during the last minute.")
+	requireNoApplies(t, svc, dbName)
+	requireNoApplyLock(t, svc, dbName)
+
+	registerLiveDriverPool(t, svc, dbName)
 	plan := runRolloutCommandWithFiles(t, svc, dbName, "schemabot plan -e "+driftEnv, files)
-	planBody := awaitCommentContaining(t, plan, "**Direct execution**")
+	planBody := awaitCommentContaining(t, plan, "[Direct execution](")
 	assert.Contains(t, planBody, "idx_tenant", "the comment shows us's index")
 
 	apply := runRolloutCommandWithFiles(t, svc, dbName, "schemabot apply -e "+driftEnv+" --allow-unsafe --defer-cutover", files)
@@ -590,7 +600,7 @@ func TestE2EDriftedMirrorBlocksApplyWhenTheReviewedTargetHasWork(t *testing.T) {
 // Both targets need the column, and a pending confirmation pins a round that
 // planned each target's own plan. Before the operator confirms, us can no longer be
 // planned. apply-confirm plans every target again, and a target it cannot plan
-// is unknown work, so it refuses, runs nothing on either target, and releases
+// is unknown work, so it refuses, runs nothing on either target, and keeps
 // the pending confirmation.
 func TestE2EApplyConfirmRefusesWhenATargetCanNoLongerBePlanned(t *testing.T) {
 	dbName := "webhook_rollout_confirm_errored"
@@ -613,7 +623,7 @@ func TestE2EApplyConfirmRefusesWhenATargetCanNoLongerBePlanned(t *testing.T) {
 	assert.Contains(t, body, "SchemaBot could not confirm the plan of every target")
 
 	requireNoApplies(t, svc, dbName)
-	requireNoApplyLock(t, svc, dbName)
+	requirePendingConfirmationKept(t, svc, dbName)
 	assert.Equal(t, "failure", rolloutCheck(t, svc, dbName).Conclusion, "a target that could not be planned fails the check closed")
 }
 
@@ -641,7 +651,7 @@ func TestE2EConvergedRolloutApplyReportsNoChanges(t *testing.T) {
 // so us would now run a statement the confirmed round never planned. The
 // confirm's re-plan of eu is empty, and apply-confirm must answer from the
 // whole rollout rather than that empty plan. us's work is not what the
-// confirmation was given against, so it refuses, runs nothing on us, releases
+// confirmation was given against, so it refuses, runs nothing on us, keeps
 // the pending confirmation, and leaves the check pending.
 func TestE2EApplyConfirmOnConvergedPrimaryWithPendingTargetRefuses(t *testing.T) {
 	dbName := "webhook_rollout_confirm"
@@ -664,9 +674,7 @@ func TestE2EApplyConfirmOnConvergedPrimaryWithPendingTargetRefuses(t *testing.T)
 	assert.Contains(t, body, "nothing was applied")
 
 	requireNoApplies(t, svc, dbName)
-	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-	require.NoError(t, err)
-	assert.Nil(t, lock, "the refused confirmation releases the pending lock")
+	requirePendingConfirmationKept(t, svc, dbName)
 	check := rolloutCheck(t, svc, dbName)
 	assert.Equal(t, "action_required", check.Conclusion)
 	assert.True(t, check.HasChanges)
@@ -676,7 +684,7 @@ func TestE2EApplyConfirmOnConvergedPrimaryWithPendingTargetRefuses(t *testing.T)
 // pending confirmation pins a round that showed us's plan alone. Before the
 // operator confirms, eu loses the column and needs the change again. The confirmed
 // comment never showed eu's plan, so apply-confirm refuses, runs nothing on
-// either target, and releases the pending confirmation.
+// either target, and keeps the pending confirmation.
 func TestE2EApplyConfirmRefusesWhenConvergedPrimaryGainsChanges(t *testing.T) {
 	dbName := "webhook_rollout_primary_regained"
 	svc := setupE2ERolloutService(t, dbName, []deploymentSpec{
@@ -699,9 +707,7 @@ func TestE2EApplyConfirmRefusesWhenConvergedPrimaryGainsChanges(t *testing.T) {
 	assert.Contains(t, body, "nothing was applied")
 
 	requireNoApplies(t, svc, dbName)
-	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-	require.NoError(t, err)
-	assert.Nil(t, lock, "the refused confirmation releases the pending lock")
+	requirePendingConfirmationKept(t, svc, dbName)
 }
 
 // usersWithLegacySchema is a live schema carrying a column the PR's schema
@@ -712,6 +718,18 @@ const usersWithLegacySchema = "CREATE TABLE `users` (\n" +
 	"  `legacy` varchar(64) DEFAULT NULL,\n" +
 	"  PRIMARY KEY (`id`)\n" +
 	") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;"
+
+// requirePendingConfirmationKept asserts that a refused apply-confirm left the
+// PR's lock held and still pinned to a plan, so confirming again answers for
+// that plan (OW-13).
+func requirePendingConfirmationKept(t *testing.T, svc *api.Service, dbName string) {
+	t.Helper()
+	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
+	require.NoError(t, err)
+	require.NotNil(t, lock, "a refused apply-confirm keeps the PR's lock")
+	assert.Equal(t, "octocat/hello-world#1", lock.Owner)
+	assert.NotEmpty(t, lock.PendingPlanID, "a refused apply-confirm keeps its pending confirmation")
+}
 
 // requireNoApplyLock asserts that no lock is held on the rollout fixture's
 // database, so a refused command leaves nothing for the next one to clear.
@@ -811,7 +829,7 @@ func TestE2EAnotherTargetsDestructiveChangeDisclosesAttributedTable(t *testing.T
 // operator confirms, us gains a narrower `email` column out of band, so its plan is now a
 // `MODIFY COLUMN` the comment never showed. The confirmation was given against
 // the statements on that comment, so apply-confirm refuses, runs nothing on
-// either target, and releases the pending confirmation.
+// either target, and keeps the pending confirmation.
 func TestE2EApplyConfirmRefusesWhenAnotherTargetsStatementsChange(t *testing.T) {
 	dbName := "webhook_rollout_member_changed"
 	svc := setupE2ERolloutService(t, dbName, []deploymentSpec{
@@ -833,14 +851,14 @@ func TestE2EApplyConfirmRefusesWhenAnotherTargetsStatementsChange(t *testing.T) 
 	assert.Contains(t, body, "This confirmation no longer covers what the apply would run: the plan of target `us/"+dbName+"-us-target` differs from what the confirmed round planned, in its statements")
 
 	requireNoApplies(t, svc, dbName)
-	requireNoApplyLock(t, svc, dbName)
+	requirePendingConfirmationKept(t, svc, dbName)
 }
 
 // Both targets need the column, and a pending confirmation pins a round that
 // showed each target's own `ADD COLUMN`. Before the operator confirms, the reviewed
 // target (eu) gains a narrower `email` column out of band, so its own re-plan is
 // now a `MODIFY COLUMN` the comment never showed, while us is unchanged.
-// apply-confirm refuses, runs nothing, releases the pending confirmation, and
+// apply-confirm refuses, runs nothing, keeps the pending confirmation, and
 // tells the operator it is the primary plan that changed.
 func TestE2EApplyConfirmRefusesWhenTheReviewedTargetsStatementsChange(t *testing.T) {
 	dbName := "webhook_rollout_reviewed_changed"
@@ -865,14 +883,14 @@ func TestE2EApplyConfirmRefusesWhenTheReviewedTargetsStatementsChange(t *testing
 	assert.NotContains(t, body, "primary target", "a refusal names the target, as the plan comment does")
 
 	requireNoApplies(t, svc, dbName)
-	requireNoApplyLock(t, svc, dbName)
+	requirePendingConfirmationKept(t, svc, dbName)
 }
 
 // The operator confirmed a round where both eu (the primary target) and us
 // needed the email column. Before the confirm, us gains the column out of band,
 // so no other target has work left, and eu's schema changes too. The re-plan of
 // eu now runs a statement the confirmed comment never showed, so apply-confirm
-// refuses, names the primary target, and releases the lock rather than
+// refuses, names the primary target, and keeps the lock rather than
 // applying it.
 func TestE2EApplyConfirmRefusesWhenOnlyTheReviewedTargetsStatementsChange(t *testing.T) {
 	dbName := "webhook_rollout_reviewed_only_changed"
@@ -898,7 +916,7 @@ func TestE2EApplyConfirmRefusesWhenOnlyTheReviewedTargetsStatementsChange(t *tes
 	assert.Contains(t, body, "This confirmation no longer covers what the apply would run: the re-plan of target `eu` differs from the confirmed plan in its statements")
 
 	requireNoApplies(t, svc, dbName)
-	requireNoApplyLock(t, svc, dbName)
+	requirePendingConfirmationKept(t, svc, dbName)
 }
 
 // The reviewed primary (eu) needs ADD email while us needs MODIFY email. By
@@ -952,16 +970,16 @@ func TestE2EApplyConfirmRefusesAChangedPrimaryWithIdenticalDDL(t *testing.T) {
 			confirm := runRolloutCommand(t, changed, tc.dbName, "schemabot apply-confirm -e "+driftEnv)
 			if tc.converged {
 				body = awaitCommentContaining(t, confirm, "No Changes Detected")
-				assert.Contains(t, body, "Lock released")
+				assert.NotContains(t, body, "Lock released", "the PR keeps its lock")
 				requireNoApplies(t, changed, tc.dbName)
-				requireNoApplyLock(t, changed, tc.dbName)
+				requirePendingConfirmationKept(t, changed, tc.dbName)
 				return
 			}
 			body = awaitCommentContaining(t, confirm, "nothing was applied")
 			assert.Contains(t, body, "target `us` is not the target the confirmed plan reviewed")
 			assert.Contains(t, body, "Run apply again for this environment")
 			requireNoApplies(t, changed, tc.dbName)
-			requireNoApplyLock(t, changed, tc.dbName)
+			requirePendingConfirmationKept(t, changed, tc.dbName)
 
 			plans, err := changed.Storage().Plans().GetByPR(t.Context(), "octocat/hello-world", 1)
 			require.NoError(t, err)
@@ -1016,13 +1034,13 @@ func TestE2EApplyConfirmRefusesAChangedPrimaryWhileAnotherTargetHasWork(t *testi
 	body := awaitCommentContaining(t, confirm, "nothing was applied")
 	assert.Contains(t, body, "target `us` is not the target the confirmed plan reviewed")
 	requireNoApplies(t, changed, dbName)
-	requireNoApplyLock(t, changed, dbName)
+	requirePendingConfirmationKept(t, changed, dbName)
 }
 
 // The reviewed primary (eu) already has email, so the comment shows only us's
 // ADD. The rollout is then reordered so us leads, with the same ADD. The
 // refusal names the moved primary rather than claiming the primary target
-// gained changes the comment did not show, and releases the confirmation.
+// gained changes the comment did not show, and keeps the confirmation.
 func TestE2EApplyConfirmConvergedPrimaryMovedNamesTheMovedPrimary(t *testing.T) {
 	const dbName = "webhook_converged_primary_moved"
 	svc := setupE2ERolloutService(t, dbName, []deploymentSpec{
@@ -1050,7 +1068,7 @@ func TestE2EApplyConfirmConvergedPrimaryMovedNamesTheMovedPrimary(t *testing.T) 
 	assert.Contains(t, body, "target `us` is not the target the confirmed plan reviewed")
 	assert.NotContains(t, body, "now has changes of its own")
 	requireNoApplies(t, changed, dbName)
-	requireNoApplyLock(t, changed, dbName)
+	requirePendingConfirmationKept(t, changed, dbName)
 }
 
 // rolloutServiceOver builds a service over svc's storage whose environment
@@ -1111,7 +1129,7 @@ func rolloutServiceWithTargets(t *testing.T, svc *api.Service, dbName string, or
 // so eu is the environment's only target, and eu gains a narrower email column
 // out of band, so its re-plan is now a `MODIFY COLUMN` the confirmed comment
 // never showed. The confirmation was given on a rollout's comment, so
-// apply-confirm still holds eu to it: it refuses, runs nothing, and releases
+// apply-confirm still holds eu to it: it refuses, runs nothing, and keeps
 // the pending confirmation.
 func TestE2EApplyConfirmRechecksTheReviewedTargetAfterTheRolloutShrinks(t *testing.T) {
 	dbName := "webhook_rollout_shrunk_changed"
@@ -1135,7 +1153,7 @@ func TestE2EApplyConfirmRechecksTheReviewedTargetAfterTheRolloutShrinks(t *testi
 	assert.Contains(t, body, "This confirmation no longer covers what the apply would run: the re-plan of target `eu` differs from the confirmed plan in its statements")
 
 	requireNoApplies(t, shrunk, dbName)
-	requireNoApplyLock(t, shrunk, dbName)
+	requirePendingConfirmationKept(t, shrunk, dbName)
 }
 
 // The same rollout shrinks to eu before the confirm, but eu's plan is still the
@@ -1209,7 +1227,7 @@ func TestE2EApplyConfirmComparesTheReviewedTargetsWholePlan(t *testing.T) {
 	assert.NotContains(t, body, "in its statements", "the statements are the same on both sides, so the refusal does not point at them")
 
 	requireNoApplies(t, svc, dbName)
-	requireNoApplyLock(t, svc, dbName)
+	requirePendingConfirmationKept(t, svc, dbName)
 }
 
 // Two targets reshape the users primary key under the direct execution policy,
@@ -1303,7 +1321,7 @@ func TestE2EApplyConfirmRefusesWhenHowTheReviewedTargetsStatementRunsMoves(t *te
 			assert.NotContains(t, body, "Changes run differently", "a rollout confirmation is refused, not re-disclosed for another confirmation")
 
 			requireNoApplies(t, svc, dbName)
-			requireNoApplyLock(t, svc, dbName)
+			requirePendingConfirmationKept(t, svc, dbName)
 			assert.Equal(t, []string{"id"}, appPrimaryKeyColumns(t, dbName+"_eu", "users"),
 				"the refused confirm left eu's primary key unchanged")
 		})
@@ -1355,7 +1373,7 @@ func TestE2EUnstoredPendingRolloutFailsCheckClosed(t *testing.T) {
 		{name: "apply", dbName: "webhook_rollout_unstored_apply", command: "schemabot apply -e " + driftEnv, specs: rollout, summary: pending},
 		// A single target with work of its own fails closed the same way, and
 		// the summary names no target count.
-		{name: "plan one target", dbName: "webhook_rollout_unstored_single", command: "schemabot plan -e " + driftEnv, specs: rollout[1:], summary: "could not record this plan's result; re-run plan"},
+		{name: "plan one target", dbName: "webhook_rollout_unstored_single", command: "schemabot plan -e " + driftEnv, specs: rollout[1:], summary: "could not record this plan's result. Re-run plan"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := setupE2ERolloutServiceWithStorage(t, tc.dbName, tc.specs, api.PlanIndependent, func(st storage.Storage) storage.Storage {

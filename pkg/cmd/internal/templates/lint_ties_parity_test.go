@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/presentation"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -18,8 +19,8 @@ func collationTieFinding(table, collation string) apitypes.LintViolationResponse
 		Table:  table,
 		Column: "email",
 		Linter: "type_pedantic",
-		Message: fmt.Sprintf(`Column "email" in table %q uses collation %q; inconsistent across schema (collations in use: "utf8mb4_bin", "utf8mb4_general_ci") `+
-			`— comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)`, table, collation),
+		Message: fmt.Sprintf(`Column "email" uses collation %q in table %q and a different collation in other tables. Collations in use: "utf8mb4_bin", "utf8mb4_general_ci". `+
+			`Comparing columns with different collations of the same charset fails with ERROR 1267 (Illegal mix of collations)`, collation, table),
 		Severity:   "warning",
 		Suggestion: `Pick one canonical collation for column "email" across all tables`,
 		Context: map[string]string{
@@ -46,7 +47,9 @@ func TestCollationTieReadsTheSameOnEverySurface(t *testing.T) {
 			Message: `Column "created_at" uses "TIMESTAMP" which overflows on 2038-01-19. Consider using "DATETIME" instead.`},
 	}
 
-	cli := captureStdout(t, func() { WriteLintViolations(findings) })
+	cli := captureStdout(t, func() {
+		WriteLintViolations(findings, presentation.NamespaceScope{Noun: presentation.SchemaNoun, Total: 2})
+	})
 
 	data := webhooktemplates.PlanCommentData{
 		Database: "shop", SchemaName: "shop", Environment: "staging", IsMySQL: true, DatabaseType: "mysql",
@@ -73,8 +76,8 @@ func TestCollationTieReadsTheSameOnEverySurface(t *testing.T) {
 }
 
 // Two schemas whose tables split a column the same way, with the same table
-// names and the same messages, each keep their own folded finding on both
-// surfaces: a tie folds only within the schema it was raised in.
+// names and the same messages, raise the same tie. Both surfaces list it once
+// and say it holds in both schemas.
 func TestCollationTiesOfTwoNamespacesReadTheSameOnEverySurface(t *testing.T) {
 	var findings []apitypes.LintViolationResponse
 	for _, namespace := range []string{"shop", "shop_archive"} {
@@ -87,7 +90,9 @@ func TestCollationTiesOfTwoNamespacesReadTheSameOnEverySurface(t *testing.T) {
 		}
 	}
 
-	cli := captureStdout(t, func() { WriteLintViolations(findings) })
+	cli := captureStdout(t, func() {
+		WriteLintViolations(findings, presentation.NamespaceScope{Noun: presentation.SchemaNoun, Total: 2})
+	})
 
 	data := webhooktemplates.PlanCommentData{
 		Database: "shop", SchemaName: "shop", Environment: "staging", IsMySQL: true, DatabaseType: "mysql",
@@ -100,8 +105,8 @@ func TestCollationTiesOfTwoNamespacesReadTheSameOnEverySurface(t *testing.T) {
 	}
 	comment := webhooktemplates.RenderPlanComment(data)
 
-	assert.Contains(t, cli, "Lint Warnings (2):", "%s", cli)
-	assert.Contains(t, comment, "**Lint Warnings**: 2 advisory findings", "%s", comment)
-	assert.Equal(t, 2, strings.Count(cli, "users uses utf8mb4_bin; orders uses utf8mb4_general_ci"), "%s", cli)
-	assert.Equal(t, 2, strings.Count(comment, "`users` uses `utf8mb4_bin`; `orders` uses `utf8mb4_general_ci`"), "%s", comment)
+	assert.Contains(t, cli, "Lint Warnings (1):\n  • users in both schemas: ", "%s", cli)
+	assert.Contains(t, comment, "**Lint Warnings**: 1 advisory finding\n1. `users` in both schemas: ", "%s", comment)
+	assert.Equal(t, 1, strings.Count(cli, "users uses utf8mb4_bin; orders uses utf8mb4_general_ci"), "%s", cli)
+	assert.Equal(t, 1, strings.Count(comment, "`users` uses `utf8mb4_bin`; `orders` uses `utf8mb4_general_ci`"), "%s", comment)
 }

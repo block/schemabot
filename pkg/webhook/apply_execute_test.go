@@ -47,7 +47,7 @@ func TestApplyExecutionErrorMessage(t *testing.T) {
 	})
 
 	t.Run("lock intent change remains actionable", func(t *testing.T) {
-		assert.Contains(t, applyExecutionErrorMessage(action.Apply, "staging", "", fmt.Errorf("verify lock: %w", storage.ErrLockIntentChanged)), "review the latest plan")
+		assert.Contains(t, applyExecutionErrorMessage(action.Apply, "staging", "", fmt.Errorf("verify lock: %w", storage.ErrLockIntentChanged)), "Review the latest plan")
 	})
 
 	// A refusal of one target's own plan names that target and the table, from
@@ -1001,7 +1001,7 @@ func TestNarrowedReplanIsHeldToThePostedPlansNamedShards(t *testing.T) {
 	unchanged := plan([]string{"-80"}, []storage.TableChange{addIndex}, []storage.TableChange{addIndex, dropLegacy})
 	assert.True(t, replanMatchesPostedStatements(narrowedResponse(addIndex), posted, unchanged),
 		"the other shard's statements are not drift in an apply of -80")
-	assert.Empty(t, objectsChangedSinceReview(narrowedApplyWork(posted, unchanged)))
+	assert.Empty(t, api.ObjectsChangedSinceReview(narrowedApplyWork(posted, unchanged)))
 
 	namedShardChanged := plan([]string{"-80"}, []storage.TableChange{addIndex, dropLegacy}, []storage.TableChange{addIndex, dropLegacy})
 	assert.False(t, replanMatchesPostedStatements(narrowedResponse(addIndex, dropLegacy), posted, namedShardChanged),

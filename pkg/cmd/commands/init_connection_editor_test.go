@@ -116,7 +116,7 @@ func TestInitConnectionScreenStates(t *testing.T) {
 	require.Contains(t, checking, "Checking connection")
 	require.NotContains(t, checking, "enter continue")
 	require.NotContains(t, checking, "unencrypted")
-	m.Update(initConnectionMsg{generation: m.generation, err: errors.New("the server refused the connection; check that the database is running and that the host and port are right")})
+	m.Update(initConnectionMsg{generation: m.generation, err: errors.New("the server refused the connection. Check that the database is running and that the host and port are right")})
 	failed := stripANSI(m.View().Content)
 	require.Contains(t, failed, "The server refused the connection. Check that the database is running")
 	require.Contains(t, failed, "enter retry")
@@ -202,7 +202,7 @@ func TestInitConnectionAutoAdvance(t *testing.T) {
 
 // The setup wizard shows a connection failure as two sentences, the cause and
 // its fix. A quoted name in the cause keeps its exact spelling, even when it
-// holds the "; " that joins the two.
+// holds a semicolon.
 func TestInitConnectionFailureKeepsAQuotedName(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -211,12 +211,12 @@ func TestInitConnectionFailureKeepsAQuotedName(t *testing.T) {
 	}{
 		{
 			name:    "a plain name",
-			message: `database "shop" does not exist on the server; check the database name in the connection string`,
+			message: `database "shop" does not exist on the server. Check the database name in the connection string`,
 			want:    `Database "shop" does not exist on the server. Check the database name in the connection string.`,
 		},
 		{
-			name:    "a name holding the delimiter",
-			message: `database "shop; live" does not exist on the server; check the database name in the connection string`,
+			name:    "a name holding a semicolon",
+			message: `database "shop; live" does not exist on the server. Check the database name in the connection string`,
 			want:    `Database "shop; live" does not exist on the server. Check the database name in the connection string.`,
 		},
 		{
@@ -226,7 +226,7 @@ func TestInitConnectionFailureKeepsAQuotedName(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, initConnectionFailure(tc.message))
+			assert.Equal(t, tc.want, initSentence(tc.message))
 		})
 	}
 }

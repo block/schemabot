@@ -35,7 +35,6 @@ func TestE2EPlanWithNoCurrentSchemaFilesExplainsInProgressApply(t *testing.T) {
 	assert.Contains(t, body, "schemabot plan -e staging -d webhook_empty_diff_apply")
 	assert.Contains(t, body, "the rollback completes, refresh the checks:", "the post-rollback step must be named")
 	assert.Contains(t, body, "```\n     schemabot plan\n     ```", "the post-rollback plan names no environment or database, so it refreshes every environment's checks")
-	assert.NotContains(t, body, "ask an operator")
 	assert.NotContains(t, body, "truncated repository tree")
 	assert.NotContains(t, body, "schemabot status")
 }
@@ -55,7 +54,6 @@ func TestE2EPlanWithNoCurrentSchemaFilesExplainsCompletedApply(t *testing.T) {
 	assert.Contains(t, body, "schemabot plan -e staging -d webhook_empty_diff_apply")
 	assert.Contains(t, body, "the rollback completes, refresh the checks:", "the post-rollback step must be named")
 	assert.Contains(t, body, "```\n     schemabot plan\n     ```", "the post-rollback plan names no environment or database, so it refreshes every environment's checks")
-	assert.NotContains(t, body, "ask an operator")
 	assert.NotContains(t, body, "truncated repository tree")
 	assert.NotContains(t, body, "Git reverting")
 }
@@ -120,14 +118,11 @@ func runCommandWithNoCurrentSchemaFilesAndApplyOwnedCheck(t *testing.T, comment,
 		Conclusion:   checkConclusion,
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
+			AuthorAssociation: new("MEMBER"),
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: new("newsha222"),

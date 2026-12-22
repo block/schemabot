@@ -299,7 +299,7 @@ func TestConnectStorageMySQLSeparateSchemaUser(t *testing.T) {
 		cfg := &api.ServerConfig{Storage: api.StorageConfig{DSN: rwDSN, SchemaDSN: otherCfg.FormatDSN()}}
 		_, _, err := connectStorage(ctx, cfg, schema.DialectMySQL, logger)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "both must name the same storage database")
+		assert.Contains(t, err.Error(), "Both must name the same storage database")
 	})
 
 	t.Run("schema user converges and the row-only pool serves", func(t *testing.T) {

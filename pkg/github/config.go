@@ -96,9 +96,9 @@ var (
 // Incomplete-data errors signal that GitHub returned a capped or truncated
 // listing, so the set of files or directories SchemaBot examined may be partial.
 var (
-	ErrGitTreeTruncated  = fmt.Errorf("GitHub returned a truncated repository tree; config discovery is incomplete")
-	ErrPRFilesIncomplete = fmt.Errorf("GitHub returned the maximum number of pull request files; config discovery is incomplete")
-	ErrDirListingCapped  = fmt.Errorf("GitHub returned the maximum number of directory entries; schema discovery is incomplete")
+	ErrGitTreeTruncated  = fmt.Errorf("GitHub returned a truncated repository tree, so config discovery is incomplete")
+	ErrPRFilesIncomplete = fmt.Errorf("GitHub returned the maximum number of pull request files, so config discovery is incomplete")
+	ErrDirListingCapped  = fmt.Errorf("GitHub returned the maximum number of directory entries, so schema discovery is incomplete")
 
 	// ErrConfigDiscoveryTruncated is the config-discovery case of
 	// ErrGitTreeTruncated, which it wraps: the tree was truncated and the
@@ -108,7 +108,7 @@ var (
 	// in for the whole-repository scan. Schema-file loading below an already discovered
 	// config returns the bare ErrGitTreeTruncated instead, so callers can tell
 	// "could not find the config" from "found it, could not list its files".
-	ErrConfigDiscoveryTruncated = fmt.Errorf("%w; the configured schema directories do not bound where schemabot.yaml may live", ErrGitTreeTruncated)
+	ErrConfigDiscoveryTruncated = fmt.Errorf("%w. The configured schema directories do not bound where schemabot.yaml may live", ErrGitTreeTruncated)
 )
 
 // ConfigCandidate identifies one schemabot.yaml config an ambiguous command
@@ -191,7 +191,7 @@ func (e *DatabaseNotFoundError) RepositoryNotAccepted() bool {
 
 func (e *DatabaseNotFoundError) Error() string {
 	if e.RepositoryNotAccepted() {
-		return fmt.Sprintf("database '%s' accepts no schema changes from this repository; the server configures no schema directories for it here",
+		return fmt.Sprintf("database '%s' accepts no schema changes from this repository. The server configures no schema directories for it here",
 			e.DatabaseName)
 	}
 	if len(e.SearchedDirs) > 0 {
@@ -278,12 +278,12 @@ func parseConfig(configPath, content string) (*SchemabotConfig, error) {
 		return nil, &invalidConfigError{path: configPath, cause: errors.New("database is required")}
 	}
 	if config.Type == "" {
-		return nil, &invalidConfigError{path: configPath, cause: errors.New("type is required; copy the type from this database's server registration (normally 'mysql', 'postgres', or 'vitess')")}
+		return nil, &invalidConfigError{path: configPath, cause: errors.New("type is required. Copy the type from this database's server registration (normally 'mysql', 'postgres', or 'vitess')")}
 	}
 	switch config.Type {
 	case DatabaseTypeVitess, DatabaseTypeMySQL, DatabaseTypeStrata, DatabaseTypePostgres:
 	default:
-		return nil, &invalidConfigError{path: configPath, cause: fmt.Errorf("unknown type '%s'; copy the type from this database's server registration (normally 'mysql', 'postgres', or 'vitess')", declaredType)}
+		return nil, &invalidConfigError{path: configPath, cause: fmt.Errorf("unknown type '%s'. Copy the type from this database's server registration (normally 'mysql', 'postgres', or 'vitess')", declaredType)}
 	}
 	if err := validateConfigSettings(&config); err != nil {
 		return nil, &invalidConfigError{path: configPath, cause: err}

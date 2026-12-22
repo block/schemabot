@@ -67,6 +67,13 @@ func IsAggregate(check *storage.Check) bool {
 	return check.DatabaseType == AggregateSentinel && check.DatabaseName == AggregateSentinel
 }
 
+// IsPendingDatabase reports whether a database's stored row is a plan that
+// found changes no apply has made yet and nothing else blocks: the database
+// is waiting only for its apply.
+func IsPendingDatabase(check *storage.Check) bool {
+	return check.Status == StatusCompleted && check.Conclusion == ConclusionActionRequired && check.HasChanges && check.BlockingReason == "" && check.DatabaseType != AggregateSentinel
+}
+
 // Durable blocking reasons recorded on a check row. A writer sets one when the
 // block has to survive later writes that did not re-evaluate the condition, so
 // a non-empty value is always a deliberate decision to keep the gate closed.
@@ -103,10 +110,11 @@ const (
 	// person controls has to change before a re-plan can lift it.
 	blockGuard blockClass = iota
 	// blockReconciliation: work may have reached the target, so the target and
-	// the pull request may no longer describe the same schema. SchemaBot does
-	// not settle that question on its own: once the apply has settled, a person
-	// makes the two agree and then plans the environment, and that plan
-	// replaces the block, passing only if the target matches the pull request.
+	// the pull request may no longer describe the same schema. Once the apply
+	// has settled, a person makes the two agree and then plans the environment,
+	// and that plan replaces the block, passing only if the target matches the
+	// pull request. SchemaBot runs that plan itself only for a schema change the
+	// pull request removed after its own apply completed (MG-10).
 	blockReconciliation
 	// blockAwaitingReport: another deployment owes a result. SchemaBot lifts
 	// the block when that result arrives.
@@ -188,6 +196,10 @@ func RollupBlockingReasons() []string {
 // Reason codes for why a stored check row reads the way it does on a given
 // commit. They are stable identifiers: an operator greps for one and a script
 // branches on it.
+//
+// Every Reason* string constant in this file is a disposition code.
+// TestCLIGuideListsEveryDisposition requires a row for each one in the
+// Dispositions table of docs/cli.md, so give any other constant another name.
 const (
 	// ReasonResolved: the row covers the commit and concluded successfully.
 	ReasonResolved = "resolved"
@@ -206,7 +218,8 @@ const (
 	// against an earlier commit. The gate waits for it to settle.
 	ReasonApplyRunningOnOlderCommit = "apply_running_on_older_commit"
 	// ReasonApplyStopped: an apply owns the row and is stopped. It will not
-	// settle until an operator starts or cancels it.
+	// settle until an operator starts it, cancels it, or applies the pull
+	// request's current schema over it.
 	ReasonApplyStopped = "apply_stopped"
 	// ReasonApplyOwnerUnknown: an apply owns the row but could not be read, so
 	// whether the gate is waiting or owed cannot be answered from here.
@@ -322,11 +335,11 @@ func Diagnose(check *storage.Check, headSHA string, apply *storage.Apply, planEn
 			return Disposition{
 				Reason:   ReasonApplyOwnerUnknown,
 				Summary:  "An apply owns this check, but that apply could not be read from storage.",
-				Remedy:   "Find the apply for this database and environment with `sq schemabot status`. Until it is known, treat this row as blocking.",
+				Remedy:   "Find the apply for this database and environment with `schemabot status`. Until it is known, treat this row as blocking.",
 				Blocking: true,
 			}
 		}
-		return runningDisposition(check, apply, coversHead)
+		return runningDisposition(check, apply, coversHead, tenant)
 	}
 	if !terminalOutcomeIsSuccess(check) {
 		return terminalBlockDisposition(check, coversHead, tenant)
@@ -376,12 +389,37 @@ func PlanEnvironmentCommand(environment, tenant string) string {
 	return withTenant(fmt.Sprintf("schemabot plan -e %s", environment), tenant)
 }
 
+// stoppedApplyRemedy names the three commands that move a stopped apply's check:
+// start resumes the apply, cancel ends it, and an apply comment applies the pull
+// request's current schema, taking over the stopped copy. A plan is not one of
+// them: no plan replaces a stopped apply's result.
+func stoppedApplyRemedy(check *storage.Check, apply *storage.Apply, tenant string) string {
+	environment := orPlaceholder(check.Environment, "<environment>")
+	database := orPlaceholder(check.DatabaseName, "<database>")
+	applyID := orPlaceholder(apply.ApplyIdentifier, "<apply-id>")
+	return fmt.Sprintf("Run one of these. To resume the stopped apply, run `schemabot start %s -e %s`. "+
+		"To end it, run `schemabot cancel %s -e %s`. "+
+		"To apply the pull request's current schema instead, comment `%s` on the pull request. If the pull request changes more than one database, add `-d %s` to apply only this one. "+
+		"The new apply takes over the stopped copy, and asks before it throws one away. "+
+		"The apply does not settle on its own, and a plan does not clear this row.",
+		applyID, environment, applyID, environment, withTenant("schemabot apply -e "+environment, tenant), database)
+}
+
+// orPlaceholder is value, or placeholder when value is empty.
+func orPlaceholder(value, placeholder string) string {
+	if value == "" {
+		return placeholder
+	}
+	return value
+}
+
 // ReconciliationRemedy says what clears the block a settled apply left on the
-// databases the given plan commands cover. SchemaBot never runs that plan on
-// its own (MG-10): a plan reads the target's schema, not everything an apply
-// can leave on it, so one run before anyone has looked could pass over what
-// the apply left behind. A person first makes the pull request and the target
-// agree, and their plan then records that the two match.
+// databases the given plan commands cover. A person first makes the pull
+// request and the target agree, and their plan then records that the two
+// match. SchemaBot runs that plan on its own only when the pull request
+// removed a schema change after its own apply completed (MG-10): the pull
+// request then asks nothing of the database, so a plan that finds nothing to
+// do shows the target already holds what merging would leave there.
 func ReconciliationRemedy(planCommands ...string) string {
 	return reconciliationRemedy("make the pull request and the target agree: apply the change again, or change the pull request to match the target", planCommands)
 }
@@ -398,7 +436,7 @@ func ReconciliationRemedy(planCommands ...string) string {
 func MatchTargetRemedy(planCommands ...string) string {
 	return reconciliationRemedy("change the pull request to match the target", planCommands) +
 		" With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. " +
-		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again; an empty plan means the two match."
+		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again. An empty plan means the two match."
 }
 
 func reconciliationRemedy(firstStep string, planCommands []string) string {
@@ -541,8 +579,9 @@ func isSettledPlanOnlyRowOnEarlierCommit(check *storage.Check, coversHead bool) 
 // runningDisposition reads a row no terminal write has settled yet. An apply
 // holding one is not the same as an apply advancing it: a stopped apply keeps
 // its check in progress deliberately and settles only when an operator starts
-// or cancels it, so waiting is never the answer for one.
-func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead bool) Disposition {
+// it, cancels it, or applies the pull request's current schema over it, so
+// waiting is never the answer for one.
+func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead bool, tenant string) Disposition {
 	if check.ApplyID == 0 {
 		return Disposition{
 			Reason:         ReasonAwaitingPlan,
@@ -556,7 +595,7 @@ func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead b
 		return Disposition{
 			Reason:   ReasonApplyStopped,
 			Summary:  "The apply holding this check is stopped, so the gate stays closed.",
-			Remedy:   "Start the apply or cancel it. It does not settle on its own, and no plan replaces a stopped apply's result.",
+			Remedy:   stoppedApplyRemedy(check, apply, tenant),
 			Blocking: true,
 		}
 	}
@@ -564,7 +603,7 @@ func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead b
 		return Disposition{
 			Reason:         ReasonApplyRunning,
 			Summary:        "An apply is running against the commit the pull request is gated on.",
-			Remedy:         "Follow it with `sq schemabot status`. The gate clears when the apply settles.",
+			Remedy:         "Follow it with `schemabot status`. If it completes, the gate clears. If it fails or stops, run `schemabot checks show` again for what to do next.",
 			Blocking:       true,
 			SelfConverging: true,
 		}
@@ -572,7 +611,7 @@ func runningDisposition(check *storage.Check, apply *storage.Apply, coversHead b
 	return Disposition{
 		Reason:         ReasonApplyRunningOnOlderCommit,
 		Summary:        "An apply started on an earlier commit is still running, and it owns this check.",
-		Remedy:         "A plan cannot replace a running apply's result. The gate clears when the apply settles and a plan for the current commit lands.",
+		Remedy:         "A plan cannot replace a running apply's result. If the apply completes, the gate clears once a plan for the current commit lands. If it fails or stops, run `schemabot checks show` again for what to do next.",
 		Blocking:       true,
 		SelfConverging: true,
 	}

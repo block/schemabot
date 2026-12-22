@@ -66,10 +66,7 @@ func newUnsafeConsentFixture(t *testing.T, dbName string, wrapStorage func(stora
 	})
 	execOnTarget(t, dbName, usersWithoutAuthorsSchema, legacyAuditTable)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": usersWithoutAuthorsSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	handler := newE2EHandler(t, svc, client)

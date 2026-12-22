@@ -181,7 +181,7 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 			// The steps' error keeps its message but not its chain, so an
 			// inconclusive run whose cleanup failed no longer reads as
 			// inconclusive.
-			err = fmt.Errorf("%s; %w", err.Error(), cleanupErr)
+			err = fmt.Errorf("%s (and %w)", err.Error(), cleanupErr)
 		}
 	}()
 	// Classified before the cleanup error joins it, so a rate-limited cleanup
@@ -509,7 +509,7 @@ func (r *Runner) expectColumn(ctx context.Context, table, want string) error {
 		return err
 	}
 	if got != want {
-		return fmt.Errorf("%s.%s.created_at is %s; expected %s", r.cfg.Database, table, got, want)
+		return fmt.Errorf("%s.%s.created_at is %s, not %s", r.cfg.Database, table, got, want)
 	}
 	return nil
 }
@@ -520,7 +520,7 @@ func (r *Runner) expectRows(ctx context.Context, table string, want int64) error
 		return err
 	}
 	if got != want {
-		return fmt.Errorf("%s.%s has %d rows after the cutover; expected %d", r.cfg.Database, table, got, want)
+		return fmt.Errorf("%s.%s has %d rows after the cutover, not %d", r.cfg.Database, table, got, want)
 	}
 	return nil
 }
@@ -619,7 +619,7 @@ func (r *Runner) closedRunsFinished(ctx context.Context, branch string) error {
 	if len(prs) == 0 {
 		// Only a pull request's apply creates a run's table, so finding none
 		// means the lookup missed it, not that nothing ran.
-		return fmt.Errorf("found no pull request from branch %s in %s, so its applies cannot be proven finished; check it by hand", branch, r.cfg.Repo)
+		return fmt.Errorf("found no pull request from branch %s in %s, so its applies cannot be proven finished. Check it by hand", branch, r.cfg.Repo)
 	}
 	for _, pr := range prs {
 		all, err := r.gh.Comments(ctx, pr.Number)
@@ -627,11 +627,11 @@ func (r *Runner) closedRunsFinished(ctx context.Context, branch string) error {
 			return err
 		}
 		if unansweredApply(all, r.isBot, r.cfg.CommandPrefix) {
-			return fmt.Errorf("closed pull request %s#%d has an apply command with no reply from SchemaBot, so an apply may be running; check it by hand", r.cfg.Repo, pr.Number)
+			return fmt.Errorf("closed pull request %s#%d has an apply command with no reply from SchemaBot, so an apply may be running. Check it by hand", r.cfg.Repo, pr.Number)
 		}
 		for _, applyID := range inFlightApplies(r.fromBot(all)) {
 			if !r.cancelRefusedAsFinished(all, applyID) {
-				return fmt.Errorf("closed pull request %s#%d shows apply %s unfinished; cancel it by hand", r.cfg.Repo, pr.Number, applyID)
+				return fmt.Errorf("closed pull request %s#%d shows apply %s unfinished. Cancel it by hand", r.cfg.Repo, pr.Number, applyID)
 			}
 		}
 	}
@@ -726,7 +726,7 @@ func (r *Runner) closeRun(ctx context.Context, cur *run) error {
 		// SchemaBot can accept an apply and fail to post its progress
 		// comment, so an unanswered apply may be running. Closing the pull
 		// request would not stop it.
-		return fmt.Errorf("an apply command on %s#%d has no reply from SchemaBot, so an apply may be running; check the pull request by hand", r.cfg.Repo, cur.pr)
+		return fmt.Errorf("an apply command on %s#%d has no reply from SchemaBot, so an apply may be running. Check the pull request by hand", r.cfg.Repo, cur.pr)
 	}
 	for _, applyID := range inFlightApplies(comments) {
 		r.logger.Info("cancelling unfinished apply", "repo", r.cfg.Repo, "pr", cur.pr, "apply_id", applyID)

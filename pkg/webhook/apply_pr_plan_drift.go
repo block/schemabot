@@ -9,9 +9,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
-	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -157,16 +157,10 @@ func publicationUnrecorded(plan *storage.Plan) bool {
 	return plan.ShownAt == nil
 }
 
-// showsTheSameChangeAs reports whether plan is an earlier plan of the change
-// current plans, whose comment began posting: made for the same head of the
+// showsTheSameChangeAtHead reports whether plan is an earlier plan of the
+// change current plans, whose comment began posting: made for headSHA on the
 // same PR, against the same database, environment and rollout member, and
 // covering the shards current runs (see showsTheShardsOf).
-func showsTheSameChangeAs(plan, current *storage.Plan) bool {
-	return showsTheSameChangeAtHead(plan, current, current.HeadSHA)
-}
-
-// showsTheSameChangeAtHead is showsTheSameChangeAs for a plan made for
-// headSHA rather than current's own head.
 func showsTheSameChangeAtHead(plan, current *storage.Plan, headSHA string) bool {
 	return plan.PlanIdentifier != current.PlanIdentifier &&
 		plan.PostingAt != nil &&
@@ -210,7 +204,7 @@ func showsTheShardsOf(plan, current *storage.Plan) bool {
 // on, how each runs, its unsafe verdict, and the finalizers and VSchema.
 func prPlanChanged(shown, current *storage.Plan) bool {
 	shown, current = narrowedApplyWork(shown, current)
-	return memberWorkDifference(shown, current) != workUnchanged
+	return api.MemberWorkDifference(shown, current) != api.WorkUnchanged
 }
 
 // prRoundOtherTargetsChanged reports whether a target other than the primary
@@ -274,7 +268,7 @@ func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.Paused
 	shown, current = narrowedApplyWork(shown, current)
 	entries := planDriftEntries(planDriftStatements(storedPlanIdentities(current)), planDriftStatements(storedPlanIdentities(shown)), "")
 	entries = append(entries, shardStatementEntries(shown, current)...)
-	entries = append(entries, changedObjectEntries(objectsChangedSinceReview(shown, current), "")...)
+	entries = append(entries, changedObjectEntries(api.ObjectsChangedSinceReview(shown, current), "")...)
 	if len(entries) == 0 {
 		entries = targetPlanDriftEntries(shown, current, "")
 	}
@@ -345,7 +339,7 @@ func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChang
 	})
 	sameConsent := func(current storage.TableChange) func(storage.TableChange) bool {
 		return func(shown storage.TableChange) bool {
-			return sameUnsafeReason(shown.UnsafeReason, current.UnsafeReason) && maps.Equal(shown.Metadata, current.Metadata)
+			return api.SameUnsafeReason(shown.UnsafeReason, current.UnsafeReason) && maps.Equal(shown.Metadata, current.Metadata)
 		}
 	}
 	var notShown []templates.UnsafeChangeData
@@ -406,9 +400,9 @@ func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChang
 // or a target that now has an unsafe change had no plan in shown's round to hold
 // it against, which returns an *unplannedUnsafeTargetsError naming them.
 func (h *Handler) roundUnsafeChangesNotShown(ctx context.Context, shown, current *storage.Plan, environment string) ([]templates.UnsafeChangeData, error) {
-	if primaryTargetChanged(shown, current) {
+	if shown.MemberID() != current.MemberID() {
 		return nil, fmt.Errorf("plan %s was made for target %s, not the target of plan %s",
-			shown.PlanIdentifier, memberIDOf(shown), current.PlanIdentifier)
+			shown.PlanIdentifier, shown.MemberID(), current.PlanIdentifier)
 	}
 	shownMembers, err := h.service.MemberPlansForReviewRound(ctx, shown, environment)
 	if err != nil {
@@ -436,7 +430,7 @@ func (h *Handler) roundUnsafeChangesNotShown(ctx context.Context, shown, current
 		if len(changes) == 0 {
 			continue
 		}
-		name := roundMemberName(plan, round)
+		name := api.RoundMemberName(plan, round)
 		if !paired {
 			unplanned = append(unplanned, name)
 			continue
@@ -452,7 +446,7 @@ func (h *Handler) roundUnsafeChangesNotShown(ctx context.Context, shown, current
 	if len(memberChanges) > 0 {
 		// An entry with no target reads as a change every target carries, so
 		// once another target is named the primary's changes are named too.
-		primary := roundMemberName(current, round)
+		primary := api.RoundMemberName(current, round)
 		for i := range primaryChanges {
 			primaryChanges[i].Targets = []string{primary}
 		}
@@ -482,11 +476,6 @@ func unsafeConsentUnplannedTargets(err error) []string {
 	return nil
 }
 
-// memberIDOf is the identity a plan's target has within its rollout round.
-func memberIDOf(plan *storage.Plan) string {
-	return routing.ExecutionTarget{Deployment: plan.Deployment, Target: plan.Target}.MemberID()
-}
-
 // shardStatementEntries names each shard whose own statements differ between
 // the two plans, including a shard only one of them has.
 func shardStatementEntries(was, is *storage.Plan) []string {
@@ -512,7 +501,7 @@ func shardStatementEntries(was, is *storage.Plan) []string {
 	})
 	var entries []string
 	for _, key := range sorted {
-		if slices.EqualFunc(before[key], after[key], sameStatement) {
+		if slices.EqualFunc(before[key], after[key], api.SameStatement) {
 			continue
 		}
 		entries = append(entries, fmt.Sprintf("Shard `%s/%s`: its statements changed", key.namespace, key.shard))
@@ -535,8 +524,8 @@ func capPlanDriftEntries(entries []string) []string {
 // the lock already pins this plan, so the comment it posts is the one
 // apply-confirm acts on. The check record is stored before the comment, so the
 // pause is acknowledged only once the stored check state blocks the merge gate
-// on the pending changes. A storage failure releases the lock (keyed on this
-// plan's intent) and stays retryable: the re-drive plans from the top,
+// on the pending changes. A storage failure puts the lock back the way the
+// command found it (keyed on this plan's intent) and stays retryable: the re-drive plans from the top,
 // reacquires the lock, and reaches the same pause, so the pause is never
 // acknowledged over unknown check state. reason names the pause in logs.
 func (h *Handler) pauseAutomaticApply(
@@ -553,7 +542,8 @@ func (h *Handler) pauseAutomaticApply(
 		h.logger.Error("failed to store check state for a paused automatic apply; the merge gate does not reflect the pending changes, so the command stays retryable",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "plan_id", planResp.PlanID, "reason", reason, "error", checkErr)
-		h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planResp.PlanID, reason+" check state store failure")
+		h.restoreApplyLock(ctx, applyLockPin{repo: repo, pr: pr, database: database, dbType: dbType, environment: environment,
+			planID: planResp.PlanID, found: result.LockFound}, reason+" check state store failure")
 		if !result.SuppressRetryComments {
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
 				"SchemaBot could not record the check state for this apply. Retry the command, and see server logs if it persists.")

@@ -136,10 +136,7 @@ func TestE2EPausedRolloutApplyAsksForUnsafeConsentAgainWhenOnlyAnotherTargetChan
 	const dbName = "webhook_rollout_member_changed_since_pr_plan"
 	f := newRolloutUnsafeConsentFixture(t, dbName, usersWithEmailSchema, usersBaseSchema)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": usersWithEmailSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	handler := newE2EHandler(t, f.svc, client)

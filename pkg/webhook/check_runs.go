@@ -281,6 +281,15 @@ var schemaChangedReplanDeferredBlock = checkBlockReason{
 	message:        "This database's live schema changed after the plan. Re-run this check or push a commit to re-plan it against the new schema.",
 }
 
+// untrustedForkReplanDeferredBlock is the merge gate's block on a sibling PR
+// from a fork whose author the repository does not trust. The live schema
+// changed under the PR's plan, and SchemaBot does not re-plan such a PR on its
+// own (AZ-16), so only a maintainer's `schemabot plan` releases it.
+var untrustedForkReplanDeferredBlock = checkBlockReason{
+	blockingReason: checkstate.BlockSchemaChangedReplanDeferred,
+	message:        "This database's live schema changed after the plan. An owner, member, or collaborator can comment `schemabot plan` to re-plan this PR against the new schema.",
+}
+
 // namespacePlacementRefusedBlock is used when an environment's plan was refused
 // for a reason its namespace placement owns (planRefusedByNamespacePlacement):
 // its targets entries and the schema files disagree on where a namespace lives,
@@ -339,35 +348,4 @@ var sourcePolicyRefusedBlock = checkBlockReason{
 var noAllowedConfiguredEnvironmentsBlock = checkBlockReason{
 	blockingReason: checkstate.BlockNoAllowedConfiguredEnvironments,
 	message:        "SchemaBot found schema changes, but no configured environment for this database is allowed for this SchemaBot deployment. Align server environment configuration with allowed_environments, then retry the check.",
-}
-
-// allCheckBlockReasons is every blocking reason a check row can carry: the
-// durable ones SchemaBot writes to storage, plus the marker a synthesized
-// participant row carries in memory. A reader reaches both and has to know
-// what each one means for the operator, and the reason column is a plain
-// string, so the set is enumerated here rather than left to be rediscovered:
-// the completeness test walks it and fails when a reason ships without a
-// classification in `pkg/checkstate`.
-var allCheckBlockReasons = []checkBlockReason{
-	schemaRemovedAfterApplyBlock,
-	rollbackCompletedBlock,
-	applyCancelledBlock,
-	applyCancelledAfterTaskCompletedBlock,
-	githubConfigDiscoveryUnavailableBlock,
-	configDiscoveryTimedOutBlock,
-	configDiscoveryFailedBlock,
-	githubQuotaReservedBlock,
-	planPublishVerificationFailedBlock,
-	prFileCapExceededBlock,
-	prSchemaCapBlock,
-	managedDirMissingConfigBlock,
-	reviewTimeDeploymentDriftBlock,
-	namespacePlacementRefusedBlock,
-	noAllowedConfiguredEnvironmentsBlock,
-	narrowedApplyBlock,
-	planFailedUnrecordedBlock,
-	sourcePolicyRefusedBlock,
-	schemaChangedReplanFailedBlock,
-	schemaChangedReplanDeferredBlock,
-	{blockingReason: participantUnresolvedBlockingReason},
 }

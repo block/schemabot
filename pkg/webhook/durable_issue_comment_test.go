@@ -257,14 +257,14 @@ func TestDurableIssueCommentIsAcknowledgedOnlyOnceStored(t *testing.T) {
 // or deliberately handled in process, never neither: a command added to the
 // parser without a route in either place fails here rather than in review.
 func TestEveryCommentCommandHasOneDispatchRoute(t *testing.T) {
-	inProcess := []string{action.Plan, action.Help, action.Stop, action.Cancel, action.FixLint}
+	inProcess := append([]string{action.Plan, action.Help, action.FixLint}, slices.Collect(maps.Keys(requestPathIssueCommentCores))...)
 	for _, name := range CommandNames() {
 		_, durable := durableIssueCommentCores[name]
 		assert.NotEqual(t, durable, slices.Contains(inProcess, name),
 			"command %q must be in exactly one of durableIssueCommentCores and the in-process list", name)
 	}
-	for name := range durableIssueCommentCores {
-		assert.Contains(t, CommandNames(), name, "durableIssueCommentCores routes %q, which the parser does not know", name)
+	for _, name := range slices.Concat(slices.Collect(maps.Keys(durableIssueCommentCores)), inProcess) {
+		assert.Contains(t, CommandNames(), name, "%q has a dispatch route, but the parser does not know it", name)
 	}
 }
 
@@ -1233,7 +1233,7 @@ func TestDurableIssueCommentDriverAnswersAReDrivenReleaseWhileItIsPending(t *tes
 }
 
 // newDurableFreezeApproveHarness is a durable driver whose freeze approvers
-// are the acme/freeze-approvers team, with testuser, who comments every
+// are the octocat/freeze-approvers team, with testuser, who comments every
 // durable test delivery, as its one member.
 func newDurableFreezeApproveHarness(t *testing.T, events storage.WebhookEventStore, overrides storage.FreezeOverrideStore) (*Handler, chan string) {
 	t.Helper()
@@ -1247,9 +1247,9 @@ func newDurableFreezeApproveHarnessPosting(t *testing.T, events storage.WebhookE
 	st := &durableWebhookTestStorage{webhookEvents: events, overrides: overrides}
 	h, comments := newDurableDriverHarness(t, st, nil, func(mux *http.ServeMux, comments chan string) {
 		mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", postComment(t, comments))
-		handleTeamMembers(t, mux, "acme", "freeze-approvers", http.StatusOK, "testuser")
+		handleTeamMembers(t, mux, "octocat", "freeze-approvers", http.StatusOK, "testuser")
 	})
-	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
+	h.service.Config().Freeze.GitHubTeams = []string{"octocat/freeze-approvers"}
 	return h, comments
 }
 
@@ -1518,9 +1518,9 @@ func TestDurableFreezeApproveFinalAttemptNamesTheUnreadableApproverCheck(t *test
 	}
 	h, comments := newDurableDriverHarness(t, st, &api.ServerConfig{AllowedEnvironments: []string{"staging", "production"}}, func(mux *http.ServeMux, comments chan string) {
 		mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments", commentRecorder(t, comments))
-		handleTeamMembers(t, mux, "acme", "freeze-approvers", http.StatusForbidden)
+		handleTeamMembers(t, mux, "octocat", "freeze-approvers", http.StatusForbidden)
 	})
-	h.service.Config().Freeze.GitHubTeams = []string{"acme/freeze-approvers"}
+	h.service.Config().Freeze.GitHubTeams = []string{"octocat/freeze-approvers"}
 
 	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
 

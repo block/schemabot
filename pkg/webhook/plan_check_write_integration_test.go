@@ -3,8 +3,6 @@
 package webhook
 
 import (
-	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -24,10 +22,7 @@ func TestE2EPlanCheckWriteReportsApplyOwnedRefusal(t *testing.T) {
 	dbName := "webhook_plan_check_write_refused"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	setupFakeGitHubHeadAndCheckRuns(t, mux, "headsha333")
 
 	h := newE2EHandler(t, svc, client)
