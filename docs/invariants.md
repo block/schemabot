@@ -2238,7 +2238,7 @@ is written so a reader understands each sentence the first time through. A sente
 three clause breaks, and a longer thought is split into sentences of its own. Text another program
 wrote is shown as that program wrote it. *Enforced:* `TestRenderedPreviewsReadAsPlainEnglish` in
 `pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
-current with the renderers.
+current with the renderers. A message with no preview there is held to it in review.
 
 ## Recovery (RC)
 

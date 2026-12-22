@@ -116,9 +116,9 @@ var (
 	// word counts the words in a run between separators.
 	word = regexp.MustCompile(`[\p{L}\p{N}§'’]+`)
 	// notSchemaBotProse marks lines SchemaBot shows as another program wrote
-	// them, or that hold data rather than sentences: table rows, HTML,
-	// progress lines, log lines, JSON, and the error text a failure reports.
-	notSchemaBotProse = regexp.MustCompile(`^\s*[|<]|·|^\s*\d{4}-\d{2}-\d{2} |\{"|\*\*(Error|Failure|First failure)[:*]|Last error:`)
+	// them, or that hold data rather than sentences: table rows, HTML, log
+	// lines, JSON, and the error text a failure reports.
+	notSchemaBotProse = regexp.MustCompile(`^\s*[|<]|^\s*\d{4}-\d{2}-\d{2} |\{"|\*\*(Error|Failure|First failure)[:*]|Last error:`)
 )
 
 // Every rendered preview reads as plain English: a reader gets each sentence
@@ -141,11 +141,13 @@ func TestCrowdedSentencesCountsClausesNotListItems(t *testing.T) {
 		"- `users`: the table has 48,200 rows (over the 10,000 bound, the limit, the cap, the ceiling).",
 		"> ❌ **Error:** table orders failed: preflight check failed: values are unsafe: keep their order, and append new ones",
 		"SchemaBot refuses the apply: the freeze is active, and this work must wait, until the freeze ends, before you try again.",
+		"45% copied · SchemaBot refuses the apply: the freeze is active, and this work must wait, until it ends, before you try again.",
 	}, "\n")
 	assert.Equal(t, []string{
 		"Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a § or § the change still needs.",
 		"SchemaBot refuses the apply: the freeze is active, and this work must wait, until the freeze ends, before you try again.",
-	}, crowdedSentences(markdown), "a clause before a colon is not a label, so its colon still counts")
+		"SchemaBot refuses the apply: the freeze is active, and this work must wait, until it ends, before you try again.",
+	}, crowdedSentences(markdown), "a clause before a colon is not a label, and a middle dot on the line does not hide a crowded sentence")
 }
 
 // crowdedSentences returns each sentence of markdown, outside code fences,
@@ -169,6 +171,9 @@ func crowdedSentences(markdown string) []string {
 		text = markdownLink.ReplaceAllString(htmlTag.ReplaceAllString(text, ""), "$1")
 		text = digitGroup.ReplaceAllString(parenthetical.ReplaceAllString(text, ""), "$1$2")
 		text = listLabel.ReplaceAllString(text, "")
+		// A middle dot separates fragments, as on a progress line, so each
+		// fragment is counted on its own rather than the line being skipped.
+		text = strings.ReplaceAll(text, "·", "\n")
 		for sentence := range strings.SplitSeq(sentenceEnd.ReplaceAllString(text, "$1\n"), "\n") {
 			if clauseBreaks(sentence) > maxClauseBreaks {
 				crowded = append(crowded, strings.TrimSpace(sentence))
