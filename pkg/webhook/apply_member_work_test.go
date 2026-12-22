@@ -354,10 +354,8 @@ func TestConfirmationRequiresTheReviewedPrimaryMember(t *testing.T) {
 				store.plans[member.PlanIdentifier] = member
 			}
 			var logs bytes.Buffer
-			h := &Handler{
-				service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, testLogger()),
-				logger:  slog.New(slog.NewTextHandler(&logs, nil)),
-			}
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			h := &Handler{service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, logger), logger: logger}
 
 			covered, reason, err := h.confirmationCoversMemberWork(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", staticName(tc.deployment))
 			require.NoError(t, err)
@@ -402,10 +400,8 @@ func TestChangedPrimaryIsRefusedBeforeMemberPlansAreRead(t *testing.T) {
 		plans: map[string]*storage.Plan{pinned.PlanIdentifier: pinned, current.PlanIdentifier: current},
 	}}
 	var logs bytes.Buffer
-	h := &Handler{
-		service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, testLogger()),
-		logger:  slog.New(slog.NewTextHandler(&logs, nil)),
-	}
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	h := &Handler{service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, logger), logger: logger}
 
 	covered, reason, err := h.confirmationCoversMemberWork(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", staticName("us"))
 	require.NoError(t, err)
@@ -482,8 +478,8 @@ func TestPrimaryTargetName(t *testing.T) {
 		"a plan with no target is named by its deployment, never with a trailing slash")
 
 	pinned := &storage.Plan{Deployment: "eu", Target: "payments-001"}
-	assert.Equal(t, "eu", roundMemberName(pinned, map[string]*storage.Plan{"us/payments-002": {Deployment: "us", Target: "payments-002"}}))
-	assert.Equal(t, "eu/payments-001", roundMemberName(pinned, map[string]*storage.Plan{"eu/payments-002": {Deployment: "eu", Target: "payments-002"}}),
+	assert.Equal(t, "eu", api.RoundMemberName(pinned, map[string]*storage.Plan{"us/payments-002": {Deployment: "us", Target: "payments-002"}}))
+	assert.Equal(t, "eu/payments-001", api.RoundMemberName(pinned, map[string]*storage.Plan{"eu/payments-002": {Deployment: "eu", Target: "payments-002"}}),
 		"a deployment with a second target in the round qualifies its members")
 }
 
@@ -573,10 +569,8 @@ func TestSingleTargetConfirmationRefusesAStatementWhoseObjectsChanged(t *testing
 				plans: map[string]*storage.Plan{pinned.PlanIdentifier: pinned, current.PlanIdentifier: current},
 			}}
 			var logs bytes.Buffer
-			h := &Handler{
-				service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, testLogger()),
-				logger:  slog.New(slog.NewTextHandler(&logs, nil)),
-			}
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			h := &Handler{service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, logger), logger: logger}
 			difference, tables, err := h.confirmationCoversPrimaryTarget(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", false)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, difference)

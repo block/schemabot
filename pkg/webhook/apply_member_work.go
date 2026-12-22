@@ -410,8 +410,8 @@ func (h *Handler) confirmationCoversMemberWork(ctx context.Context, pinnedPlanID
 	// The two plans alone settle the primary member's identity, so a changed
 	// primary is refused before the member plans are read: a read that fails
 	// afterwards would keep a confirmation already known not to cover the work.
-	if primaryTargetChanged(pinned, current) {
-		h.logConfirmedPrimaryTargetChanged(pinned, current, environment)
+	if pinned.MemberID() != current.MemberID() {
+		h.service.LogConfirmedPrimaryTargetChanged(pinned, current, environment)
 		return false, primaryTargetDifferenceReason(primary(), workTarget), nil
 	}
 	confirmed, err := h.service.MemberPlansForReviewRound(ctx, pinned, environment)
@@ -439,7 +439,7 @@ func (h *Handler) confirmationCoversMemberWork(ctx context.Context, pinnedPlanID
 // is the enforcement point; this one keeps the comparison complete on its own
 // for any caller that has the plans already.
 func roundCoversWork(primary func() string, pinned, current *storage.Plan, confirmed, now map[string]*storage.Plan) (bool, string) {
-	if primaryTargetChanged(pinned, current) {
+	if pinned.MemberID() != current.MemberID() {
 		return false, primaryTargetDifferenceReason(primary(), workTarget)
 	}
 	if current.HasWork() {
@@ -493,118 +493,6 @@ func objectsDifferenceReason(primary string, tables []string) string {
 	return fmt.Sprintf("%s (%s)", reason, strings.Join(named, ", "))
 }
 
-func primaryTargetChanged(pinned, current *storage.Plan) bool {
-	return memberIDOf(pinned) != memberIDOf(current)
-}
-
-func (h *Handler) logConfirmedPrimaryTargetChanged(pinned, current *storage.Plan, environment string) {
-	h.logger.Info("apply-confirm refused: the primary member changed; a fresh apply must review the current targets",
-		"repo", current.Repository, "pr", current.PullRequest, "head_sha", current.HeadSHA,
-		"database", current.Database, "database_type", current.DatabaseType, "environment", environment,
-		"pending_plan_id", pinned.PlanIdentifier, "plan_id", current.PlanIdentifier,
-		"confirmed_deployment", pinned.Deployment, "confirmed_target", pinned.Target,
-		"current_deployment", current.Deployment, "current_target", current.Target)
-}
-
-// convergedRoundRefusal is why an apply-confirm whose primary target has
-// changes is refused against the comment it acts on, when that comment showed
-// the primary target already at the desired schema.
-type convergedRoundRefusal int
-
-const (
-	// convergedRoundAccepts means the confirmed comment showed the primary
-	// target's own plan, so the gates that hold the re-plan to that plan decide.
-	convergedRoundAccepts convergedRoundRefusal = iota
-	// convergedRoundPrimaryMoved means the primary target is not the member the
-	// confirmed comment showed as converged: the changes it has now are another
-	// target's, which the comment may well have shown, but under that target.
-	convergedRoundPrimaryMoved
-	// convergedRoundPrimaryGainedWork means the primary target the comment
-	// showed as converged has gained changes of its own since.
-	convergedRoundPrimaryGainedWork
-)
-
-// confirmedConvergedTargetRound judges the pending confirmation an
-// apply-confirm acts on when the primary target has changes, against the
-// comment an apply posts when the primary target is already at the desired
-// schema and other targets still have work. That comment pins the primary
-// target's empty plan and renders the plans the review round stored for the
-// other targets, so both are read from storage: an empty pinned plan alone is
-// not that comment, since a database with one target has no round of other
-// targets' plans for it to have shown. Having found that comment, the
-// confirm-time plan, stored as currentPlanID, tells whether the primary target
-// with changes is still the member the comment showed as converged, or another
-// one that leads the rollout now. A pinned or confirm-time plan that no longer
-// loads is an error: what the comment showed, or what the apply would run,
-// cannot be told.
-//
-// A refusal comes with the name of the primary target it is about, as the
-// comment named the targets of its round: the converged target when it gained
-// changes, and the target that leads the rollout now when that moved.
-func (h *Handler) confirmedConvergedTargetRound(ctx context.Context, pinnedPlanID, currentPlanID, environment string) (convergedRoundRefusal, string, error) {
-	plans := h.service.Storage().Plans()
-	pinned, err := plans.Get(ctx, pinnedPlanID)
-	if err != nil {
-		return convergedRoundAccepts, "", fmt.Errorf("load confirmed plan %s: %w", pinnedPlanID, err)
-	}
-	if pinned == nil {
-		return convergedRoundAccepts, "", fmt.Errorf("confirmed plan %s no longer exists", pinnedPlanID)
-	}
-	if pinned.HasWork() {
-		h.logger.Debug("apply-confirm: the confirmed plan has work on the primary target, so its comment was not a converged-target confirmation",
-			"database", pinned.Database, "environment", environment, "pending_plan_id", pinnedPlanID)
-		return convergedRoundAccepts, "", nil
-	}
-	members, err := h.service.MemberPlansForReviewRound(ctx, pinned, environment)
-	if err != nil {
-		return convergedRoundAccepts, "", fmt.Errorf("load member plans of the confirmed round %s: %w", pinnedPlanID, err)
-	}
-	if !anyMemberHasWork(members) {
-		h.logger.Debug("apply-confirm: the confirmed round planned no other target with work, so its comment was not a converged-target confirmation",
-			"database", pinned.Database, "environment", environment, "pending_plan_id", pinnedPlanID, "member_plans", len(members))
-		return convergedRoundAccepts, "", nil
-	}
-	current, err := plans.Get(ctx, currentPlanID)
-	if err != nil {
-		return convergedRoundAccepts, "", fmt.Errorf("load confirm-time plan %s: %w", currentPlanID, err)
-	}
-	if current == nil {
-		return convergedRoundAccepts, "", fmt.Errorf("confirm-time plan %s was not stored", currentPlanID)
-	}
-	if primaryTargetChanged(pinned, current) {
-		h.logConfirmedPrimaryTargetChanged(pinned, current, environment)
-		return convergedRoundPrimaryMoved, roundMemberName(current, members), nil
-	}
-	return convergedRoundPrimaryGainedWork, roundMemberName(pinned, members), nil
-}
-
-// anyMemberHasWork reports whether any plan of a review round's other targets
-// has work for its target.
-func anyMemberHasWork(members map[string]*storage.Plan) bool {
-	for _, member := range members {
-		if member.HasWork() {
-			return true
-		}
-	}
-	return false
-}
-
-// roundMemberName names target the way the comment of its review round named
-// it: by its deployment, qualified with the target when another member of the
-// round routes through the same deployment.
-func roundMemberName(target *storage.Plan, round map[string]*storage.Plan) string {
-	named := routing.ExecutionTarget{Deployment: target.Deployment, Target: target.Target}
-	members := []routing.ExecutionTarget{named}
-	for _, member := range round {
-		other := routing.ExecutionTarget{Deployment: member.Deployment, Target: member.Target}
-		if other.MemberID() == named.MemberID() {
-			continue
-		}
-		members = append(members, other)
-	}
-	return routing.DisplayNames(members)[0]
-}
-
 // confirmationCoversPrimaryTarget reports how the primary target's
 // confirm-time re-plan, stored as currentPlanID, differs from the plan the
 // pending confirmation was given against, when that confirmation was given on a
@@ -638,8 +526,8 @@ func (h *Handler) confirmationCoversPrimaryTarget(ctx context.Context, pinnedPla
 	if current == nil {
 		return workUnchanged, nil, fmt.Errorf("confirm-time plan %s was not stored", currentPlanID)
 	}
-	if primaryTargetChanged(pinned, current) {
-		h.logConfirmedPrimaryTargetChanged(pinned, current, environment)
+	if pinned.MemberID() != current.MemberID() {
+		h.service.LogConfirmedPrimaryTargetChanged(pinned, current, environment)
 		return workTarget, nil, nil
 	}
 	if !rolloutAtConfirm {

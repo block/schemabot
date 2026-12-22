@@ -2724,6 +2724,19 @@ func (s *Service) EnqueueAuthorizedApply(ctx context.Context, req ApplyRequest) 
 	return s.queueValidatedApply(ctx, span, plan, req)
 }
 
+// storedPlan loads the plan stored as planID, which what names in the error,
+// and errs when no row carries it.
+func (s *Service) storedPlan(ctx context.Context, planID, what string) (*storage.Plan, error) {
+	plan, err := s.storage.Plans().Get(ctx, planID)
+	if err != nil {
+		return nil, fmt.Errorf("load %s %s: %w", what, planID, err)
+	}
+	if plan == nil {
+		return nil, fmt.Errorf("%s %s was not stored", what, planID)
+	}
+	return plan, nil
+}
+
 // loadPlanForApply loads the stored plan for an apply request and enforces the
 // execution invariants every queue path requires: the plan exists, was created
 // for the requested environment, and carries the server-side routing metadata
@@ -3465,7 +3478,7 @@ func (s *Service) applyTargets(plan *storage.Plan, req ApplyRequest) (targets []
 				Database:    plan.Database,
 				Environment: req.Environment,
 				PlanID:      plan.PlanIdentifier,
-				PlanMember:  planMemberID(plan),
+				PlanMember:  plan.MemberID(),
 				ApplyMember: member.MemberID(),
 				Narrowed:    true,
 			}
@@ -3528,7 +3541,7 @@ func (s *Service) applyTargets(plan *storage.Plan, req ApplyRequest) (targets []
 			Database:    plan.Database,
 			Environment: req.Environment,
 			PlanID:      plan.PlanIdentifier,
-			PlanMember:  planMemberID(plan),
+			PlanMember:  plan.MemberID(),
 			ApplyMember: resolved[0].MemberID(),
 		}
 	}
@@ -3575,11 +3588,6 @@ func (e *PlanMemberMismatchError) Error() string {
 // planIsForMember reports whether a plan was made against the given member.
 func planIsForMember(plan *storage.Plan, member routing.ExecutionTarget) bool {
 	return plan.Deployment == member.Deployment && plan.Target == member.Target
-}
-
-// planMemberID names the rollout member a plan was made for.
-func planMemberID(plan *storage.Plan) string {
-	return routing.ExecutionTarget{Deployment: plan.Deployment, Target: plan.Target}.MemberID()
 }
 
 // rejectUnapplyableMemberPlan runs a rollout member's own plan through the same

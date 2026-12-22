@@ -220,7 +220,7 @@ func (h *Handler) executeApply(
 	// the target that leads the rollout since. Any other confirmation was given
 	// against the primary target's own plan, and the gates below re-check that.
 	if storedPlan == nil && planResp.HasChanges() {
-		refusal, primary, roundErr := h.confirmedConvergedTargetRound(ctx, expectedPendingPlanID, planResp.PlanID, environment)
+		refusal, primary, roundErr := h.service.ConfirmedConvergedTargetRound(ctx, expectedPendingPlanID, planResp.PlanID, environment)
 		if roundErr != nil {
 			if stoppedByCancelledRun("confirmed plan round read", roundErr) {
 				return
@@ -233,7 +233,7 @@ func (h *Handler) executeApply(
 			return
 		}
 		switch refusal {
-		case convergedRoundPrimaryMoved:
+		case api.ConvergedRoundPrimaryMoved:
 			reason := primaryTargetDifferenceReason(primary, workTarget)
 			h.logger.Info("apply-confirm refused: the primary target is not the one the confirmed comment showed as converged",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
@@ -242,7 +242,7 @@ func (h *Handler) executeApply(
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
 				unconfirmedWorkMessage(memberWork{}, reason))
 			return
-		case convergedRoundPrimaryGainedWork:
+		case api.ConvergedRoundPrimaryGainedWork:
 			h.logger.Info("apply-confirm refused: the primary target has changes the confirmed comment did not show",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID)
@@ -250,7 +250,7 @@ func (h *Handler) executeApply(
 			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
 				fmt.Sprintf("The comment this confirmation acts on showed target %s already at the desired schema, but it now has changes of its own, so nothing was applied. Run apply again for this environment to review and confirm the current plans.", ui.CodeSpan(primary)))
 			return
-		case convergedRoundAccepts:
+		case api.ConvergedRoundAccepts:
 		}
 	}
 
@@ -870,7 +870,7 @@ func changedRoundTargets(started, now map[string]*storage.Plan) []changedRoundTa
 		if named == nil {
 			named, round = was, started
 		}
-		target := changedRoundTarget{name: roundMemberName(named, round), was: was, is: is}
+		target := changedRoundTarget{name: api.RoundMemberName(named, round), was: was, is: is}
 		if len(targetPlanDriftEntries(target.was, target.is, "")) > 0 {
 			changed = append(changed, target)
 		}

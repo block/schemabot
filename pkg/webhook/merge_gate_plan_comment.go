@@ -130,7 +130,7 @@ func (h *Handler) replanChangedShownPlan(ctx context.Context, repo string, pr in
 
 	shown := lastShownPlanOfTarget(prPlans, current)
 	if shown == nil {
-		if !roundHasWork(now) {
+		if !api.RoundHasWork(now) {
 			h.logger.Info("merge gate posted no plan comment for the re-planned sibling PR: it shows no plan for the environment and the re-plan has nothing to apply",
 				attrs...)
 			return replanComparison{current: current}
@@ -199,16 +199,6 @@ func replanChangedCause(shown, current *storage.Plan, changed []changedRoundTarg
 // planTime is when the plan was made, as a comment shows it.
 func planTime(plan *storage.Plan) string {
 	return ui.FormatUTCMinute(plan.CreatedAt)
-}
-
-// roundHasWork reports whether any target's plan in the round has work.
-func roundHasWork(round map[string]*storage.Plan) bool {
-	for _, plan := range round {
-		if plan.HasWork() {
-			return true
-		}
-	}
-	return false
 }
 
 // lastShownPlanOfTarget returns, of the plans, the one whose comment began
