@@ -730,9 +730,8 @@ func TestFormatRolloutFooter_FailureOnActiveRolloutOffersStopFirst(t *testing.T)
 	}
 }
 
-// Once a failed rollout is terminal its footer is the retry, and the label
-// says that the new apply skips the parts of the change that are already
-// done.
+// Once a failed rollout is terminal its footer is the retry, led by the step
+// that comes before it: fixing the error above.
 func TestFormatRolloutFooter_TerminalFailureOffersRetryThatResumes(t *testing.T) {
 	data := targetRolloutData([]rolloutTarget{
 		completedTarget(),
@@ -740,7 +739,7 @@ func TestFormatRolloutFooter_TerminalFailureOffersRetryThatResumes(t *testing.T)
 	})
 
 	out := renderRollout(t, data)
-	assert.True(t, strings.HasSuffix(out, "A new apply skips the parts of the change that are already done. After you fix the cause, retry with:\n  schemabot apply -s <schema_dir> -e production\n"),
+	assert.True(t, strings.HasSuffix(out, "After you fix the error above, retry with:\n  schemabot apply -s <schema_dir> -e production\n"),
 		"the retry closes the footer:\n%s", out)
 	assert.NotContains(t, out, "schemabot stop")
 	assert.NotContains(t, out, presentation.RetryOnceSettledNote)

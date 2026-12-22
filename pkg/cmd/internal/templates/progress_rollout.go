@@ -835,7 +835,7 @@ func FormatRolloutFooter(v RolloutView) string {
 		// operator fills it in. Until the apply is terminal the fresh apply
 		// is refused, so stop is offered below instead.
 		if v.Model.OffersRetry() {
-			writeRolloutCommand(&b, presentation.RetryLabel, cliname.Command("apply", "-s", "<schema_dir>", "-e", ui.TerminalSafeLine(v.Environment)))
+			writeRolloutCommand(&b, presentation.RetryLabel(""), cliname.Command("apply", "-s", "<schema_dir>", "-e", ui.TerminalSafeLine(v.Environment)))
 		}
 	case presentation.NextActionNone:
 	}

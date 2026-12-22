@@ -131,19 +131,9 @@ func progressUnit(tables []TableProgressData) string {
 	return "statement"
 }
 
-// changesTable reports whether a row's statement changes a table. A row with
-// no recorded action predates the action column and is read as a table, as it
-// always was.
+// changesTable reports whether a row's statement changes a table.
 func changesTable(t TableProgressData) bool {
-	if t.ChangeType == "" {
-		return true
-	}
-	switch ddl.OpToStatementType(t.ChangeType) {
-	case ddl.StatementCreateTable, ddl.StatementAlterTable, ddl.StatementDropTable,
-		ddl.StatementRenameTable, ddl.StatementTruncateTable:
-		return true
-	}
-	return false
+	return presentation.ChangesTable(t.ChangeType)
 }
 
 // countReadyForCutover returns how many rows are parked at the cutover
@@ -1813,18 +1803,34 @@ const failedRollbackFooterLabel = presentation.RollbackFailedLeftInPlace +
 	" Push, then run:"
 
 // failedFooterLabel is the label over the command that recovers a failed
-// apply: a retry, or for a rollback the steps that finish the undo.
-func failedFooterLabel(rollback bool) string {
+// apply: a retry, or for a rollback the steps that finish the undo. rows say
+// what the failed apply already changed; nil leaves that out.
+func failedFooterLabel(rollback bool, rows []presentation.RetryRow) string {
 	if rollback {
 		return failedRollbackFooterLabel
 	}
-	return presentation.RetryLabel + ":"
+	return presentation.RetryLabel(presentation.RetryScope(rows, ui.CodeSpan)) + ":"
+}
+
+// retryRows reads the comment's tables for the retry guidance. A table
+// whose constraints were removed is not done: its change is not whole.
+func retryRows(tables []TableProgressData) []presentation.RetryRow {
+	rows := make([]presentation.RetryRow, len(tables))
+	for i, t := range tables {
+		rows[i] = presentation.RetryRow{
+			Namespace:  t.Namespace,
+			Table:      t.TableName,
+			ChangeType: t.ChangeType,
+			Done:       state.NormalizeTaskStatus(t.Status) == state.Task.Completed && !t.ConstraintsRemoved,
+		}
+	}
+	return rows
 }
 
 // writeFailedFooterAction writes the command that recovers a failed apply.
 func writeFailedFooterAction(sb *strings.Builder, data ApplyStatusCommentData) {
 	command := AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant)
-	writeMemberFooterAction(sb, data, failedFooterLabel(data.Rollback), command)
+	writeMemberFooterAction(sb, data, failedFooterLabel(data.Rollback, retryRows(data.Tables)), command)
 }
 
 // writeTablesStoppedAtCutover explains, under a failed apply's error, the

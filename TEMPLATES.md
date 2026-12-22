@@ -4696,7 +4696,7 @@ ALTER TABLE `orders`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+`orders` is already changed. A retry changes only `users` and `products`. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -7712,7 +7712,7 @@ ALTER TABLE `users`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -8770,7 +8770,7 @@ ALTER TABLE `products`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -8820,7 +8820,7 @@ ALTER TABLE `orders`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+`orders` is already changed. A retry changes only `users` and `products`. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -8870,7 +8870,7 @@ ALTER TABLE `products`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -9897,7 +9897,7 @@ ALTER TABLE `products`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+`orders` is already changed. A retry changes only `users` and `products`. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -9947,7 +9947,7 @@ ALTER TABLE `orders`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+`orders` is already changed. A retry changes only `users`. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10076,7 +10076,7 @@ ALTER TABLE sessions
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+1 statement already ran. A retry runs only the other 2 statements. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10132,7 +10132,7 @@ ALTER TABLE sessions
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+1 statement already ran. A retry runs only the other 4 statements. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10373,7 +10373,7 @@ ALTER TABLE `notifications`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+4 tables are already changed. A retry changes only the other 4 tables. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10449,7 +10449,7 @@ ALTER TABLE `events`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+`commerce.orders`, `commerce.payments` and `customers.users` are already changed. A retry changes only `customers.addresses` and `analytics.events`. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -11121,8 +11121,7 @@ Single table progress (default):
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply skips the parts of the change that are already done.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -11595,8 +11594,7 @@ Sequential mode: First table failed (others cancelled)
            ADD COLUMN `weight_grams` int DEFAULT 0;
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply skips the parts of the change that are already done.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -11631,8 +11629,8 @@ Sequential mode: Middle table failed
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply skips the parts of the change that are already done.
+'users' is already changed. A retry changes only 'orders' and 'products'.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -11910,8 +11908,7 @@ To resume from where it stopped:
            ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply skips the parts of the change that are already done.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -13467,7 +13464,7 @@ _No details available yet._
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -13844,7 +13841,7 @@ _No details available yet._
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14269,7 +14266,7 @@ ALTER TABLE `mutes`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14329,7 +14326,7 @@ ALTER TABLE `mutes`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14398,7 +14395,7 @@ To stop this schema change:
 schemabot stop apply-a1b2c3d4e5f6 -e production
 ```
 
-A new apply can retry the failure once this one finishes or is stopped. It skips the parts of the change that are already done.
+A new apply can retry the failure once this one finishes or is stopped. It changes only what still differs from the schema files.
 
 _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
 
@@ -14673,7 +14670,7 @@ ALTER TABLE `mutes`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14706,7 +14703,7 @@ ALTER TABLE `mutes`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14748,7 +14745,7 @@ ALTER TABLE `mutes`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14791,7 +14788,7 @@ ALTER TABLE `products`
 
 ---
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -14918,7 +14915,7 @@ To stop this schema change:
            ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
-A new apply skips the parts of the change that are already done. After you fix the cause, retry with:
+After you fix the error above, retry with:
   schemabot apply -s <schema_dir> -e production
 
 ```
@@ -14967,7 +14964,7 @@ A new apply skips the parts of the change that are already done. After you fix t
 
 To stop this schema change:
   schemabot stop apply-multi-a1b2c3d4 -e production
-A new apply can retry the failure once this one finishes or is stopped. It skips the parts of the change that are already done.
+A new apply can retry the failure once this one finishes or is stopped. It changes only what still differs from the schema files.
 
 ```
 </details>
@@ -15311,8 +15308,7 @@ To stop this schema change:
           }
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply skips the parts of the change that are already done.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -15359,8 +15355,7 @@ The new apply skips the parts of the change that are already done.
           }
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply skips the parts of the change that are already done.
+To recover: Fix the error above, then run a new apply.
 ```
 </details>
 
@@ -15543,8 +15538,7 @@ Sequential mode: First table failed (others cancelled)
            ADD COLUMN `weight_grams` int DEFAULT 0;
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply skips the parts of the change that are already done.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -15579,8 +15573,8 @@ Sequential mode: Middle table failed
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply skips the parts of the change that are already done.
+'users' is already changed. A retry changes only 'orders' and 'products'.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>

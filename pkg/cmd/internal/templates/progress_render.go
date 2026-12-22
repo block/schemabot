@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/presentation"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -210,11 +211,47 @@ func FormatApplyCompleteWithSummary(summary, applyID string) string {
 // FormatApplyFailed returns the styled failure message with recovery
 // guidance. A failed rollback is named as one, and its guidance finishes the
 // undo rather than offering a new apply, which would plan the change again.
-func FormatApplyFailed(rollback bool) string {
+func FormatApplyFailed(rollback bool, tables []TableProgress) string {
 	if rollback {
 		return fmt.Sprintf("%s%s✗ Rollback failed%s", ANSIBold(), ANSIRed(), ANSIReset()) + "\n\n" + presentation.RollbackFailedRecovery
 	}
-	return FormatApplyFailedHeadline() + "\n\nFix the issue above, then run a new apply.\nThe new apply " + presentation.NewApplyRunsWhatRemains + "."
+	return FormatApplyFailedHeadline() + "\n\n" + retryGuidance(tables)
+}
+
+// retryGuidance says what the failed apply already changed, when it changed
+// anything, and then how to recover. The PR comment reads the same scope
+// (presentation.RetryScope).
+func retryGuidance(tables []TableProgress) string {
+	scope := retryScope(tables)
+	if scope == "" {
+		return retryStep
+	}
+	return scope + "\n" + retryStep
+}
+
+// retryStep is how a failed apply recovers, on both CLI views.
+const retryStep = "Fix the error above, then run a new apply."
+
+func retryScope(tables []TableProgress) string {
+	return presentation.RetryScope(retryRows(tables), quoteName)
+}
+
+// retryRows reads a failed apply's tables for the retry guidance.
+func retryRows(tables []TableProgress) []presentation.RetryRow {
+	rows := make([]presentation.RetryRow, len(tables))
+	for i, t := range tables {
+		rows[i] = presentation.RetryRow{
+			Namespace:  t.Namespace,
+			Table:      t.TableName,
+			ChangeType: t.ChangeType,
+			Done:       state.NormalizeTaskStatus(t.Status) == state.Task.Completed,
+		}
+	}
+	return rows
+}
+
+func quoteName(name string) string {
+	return "'" + ui.TerminalSafeLine(name) + "'"
 }
 
 // FormatApplyFailedHeadline returns the styled "Apply failed" line alone, for

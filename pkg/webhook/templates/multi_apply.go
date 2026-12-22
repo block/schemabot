@@ -541,7 +541,7 @@ func writeAggregateNextAction(sb *strings.Builder, data MultiDeploymentApplyData
 		// is terminal a new apply is refused, so writeRolloutFooter offers
 		// stop instead.
 		if data.Model.OffersRetry() {
-			writeFooterAction(sb, presentation.RetryLabel+":", AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
+			writeFooterAction(sb, presentation.RetryLabel("")+":", AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant))
 		}
 	case presentation.NextActionNone:
 		// No operator action is pending; nothing to render.

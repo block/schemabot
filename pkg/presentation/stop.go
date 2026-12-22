@@ -2,14 +2,14 @@ package presentation
 
 import "github.com/block/schemabot/pkg/state"
 
-// NewApplyRunsWhatRemains says what a new apply after a failure runs, as a
-// predicate whose subject is the new apply. Every apply plans from the live
-// schema, so once the failure is fixed it runs only what the failed one left
-// undone, whether that is whole tables or the later steps of one table's
-// change. Some failures must be fixed by hand before a new apply can run,
-// such as an interrupted concurrent index drop on PostgreSQL, so every
+// NewApplyRunsWhatRemains says what a new apply after a failure changes, as
+// a predicate whose subject is the new apply. Every apply plans from the live
+// schema, so once the failure is fixed it changes only what the failed one
+// left undone, whether that is whole tables or the later steps of one
+// table's change. Some failures must be fixed by hand before a new apply can
+// run, such as an interrupted concurrent index drop on PostgreSQL, so every
 // message that uses it also says to fix the cause first.
-const NewApplyRunsWhatRemains = "skips the parts of the change that are already done"
+const NewApplyRunsWhatRemains = "changes only what still differs from the schema files"
 
 // RollbackFailedLeftInPlace says what a failed rollback left behind. Every
 // surface that reports a failed rollback opens its recovery with it.
@@ -25,12 +25,6 @@ const RollbackFailedLeftInPlace = "The rollback did not finish, so part of the c
 const RollbackFailedRecovery = RollbackFailedLeftInPlace + "\n" +
 	"Fix the issue above, then make the schema files describe the schema you want and apply them.\n" +
 	"That apply " + NewApplyRunsWhatRemains + "."
-
-// RetryLabel introduces the command that retries a failed apply. It says that
-// the new apply runs only the remaining work, which is what decides whether
-// the operator retries or investigates first, then when to retry. The
-// surface adds the colon that leads into the command.
-const RetryLabel = "A new apply " + NewApplyRunsWhatRemains + ". After you fix the cause, retry with"
 
 // RetryOnceSettledNote follows stop while a failure waits on a rollout that
 // is still active, where a new apply for the same targets is refused.

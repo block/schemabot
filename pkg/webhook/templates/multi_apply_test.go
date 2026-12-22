@@ -125,7 +125,7 @@ func TestRenderMultiDeploymentApplyComment_TerminalFailureOffersRetry(t *testing
 	})
 
 	footer := out[strings.LastIndex(out, "\n---\n"):]
-	assert.Contains(t, footer, "A new apply skips the parts of the change that are already done. After you fix the cause, retry with:\n```\nschemabot apply -e production\n```\n")
+	assert.Contains(t, footer, "After you fix the error above, retry with:\n```\nschemabot apply -e production\n```\n")
 	assert.NotContains(t, out, "schemabot stop")
 	assert.NotContains(t, out, "schemabot revert")
 	assert.NotContains(t, out, presentation.RetryOnceSettledNote)
@@ -449,7 +449,7 @@ func TestRenderMultiDeploymentApplySummaryComment_FailedDeploymentSummary(t *tes
 	// The failed deployment's section carries the single-deployment summary's
 	// error and retry guidance.
 	assert.Contains(t, out, "lock wait timeout")
-	assert.Contains(t, out, presentation.RetryLabel+":")
+	assert.Contains(t, out, presentation.RetryLabel("")+":")
 }
 
 // When the first deployment's engine rejects the change before copying a

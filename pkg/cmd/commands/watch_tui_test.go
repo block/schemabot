@@ -455,8 +455,7 @@ func TestWatchModel_MultiDeploymentCutoverFollowsDeferCutover(t *testing.T) {
 // A failed or stopped multi-target rollout ends the watch view on the one
 // command that recovers it, as the progress output does, with the recovery
 // guidance said once rather than repeated in a banner beneath the command.
-// The retry's label carries the fact that decides whether to retry: a new
-// apply skips the parts of the change that are already done.
+// The retry's label says what to fix before running it.
 func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
 	setColors(t, true)
 	render := func(applyState, failedOpState string) string {
@@ -478,8 +477,8 @@ func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
 	failed := render(state.Apply.Failed, state.ApplyOperation.Failed)
 	assert.True(t, strings.HasSuffix(failed, "schemabot apply -s <schema_dir> -e production"+templates.ANSIReset()+"\n\n"),
 		"the retry command closes the view:\n%s", failed)
-	assert.Contains(t, failed, "A new apply skips the parts of the change that are already done. After you fix the cause, retry with:\n")
-	assert.Equal(t, 1, strings.Count(failed, "skips the parts of the change that are already done"), "the retry guidance is said once:\n%s", failed)
+	assert.Contains(t, failed, "After you fix the error above, retry with:\n")
+	assert.Equal(t, 1, strings.Count(failed, "After you fix the error above"), "the retry guidance is said once:\n%s", failed)
 
 	stopped := render(state.Apply.Stopped, state.ApplyOperation.Stopped)
 	assert.True(t, strings.HasSuffix(stopped, "schemabot start apply-rollout-end -e production"+templates.ANSIReset()+"\n\n"),
