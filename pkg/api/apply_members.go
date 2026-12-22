@@ -63,7 +63,7 @@ func (s *Service) resolveApplyMembers(ctx context.Context, plan *storage.Plan, e
 		if targets[0].Deployment != plan.Deployment || targets[0].Target != plan.Target {
 			return nil, operatorMessagef("apply for %s/%s resolves to the single rollout member %s, but its plan %s was produced for %s. Re-plan the environment so the apply runs the plan its target was planned for",
 				plan.Database, environment, targets[0].MemberID(),
-				plan.PlanIdentifier, routing.ExecutionTarget{Deployment: plan.Deployment, Target: plan.Target}.MemberID())
+				plan.PlanIdentifier, plan.MemberID())
 		}
 		return []applyMember{{Target: targets[0], Plan: plan}}, nil
 	}
@@ -130,12 +130,9 @@ func reviewRoundListing(plan *storage.Plan, environment string) storage.ListPlan
 // ReviewRoundPlans loads the primary target's plan stored as planID and the
 // plans its rollout round stored for the other targets, keyed by target.
 func (s *Service) ReviewRoundPlans(ctx context.Context, planID, environment string) (*storage.Plan, map[string]*storage.Plan, error) {
-	plan, err := s.storage.Plans().Get(ctx, planID)
+	plan, err := s.StoredPlan(ctx, planID, "primary target's plan")
 	if err != nil {
-		return nil, nil, fmt.Errorf("load primary target's plan %s: %w", planID, err)
-	}
-	if plan == nil {
-		return nil, nil, fmt.Errorf("primary target's plan %s was not stored", planID)
+		return nil, nil, err
 	}
 	members, err := s.MemberPlansForReviewRound(ctx, plan, environment)
 	if err != nil {
@@ -206,7 +203,7 @@ func (s *Service) MemberPlansForReviewRound(ctx context.Context, plan *storage.P
 	}
 	byMember := make(map[string]*storage.Plan, len(stored))
 	for _, candidate := range stored {
-		memberID := routing.ExecutionTarget{Deployment: candidate.Deployment, Target: candidate.Target}.MemberID()
+		memberID := candidate.MemberID()
 		if _, seen := byMember[memberID]; seen {
 			// One round stores one plan per member. A second row for the same
 			// member means the round was written twice; the listing is newest
