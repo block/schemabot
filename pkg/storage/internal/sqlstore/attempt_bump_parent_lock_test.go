@@ -5,6 +5,8 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,6 +66,58 @@ func TestPostgresAttemptBumpWaitsForTheParentApplyRow(t *testing.T) {
 	var attempt int
 	require.NoError(t, store.db.QueryRowContext(ctx, `SELECT attempt FROM apply_operations WHERE id = ?`, operationID).Scan(&attempt))
 	assert.Equal(t, 0, attempt, "an operation claimed under an apply the sweep failed spends no attempt")
+}
+
+// Two drivers claim the two failed_retryable operations of one
+// failed_retryable apply at the same moment, the usual shape of a retry across
+// regions. Both claims lock the parent apply row: the attempt bump through
+// JoinedStateFence and the budget UPDATE that follows. If the first lock were a
+// share lock, each claim would then wait for the other's to upgrade it, and the
+// database would abort one claim as a deadlock. Every claim must instead
+// finish, queued behind the other.
+func TestMySQLConcurrentRedispatchClaimsDoNotDeadlock(t *testing.T) {
+	clearTables(t)
+	testConcurrentRedispatchClaimsDoNotDeadlock(t, NewMySQL(testDB))
+}
+
+func TestPostgresConcurrentRedispatchClaimsDoNotDeadlock(t *testing.T) {
+	db, fixtureDB, _ := startStoragePostgres(t, "concurrent_redispatch_claims")
+	applyPostgresTestSchema(t, fixtureDB)
+	testConcurrentRedispatchClaimsDoNotDeadlock(t, NewPostgres(db))
+}
+
+func testConcurrentRedispatchClaimsDoNotDeadlock(t *testing.T, store *Storage) {
+	lock := createTestLock(t, store, "concurrent_claim_db", storage.DatabaseTypePostgres)
+	for round := 1; round <= 20; round++ {
+		apply := createTestApplyWithStateAndEnv(t, store, lock, fmt.Sprintf("apply_concurrent_claim_%d", round), int64(round), state.Apply.FailedRetryable, "staging")
+		setApplyAttempt(t, store, apply.ID, state.Apply.FailedRetryable, 0, 0)
+		insertOperationAtAttempt(t, store, apply, "region-a", state.ApplyOperation.FailedRetryable, 0, 0)
+		insertOperationAtAttempt(t, store, apply, "region-b", state.ApplyOperation.FailedRetryable, 0, 0)
+
+		start := make(chan struct{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Go(func() {
+				<-start
+				_, errs[i] = store.ApplyOperations().FindNextApplyOperation(t.Context(), fmt.Sprintf("driver-%d", i))
+			})
+		}
+		close(start)
+		wg.Wait()
+		for i, err := range errs {
+			require.NoError(t, err, "round %d driver %d", round, i)
+		}
+
+		var attempt int
+		require.NoError(t, store.db.QueryRowContext(t.Context(), `SELECT attempt FROM applies WHERE id = ?`, apply.ID).Scan(&attempt))
+		assert.Equal(t, 1, attempt, "round %d: both claims spend one attempt of their own operation, and the parent records the higher", round)
+
+		// Settle the apply so the next round can create an active one.
+		setApplyAttempt(t, store, apply.ID, state.Apply.Failed, 0, 0)
+		_, err := store.db.ExecContext(t.Context(), `UPDATE apply_operations SET state = ? WHERE apply_id = ?`, state.ApplyOperation.Failed, apply.ID)
+		require.NoError(t, err)
+	}
 }
 
 // claimWaitsOnARowLock reports whether any session of the test database is

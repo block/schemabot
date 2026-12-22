@@ -650,8 +650,11 @@ func (PostgresDialect) LeaseTokenFence(joinTable, joinAlias, idColumn, tokenColu
 // the joined row instead, and under READ COMMITTED a lock wait re-evaluates the
 // subquery's state test against the latest committed row version, so the
 // statement gives the same answer MySQL's row locking does. A share lock is
-// enough because the fence only reads the row and the transition it must wait
-// for is an UPDATE of it.
+// enough for the fence itself, because it only reads the row and the
+// transition it must wait for is an UPDATE of it. A caller that writes the
+// joined row later in the same transaction must take that row's update lock
+// before the fence, as bumpRedispatchAttempt does: two such callers that each
+// hold only the share lock would deadlock upgrading it.
 func (PostgresDialect) JoinedStateFence(joinTable, joinAlias, stateColumn, statePlaceholders string) string {
 	return joinAlias + ".id = (SELECT fence.id" +
 		" FROM " + joinTable + " fence" +
