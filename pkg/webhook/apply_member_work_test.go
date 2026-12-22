@@ -371,7 +371,8 @@ func (s *failingMemberListPlanStore) List(context.Context, storage.ListPlansOpti
 // The primary member's identity is settled by the two plans alone, so a
 // confirmation whose primary moved is refused even when the member plans cannot
 // be read: the pending confirmation is released rather than preserved behind a
-// read failure that can tell the operator nothing more.
+// read failure that can tell the operator nothing more. A confirmed plan that is
+// no longer stored is refused the same way.
 func TestChangedPrimaryIsRefusedBeforeMemberPlansAreRead(t *testing.T) {
 	pinned := storedPlan(1, "plan_reviewed", addEmail)
 	pinned.Deployment, pinned.Target = "eu", "payments"
@@ -384,7 +385,11 @@ func TestChangedPrimaryIsRefusedBeforeMemberPlansAreRead(t *testing.T) {
 	svc := api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
 	confirm := api.ApplyConfirm{PinnedPlanID: pinned.PlanIdentifier, CurrentPlanID: current.PlanIdentifier, Environment: "production"}
 
-	uncovered, err := svc.ConfirmationCoversMemberWork(t.Context(), confirm)
+	uncovered, err := svc.ConfirmationCoversMemberWork(t.Context(), api.ApplyConfirm{PinnedPlanID: "plan_gone", CurrentPlanID: current.PlanIdentifier})
+	require.NoError(t, err)
+	assert.Equal(t, api.UncoveredWork{ConfirmedPlanMissing: true}, uncovered)
+
+	uncovered, err = svc.ConfirmationCoversMemberWork(t.Context(), confirm)
 	require.NoError(t, err)
 	assert.Equal(t, api.UncoveredWork{Difference: api.WorkTarget}, uncovered)
 	assert.Contains(t, logs.String(), "confirmed_deployment=eu confirmed_target=payments")

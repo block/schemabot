@@ -162,9 +162,10 @@ func unsafeReasonFindings(reason string) []string {
 }
 
 // UncoveredWork is the work a confirmation does not cover, zero when it covers
-// all of it: Member's work, empty for the primary target, differs in
-// Difference from what the confirmed round planned, or was not planned at all,
-// or the confirmed plan is no longer stored.
+// all of it: Member's work differs in Difference from what the confirmed round
+// planned, or was not planned at all, or the confirmed plan is no longer
+// stored. An empty Member means the primary target: member plans are keyed by
+// member ID, which is never empty.
 type UncoveredWork struct {
 	Member               string
 	Difference           WorkDifference
