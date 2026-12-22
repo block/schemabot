@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 362 functions over the limit, 4516 branches over it in total. Both should only go down.
+# Progress: 362 functions over the limit, 4514 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -134,7 +134,7 @@ pkg/engine/planetscale/branch.go Engine.diffKeyspace 19
 pkg/engine/planetscale/branch_cleanup.go Engine.ReclaimCancelledResumeState 16
 pkg/engine/planetscale/plan.go Engine.Plan 17
 pkg/engine/planetscale/planetscale.go deployStateToMessage 19
-pkg/engine/planetscale/progress.go Engine.Progress 34
+pkg/engine/planetscale/progress.go Engine.Progress 32
 pkg/engine/planetscale/progress.go Engine.showVitessMigrationsForKeyspace 19
 pkg/engine/planetscale/progress.go aggregateShardProgress 27
 pkg/engine/planetscale/progress.go selectSchemaChangeContext 17
