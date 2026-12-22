@@ -105,17 +105,26 @@ func (s *lockedSession) QueryContext(ctx context.Context, query string, args ...
 // races a query finishing ends the session all the same: the caller's context
 // has ended, so its next statement fails instead of running without the lock.
 func (s *lockedSession) killOnCancel(ctx context.Context) (stop func()) {
-	killed := make(chan struct{})
-	stopKill := context.AfterFunc(ctx, func() {
-		defer close(killed)
+	kill := func() {
 		if err := s.kill(ctx, ctx.Err()); err != nil {
 			s.logger.Error("pending drops: a cancelled query may still hold the cleanup lock, because its session could not be confirmed stopped",
 				"pid", s.connID, "error", err)
 		}
+	}
+	killed := make(chan struct{})
+	stopKill := context.AfterFunc(ctx, func() {
+		defer close(killed)
+		kill()
 	})
 	return func() {
-		if !stopKill() {
+		switch {
+		case !stopKill():
 			<-killed
+		case ctx.Err() != nil:
+			// ctx ends before its after-funcs start, so the Go MySQL driver
+			// can return the cancelled query and stop can run in between.
+			// The session still has to end.
+			kill()
 		}
 	}
 }
