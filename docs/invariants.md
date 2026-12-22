@@ -2586,8 +2586,8 @@ member's own direct changes disclosed under that member's plan (`deploymentPlanG
 `pkg/webhook/plan_drift.go`; for a plan requested through the API, members grouped on their
 verdicts as well as their work by `planGroupKey` in `pkg/api/plan_rollout.go` and disclosed by
 `directChangeNotices` in `pkg/cmd/commands/plan.go`), with a pull request apply refusing or
-pausing a member whose execution modes differ from the reviewed round's (`roundCoversWork` in
-`pkg/webhook/apply_member_work.go`), and apply creation refusing a member's own direct change for
+pausing a member whose execution modes differ from the reviewed round's (`RoundCoversWork` in
+`pkg/api/plan_work.go`), and apply creation refusing a member's own direct change for
 any caller other than that pull request apply (`rejectUnconfirmedMemberDirectExecution` in
 `pkg/api/plan_handlers.go`).
 
