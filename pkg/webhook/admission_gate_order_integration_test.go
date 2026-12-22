@@ -100,7 +100,7 @@ func (f *gateOrderFixture) answer(t *testing.T, comment string) string {
 	select {
 	case body := <-f.comments:
 		return body
-	case <-time.After(30 * time.Second):
+	case <-time.After(webhookIntegrationPollDeadline):
 		require.FailNow(t, "timed out waiting for the answer to "+comment)
 		return ""
 	}
