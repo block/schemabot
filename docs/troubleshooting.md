@@ -26,12 +26,12 @@
 | Another PR holds the database lock | [Database locks](locks.md) |
 | The plan reports `schema_refused` or lists lint issues | [Plan refusals](apply-lifecycle.md#refused-at-plan-time) · [Lint severity levels](lint-and-safety-levels.md#lint-severity-levels) |
 | You need to pause, resume or cancel a running change | [Intervene in a running apply](#intervene-in-a-running-apply) |
-| Requests time out or writes block during a change | [Reduce the load now](#if-the-database-is-under-pressure) |
+| Requests time out or writes are blocked during a change | [Reduce the load now](#if-the-database-is-under-pressure) |
 | The apply is running but the row count stays the same | [Check the engine](#progress-is-flat) |
 | The apply is waiting or you are unsure what its state means | [Read the apply state](#an-apply-is-stuck) |
 | A MySQL copy stopped or its checkpoint expired | [Check the deadline to resume](#stop-and-resume-a-mysql-copy) |
-| A stop has no effect or you see `Cancel requested` | [Check the request](#check-a-stop-or-cancel) |
-| An apply ended `failed`, `cancelled` or `reverted` | [Recover from a failed apply](apply-lifecycle.md#recovering-from-a-failed-apply) |
+| `stop` has no effect or you see `Cancel requested` | [Check the request](#check-whether-a-command-took-effect) |
+| An apply ended with `failed`, `cancelled` or `reverted` | [Recover from a failed apply](apply-lifecycle.md#recovering-from-a-failed-apply) |
 | You need to undo a completed change | [Roll back a schema change](rollback.md) |
 | A database `is not configured on this server` | [Check the database name and environment](#check-the-database-name-and-environment) |
 | SchemaBot cannot reach the target database | [Check the connection to the target](#check-the-connection-to-the-target) |
@@ -42,6 +42,16 @@ An **apply** is one run of a schema change. Run commands in a terminal
 unless a step says to comment on a pull request (PR). [Connect the CLI](cli.md#connect-to-a-server) to the server that
 handles the change. Replace placeholders such as `<environment>` with your
 values, without the angle brackets.
+
+**Who handles the problem?** One person or team may fill both roles.
+
+- The **database operator** manages the database whose schema is changing.
+  They investigate slow queries, blocked writes and replica lag.
+- The **SchemaBot operator** runs the SchemaBot service. They check its
+  health, logs and connections to its internal storage and remote deployments.
+
+Your [control access](auth.md#who-can-run-control-commands) determines
+whether you can send commands such as `stop`, `start` and `cancel`.
 
 **Where does the change run?** Check the database and environment in the
 server configuration. One server can use both modes.
@@ -64,9 +74,11 @@ database "shipments" is not configured on this server. Run `schemabot databases`
 Run `schemabot databases`. Match the `database` in the repository's
 `schemabot.yaml` to a row and check its environments. If the row is missing,
 check the [CLI profile](cli.md#choose-a-profile-for-a-command) before you
-change the server configuration. If the server is right, correct the name or
+change the server configuration. If the profile points to the expected
+server, correct the name or
 [configure the database](configuration.md#hybrid-mode) on that server.
-Run `schemabot databases` again to confirm both names appear.
+Run `schemabot databases` again. Check that the expected environment
+appears under the database name.
 
 ## Check the connection to the target
 
@@ -122,9 +134,10 @@ Waiting on an operator:
     do: Run one of these. To resume the stopped apply, run `schemabot start apply-example-81 -e staging`. To end it, run `schemabot cancel apply-example-81 -e staging`. To apply the pull request's current schema instead, comment `schemabot apply -e staging` on the pull request. If the pull request changes more than one database, add `-d shipments` to apply only this one. The new apply takes over the stopped copy, and asks before it throws one away. The apply does not settle on its own, and a plan does not clear this row.
 ```
 
-Read **Waiting on an operator** first. Here, the stopped apply on
-`shipments` holds up the PR. Rows under
-**Waiting on SchemaBot** normally clear on their own.
+Read **Waiting on an operator** first. It means someone needs to act.
+In this example, anyone with [control access](auth.md#who-can-run-control-commands)
+can resume or cancel the stopped apply on `shipments`.
+Rows under **Waiting on SchemaBot** normally clear on their own.
 
 An `_aggregate` row with `aggregate_rollup` summarizes the other rows.
 Look for the database that still needs attention. If `_aggregate` has any
@@ -137,7 +150,7 @@ See the [full example](cli.md#explain-a-blocked-check). For scripts, add `--json
 
 ## Intervene in a running apply
 
-### Find it and read its state
+### Find the apply ID and check its status
 
 Find the apply ID on the PR or in the list of active and recent applies.
 Check the database and environment before you send a command. If they
@@ -161,7 +174,7 @@ $ schemabot status apply-example-81 -e staging
 │  State:        Running              │
 ```
 
-### Watch it
+### Watch progress and read logs
 
 ```bash
 schemabot progress <apply-id> -e <environment>
@@ -178,7 +191,7 @@ run this command with the same apply ID.
 schemabot logs <apply-id> -e <environment> --deployment <deployment>
 ```
 
-### Act on it, gentlest first
+### Choose a command
 
 Some changes **copy** rows into a new table while the original stays in
 use. **Cutover** switches traffic to the new table. On MySQL, a **checkpoint**
@@ -202,12 +215,12 @@ See the [engine capabilities](engines.md#capability-matrix).
 You can also post a control command such as
 `schemabot stop <apply-id> -e <environment>` on the PR that started the
 apply. Run `schemabot status <apply-id> -e <environment>` to confirm the
-result. If the change keeps running after a stop, [check the request](#check-a-stop-or-cancel).
+result. If the change keeps running after a stop, [check the request](#check-whether-a-command-took-effect).
 
 ### Stop and resume a MySQL copy
 
-**Stop first on MySQL** if you may want to resume. A stop can print this
-before the worker has finished pausing the copy.
+**Use `stop` if you may want to resume the copy.** The CLI can print
+this message before the copy has stopped.
 
 ```console
 $ schemabot stop apply-example-81 -e staging
@@ -235,13 +248,12 @@ $ schemabot status apply-example-81 -e staging
   schemabot start apply-example-81 -e staging
 ```
 
-Here, `1d 2h left` is the most time you have to resume. The words
-`at the latest` mean MySQL could purge the binary logs the copy needs
-sooner. [Check what sets the deadline](mysql.md#checkpointing-and-resuming-a-change).
+In this example, you have at most `1d 2h` to resume. MySQL may purge the
+binary logs the copy needs before that deadline. [Check what sets the deadline](mysql.md#checkpointing-and-resuming-a-change).
 
 **Resume before the deadline.** When the database can take the load,
-run the command from the stopped apply's status. The CLI prints the
-following lines, then follows the running copy.
+run the command from the stopped apply's status. The CLI prints this message
+and then shows the copy's progress.
 
 ```console
 $ schemabot start apply-example-81 -e staging
@@ -264,7 +276,7 @@ PR changes several databases.
 ## An apply is stuck
 
 **If writes are blocked or requests time out, [reduce the load now](#if-the-database-is-under-pressure).**
-If a [stop or cancel hasn't taken effect](#check-a-stop-or-cancel), check the request.
+If `stop` or `cancel` had no effect, [check the request](#check-whether-a-command-took-effect).
 Otherwise, read the current state.
 
 ```bash
@@ -274,20 +286,20 @@ schemabot status <apply-id> -e <environment>
 | What you see | What to do |
 |---|---|
 | Running | Run `schemabot progress <apply-id> -e <environment>` to watch the current step and row counts. If they stop moving, [check the engine](#progress-is-flat). |
-| Pending | A worker has yet to pick up the apply. If several applies stay pending, [check the server](#if-the-apply-still-wont-end). |
-| Stopped | If you requested a start or cancel, [check the request](#check-a-stop-or-cancel). Otherwise, [check the resume deadline](#stop-and-resume-a-mysql-copy). |
+| Pending | The apply is waiting to start. If several applies stay pending, [check the server](#if-the-apply-still-wont-end). |
+| Stopped | If you ran `start` or `cancel`, [check the request](#check-whether-a-command-took-effect). Otherwise, [check the resume deadline](#stop-and-resume-a-mysql-copy). |
 | Retrying (`failed_retryable`) | SchemaBot [retries automatically](apply-lifecycle.md#the-retry-budget). Check `schemabot logs <apply-id> -e <environment>` for the cause. |
 | Paused | Review the deployment failure. Run `schemabot release <apply-id> -e <environment>` only if you want later deployments to proceed despite it. |
 | Waiting for deploy | [Review the Vitess deploy request](cli.md#manage-planetscale-deploy-requests). When ready, run `schemabot start <apply-id> -e <environment>`. |
-| Waiting for cutover | Confirm the owner is ready before [running cutover](#act-on-it-gentlest-first). If refused, [check why](apply-lifecycle.md#when-a-deferred-cutover-can-no-longer-run). |
-| Revert window | The change has landed. The [Vitess revert window](vitess.md#the-revert-window) closes automatically. |
-| Completed, Failed, Cancelled or Reverted | [Check what landed](#once-the-apply-ends). |
+| Waiting for cutover | Confirm the owner is ready before [running cutover](#choose-a-command). If refused, [check why](apply-lifecycle.md#when-a-deferred-cutover-can-no-longer-run). |
+| Revert window | The change is live. The [Vitess revert window](vitess.md#the-revert-window) closes automatically. |
+| Completed, Failed, Cancelled or Reverted | [Check what changed](#once-the-apply-ends). |
 
 ### If the database is under pressure
 
 Keep the [database lock](locks.md) in place. Run `schemabot status <apply-id> -e <environment>`
-to confirm the database and environment. If you can't control the change,
-involve the database operator immediately.
+to confirm the database and environment. Identify which requests time out
+or which writes are blocked. Use the steps for your engine.
 
 - **MySQL row copy** — Run `schemabot stop <apply-id> -e <environment>`.
   Confirm `Stopped` with `schemabot status <apply-id> -e <environment>`.
@@ -296,13 +308,15 @@ involve the database operator immediately.
 - **PostgreSQL** — To end the apply, run `schemabot cancel <apply-id> -e <environment>`.
   This can interrupt an index build or lock wait. [Other statements finish first](postgresql.md#control-operations).
 
-Check that application errors, write latency and replica lag return to
-normal. If they stay high, check for lock waits and competing workloads
-with the database operator. If a command has no effect, [check its outcome](#check-a-stop-or-cancel).
+If a command has no effect, [check its outcome](#check-whether-a-command-took-effect).
+
+**For the database operator** — Check for lock waits and competing
+workloads on the affected target. Verify that application errors, write
+latency and replica lag return to normal.
 
 ### Progress is flat
 
-Read the [engine log](#watch-it) for the affected target. One target can
+Read the [engine log](#watch-progress-and-read-logs) for the affected target. One target can
 finish while others are still working.
 
 - **MySQL** — `(throttled)` or `throttled=true` means Spirit has slowed
@@ -310,15 +324,15 @@ finish while others are still working.
   The copy resumes on its own.
 - **Vitess** — Check the [deploy request in PlanetScale](vitess.md#throttling)
   for throttling. SchemaBot does not show the reason.
-- **PostgreSQL** — Look for a lock holder in progress. An [index build](postgresql.md#progress-reporting)
+- **PostgreSQL** — Check the `progress` output for the session holding the lock. An [index build](postgresql.md#progress-reporting)
   can show the same percentage between phases.
 
 If none of these explains the stall, [check the server](#if-the-apply-still-wont-end).
-Only [stop or cancel](#act-on-it-gentlest-first) if you intend to pause or end the change.
+Only [stop or cancel](#choose-a-command) if you intend to pause or end the change.
 
-### Check a stop or cancel
+### Check whether a command took effect
 
-A cancel can still be pending when the apply shows `Stopped`.
+A cancellation request can still be pending when the apply shows `Stopped`.
 Check the request before sending another command.
 
 ```bash
@@ -354,14 +368,15 @@ To watch it end:
 
 ### If the apply still won't end
 
-Keep the lock in place. Give the SchemaBot operator the apply ID, environment,
-last command and output of `schemabot logs <apply-id> -e <environment>`.
-If you operate SchemaBot, use the checks below.
+Keep the lock in place. Record the apply ID, environment and last command.
+Run `schemabot logs <apply-id> -e <environment>` and save the output.
+The SchemaBot operator can use the apply ID to find the same change in
+the server logs.
 
 <details>
-<summary>Operator checks for a stuck apply</summary>
+<summary>Checks for the SchemaBot operator</summary>
 
-Check the server's API URL directly. Run the third command only for a
+Use the SchemaBot API base URL for `<server-url>`. Run the third command only for a
 remote deployment, using the control plane's URL.
 
 ```bash
@@ -373,17 +388,18 @@ curl -i --max-time 10 "<server-url>/tern-health/<deployment>/<environment>"
 - If `/livez` fails, verify connectivity. Restart only an unresponsive instance.
 - If `/livez` succeeds but `/health` returns 503, [restore storage access](storage-outage-behavior.md#probes-liveness-vs-readiness).
 - If `/tern-health` fails, check the deployment, environment and [gRPC connection](configuration.md#grpc-mode).
-- If the probes pass, check [worker capacity](configuration.md#drivers).
-  Compare each target's [engine log](#watch-it) with the corresponding
+- If the probes pass, check [how many applies the server can run](configuration.md#drivers).
+  Compare each target's [engine log](#watch-progress-and-read-logs) with the corresponding
   operation in `schemabot status <apply-id> -e <environment> --json`.
 
-A **driver** is a worker that runs an apply or part of it. Its **lease**
-is a temporary claim on that work. After a crash, the lease expires after about 1 minute.
+A **driver** runs an apply or one of its operations on the server.
+Its **lease** is a temporary claim on that work. After a crash,
+the lease expires after about 1 minute.
 Another driver can then take over. If the same operation stalls again,
 check the server logs before restarting anything else.
 
 - Repeated `operator: claimed apply` followed by `operator: failed to resume apply`
-  means the worker keeps picking up the apply. Check the accompanying error.
+  means a driver keeps trying to resume the apply. Check the accompanying error.
 - If a driver renews its lease but writes no task progress to storage for
   5 minutes, SchemaBot cancels that attempt for operations with table tasks.
   Look for `operator: drive has mirrored no task progress for the full stall window`.
@@ -391,7 +407,7 @@ check the server logs before restarting anything else.
 
 After the fix, verify the outcome on every target. A [Vitess deploy request](vitess.md#failure-and-recovery)
 or [PostgreSQL index build](postgresql.md#if-schemabot-restarts-mid-build)
-can outlive its worker. Keep the lock if the states disagree. Editing
+can keep running after SchemaBot stops. Keep the lock if the states disagree. Editing
 SchemaBot's internal storage cannot stop work on the target.
 
 </details>
@@ -400,7 +416,7 @@ SchemaBot's internal storage cannot stop work on the target.
 
 For a PR, keep the lock until the PR merges or closes. [Check the PR](#find-out-why-a-pr-is-blocked)
 on the latest commit. If the apply failed or was cancelled, comment
-`schemabot plan -e <environment>` to see what remains. Only if you still
+`schemabot plan -e <environment>` to see what remains. If you still
 want those changes, comment `schemabot apply -e <environment>`. Add
 `-d <database>` to both comments if the PR changes several databases.
 
@@ -426,8 +442,8 @@ blocked PR, [inspect its check](#find-out-why-a-pr-is-blocked).
    can't update their PRs.
 2. **Let changes finish** unless one is [harming the database](#if-the-database-is-under-pressure). The CLI talks
    directly to SchemaBot. With [control access](auth.md#who-can-run-control-commands),
-   use the [commands for a running apply](#act-on-it-gentlest-first).
-   GitHub may deliver an earlier comment later. Check
+   use the [commands for a running apply](#choose-a-command).
+   GitHub may deliver delayed comments after the outage. Check
    `schemabot status <apply-id> -e <environment>` before repeating a command.
 3. **Keep schema PRs open** until their checks report on the latest commit.
    Ask authors to wait even if they can bypass the required check.
@@ -468,5 +484,5 @@ blocked PR, [inspect its check](#find-out-why-a-pr-is-blocked).
    repository and the original ruleset or branch protection setting.
    Keep schema PRs out of the merge queue while the check is off. Otherwise
    a PR can merge before the database matches it. Restore the requirement
-   in every affected repository as soon as the affected checks report again. Verify that
-   GitHub requires the check again.
+   as soon as checks resume. Verify that GitHub requires the check in every
+   affected repository.
