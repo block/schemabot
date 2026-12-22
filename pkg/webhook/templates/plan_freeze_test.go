@@ -112,6 +112,28 @@ func TestRenderPlanCommentPutsAnUpcomingFreezeBelowThePlan(t *testing.T) {
 	assert.Contains(t, out, "`--override`.\n\n| Freeze | Scope | Starts | Holds | Reason |", "the table follows the notice, not collapsed")
 }
 
+// An environment whose primary target is already converged still offers the
+// apply that runs its other targets' plans, so its section warns of the
+// upcoming freeze just above that command.
+func TestRenderMultiEnvPlanCommentWarnsOfAnUpcomingFreezeWhenOnlyOtherTargetsHaveWork(t *testing.T) {
+	staging := &PlanCommentData{Environment: "staging", IsMySQL: true}
+	production := convergedPrimaryPlanData()
+	production.Freezes = &PlanFreezeNotice{
+		Scheduled:        []ScheduledFreeze{{ID: "freeze-8c41d2e9a7f03b56", StartsAt: planFreezeEnd}},
+		OverrideOnReason: true,
+	}
+
+	out := RenderMultiEnvPlanComment(MultiEnvPlanCommentData{
+		Database: "testapp", DatabaseType: "mysql", IsMySQL: true,
+		Environments: []string{"staging", "production"},
+		Plans:        map[string]*PlanCommentData{"staging": staging, "production": &production},
+	})
+
+	notice := strings.Index(out, "❄️ **Upcoming freeze in `production`.**")
+	require.NotEqual(t, -1, notice, out)
+	assert.Less(t, notice, strings.Index(out, "schemabot apply -e production"), "the notice sits above the apply command")
+}
+
 // Freezes in effect and scheduled are both shown, each counted beyond the
 // listed ones.
 func TestRenderPlanCommentShowsInEffectAndScheduledFreezes(t *testing.T) {
