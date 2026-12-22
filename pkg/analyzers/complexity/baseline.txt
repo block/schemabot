@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 362 functions over the limit, 4481 branches over it in total. Both should only go down.
+# Progress: 362 functions over the limit, 4475 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -126,7 +126,7 @@ pkg/ddl/postgres_parser.go PostgresAddColumnManualReason 16
 pkg/ddl/postgres_parser.go classifyPostgresNode 20
 pkg/ddl/table_change.go specElements 17
 pkg/e2eutil/localscale.go LocalScaleCleanupSchema 16
-pkg/engine/planetscale/apply.go Engine.Apply 53
+pkg/engine/planetscale/apply.go Engine.Apply 49
 pkg/engine/planetscale/apply.go Engine.resumeApply 53
 pkg/engine/planetscale/apply.go Engine.resumeExistingDeployRequest 21
 pkg/engine/planetscale/apply.go remainingPlannedChanges 16
@@ -211,7 +211,7 @@ pkg/storage/internal/sqlstore/applies.go applyStore.lockUndrivenApplies 17
 pkg/storage/internal/sqlstore/applies.go applyStore.updateOnce 33
 pkg/storage/internal/sqlstore/applies.go insertApplyTasksAndOperations 18
 pkg/storage/internal/sqlstore/apply_operations.go applyOperationStore.SaveExternalID 17
-pkg/storage/internal/sqlstore/apply_operations.go applyOperationStore.claimNextApplyOperation 24
+pkg/storage/internal/sqlstore/apply_operations.go applyOperationStore.claimNextApplyOperation 22
 pkg/storage/internal/sqlstore/checks.go checkRowUnchanged 24
 pkg/storage/internal/sqlstore/control_requests.go controlRequestStore.recordRemoteFailure 18
 pkg/storage/internal/sqlstore/control_requests.go controlRequestStore.requestPending 30

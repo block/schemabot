@@ -575,7 +575,12 @@ not symlinks. It reads a symlink's target only when a config file sits above it,
 distinct target blob once, however many links name it (`cachedBlobContent` in
 `pkg/github/blob_content_cache.go`). It reads each config once per commit across the lookups of a
 delivery (`configBlobIndex` in `pkg/github/config_blob_index.go`, pinned by
-`TestFindAllConfigsForPRReadsEachConfigOncePerCommit`); `TestFindAllConfigsForPRRequestCost`
+`TestFindAllConfigsForPRReadsEachConfigOncePerCommit`). Across commits, repository-wide discovery
+reads only the configs whose blob changed, and records the others in that index
+(`listedConfigContent` in `pkg/github/config.go`, pinned by
+`TestFindAllConfigsReadsAnUnchangedConfigBlobOnlyOnce`,
+`TestFindAllConfigsInConfiguredDirsReadsAnUnchangedConfigBlobOnlyOnce` and
+`TestFindAllConfigsIndexesAConfigServedFromTheBlobCache`); `TestFindAllConfigsForPRRequestCost`
 (`pkg/github/config_discovery_budget_test.go`), which pins the requests discovery sends for a small
 PR and for a large onboarding PR, with and without the configured directories covering the
 repository; and `TestE2EGitHubRequestsDoNotGrowWithNonSchemaFiles`
