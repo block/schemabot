@@ -100,7 +100,8 @@ func (s *lockedSession) QueryContext(ctx context.Context, query string, args ...
 }
 
 // killOnCancel kills the session if ctx ends before the returned stop is
-// called, and stop waits for a kill already under way to finish. A query that
+// called. Stop waits for a kill already under way to finish, and kills the
+// session itself when ctx has ended but the kill has not started. A query that
 // opens a table waits for its metadata lock, for instance behind a queued
 // RENAME, and MySQL keeps it waiting after the Go MySQL driver closes the
 // socket of a cancelled query. Without the kill, a caller that gave up would
