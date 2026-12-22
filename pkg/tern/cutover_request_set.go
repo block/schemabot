@@ -110,8 +110,11 @@ func tasksWaitingForCutover(tasks []*storage.Task) bool {
 
 // cutoverAlreadyTaken reports whether the engine has taken the cutover of an
 // operation's tasks: one of them is cutting over and none still waits at the
-// cutover. A task reaches cutting_over only from the engine's own progress,
-// so an earlier send was accepted even when its request was left pending.
+// cutover. The engine runs one cutover for the tasks it drives, so the states
+// of the other tasks do not matter, just as an accepted send completes the
+// request whatever they are. A task reaches cutting_over only from the
+// engine's own progress, so an earlier send was accepted even when its request
+// was left pending.
 // Sending again would ask an engine that is mid-cutover to start one, and an
 // engine that answers that with an error would fail a request whose cutover is
 // running.
@@ -125,6 +128,55 @@ func cutoverAlreadyTaken(tasks []*storage.Task) bool {
 		}
 	}
 	return false
+}
+
+// cutoverRequestNeedsNoSend handles the two cases where a drive must not send
+// an unbound cutover request on this tick. While the apply is recovering the
+// request waits. Once the engine is already running the cutover, the request
+// completes without a send. handled is false when the drive goes on to send it.
+func (c *LocalClient) cutoverRequestNeedsNoSend(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, controlReq *storage.ApplyControlRequest, logger *slog.Logger) (handled bool, err error) {
+	if state.IsState(apply.State, state.Apply.Recovering) {
+		logger.Info("pending cutover request is waiting for recovery to complete",
+			"requested_by", controlRequestCaller(controlReq),
+			"state", apply.State)
+		return true, nil
+	}
+	if cutoverAlreadyTaken(tasks) {
+		logger.Info("completing pending cutover request whose cutover the engine is already running",
+			"requested_by", controlRequestCaller(controlReq),
+			"state", apply.State)
+		return true, c.completeRunningCutoverRequest(ctx, apply, controlReq, 0, logger)
+	}
+	return false, nil
+}
+
+// completeRunningCutoverRequest completes a pending cutover request whose
+// cutover the engine is already running, without sending it again. It settles
+// only the revision the drive read, so a newer command re-armed on the row
+// stays pending (CO-6). An earlier send whose answer was lost told the
+// timeline SchemaBot would send it again, so the completion closes that entry
+// by saying the cutover is running. operationID is the operation the request
+// is bound to, or 0 for one sent for the apply as a whole.
+func (c *LocalClient) completeRunningCutoverRequest(ctx context.Context, apply *storage.Apply, controlReq *storage.ApplyControlRequest, operationID int64, logger *slog.Logger) error {
+	unknownSince, err := controlReq.CutoverOutcomeUnknownSince(operationID)
+	if err != nil {
+		return fmt.Errorf("read the unknown cutover outcome of apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	settled, err := settleControlRequestRevisionIfCurrent(ctx, c.storage, logger, apply, controlReq, storage.ControlRequestCompleted, "")
+	if err != nil {
+		return err
+	}
+	if !settled {
+		return nil
+	}
+	if unknownSince.IsZero() {
+		logger.Debug("completed pending cutover request had no unknown outcome to close in the timeline",
+			"requested_by", controlRequestCaller(controlReq), "operation_id", operationID)
+		return nil
+	}
+	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventInfo, storage.LogSourceSchemaBot,
+		"Cutover confirmed: the schema change is cutting over", "", "")
+	return nil
 }
 
 // settleCutoverSet settles a pending cutover request bound to the operations

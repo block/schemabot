@@ -4029,7 +4029,49 @@ func TestLocalClient_ProcessPendingCutoverControlRequestCompletesARequestWhoseCu
 			require.Len(t, fx.controlRequests.requests, 1)
 			assert.Equal(t, storage.ControlRequestPending, fx.controlRequests.requests[0].Status, "a newer command re-armed on the row is left for the drive that reads it (CO-6)")
 		})
+		t.Run(tc.name+": after a send whose answer was lost", func(t *testing.T) {
+			fx := newUnknownCutoverFixture(t, tc.operationID)
+			tasks := []*storage.Task{fx.task}
+			require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, tasks))
+			require.NotNil(t, fx.pending(t), "the lost answer keeps the request pending")
+			fx.task.State = state.Task.CuttingOver
+
+			require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, tasks))
+			assert.Nil(t, fx.pending(t))
+			assert.Equal(t, 1, fx.engine.cutoverCount, "the cutover is not sent a second time")
+			last := fx.logs.logs[len(fx.logs.logs)-1].Message
+			assert.Equal(t, "Cutover confirmed: the schema change is cutting over", last, "the timeline does not end on a resend that never happens")
+		})
 	}
+}
+
+// A pending unbound cutover request beside a task the engine is cutting over
+// waits while the apply is recovering, and completes even with a stop
+// pending: the cutover is running, so the request is answered with what
+// happened rather than failed as superseded by the stop (CO-4).
+func TestLocalClient_RunningCutoverRequestWaitsForRecoveryAndIsNotSupersededByAStop(t *testing.T) {
+	t.Run("recovering", func(t *testing.T) {
+		fx := newUnknownCutoverFixture(t, 0)
+		fx.apply.State = state.Apply.Recovering
+		fx.task.State = state.Task.CuttingOver
+
+		require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.task}))
+		assert.NotNil(t, fx.pending(t), "the request waits for recovery to finish")
+		assert.Equal(t, 0, fx.engine.cutoverCount)
+	})
+	t.Run("stop pending", func(t *testing.T) {
+		fx := newUnknownCutoverFixture(t, 0)
+		fx.apply.State = state.Apply.CuttingOver
+		fx.task.State = state.Task.CuttingOver
+		fx.controlRequests.requests = append(fx.controlRequests.requests, &storage.ApplyControlRequest{
+			ID: 2, ApplyID: fx.apply.ID, Operation: storage.ControlOperationStop, Status: storage.ControlRequestPending, RequestedBy: "cli:bob",
+		})
+
+		require.NoError(t, fx.client.processPendingCutoverControlRequest(t.Context(), fx.apply, []*storage.Task{fx.task}))
+		assert.Equal(t, storage.ControlRequestCompleted, fx.controlRequests.requests[0].Status)
+		assert.Equal(t, storage.ControlRequestPending, fx.controlRequests.requests[1].Status, "the stop is left for the stop path")
+		assert.Equal(t, 0, fx.engine.cutoverCount)
+	})
 }
 
 // reArmAfterReadControlRequestStore re-arms the request row for a newer

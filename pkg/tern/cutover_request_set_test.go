@@ -163,6 +163,9 @@ func TestCutoverAlreadyTaken(t *testing.T) {
 		{name: "cutting over", tasks: tasksIn(state.Task.CuttingOver), taken: true},
 		{name: "cutting over beside a completed task", tasks: tasksIn(state.Task.Completed, state.Task.CuttingOver), taken: true},
 		{name: "cutting over beside a task still waiting", tasks: tasksIn(state.Task.CuttingOver, state.Task.WaitingForCutover), taken: false},
+		{name: "cutting over beside a task still copying", tasks: tasksIn(state.Task.CuttingOver, state.Task.Running), taken: true},
+		{name: "cutting over beside a task not started", tasks: tasksIn(state.Task.CuttingOver, state.Task.Pending), taken: true},
+		{name: "cutting over beside a failed task", tasks: tasksIn(state.Task.CuttingOver, state.Task.Failed), taken: true},
 		{name: "still copying rows", tasks: tasksIn(state.Task.Running), taken: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

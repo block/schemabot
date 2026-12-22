@@ -539,17 +539,8 @@ func (c *LocalClient) processPendingCutoverControlRequest(ctx context.Context, a
 		}
 		return fmt.Errorf("process pending cutover for apply %s: %s", apply.ApplyIdentifier, message)
 	}
-	if state.IsState(apply.State, state.Apply.Recovering) {
-		logger.Info("pending cutover request is waiting for recovery to complete",
-			"requested_by", controlRequestCaller(controlReq),
-			"state", apply.State)
-		return nil
-	}
-	if cutoverAlreadyTaken(tasks) {
-		logger.Info("completing pending cutover request whose cutover the engine is already running",
-			"requested_by", controlRequestCaller(controlReq),
-			"state", apply.State)
-		return settlePendingControlRequestRevision(ctx, c.storage, logger, apply, controlReq, storage.ControlRequestCompleted, "")
+	if handled, err := c.cutoverRequestNeedsNoSend(ctx, apply, tasks, controlReq, logger); handled {
+		return err
 	}
 	readyForCutover, err := applyReadyForCutoverRequest(ctx, c.storage, apply)
 	if err != nil {
@@ -3719,10 +3710,13 @@ func (c *LocalClient) boundCutoverRequestTurn(ctx context.Context, apply *storag
 		return false, fmt.Errorf("apply operation store is not configured")
 	}
 	if driveOperationID == boundID {
+		// No recovery gate is needed before this check: a resumed drive moves
+		// every task that has not ended to recovering or running before it
+		// drives, so a stored cutting_over never survives into a new drive.
 		if cutoverAlreadyTaken(tasks) {
 			logger.Info("completing pending cutover request whose operation the engine is already cutting over",
 				"requested_by", controlRequestCaller(controlReq), "bound_operation_id", boundID)
-			return false, settlePendingControlRequestRevision(ctx, c.storage, logger, apply, controlReq, storage.ControlRequestCompleted, "")
+			return false, c.completeRunningCutoverRequest(ctx, apply, controlReq, boundID, logger)
 		}
 		if !tasksParkedAtCutover(tasks) {
 			logger.Info("pending cutover request is waiting for its operation to park at the cutover",
