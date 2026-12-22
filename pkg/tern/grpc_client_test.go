@@ -944,6 +944,12 @@ type mockApplyStore struct {
 	laterUpdateErr  error // returned by every Update after the first successful one
 	updates         []*storage.Apply
 	revertSkippedAt *time.Time
+	// revertSkippedErr fails every SetRevertSkipped call while set,
+	// failRevertSkippedWrites fails only that many of the next calls, and
+	// revertSkippedWrites counts every call.
+	revertSkippedErr        error
+	failRevertSkippedWrites int
+	revertSkippedWrites     int
 	// staleRetryableMoves is what MarkStaleApplyRetryable reports, and
 	// staleRetryableErr the error it returns; staleRetryableRequests records
 	// every request it was given.
@@ -972,6 +978,14 @@ func (m *mockApplyStore) MarkStaleApplyRetryable(_ context.Context, req storage.
 }
 
 func (m *mockApplyStore) SetRevertSkipped(_ context.Context, _ int64, at time.Time) error {
+	m.revertSkippedWrites++
+	if m.revertSkippedErr != nil {
+		return m.revertSkippedErr
+	}
+	if m.failRevertSkippedWrites > 0 {
+		m.failRevertSkippedWrites--
+		return errors.New("storage unavailable")
+	}
 	m.revertSkippedAt = &at
 	return nil
 }
