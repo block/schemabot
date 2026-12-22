@@ -159,6 +159,7 @@ func (h *Handler) postApplyCommandError(a applyAdmission, message string) {
 // first reconciles checks a crashed apply left in progress. A nil PR means a
 // gate answered the command, and retry and err are the command's result.
 func (h *Handler) admitApplyGates(ctx context.Context, client *ghclient.InstallationClient, a applyAdmission, schema *ghclient.SchemaRequestResult) (_ []sharedSchemaPeerInputs, _ *ghclient.PullRequestInfo, retry bool, err error) {
+	a.database = schema.Database // the refusal logs name the database discovery resolved
 	peers, blocked, err := h.enforceSharedSchemaIgnoreLists(ctx, client, a.repo, a.pr, a.installationID, a.environment, a.requestedBy, a.action, schema, a.result.SuppressRetryComments)
 	if h.gateAnswered(a, "shared schema ignore_tables check", blocked, err) {
 		return nil, nil, err != nil, a.gateError("shared schema ignore_tables check", err)
