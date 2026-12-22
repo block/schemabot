@@ -154,7 +154,7 @@ func TestRenderApplyCommentsIncludeEnvironmentInTitle(t *testing.T) {
 	})
 
 	t.Run("blocked title", func(t *testing.T) {
-		rendered := RenderApplyBlockedByPriorEnv("testapp", "production", "staging", "has pending changes", "Apply staging first")
+		rendered := RenderApplyBlockedByPriorEnv("testapp", "production", "staging", false)
 		firstLine, _, _ := strings.Cut(rendered, "\n")
 
 		assert.Equal(t, "## ⛔ Apply Blocked — Production", firstLine)
@@ -2092,6 +2092,8 @@ func TestPreviewCommentApplyFailed(t *testing.T) {
 }
 
 func TestPreviewCommentApplyStopped(t *testing.T) {
+	NowFunc = func() time.Time { return previewResumeBy.Add(-7 * 24 * time.Hour) }
+	t.Cleanup(func() { NowFunc = time.Now })
 	result := PreviewCommentApplyStopped()
 
 	assert.Contains(t, result, "Schema Change Status")

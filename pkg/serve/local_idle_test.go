@@ -76,7 +76,7 @@ func TestWatchIdleStopsAnUnusedRuntime(t *testing.T) {
 		ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/status", nil))
 	assert.False(t, served, "a stopping runtime serves no new request")
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
-	assert.Contains(t, rec.Body.String(), "the local runtime stopped after being idle; run the command again to start it")
+	assert.Contains(t, rec.Body.String(), "the local runtime stopped after being idle. Run the command again to start it")
 }
 
 // Each kind of live work keeps the runtime up however long it goes unused:

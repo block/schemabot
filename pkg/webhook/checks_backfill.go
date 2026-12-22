@@ -52,7 +52,7 @@ func (h *Handler) BackfillPRCheckRuns(ctx context.Context, repo string, pr int, 
 	for _, apply := range applies {
 		if !state.IsTerminalApplyState(apply.State) {
 			h.logger.Info("Check Run backfill refusing PR with a non-terminal apply", apply.LogAttrs()...)
-			return api.CheckRunBackfillResult{Outcome: fmt.Sprintf("skipped: apply %s is %s; backfill will not re-plan over a started apply", apply.ApplyIdentifier, apply.State)}, nil
+			return api.CheckRunBackfillResult{Outcome: fmt.Sprintf("skipped: apply %s is %s, so backfill will not re-plan over a started apply", apply.ApplyIdentifier, apply.State)}, nil
 		}
 	}
 	h.logger.Info("backfilling Check Runs via the auto-plan flow",

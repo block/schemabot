@@ -31,7 +31,7 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 				Copies: []apitypes.PendingDropCopy{
 					{
 						Table: "20261208143022123_users", DropID: "drop-3e9b0c7d21a4f586", QuarantinedAt: "2026-12-08T14:30:22.123Z", ExpiresAt: "2026-12-15T14:30:22Z",
-						SourceSchema: "shop", SourceTable: "users", ApplyID: "apply_abc", Rows: 1200, Bytes: 2 << 20, Recorded: true,
+						SourceNamespace: "shop", SourceTable: "users", ApplyID: "apply_abc", Rows: 1200, Bytes: 2 << 20, Recorded: true,
 					},
 					{Table: "20261201090000000__orders_new", QuarantinedAt: "2026-12-01T09:00:00Z", ExpiresAt: "2026-12-08T09:00:00Z"},
 					{Table: "hand_made"},
@@ -42,7 +42,7 @@ func TestWritePendingDropsListsEachCopy(t *testing.T) {
 	assert.Contains(t, out, "Pending drops on the server that hosts shop (staging): 3 quarantined tables\n\n")
 	assert.Contains(t, out, "  20261208143022123_users\n    ID:          drop-3e9b0c7d21a4f586\n    Source:      shop.users\n    Apply:       apply_abc\n    Quarantined: 1 hour ago\n    Expires:     in 6d 22h (2026-12-15 14:30 UTC)\n    Size:        ~1.2k rows, ~2.1 MB\n")
 	assert.Contains(t, out, "  20261201090000000__orders_new\n    Source:      not recorded\n")
-	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). This deployment does not drop it, so drop it by hand when you no longer need it.\n")
+	assert.Contains(t, out, "    Expires:     retention ended 2026-12-08 09:00 UTC. This deployment does not drop it, so drop it by hand when you no longer need it.\n")
 	assert.Contains(t, out, "  hand_made\n    Source:      not recorded\n    Quarantined: unknown\n    Expires:     never. The name has no timestamp, so SchemaBot leaves it for you to drop.\n")
 	assert.NotContains(t, out, "RENAME TABLE", "the list never asks for a hand-run rename")
 	assert.NotContains(t, out, "Target ", "a single target is not labelled")
@@ -76,7 +76,7 @@ func TestWritePendingDropsReportsTheExpiryOfARecordedCopy(t *testing.T) {
 				Copies: []apitypes.PendingDropCopy{
 					{
 						Table: "20261201090000000_users", DropID: "drop-3e9b0c7d21a4f586", QuarantinedAt: "2026-12-01T09:00:00Z", ExpiresAt: "2026-12-08T09:00:00Z",
-						SourceSchema: "shop", SourceTable: "users", ApplyID: "apply_abc", Recorded: true,
+						SourceNamespace: "shop", SourceTable: "users", ApplyID: "apply_abc", Recorded: true,
 					},
 					{Table: "20261201080000000__orders_new", QuarantinedAt: "2026-12-01T08:00:00Z", ExpiresAt: "2026-12-08T08:00:00Z"},
 				},
@@ -84,8 +84,79 @@ func TestWritePendingDropsReportsTheExpiryOfARecordedCopy(t *testing.T) {
 		})
 	})
 	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). This deployment drops it with the rest of its drop.\n")
-	assert.Contains(t, out, "    Expires:     due now (2026-12-08 08:00 UTC). This deployment does not drop it, so drop it by hand when you no longer need it.\n",
-		"a copy no control plane recorded reports the cleanup mode")
+	assert.Contains(t, out, "    Expires:     retention ended 2026-12-08 08:00 UTC. This deployment does not drop it, so drop it by hand when you no longer need it.\n",
+		"a copy no control plane recorded reports the cleanup mode, and is not due when nothing will drop it")
+}
+
+// A recorded copy past its retention that a view depends on, and whose
+// quarantine namespace someone added a table to, is not due: the list names
+// both objects, says what each has to do with the copy, and says when the
+// next attempt runs once they are gone. After the operator removes them, the
+// list says the last attempt was refused but nothing keeps the copy now, so
+// the next attempt drops it. A target too old to report what keeps a copy
+// never gets that promise: the list keeps the refusal and asks the operator
+// to look.
+func TestWritePendingDropsNamesWhatKeepsACopy(t *testing.T) {
+	pinPendingDropsNow(t)
+	copied := apitypes.PendingDropCopy{
+		QuarantineNamespace: "_pending_drops_20261201090000000_users", Table: "users", DropID: "drop-3e9b0c7d21a4f586",
+		QuarantinedAt: "2026-12-01T09:00:00Z", ExpiresAt: "2026-12-08T09:00:00Z",
+		SourceNamespace: "shop", SourceTable: "users", ApplyID: "apply_abc", Recorded: true,
+		DropRefusal:       apitypes.PendingDropRefusalCopyHasDependents,
+		NextDropAttemptAt: "2026-12-08T16:34:00Z",
+		Dependents:        []string{"view public.user_emails"},
+		NamespaceObjects:  []string{"table _pending_drops_20261201090000000_users.scratch"},
+		BlockersReported:  true,
+	}
+	list := func(copied apitypes.PendingDropCopy) string {
+		return captureStdout(t, func() {
+			WritePendingDrops(&apitypes.PendingDropsResponse{
+				Database: "shop", Environment: "staging",
+				Targets: []apitypes.PendingDropsTarget{{QuarantineEnabled: true, Expiry: apitypes.PendingDropsCleanupDrops, Copies: []apitypes.PendingDropCopy{copied}}},
+			})
+		})
+	}
+
+	out := list(copied)
+	assert.Contains(t, out, ""+
+		"    Expires:     retention ended 2026-12-08 09:00 UTC. The objects below keep it. Remove them, and the next attempt, at 2026-12-08 16:34 UTC, drops it.\n"+
+		"    Kept by:     view public.user_emails, which depends on it\n"+
+		"                 table _pending_drops_20261201090000000_users.scratch, which shares its quarantine namespace\n")
+	assert.NotContains(t, out, "due now")
+
+	copied.Dependents, copied.NamespaceObjects = nil, nil
+	out = list(copied)
+	assert.Contains(t, out, "    Expires:     due now (2026-12-08 09:00 UTC). The last attempt to drop it was refused because other objects depended on it. Nothing keeps it now, so the next attempt, at 2026-12-08 16:34 UTC, drops it.\n")
+	assert.NotContains(t, out, "Kept by:")
+
+	copied.NextDropAttemptAt = "2026-12-08T16:29:00Z"
+	assert.Contains(t, list(copied), "Nothing keeps it now, so this deployment's next pass drops it.\n", "an attempt time already passed is not given")
+
+	copied.NextDropAttemptAt = "2026-12-08T16:34:00Z"
+	copied.BlockersReported = false
+	out = list(copied)
+	assert.Contains(t, out, "    Expires:     retention ended 2026-12-08 09:00 UTC. The last attempt to drop it was refused because other objects depended on it. This deployment does not say which objects, so check for them, remove them, and the next attempt, at 2026-12-08 16:34 UTC, drops it.\n",
+		"a target that does not report what keeps a copy never says nothing does")
+	assert.NotContains(t, out, "Nothing keeps it now")
+}
+
+// A copy still inside its retention that an object already keeps names the
+// object, so the operator can remove it before the copy expires.
+func TestWritePendingDropsNamesWhatKeepsACopyBeforeItExpires(t *testing.T) {
+	pinPendingDropsNow(t)
+	out := captureStdout(t, func() {
+		WritePendingDrops(&apitypes.PendingDropsResponse{
+			Database: "shop", Environment: "staging",
+			Targets: []apitypes.PendingDropsTarget{{QuarantineEnabled: true, Expiry: apitypes.PendingDropsCleanupDrops, Copies: []apitypes.PendingDropCopy{{
+				QuarantineNamespace: "_pending_drops_20261208150000000_users", Table: "users", DropID: "drop-3e9b0c7d21a4f586",
+				QuarantinedAt: "2026-12-08T15:00:00Z", ExpiresAt: "2026-12-15T15:00:00Z", Recorded: true,
+				Dependents: []string{"view public.user_emails"},
+			}}}},
+		})
+	})
+	assert.Contains(t, out, ""+
+		"    Expires:     in 6d 22h (2026-12-15 15:00 UTC)\n"+
+		"    Kept by:     view public.user_emails, which depends on it\n")
 }
 
 // A recorded copy past its retention says what the deployment's expiry will do
@@ -148,4 +219,24 @@ func TestWritePendingDropsSaysTargetsOnOneServerShareACopy(t *testing.T) {
 		}})
 	})
 	assert.NotContains(t, otherServers, "Targets on the same server")
+}
+
+// Two copies of refunds sit in quarantine namespaces of their own, so each is
+// listed under its namespace and table and the two read apart. A copy from a
+// data plane that reports no namespace is listed by its table alone.
+func TestWritePendingDropsNamesEachCopyByItsNamespace(t *testing.T) {
+	pinPendingDropsNow(t)
+	out := captureStdout(t, func() {
+		WritePendingDrops(&apitypes.PendingDropsResponse{Database: "shop", Environment: "staging", Targets: []apitypes.PendingDropsTarget{{
+			QuarantineEnabled: true,
+			Copies: []apitypes.PendingDropCopy{
+				{QuarantineNamespace: "_pending_drops_20261208090000000_refunds", Table: "refunds", SourceNamespace: "public", SourceTable: "refunds"},
+				{QuarantineNamespace: "_pending_drops_20261207090000000_refunds", Table: "refunds", SourceNamespace: "billing", SourceTable: "refunds"},
+				{Table: "hand_made"},
+			},
+		}}})
+	})
+	assert.Contains(t, out, "  _pending_drops_20261208090000000_refunds.refunds\n    Source:      public.refunds\n")
+	assert.Contains(t, out, "  _pending_drops_20261207090000000_refunds.refunds\n    Source:      billing.refunds\n")
+	assert.Contains(t, out, "  hand_made\n")
 }

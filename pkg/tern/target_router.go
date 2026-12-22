@@ -183,6 +183,8 @@ func connectionIdentityHash(resolved *inventory.Target) string {
 var _ Client = (*TargetRouter)(nil)
 
 // NewTargetRouter creates a data-plane target router.
+//
+// Documented in docs/embedding.md (Resolve targets); update it in the same change.
 func NewTargetRouter(config TargetRouterConfig) (*TargetRouter, error) {
 	if config.Resolver == nil {
 		return nil, fmt.Errorf("target resolver is required")
@@ -226,18 +228,7 @@ func (r *TargetRouter) PullSchema(ctx context.Context, req *ternv1.PullSchemaReq
 	if req.GetNamespace() != "" {
 		localDatabase = req.GetNamespace()
 	}
-	var response *ternv1.PullSchemaResponse
-	err := r.routeReadWithAuthRetry(ctx, "pull_schema", targetOrDatabase(req.Target, req.Database), req.Type, req.Environment, localDatabase,
-		func(gen *targetClientGeneration, resolved *inventory.Target) error {
-			routedReq := proto.Clone(req).(*ternv1.PullSchemaRequest)
-			routedReq.Database = req.Database
-			routedReq.Type = resolved.DatabaseType
-			routedReq.Target = resolved.Target
-			var dispatchErr error
-			response, dispatchErr = gen.client.PullSchema(ctx, routedReq)
-			return dispatchErr
-		})
-	return response, err
+	return routeRead(ctx, r, "pull_schema", req, localDatabase, Client.PullSchema)
 }
 
 // Plan generates a plan on the resolved target.
@@ -245,18 +236,7 @@ func (r *TargetRouter) Plan(ctx context.Context, req *ternv1.PlanRequest) (*tern
 	if req == nil {
 		return nil, fmt.Errorf("plan request is required")
 	}
-	var response *ternv1.PlanResponse
-	err := r.routeReadWithAuthRetry(ctx, "plan", targetOrDatabase(req.Target, req.Database), req.Type, req.Environment, req.Database,
-		func(gen *targetClientGeneration, resolved *inventory.Target) error {
-			routedReq := proto.Clone(req).(*ternv1.PlanRequest)
-			routedReq.Database = req.Database
-			routedReq.Type = resolved.DatabaseType
-			routedReq.Target = resolved.Target
-			var dispatchErr error
-			response, dispatchErr = gen.client.Plan(ctx, routedReq)
-			return dispatchErr
-		})
-	return response, err
+	return routeRead(ctx, r, "plan", req, req.Database, Client.Plan)
 }
 
 // PlanDiff routes a non-persisting desired-vs-live diff to the resolved target,
@@ -265,18 +245,7 @@ func (r *TargetRouter) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (*
 	if req == nil {
 		return nil, fmt.Errorf("plan diff request is required")
 	}
-	var response *ternv1.PlanDiffResponse
-	err := r.routeReadWithAuthRetry(ctx, "plan_diff", targetOrDatabase(req.Target, req.Database), req.Type, req.Environment, req.Database,
-		func(gen *targetClientGeneration, resolved *inventory.Target) error {
-			routedReq := proto.Clone(req).(*ternv1.PlanRequest)
-			routedReq.Database = req.Database
-			routedReq.Type = resolved.DatabaseType
-			routedReq.Target = resolved.Target
-			var dispatchErr error
-			response, dispatchErr = gen.client.PlanDiff(ctx, routedReq)
-			return dispatchErr
-		})
-	return response, err
+	return routeRead(ctx, r, "plan_diff", req, req.Database, Client.PlanDiff)
 }
 
 // CompareSchemaFileChange routes a schema file comparison to the resolved
@@ -285,18 +254,7 @@ func (r *TargetRouter) CompareSchemaFileChange(ctx context.Context, req *ternv1.
 	if req == nil {
 		return nil, fmt.Errorf("schema file comparison request is required")
 	}
-	var response *ternv1.CompareSchemaFileChangeResponse
-	err := r.routeReadWithAuthRetry(ctx, "compare_schema_file_change", targetOrDatabase(req.Target, req.Database), req.Type, req.Environment, req.Database,
-		func(gen *targetClientGeneration, resolved *inventory.Target) error {
-			routedReq := proto.Clone(req).(*ternv1.CompareSchemaFileChangeRequest)
-			routedReq.Database = req.Database
-			routedReq.Type = resolved.DatabaseType
-			routedReq.Target = resolved.Target
-			var dispatchErr error
-			response, dispatchErr = gen.client.CompareSchemaFileChange(ctx, routedReq)
-			return dispatchErr
-		})
-	return response, err
+	return routeRead(ctx, r, "compare_schema_file_change", req, req.Database, Client.CompareSchemaFileChange)
 }
 
 // ResolveNamespaces routes a namespace resolution to the resolved target,
@@ -305,14 +263,61 @@ func (r *TargetRouter) ResolveNamespaces(ctx context.Context, req *ternv1.Resolv
 	if req == nil {
 		return nil, fmt.Errorf("resolve namespaces request is required")
 	}
-	var response *ternv1.ResolveNamespacesResponse
-	err := r.routeReadWithAuthRetry(ctx, "resolve_namespaces", targetOrDatabase(req.Target, req.Database), req.Type, req.Environment, req.Database,
+	return routeRead(ctx, r, "resolve_namespaces", req, req.Database, func(client Client, ctx context.Context, req *ternv1.ResolveNamespacesRequest) (*ternv1.ResolveNamespacesResponse, error) {
+		return ResolveNamespacesWith(ctx, client, req)
+	})
+}
+
+// targetedRead is a read request the routers address to one target: it names
+// a database, an environment, and optionally a database type and target, and
+// the router rewrites the last two to the target it resolved. A type added
+// here needs its case in addressedTo.
+type targetedRead interface {
+	*ternv1.PullSchemaRequest | *ternv1.PlanRequest | *ternv1.CompareSchemaFileChangeRequest | *ternv1.ResolveNamespacesRequest
+	proto.Message
+	GetDatabase() string
+	GetEnvironment() string
+	GetType() string
+	GetTarget() string
+}
+
+// addressedTo returns a copy of req addressed to the resolved target's
+// database type and target name.
+func addressedTo[PT targetedRead](req PT, databaseType, target string) PT {
+	routed := proto.Clone(req).(PT)
+	switch r := any(routed).(type) {
+	case *ternv1.PullSchemaRequest:
+		r.Type, r.Target = databaseType, target
+	case *ternv1.PlanRequest:
+		r.Type, r.Target = databaseType, target
+	case *ternv1.CompareSchemaFileChangeRequest:
+		r.Type, r.Target = databaseType, target
+	case *ternv1.ResolveNamespacesRequest:
+		r.Type, r.Target = databaseType, target
+	}
+	return routed
+}
+
+// readCall sends a read to the client the router chose: a Client method
+// expression such as Client.Plan.
+type readCall[PT targetedRead, Resp any] func(client Client, ctx context.Context, req PT) (Resp, error)
+
+// routeRead dispatches a read to the target the request names, addressed to
+// the target it resolves to, with the authentication retry every routed read
+// gets. localDatabase is the database a local target opens.
+func routeRead[PT targetedRead, Resp any](
+	ctx context.Context,
+	r *TargetRouter,
+	operation string,
+	req PT,
+	localDatabase string,
+	dispatch readCall[PT, Resp],
+) (Resp, error) {
+	var response Resp
+	err := r.routeReadWithAuthRetry(ctx, operation, targetOrDatabase(req.GetTarget(), req.GetDatabase()), req.GetType(), req.GetEnvironment(), localDatabase,
 		func(gen *targetClientGeneration, resolved *inventory.Target) error {
-			routedReq := proto.Clone(req).(*ternv1.ResolveNamespacesRequest)
-			routedReq.Type = resolved.DatabaseType
-			routedReq.Target = resolved.Target
 			var dispatchErr error
-			response, dispatchErr = ResolveNamespacesWith(ctx, gen.client, routedReq)
+			response, dispatchErr = dispatch(gen.client, ctx, addressedTo(req, resolved.DatabaseType, resolved.Target))
 			return dispatchErr
 		})
 	return response, err
@@ -516,7 +521,7 @@ func (r *TargetRouter) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*te
 		}
 	}
 	if target == "" {
-		return nil, fmt.Errorf("apply for plan %q has no execution target; the request supplied none and the plan has no stored target", req.PlanId)
+		return nil, fmt.Errorf("apply for plan %q has no execution target. The request supplied none and the plan has no stored target", req.PlanId)
 	}
 
 	gen, resolved, err := r.clientForTarget(ctx, target, databaseType, environment, namespace)
@@ -1019,7 +1024,7 @@ func (r *TargetRouter) clientForApplyIdentifier(ctx context.Context, applyIdenti
 		return nil, nil, fmt.Errorf("apply %q for %s routing: %w", applyIdentifier, operation, storage.ErrApplyNotFound)
 	}
 	if requestEnvironment != "" && requestEnvironment != apply.Environment {
-		return nil, nil, fmt.Errorf("apply %q is stored for environment %q, not %q; cannot route %s", applyIdentifier, apply.Environment, requestEnvironment, operation)
+		return nil, nil, fmt.Errorf("apply %q is stored for environment %q, not %q, so %s cannot be routed", applyIdentifier, apply.Environment, requestEnvironment, operation)
 	}
 	gen, err := r.clientForStoredApply(ctx, apply)
 	if err != nil {

@@ -94,7 +94,7 @@ func TestBuildOnboardWritePlanPreservesMySQLTableOptions(t *testing.T) {
 				require.NoError(t, err)
 				assert.Contains(t, string(content), "\n    `id` int\n)")
 				if table == "encrypted" {
-					assert.Contains(t, string(content), "ENCRYPTION = 'Y'")
+					assert.Contains(t, string(content), "ENCRYPTION='Y'")
 				}
 			}
 		})
@@ -148,7 +148,7 @@ func TestBuildOnboardWritePlanReportsAllFormattingFailures(t *testing.T) {
 	assert.Nil(t, plan)
 	lines := strings.Split(err.Error(), "\n")
 	require.GreaterOrEqual(t, len(lines), 6)
-	assert.Equal(t, "onboarding refused; no files were written:", lines[0])
+	assert.Equal(t, "onboarding refused. No files were written:", lines[0])
 	assert.Contains(t, lines[1], "namespace a table a: cannot preserve MySQL comments")
 	assert.Contains(t, lines[2], "namespace a table b: formatter could not prove statement 1 preserved its SQL")
 	assert.Contains(t, lines[3], "namespace z table c: formatter could not prove statement 1 preserved its SQL")
@@ -824,7 +824,7 @@ func TestDescribeOnboardPlanChangesNamesGeneratedVSchemaChangeByItsDDL(t *testin
 			},
 		},
 	})
-	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"}, lines)
+	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`));"}, lines)
 }
 
 // A keyspace that still plans a table and is finalized afterward is named by
@@ -839,7 +839,7 @@ func TestDescribeOnboardPlanChangesNamesOnlyTheTableOfAFinalizedKeyspace(t *test
 			},
 		},
 	})
-	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`))"}, lines)
+	assert.Equal(t, []string{"payments/refund_notes (create): CREATE TABLE `refund_notes` (`id` bigint NOT NULL, PRIMARY KEY (`id`));"}, lines)
 }
 
 // A keyspace on its only shard carries its DDL on that shard. It is named by
@@ -853,7 +853,7 @@ func TestDescribeOnboardPlanChangesNamesAShardCarriedTableOfAFinalizedKeyspace(t
 			{TableName: "refunds", ChangeType: "alter", DDL: "ALTER TABLE `refunds` ADD COLUMN `note` text"},
 		}}},
 	})
-	assert.Equal(t, []string{"payments/refunds (alter): ALTER TABLE `refunds` ADD COLUMN `note` text"}, lines)
+	assert.Equal(t, []string{"payments/refunds (alter): ALTER TABLE `refunds` ADD COLUMN `note` text;"}, lines)
 }
 
 // A leftover schema file for a table that no longer exists in the target is
@@ -1336,7 +1336,7 @@ func TestBuildOnboardWritePlanRefusesASkippedTableThatReadsAsAPattern(t *testing
 			},
 		},
 	}, client.PlanExclusions{}, preservedSettings{})
-	require.ErrorContains(t, err, "onboarding refused; no files were written")
+	require.ErrorContains(t, err, "onboarding refused. No files were written")
 	require.ErrorContains(t, err, `namespace "public" (unlogged tables cannot be rendered as a desired schema)`)
 	require.ErrorContains(t, err, "ignore_tables would read its name as a pattern")
 	assert.NoFileExists(t, filepath.Join(root, "schemabot.yaml"))
@@ -1358,7 +1358,7 @@ func TestBuildOnboardWritePlanRefusesASkippedTableIgnoreTablesCannotName(t *test
 					},
 				},
 			}, client.PlanExclusions{}, preservedSettings{})
-			require.ErrorContains(t, err, "onboarding refused; no files were written")
+			require.ErrorContains(t, err, "onboarding refused. No files were written")
 			require.ErrorContains(t, err, "ignore_tables cannot name it")
 			assert.NoFileExists(t, filepath.Join(root, "schemabot.yaml"))
 		})

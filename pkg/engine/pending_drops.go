@@ -69,20 +69,20 @@ type PendingDropQuarantine interface {
 
 // PendingDrop is one table held in a target's quarantine.
 type PendingDrop struct {
-	// QuarantineSchema is the schema that holds the table, and Table its
+	// QuarantineNamespace is the namespace that holds the table, and Table its
 	// name there.
-	QuarantineSchema string
-	Table            string
+	QuarantineNamespace string
+	Table               string
 	// DropID is the drop the table belongs to, from NewPendingDropID, or
 	// empty for a table the quarantine has no record of.
 	DropID string
 	// QuarantinedAt is when the table was moved, or zero when the engine
 	// cannot tell.
 	QuarantinedAt time.Time
-	// SourceSchema and SourceTable are the table it was moved from, and
+	// SourceNamespace and SourceTable are the table it was moved from, and
 	// ApplyIdentifier the apply that moved it, all empty for a table the
 	// quarantine has no record of.
-	SourceSchema    string
+	SourceNamespace string
 	SourceTable     string
 	ApplyIdentifier string
 	// Rows and Bytes are the engine's estimates of the table's size.
@@ -91,6 +91,15 @@ type PendingDrop struct {
 	// Recorded is true when a control plane recorded the table as a copy it
 	// expires itself, so the deployment's expiry drops it.
 	Recorded bool
+	// NamespaceObjects are the other objects in the table's quarantine
+	// namespace, and Dependents the objects that depend on the table, each as
+	// the engine describes it. Either keeps a drop of the table from going
+	// ahead. Both are empty on an engine whose drop refuses on neither.
+	NamespaceObjects []string
+	Dependents       []string
+	// BlockersReported is true when the engine read NamespaceObjects and
+	// Dependents, so empty lists mean nothing keeps the table.
+	BlockersReported bool
 }
 
 // MovedCopy is one table a schema change moved into its target's quarantine
@@ -98,20 +107,24 @@ type PendingDrop struct {
 // drop it belongs to. An engine reports a copy only once the move has landed,
 // so each one is a table SchemaBot holds the data of.
 type MovedCopy struct {
-	SourceSchema     string
-	SourceTable      string
-	QuarantineSchema string
-	QuarantineTable  string
+	SourceNamespace     string
+	SourceTable         string
+	QuarantineNamespace string
+	QuarantineTable     string
 	// DropID is the drop the copy belongs to, from PendingDropID, or empty
 	// when the schema change names no apply to derive one from.
 	DropID string
 	// QuarantinedAt is when the copy was made, read from the timestamp its
 	// name carries, or zero when the engine cannot tell.
 	QuarantinedAt time.Time
+	// ExpiresAt is when the deployment that holds the copy may drop it: the
+	// quarantine time plus the deployment's retention. It is zero when either
+	// is unknown. Engines leave it zero; the deployment's client sets it.
+	ExpiresAt time.Time
 }
 
-// RestorePendingDropRequest names a drop and the schemas its copies may be
-// restored into.
+// RestorePendingDropRequest names a drop and the namespaces its copies may
+// be restored into.
 type RestorePendingDropRequest struct {
 	Credentials *Credentials
 	// Database and Environment are the database and environment the restore
@@ -120,17 +133,21 @@ type RestorePendingDropRequest struct {
 	Environment string
 	// DropID is the drop to restore.
 	DropID string
-	// Schemas are the source schemas the target serves, when the caller maps
-	// them itself, as schema overrides do. Only copies from these schemas are
-	// checked or restored. When the list is empty, the engine works out the
-	// schemas the target serves, and a target that serves none restores
-	// nothing.
-	Schemas []string
+	// Namespaces are the source namespaces the target serves, when the caller
+	// maps them itself, as schema overrides do. Only copies from these
+	// namespaces are checked or restored. When the list is empty, the engine
+	// works out the namespaces the target serves, and a target that serves
+	// none restores nothing.
+	Namespaces []string
 	// CheckOnly checks that every copy can be restored and renames nothing.
 	CheckOnly bool
 	// Tables, when set, are the quarantine names a check returned. The
 	// restore refuses when the copies it finds are no longer those.
 	Tables []string
+	// QuarantineNamespaces are the quarantine namespaces of the copies a
+	// check returned, in the order of Tables, so each copy is named by its
+	// namespace and table together. Empty from a caller that predates them.
+	QuarantineNamespaces []string
 }
 
 // RestorePendingDropResult is what a restore checked or moved.
@@ -176,12 +193,14 @@ type DropPendingDropRequest struct {
 	// authorized against.
 	Database    string
 	Environment string
-	// SourceSchema is the schema the copy came from, as the move reported it,
-	// Table the copy's name in the quarantine, and DropID the drop the
-	// caller expects it to belong to.
-	SourceSchema string
-	Table        string
-	DropID       string
+	// SourceNamespace is the namespace the copy came from, as the move
+	// reported it, QuarantineNamespace and Table where the quarantine holds
+	// it, and DropID the drop the caller expects it to belong to.
+	// QuarantineNamespace is empty from a caller that predates it.
+	SourceNamespace     string
+	QuarantineNamespace string
+	Table               string
+	DropID              string
 	// Retention is how long the deployment keeps a copy, and Cleanup what it
 	// does with one past it. Only PendingDropsCleanupDrops drops.
 	Retention time.Duration
@@ -233,6 +252,13 @@ var (
 	// ErrPendingDropRestored is a copy a restore renamed back to its source,
 	// as the quarantine records.
 	ErrPendingDropRestored = errors.New("a restore renamed the copy back to its source")
+	// ErrPendingDropNamespaceHoldsOtherObjects is a copy whose quarantine
+	// namespace holds objects the quarantine did not put there, so the copy
+	// is left as it is.
+	ErrPendingDropNamespaceHoldsOtherObjects = errors.New("the copy's quarantine namespace holds other objects")
+	// ErrPendingDropHasDependents is a copy another object, such as a view,
+	// depends on, so dropping it would remove or break that object.
+	ErrPendingDropHasDependents = errors.New("another object depends on the copy")
 )
 
 // PendingDropSettleMode says what a settle may conclude about a move that
@@ -269,15 +295,15 @@ type SettlePendingDropRequest struct {
 	// is authorized against.
 	Database    string
 	Environment string
-	// SourceSchema and SourceTable name the table the move took, as the move
+	// SourceNamespace and SourceTable name the table the move took, as the move
 	// reported it, and DropID the drop it belonged to. OperationKey names
 	// the operation that ran the move, which routes the settle on an engine
 	// that runs one target's operations on several servers.
-	SourceSchema string
-	SourceTable  string
-	OperationKey string
-	DropID       string
-	Mode         PendingDropSettleMode
+	SourceNamespace string
+	SourceTable     string
+	OperationKey    string
+	DropID          string
+	Mode            PendingDropSettleMode
 	// Record marks the quarantine log record of a move that landed recorded,
 	// so the caller's drivers can drop its copy. Only a caller whose
 	// plane expires recorded copies sets it.
@@ -302,10 +328,12 @@ type SettlePendingDropResult struct {
 }
 
 // PendingDropRecord names one record of a target's quarantine by its copy
-// and the drop the caller expects it to belong to.
+// and the drop the caller expects it to belong to. QuarantineNamespace is the
+// namespace that holds the copy, empty from a caller that predates it.
 type PendingDropRecord struct {
-	Table  string
-	DropID string
+	QuarantineNamespace string
+	Table               string
+	DropID              string
 }
 
 // MaxPrunePendingDropRecords is the most records one prune may name, so one

@@ -255,9 +255,8 @@ data the column already holds before applying it.
 For MySQL and PostgreSQL databases, an applied `DROP TABLE` can additionally
 be quarantined instead of executed: the table is renamed into a
 `_pending_drops` database on MySQL, or moved into a quarantine schema of its
-own on PostgreSQL, and stays recoverable. The control plane drops a MySQL copy
-once the retention period ends. Nothing expires a PostgreSQL copy yet, so it
-stays until an operator drops it. The quarantine is opt-in per deployment and
+own on PostgreSQL, and stays recoverable. The control plane drops the copy
+once the retention period ends. The quarantine is opt-in per deployment and
 off by default.
 See [Pending Drops](pending-drops.md).
 
@@ -503,7 +502,9 @@ Targets that fan out wider — multiple deployments, or sharded keyspaces where
 each shard's work is its own operation — create parallel operation rows under
 the same apply. Each is claimed by whichever driver gets there first (on the
 same pod or different ones) and drives independently; the apply's state is
-derived from all of them. See [Apply Lifecycle](apply-lifecycle.md) for the
+derived from all of them. When several applies have operations waiting to
+start, a free driver takes one from the apply that holds the fewest drivers
+(see [Per-apply driver cap](configuration.md#per-apply-driver-cap)). See [Apply Lifecycle](apply-lifecycle.md) for the
 full record tree and how it behaves during recovery.
 
 ### Progress Flow And Observers
@@ -1279,6 +1280,8 @@ Used for: local development, self-hosted deployments, single-binary setups.
 ```
 
 Used for: distributed deployments where SchemaBot and the database engine run on different hosts.
+
+A service can also embed SchemaBot as a Go library and serve the data plane itself, with its own engine or target inventory. [Embedding SchemaBot](embedding.md) covers the entry points, the two routing layers, and which authorization checks stay on the control plane.
 
 **Identity resolution (`apply_identifier` vs `external_id`):**
 

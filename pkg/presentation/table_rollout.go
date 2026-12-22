@@ -80,6 +80,27 @@ func TableRolloutRank(statuses []string) int {
 	}
 }
 
+// TableGroupKeys is the table each of a rollup's n lines changes, for
+// TableChangeOrder to list a table's statements together by. A line keeps its
+// schema in the key, since the same table name in two schemas on one target is
+// two tables. A table name some line runs across schemas of different names
+// (TableChangeKeys) is one table kept in a schema per target, so every line of
+// that name shares the bare name, including one that runs on a single target.
+func TableGroupKeys(n int, namespace, table func(int) string) []string {
+	spansSchemas := make(map[string]bool)
+	for i := range n {
+		spansSchemas[table(i)] = spansSchemas[table(i)] || namespace(i) == ""
+	}
+	keys := make([]string, n)
+	for i := range n {
+		keys[i] = namespace(i) + "\x00" + table(i)
+		if spansSchemas[table(i)] {
+			keys[i] = table(i)
+		}
+	}
+	return keys
+}
+
 // TableChangeOrder is the order a rollout lists its n table changes in, given
 // the table each one changes and its TableRolloutRank. Targets can need
 // different statements to reach the same table, an ALTER where the table

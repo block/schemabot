@@ -10,7 +10,7 @@ import (
 	"regexp"
 	"runtime"
 
-	"github.com/google/go-github/v86/github"
+	"github.com/google/go-github/v93/github"
 )
 
 // Credential file names inside an App's directory.
@@ -183,7 +183,7 @@ func freeAppDir(root, slug string) (string, error) {
 			return "", fmt.Errorf("check %s: %w", dir, err)
 		}
 	}
-	return "", fmt.Errorf("credentials for app %s already fill %s through %s-%d; move old ones aside", slug, base, base, maxAppDirs)
+	return "", fmt.Errorf("credentials for app %s already fill %s through %s-%d. Move the old ones aside", slug, base, base, maxAppDirs)
 }
 
 // ensurePrivateDir creates dir, and its parent, readable by the owner only,

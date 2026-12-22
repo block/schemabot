@@ -11,21 +11,17 @@ import (
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// handleFreezeApproveCommand handles "schemabot freeze approve <ovr-id>": a
-// freeze approver approves, on the pull request, the override request that was
-// asked for there. The decision is api.Service.ApprovePullRequestOverride;
-// this supplies the one fact only the webhook can read, whether the commenter
-// is in a team of freeze.github_teams.
+// freezeApproveCommandCore runs "schemabot freeze approve <ovr-id>": a freeze
+// approver approves, on the pull request, the override request that was asked
+// for there. The decision is api.Service.ApprovePullRequestOverride; this
+// supplies the one fact only the webhook can read, whether the commenter is in
+// a team of freeze.github_teams.
 //
 // Dispatch needs no more authorization than the delivery's signature: the
 // approvers are their own list, not the PR command admins and operators, and
 // the command touches no schema, plan or check.
-func (h *Handler) handleFreezeApproveCommand(repo string, pr int, installationID int64, requestedBy string, result CommandResult) {
-	_, _ = h.freezeApproveCommandCore(context.Background(), repo, pr, installationID, requestedBy, result)
-}
-
-// freezeApproveCommandCore runs a freeze approve command. It returns a
-// disposition for a durable issue_comment driver:
+//
+// It returns a disposition for a durable issue_comment driver:
 //
 //   - retry=true, err!=nil — a failure a later attempt could clear: the
 //     approver teams could not be read, or storage failed to read or approve
@@ -56,10 +52,10 @@ func (h *Handler) handleFreezeApproveCommand(repo string, pr int, installationID
 // terminal answer if the retry budget is exhausted.
 //
 // The parent context scopes the command beyond its own timeout: the
-// synchronous wrapper passes context.Background(), while a durable driver
+// request path passes context.Background(), while a durable driver
 // passes its run context so lease loss or shutdown cancels in-flight work.
 //
-// Every failure is logged where it is classified, so the synchronous wrapper
+// Every failure is logged where it is classified, so the request path
 // can discard the result without losing observability.
 func (h *Handler) freezeApproveCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel := h.commandContext(parent, commandTimeout)
@@ -70,11 +66,12 @@ func (h *Handler) freezeApproveCommandCore(parent context.Context, repo string, 
 		return h.postTerminalAnswer(repo, pr, installationID, result,
 			templates.RenderFreezeOverrideApprovalFailed("SchemaBot is not configured to approve overrides."))
 	}
-	teams := h.service.Config().Freeze.GitHubTeams
+	teams := h.service.Config().FreezeApproverTeams(repo)
 	approved, err := h.service.ApprovePullRequestOverride(ctx, api.PullRequestApproval{
 		Login: requestedBy, Repository: repo, PullRequest: pr, ID: result.OverrideID,
 		IsApprover: func(ctx context.Context) (bool, error) {
-			// An App never approves, and with no team nobody does.
+			// An App never approves, and with no team of the PR's
+			// organization nobody does.
 			if isAppLogin(requestedBy) || len(teams) == 0 {
 				return false, nil
 			}
@@ -193,12 +190,13 @@ func freezeApproverUncheckedComment(login string) string {
 }
 
 // notApproverReason says why the commenter cannot approve, and whom to ask.
+// teams are the approver teams of the PR repository's organization.
 func notApproverReason(login string, teams []string) string {
 	switch {
 	case isAppLogin(login):
 		return "An App cannot approve an override."
 	case len(teams) == 0:
-		return "Approval from a pull request is not configured: no GitHub team is listed under `freeze.github_teams`."
+		return "Approval from a pull request is not configured for this repository: `freeze.github_teams` lists no team of its organization."
 	default:
 		return fmt.Sprintf("@%s is not a member of a team that may approve an override from a pull request (%s).", login, "`"+strings.Join(teams, "`, `")+"`")
 	}

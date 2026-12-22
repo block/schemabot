@@ -8,13 +8,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/require"
 
 	ghclient "github.com/block/schemabot/pkg/github"
@@ -74,10 +73,7 @@ func setupGitHubServer(t *testing.T) (*gh.Client, *http.ServeMux) {
 	server := httptest.NewServer(defaultOpenPullRequest(mux))
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	var err error
-	client.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
 	return client, mux
 }
 
@@ -266,6 +262,9 @@ type webhookPayloadOpts struct {
 	createdAt time.Time
 	// commentID is the comment's GitHub ID. Zero uses 42.
 	commentID int64
+	// authorAssociation is the commenter's author_association. Empty uses
+	// trustedCommenter.
+	authorAssociation string
 }
 
 // buildWebhookRequest constructs a valid issue_comment webhook POST request with HMAC signature.
@@ -284,10 +283,14 @@ func buildWebhookRequest(t *testing.T, opts webhookPayloadOpts, secret []byte) *
 	if opts.commentID == 0 {
 		opts.commentID = 42
 	}
+	if opts.authorAssociation == "" {
+		opts.authorAssociation = trustedCommenter
+	}
 
 	comment := map[string]any{
-		"id":   opts.commentID,
-		"body": opts.comment,
+		"id":                 opts.commentID,
+		"body":               opts.comment,
+		"author_association": opts.authorAssociation,
 		"user": map[string]any{
 			"login": opts.userLogin,
 			"type":  opts.userType,

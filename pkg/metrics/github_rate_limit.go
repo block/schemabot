@@ -110,7 +110,7 @@ func (r *githubRateLimitRecorder) register(provider otelmetric.MeterProvider) er
 		gauges[name] = gauge
 	}
 	age, err := meter.Float64ObservableGauge("schemabot.github.rate_limit.observation_age_seconds",
-		otelmetric.WithDescription("Age of the last trustworthy GitHub installation quota observation; past the export age the budget is unknown"),
+		otelmetric.WithDescription("Age of the last trustworthy GitHub installation quota observation. Past the export age, the budget is unknown"),
 		otelmetric.WithUnit("s"))
 	if err != nil {
 		return fmt.Errorf("register GitHub quota observation age: %w", err)

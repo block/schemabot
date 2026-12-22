@@ -37,7 +37,7 @@ func ValidateUnqualifiedTableName(ct *statement.CreateTable) error {
 		return nil
 	}
 	if schemaName := ct.Raw.Table.Schema.String(); schemaName != "" {
-		return fmt.Errorf("table %q: schema-qualified table name %q.%q is not supported; the connection selects the schema, so remove the qualifier", ct.TableName, schemaName, ct.TableName)
+		return fmt.Errorf("table %q: schema-qualified table name %q.%q is not supported. The connection selects the schema, so remove the qualifier", ct.TableName, schemaName, ct.TableName)
 	}
 	return nil
 }

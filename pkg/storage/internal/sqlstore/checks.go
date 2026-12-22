@@ -422,6 +422,47 @@ func (s *checkStore) RecoverApplyOwnedCheckWithNoOpPlan(ctx context.Context, che
 	return rows > 0, nil
 }
 
+// SettleRemovedSchemaWithNoOpPlan passes a removed-schema block a no-op plan
+// proved matches the target. One conditional UPDATE is the whole decision: the
+// row's head, owner, status and reason are the ones the caller read, so a
+// newer commit's cleanup, a new apply's claim, or a plan result that replaced
+// the block leaves the row as that write left it.
+func (s *checkStore) SettleRemovedSchemaWithNoOpPlan(ctx context.Context, check *storage.Check, applyID int64, order storage.PlanOrder) (bool, error) {
+	canonicalizeCheck(check)
+	target := fmt.Sprintf("%s#%d %s/%s/%s (head %s)",
+		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, check.HeadSHA)
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE checks
+		SET apply_id = NULL,
+		    has_changes = FALSE,
+		    conclusion = ?,
+		    blocking_reason = '',
+		    error_message = '',
+		    change_summary = NULL,
+		    rollout_targets = 0,
+		    rollout_targets_with_work = 0,
+		    plan_refused = FALSE,
+		    planned_through_request_id = GREATEST(planned_through_request_id, ?),
+		    `+bumpWriteRevision+`,
+		    updated_at = `+s.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`
+		WHERE repository = ? AND pull_request = ?
+		  AND environment = ? AND database_type = ? AND database_name = ?
+		  AND head_sha = ? AND apply_id = ? AND status = ? AND blocking_reason = ?
+		  AND (? OR planned_through_request_id <= ?)
+	`, checkConclusionSuccess, order.ThroughRequestID,
+		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
+		check.HeadSHA, applyID, checkStatusCompleted, storage.SchemaRemovedAfterApplyStartedBlockingReason,
+		!order.Ordered, order.ThroughRequestID)
+	if err != nil {
+		return false, fmt.Errorf("settle removed-schema check %s with no-op plan: %w", target, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("rows affected settling removed-schema check %s: %w", target, err)
+	}
+	return rows > 0, nil
+}
+
 func successfulNoOpPlanResult(check *storage.Check) bool {
 	return check != nil &&
 		check.Status == "completed" &&
@@ -623,6 +664,10 @@ func newerWriteOwnsStaleCheck(storedApplyID sql.NullInt64, storedHeadSHA string,
 // survives so stale-schema cleanup still knows that it changed the target.
 func (s *checkStore) MarkPlanPending(ctx context.Context, check *storage.Check) error {
 	canonicalizeCheck(check)
+	summary := check.ChangeSummary
+	if summary == "" {
+		summary = storage.PlanPendingSummary
+	}
 	passing := "checks.status = '" + checkStatusCompleted + "' AND checks.conclusion = '" + checkConclusionSuccess + "' AND COALESCE(checks.blocking_reason, '') = ''"
 	pending := func(column, value string) string {
 		return "CASE WHEN " + passing + " THEN " + value + " ELSE checks." + column + " END"
@@ -645,7 +690,7 @@ func (s *checkStore) MarkPlanPending(ctx context.Context, check *storage.Check) 
    has_changes, status, conclusion, change_summary
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`+upsert,
 		check.Repository, check.PullRequest, check.HeadSHA, check.Environment, check.DatabaseType, check.DatabaseName,
-		true, checkStatusCompleted, checkConclusionActionRequired, "Waiting for a fresh plan")
+		true, checkStatusCompleted, checkConclusionActionRequired, summary)
 	if err != nil {
 		return fmt.Errorf("mark plan pending for %s#%d %s/%s/%s: %w", check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName, err)
 	}
@@ -839,7 +884,7 @@ func (s *checkStore) CompleteForApply(ctx context.Context, check *storage.Check,
 // Cancelled forward applies additionally require that no completed forward
 // task exists under this or an earlier apply for the target.
 func (s *checkStore) MarkActionRequiredForApply(ctx context.Context, check *storage.Check, apply *storage.Apply) (bool, error) {
-	return s.markActionRequiredForApply(ctx, check, apply, false)
+	return s.markActionRequiredForApply(ctx, check, apply, actionRequiredForOutcome)
 }
 
 // MarkActionRequiredForHeldApply is MarkActionRequiredForApply with one more
@@ -847,10 +892,52 @@ func (s *checkStore) MarkActionRequiredForApply(ctx context.Context, check *stor
 // predicate sits in the same UPDATE, so a plan that settles the row between
 // the caller's read and this write is never overwritten.
 func (s *checkStore) MarkActionRequiredForHeldApply(ctx context.Context, check *storage.Check, apply *storage.Apply) (bool, error) {
-	return s.markActionRequiredForApply(ctx, check, apply, true)
+	return s.markActionRequiredForApply(ctx, check, apply, actionRequiredForHeldOutcome)
 }
 
-func (s *checkStore) markActionRequiredForApply(ctx context.Context, check *storage.Check, apply *storage.Apply, heldOnly bool) (bool, error) {
+// MarkActionRequiredBeforeRollbackRestore marks stored check state
+// action_required before a rollback restores tables, conditioned on newest
+// being the newest apply of the pull request on the target. The write reports
+// no outcome of newest, so the predicates that fence an apply's own terminal
+// write (its lease, and a cancelled forward apply's completed tasks) do not
+// apply: a newest apply that was cancelled after its rollback source completed
+// must not stop the restore from blocking the check.
+func (s *checkStore) MarkActionRequiredBeforeRollbackRestore(ctx context.Context, check *storage.Check, newest *storage.Apply) (bool, error) {
+	return s.markActionRequiredForApply(ctx, check, newest, actionRequiredBeforeRestore)
+}
+
+// actionRequiredWrite says why a write marks a check action_required, which
+// decides the predicates beyond the newer-apply guard every write carries.
+type actionRequiredWrite int
+
+const (
+	// actionRequiredForOutcome records an apply's own terminal outcome.
+	actionRequiredForOutcome actionRequiredWrite = iota
+	// actionRequiredForHeldOutcome records it only on a row the apply still
+	// holds in progress.
+	actionRequiredForHeldOutcome
+	// actionRequiredBeforeRestore blocks the check before a rollback restores
+	// tables, which is not an outcome of the apply named.
+	actionRequiredBeforeRestore
+)
+
+// fencesApplyOutcome reports whether the write records the apply's own
+// outcome, and so carries the apply's lease and cancelled-task fences.
+func (w actionRequiredWrite) fencesApplyOutcome() bool {
+	return w != actionRequiredBeforeRestore
+}
+
+// fencesCancelledForwardTasks reports whether the write must refuse while
+// completed forward tasks exist: it records the outcome of a cancelled
+// forward apply, which may release the row only when no task completed.
+func (w actionRequiredWrite) fencesCancelledForwardTasks(apply *storage.Apply) bool {
+	if !w.fencesApplyOutcome() || apply.IsRollback() {
+		return false
+	}
+	return state.IsState(apply.State, state.Apply.Cancelled)
+}
+
+func (s *checkStore) markActionRequiredForApply(ctx context.Context, check *storage.Check, apply *storage.Apply, write actionRequiredWrite) (bool, error) {
 	canonicalizeCheck(check)
 	targets, withWork, refused := rolloutTargetsKeptWithSummary(check)
 	var checkRunID any
@@ -862,17 +949,20 @@ func (s *checkStore) markActionRequiredForApply(ctx context.Context, check *stor
 	args := []any{check.HeadSHA, checkRunID, newOutcomePublishToken(), check.HasChanges, check.Status, check.Conclusion, check.BlockingReason, check.ErrorMessage, check.ChangeSummary, targets, withWork, refused,
 		check.Repository, check.PullRequest, check.Environment, check.DatabaseType, check.DatabaseName,
 		apply.ID, apply.ID}
-	if state.IsState(apply.State, state.Apply.Cancelled) && !apply.IsRollback() {
+	if write.fencesCancelledForwardTasks(apply) {
 		completedTaskPredicate = s.completedForwardTaskPredicate(false)
 		args = append(args, apply.ID, state.Task.Completed)
 	}
 	heldPredicate := ""
-	if heldOnly {
+	if write == actionRequiredForHeldOutcome {
 		heldPredicate = `
 		  AND status = ? AND apply_id = ?`
 		args = append(args, checkStatusInProgress, apply.ID)
 	}
-	lease := apply.Lease()
+	var lease storage.ApplyLease
+	if write.fencesApplyOutcome() {
+		lease = apply.Lease()
+	}
 	if lease.Valid() {
 		leasePredicate = checkApplyLeasePredicate(s.dialect)
 		args = append(args, lease.ApplyID, lease.Token)

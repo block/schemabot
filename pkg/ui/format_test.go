@@ -494,3 +494,10 @@ func TestJoinWithAnd(t *testing.T) {
 	assert.Equal(t, "`a` and `b`", JoinWithAnd([]string{"`a`", "`b`"}))
 	assert.Equal(t, "`a`, `b` and `c`", JoinWithAnd([]string{"`a`", "`b`", "`c`"}))
 }
+
+func TestCapitalizeFirstCapitalizesTheFirstLetterWhateverItsWidth(t *testing.T) {
+	assert.Equal(t, "", CapitalizeFirst(""))
+	assert.Equal(t, "Table is locked", CapitalizeFirst("table is locked"))
+	assert.Equal(t, "Édition refused", CapitalizeFirst("édition refused"))
+	assert.Equal(t, "`orders` is held", CapitalizeFirst("`orders` is held"))
+}

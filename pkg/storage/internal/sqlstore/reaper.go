@@ -31,7 +31,7 @@ func reapUnderElection[T any](
 	reap func(context.Context) ([]T, error),
 ) ([]T, error) {
 	if locker == nil {
-		return nil, fmt.Errorf("reap %s requires an advisory locker; reapers cannot elect a single instance without one", sweep.subject)
+		return nil, fmt.Errorf("reap %s requires an advisory locker, because reapers cannot elect a single instance without one", sweep.subject)
 	}
 
 	conn, err := db.Conn(ctx)
