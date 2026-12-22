@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -489,10 +490,7 @@ func (c *LocalClient) processPendingStartControlRequest(ctx context.Context, app
 		return true, fmt.Errorf("process pending start for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	if err != nil {
-		if failErr := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, err.Error()); failErr != nil {
-			return true, fmt.Errorf("process pending start for apply %s: %w, and failing the pending start request also failed: %w", apply.ApplyIdentifier, err, failErr)
-		}
-		return true, fmt.Errorf("process pending start for apply %s: %w", apply.ApplyIdentifier, err)
+		return true, c.answerFailedStart(ctx, apply, controlReq, err)
 	}
 	resp := started.response
 	if resp == nil || !resp.Accepted {
@@ -536,6 +534,87 @@ func (c *LocalClient) processPendingStartControlRequest(ctx context.Context, app
 	}
 	return true, ctx.Err()
 }
+
+// localStartSend is one send of a pending start request by a local drive.
+type localStartSend struct {
+	apply   *storage.Apply
+	request *storage.ApplyControlRequest
+	// operationID is the operation whose lease the drive holds alone, 0 for a
+	// drive of the whole apply. The request row keeps one unknown-outcome stamp
+	// per operation, because a start request is shared by a rollout's operations
+	// and each sends it on its own.
+	operationID int64
+	// unknownSince is when an earlier send for operationID lost its answer, zero
+	// when none did.
+	unknownSince time.Time
+}
+
+func newLocalStartSend(ctx context.Context, apply *storage.Apply, request *storage.ApplyControlRequest) (localStartSend, error) {
+	send := localStartSend{apply: apply, request: request}
+	if opLease, operationScoped := operationLeaseOnlyDrive(ctx); operationScoped {
+		send.operationID = opLease.OperationID
+	}
+	since, err := request.CutoverOutcomeUnknownSince(send.operationID)
+	if err != nil {
+		return localStartSend{}, err
+	}
+	send.unknownSince = since
+	return send, nil
+}
+
+// outcomeStillUnknown reports whether the send left its outcome unknown. The
+// engine says so for a send that lost its answer. Once an earlier send has,
+// every later error counts too, whatever its kind: none of them shows that the
+// earlier send did not begin the deploy.
+func (s localStartSend) outcomeStillUnknown(err error) bool {
+	return engine.IsOutcomeUnknown(err) || !s.unknownSince.IsZero()
+}
+
+// answerFailedStart answers a start the engine did not take and returns the
+// error the drive ends with, or nil while the request is held. A send whose
+// outcome is unknown keeps the request pending: failing it would tell the
+// operator the deploy did not start while it may be running. The first lost
+// answer is stamped on the request row, so the window survives a lease handover,
+// a later drive sends the start again, and the apply is left as it is for
+// progress to move on if the deploy began. Once the window closes the request is
+// failed as unconfirmed. Any other error fails the request at once.
+func (c *LocalClient) answerFailedStart(ctx context.Context, apply *storage.Apply, request *storage.ApplyControlRequest, sendErr error) error {
+	send, err := newLocalStartSend(ctx, apply, request)
+	if err != nil {
+		return fmt.Errorf("process pending start for apply %s: %w, and reading when an earlier send lost its answer also failed: %w", apply.ApplyIdentifier, sendErr, err)
+	}
+	if !send.outcomeStillUnknown(sendErr) {
+		if failErr := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, sendErr.Error()); failErr != nil {
+			return fmt.Errorf("process pending start for apply %s: %w, and failing the pending start request also failed: %w", apply.ApplyIdentifier, sendErr, failErr)
+		}
+		return fmt.Errorf("process pending start for apply %s: %w", apply.ApplyIdentifier, sendErr)
+	}
+	settle, err := holdControlRequestWithUnknownOutcome(ctx, c.storage, apply, send.request, send.operationID, send.unknownSince, time.Now(), sendErr, c.logger.With(apply.IdentityLogAttrs()...))
+	if err != nil {
+		return fmt.Errorf("process pending start for apply %s: %w (and %w)", apply.ApplyIdentifier, sendErr, err)
+	}
+	if !settle {
+		return nil
+	}
+	// Settle only the revision this send evaluated: a command re-armed on the
+	// same row meanwhile has its own window and is not failed with this one's.
+	settled, err := settleControlRequestRevisionIfCurrent(ctx, c.storage, c.logger.With(apply.IdentityLogAttrs()...), apply, send.request, storage.ControlRequestFailed, deferredStartUnconfirmedMessage)
+	if err != nil {
+		return fmt.Errorf("process pending start for apply %s: %s: %w", apply.ApplyIdentifier, deferredStartUnconfirmedMessage, err)
+	}
+	if !settled {
+		return fmt.Errorf("process pending start for apply %s: outcome unknown, and the request was settled or re-armed by another command: %w", apply.ApplyIdentifier, sendErr)
+	}
+	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
+		deferredStartUnconfirmedMessage, "", "")
+	return fmt.Errorf("process pending start for apply %s: %s", apply.ApplyIdentifier, deferredStartUnconfirmedMessage)
+}
+
+// deferredStartUnconfirmedMessage answers a local start of a deferred deploy
+// whose outcome was still unknown when the window closed. The apply waits for
+// its deploy rather than being stopped, so the message says what the operator
+// sees in that case. It does not claim the deploy failed.
+var deferredStartUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the start: %d minutes after it sent the deploy, it still could not tell whether the deploy began. The schema change's progress shows whether it did. If it still shows waiting for deploy, run start again.", int(startOutcomeUnknownWindow.Minutes()))
 
 // resumeApplySequential processes resumed tasks one at a time in sequence.
 // This preserves the sequential behavior of the original apply when --defer-cutover
@@ -1020,6 +1099,27 @@ type replanResult struct {
 	ActiveTasks []*storage.Task
 	// CompletedCount is the number of tasks marked completed (no longer in diff).
 	CompletedCount int64
+	// ReattachOnly reports that a task stays active although the re-plan
+	// refused it permanently (keepRefusedTaskForAcceptedWork). The resume then
+	// lets the engine reattach only to work that has already started
+	// (engine.ApplyOptionReattachOnly), so the refusal still keeps the engine
+	// from starting anything on the drifted target (RV-1).
+	ReattachOnly bool
+}
+
+// resumeEngineOptions returns the options a grouped resume hands the engine:
+// the apply's own, plus engine.ApplyOptionReattachOnly when the re-plan kept a
+// task it refused. The caller's map is never changed.
+func resumeEngineOptions(options map[string]string, rp *replanResult) map[string]string {
+	if !rp.ReattachOnly {
+		return options
+	}
+	withReattachOnly := maps.Clone(options)
+	if withReattachOnly == nil {
+		withReattachOnly = map[string]string{}
+	}
+	withReattachOnly[engine.ApplyOptionReattachOnly] = "true"
+	return withReattachOnly
 }
 
 // replanAndFilterTasks re-plans against the current DB state to determine which
@@ -1030,7 +1130,11 @@ type replanResult struct {
 // the drive to read as the apply's verdict. A task whose change landed but
 // whose engine accepted work the resume must reattach to
 // (taskReattachesToAcceptedWork) is not settled either: it stays active as
-// stored, and engine progress decides its outcome. Used by the resume paths that pick
+// stored, and engine progress decides its outcome. A task whose table the
+// re-plan finds drifted from its reviewed DDL is refused, unless that same
+// accepted work exists for it: then it stays active with its reviewed DDL
+// (keepRefusedTaskForAcceptedWork), and the result's ReattachOnly limits the
+// engine to reattaching to work that has started. Used by the resume paths that pick
 // up an apply whose tables may have completed before a stop or crash.
 func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, plan *storage.Plan) (*replanResult, error) {
 	replanOut, err := c.planWithEngine(ctx, &ternv1.PlanRequest{
@@ -1053,6 +1157,7 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 	now := time.Now()
 	var activeTasks []*storage.Task
 	var completedCount int64
+	reattachOnly := false
 	resumeCopies := c.quarantineCopiesFor(apply)
 	for _, task := range tasks {
 		if state.IsState(task.State, state.Task.Completed) {
@@ -1156,7 +1261,16 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 			// that overwriting task.DDL would silently apply.
 			ddl, landed, err := c.verifyReplannedTaskDDL(task, replanned, tasks)
 			if err != nil {
-				return nil, err
+				keep, keepErr := c.keepRefusedTaskForAcceptedWork(ctx, task, err)
+				if keepErr != nil {
+					return nil, keepErr
+				}
+				if !keep {
+					return nil, err
+				}
+				activeTasks = append(activeTasks, task)
+				reattachOnly = true
+				continue
 			}
 			if landed && !replanKeyedByTaskShard(task, replanKey) {
 				// The unit's statements are the namespace's, not the shard's:
@@ -1195,23 +1309,28 @@ func (c *LocalClient) replanAndFilterTasks(ctx context.Context, apply *storage.A
 				continue
 			}
 			task.DDL = ddl
-			// The row keeps the verdict it was admitted with unless this
-			// re-plan refuses the statement now: a verdict is only ever
-			// tightened here, never relaxed, so the resumed drive's blocked-row
-			// gate judges what this target says today rather than a verdict
-			// frozen at admission.
-			key := replanStatementKey{replanKey, ddl}
-			if reason, blocked := blockedStatements[key]; blocked && !task.EngineBlocked() {
-				c.logger.Warn("resume re-plan now refuses a task's statement; the resumed drive will refuse the row",
-					append(task.LogAttrs(), "mode_reason", reason)...)
-				task.ExecutionMode = engine.ExecutionModeBlocked
-				task.ModeReason = reason
-			}
+			c.tightenReplannedTaskVerdict(task, blockedStatements, replanStatementKey{replanKey, ddl})
 			activeTasks = append(activeTasks, task)
 		}
 	}
 
-	return &replanResult{ActiveTasks: activeTasks, CompletedCount: completedCount}, nil
+	return &replanResult{ActiveTasks: activeTasks, CompletedCount: completedCount, ReattachOnly: reattachOnly}, nil
+}
+
+// tightenReplannedTaskVerdict marks a task blocked when the resume re-plan
+// refuses its statement now. The row keeps the verdict it was admitted with
+// otherwise: a verdict is only ever tightened here, never relaxed, so the
+// resumed drive's blocked-row gate judges what this target says today rather
+// than a verdict frozen at admission.
+func (c *LocalClient) tightenReplannedTaskVerdict(task *storage.Task, blockedStatements map[replanStatementKey]string, key replanStatementKey) {
+	reason, blocked := blockedStatements[key]
+	if !blocked || task.EngineBlocked() {
+		return
+	}
+	c.logger.Warn("resume re-plan now refuses a task's statement; the resumed drive will refuse the row",
+		append(task.LogAttrs(), "mode_reason", reason)...)
+	task.ExecutionMode = engine.ExecutionModeBlocked
+	task.ModeReason = reason
 }
 
 // taskInRevertPhase reports whether the task sits in an engine-monitored
@@ -1283,6 +1402,36 @@ func (c *LocalClient) taskReattachesToAcceptedWork(ctx context.Context, task *st
 func (c *LocalClient) keepAcceptedWorkTaskActive(task *storage.Task) {
 	c.logger.Info("keeping task active through resume re-plan although the re-plan finds its change landed: its stored resume state records a deploy request, so the resume reattaches to it and engine progress decides its terminal state",
 		task.LogAttrs()...)
+}
+
+// keepRefusedTaskForAcceptedWork decides whether a task the resume re-plan
+// verification refused permanently stays active instead of failing the resume.
+// The verification refuses when the live schema no longer matches what the
+// task was reviewed with, and also when it matches but the resume still cannot
+// run the task. A refused task stays active when taskReattachesToAcceptedWork
+// holds for it: its stored resume state records a deploy request, which may be
+// running outside SchemaBot, and failing the apply would abandon it with
+// nothing tracking it. The task keeps its reviewed DDL, so the resume never
+// runs the re-planned statement. The caller then sets ReattachOnly, so the
+// engine reattaches only to a deploy request that has started and refuses one
+// that never did, which keeps the refusal fail-closed (RV-1). A refusal that is
+// not permanent is left to the caller, which pauses the apply for retry. A
+// resume state that cannot be read is an error, as in the settlement
+// decisions.
+func (c *LocalClient) keepRefusedTaskForAcceptedWork(ctx context.Context, task *storage.Task, refusal error) (bool, error) {
+	if engine.IsRetryable(refusal) {
+		return false, nil
+	}
+	reattach, err := c.taskReattachesToAcceptedWork(ctx, task)
+	if err != nil {
+		return false, err
+	}
+	if !reattach {
+		return false, nil
+	}
+	c.logger.Warn("keeping task active through resume re-plan although the re-plan refused it permanently: its stored resume state records a deploy request, so the resume only reattaches to it if it has started, and the engine refuses a deploy request that never started",
+		append(task.LogAttrs(), "refusal", refusal.Error())...)
+	return true, nil
 }
 
 // applyInRevertPhase reports whether the apply dwells in an engine-monitored
@@ -1789,7 +1938,7 @@ func (c *LocalClient) launchAtomicResume(ctx context.Context, apply *storage.App
 		TargetShards:          taskTargetShards(tasks),
 		SchemaFiles:           plan.SchemaFiles,
 		IgnoreTables:          plan.IgnoreTables(),
-		Options:               options,
+		Options:               resumeEngineOptions(options, rp),
 		ResumeState:           resumeState,
 		Credentials:           creds,
 		Logger:                c.logger.With(apply.IdentityLogAttrs()...),

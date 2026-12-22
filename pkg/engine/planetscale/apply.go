@@ -1541,21 +1541,9 @@ func (e *Engine) resumeExistingDeployRequest(ctx context.Context, client psclien
 		return nil, fmt.Errorf("get deploy request #%d on resume: %w", meta.DeployRequestID, err)
 	}
 
-	// The deploy request ID is persisted before PlanetScale finishes computing
-	// the schema diff, so a driver that stopped inside that window recovers a
-	// request still in "pending". Wait it out exactly as the fresh path does:
-	// every decision below is taken against the settled state, and a request
-	// left in "pending" is never deployed by anyone.
-	if dr.DeploymentState == deployState.Pending {
-		e.logger.Info("recovered deploy request is still computing its schema diff, waiting before resuming",
-			"database", req.Database, "deploy_request", dr.Number)
-		dr, err = e.waitForDeployRequestPending(ctx, client, org, req.Database, dr, e.eventEmitter(req))
-		if err != nil {
-			if isDeployRequestNotFound(err) {
-				return nil, e.failRecoveredDeployRequestNotFound(req, meta, err)
-			}
-			return nil, fmt.Errorf("wait for recovered deploy request #%d on resume: %w", meta.DeployRequestID, err)
-		}
+	dr, err = e.waitOutRecoveredPendingDeployRequest(ctx, client, org, req, meta, dr)
+	if err != nil {
+		return nil, err
 	}
 
 	// A recovered deploy request that failed is this apply's failure, reported
@@ -1613,6 +1601,12 @@ func (e *Engine) resumeExistingDeployRequest(ctx context.Context, client psclien
 				Metadata:         updatedMeta,
 			},
 		}, nil
+	}
+
+	// A resume told to only reattach never starts a request that has not
+	// started yet, deferred or not.
+	if err := e.refuseNeverDeployedOnReattachOnly(ctx, client, org, req, meta, dr); err != nil {
+		return nil, err
 	}
 
 	// A non-deferred deploy request that crashed after creation but before being
@@ -1744,6 +1738,47 @@ func (e *Engine) resumeExistingDeployRequest(ctx context.Context, client psclien
 			Metadata:         updatedMeta,
 		},
 	}, nil
+}
+
+// waitOutRecoveredPendingDeployRequest returns the recovered deploy request
+// once PlanetScale has finished computing its schema diff. The deploy request
+// ID is persisted before that diff settles, so a driver that stopped inside
+// that window recovers a request still in "pending". The resume waits it out
+// exactly as the fresh path does: every later decision is taken against the
+// settled state, and a request left in "pending" is never deployed by anyone.
+func (e *Engine) waitOutRecoveredPendingDeployRequest(ctx context.Context, client psclient.PSClient, org string, req *engine.ApplyRequest, meta *psMetadata, dr *ps.DeployRequest) (*ps.DeployRequest, error) {
+	if dr.DeploymentState != deployState.Pending {
+		return dr, nil
+	}
+	e.logger.Info("recovered deploy request is still computing its schema diff, waiting before resuming",
+		"database", req.Database, "deploy_request", dr.Number)
+	settled, err := e.waitForDeployRequestPending(ctx, client, org, req.Database, dr, e.eventEmitter(req))
+	if err == nil {
+		return settled, nil
+	}
+	if isDeployRequestNotFound(err) {
+		return nil, e.failRecoveredDeployRequestNotFound(req, meta, err)
+	}
+	return nil, fmt.Errorf("wait for recovered deploy request #%d on resume: %w", meta.DeployRequestID, err)
+}
+
+// refuseNeverDeployedOnReattachOnly fails the apply when the resume may only
+// reattach (engine.ApplyOptionReattachOnly) and the recovered deploy request
+// was never deployed: it is ready, deferred or not, and has no deploy
+// timestamp. The resume asks for this when its re-plan found the target
+// drifted from the reviewed plan, and RV-1 refuses to start a change on a
+// drifted target. A deploy request that has started is reattached to as usual,
+// because it runs whatever SchemaBot decides. The refused request is closed,
+// and its branch deleted when SchemaBot owns it, as for a request PlanetScale
+// refused, so nobody deploys it later by mistake.
+func (e *Engine) refuseNeverDeployedOnReattachOnly(ctx context.Context, client psclient.PSClient, org string, req *engine.ApplyRequest, meta *psMetadata, dr *ps.DeployRequest) error {
+	if req.Options[engine.ApplyOptionReattachOnly] != "true" || dr.DeploymentState != deployState.Ready || dr.DeployedAt != nil {
+		return nil
+	}
+	failure := e.failRecoveredDeployRequest(req, meta, dr, fmt.Sprintf(
+		"Deploy request #%d was never deployed, and the live schema no longer matches the reviewed plan, so SchemaBot will not deploy it. Plan and apply again.", dr.Number))
+	e.retireRecoveredRefusedDeployRequest(ctx, client, org, req, meta, dr, failure)
+	return failure
 }
 
 // failRecoveredDeployRequest reports a recovered deploy request's failure as

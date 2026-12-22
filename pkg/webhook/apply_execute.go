@@ -1396,39 +1396,19 @@ func (h *Handler) moveConfirmationToShownReplan(ctx context.Context, repo string
 // reads the lock to learn what the operator was shown, so a lock still pointing
 // at the comment that disclosed nothing would stop the same apply again on every
 // attempt.
-// The re-pin is refused with storage.ErrLockIntentChanged when the lock no
-// longer carries the pending intent this apply observed — a rollback the
-// operator issued while the gate ran owns the lock now, and overwriting its pin
-// would answer "no pending rollback" to the rollback-confirm they are about to
-// send — or when the lock is gone, so a lock someone released stays released.
-// The write itself is conditional on that intent, so the answer does not
-// depend on when the lock changed. Declining leaves the copy gate armed, so
-// the next apply-confirm stops and discloses again rather than proceeding on
-// consent that was never recorded.
+// A lock that no longer carries the intent this apply observed keeps what it
+// holds: a rollback the operator issued while the gate ran keeps its pin, so the
+// rollback-confirm they are about to send still finds it, and a released lock
+// stays released. Declining leaves the copy gate armed, so the next
+// apply-confirm stops and discloses again rather than proceeding on consent
+// that was never recorded.
 func (h *Handler) repinPendingConfirmation(ctx context.Context, repo string, pr int, database, dbType, environment, actionName, expectedPendingPlanID, planID string, disclosedCopies []storage.DisclosedCopy) error {
-	// An empty observed intent asks the conditional acquire for a free lock,
-	// which would re-create a released one, so there is nothing safe to move.
-	if expectedPendingPlanID == "" {
-		return fmt.Errorf("re-pin pending confirmation for %s (%s) onto plan %s: the apply observed no pending confirmation to move",
-			database, dbType, planID)
-	}
-	err := h.service.Storage().Locks().AcquireIfPendingPlanID(ctx, &storage.Lock{
-		DatabaseName:    database,
-		DatabaseType:    dbType,
-		Owner:           fmt.Sprintf("%s#%d", repo, pr),
-		Repository:      repo,
-		PullRequest:     pr,
-		PendingPlanID:   planID,
-		DisclosedCopies: disclosedCopies,
-	}, expectedPendingPlanID)
+	_, err := h.service.PinConfirmation(ctx, api.ConfirmationPin{Database: database, DatabaseType: dbType, Repository: repo, PullRequest: pr,
+		PlanID: planID, DisclosedCopies: disclosedCopies}, &storage.Lock{PendingPlanID: expectedPendingPlanID})
 	if errors.Is(err, storage.ErrLockIntentChanged) {
 		h.logPreservedLockIntent(ctx, repo, pr, database, dbType, environment, actionName, expectedPendingPlanID, planID)
 	}
-	if err != nil {
-		return fmt.Errorf("re-pin pending confirmation for %s (%s) onto plan %s from %s: %w",
-			database, dbType, planID, expectedPendingPlanID, err)
-	}
-	return nil
+	return err
 }
 
 // logPreservedLockIntent records that a re-pin left the lock as another
@@ -1561,17 +1541,8 @@ func (h *Handler) restoreApplyLock(ctx context.Context, pin applyLockPin, reason
 		}
 		return false, cleared
 	}
-	restore := &storage.Lock{
-		ID:              found.ID,
-		DatabaseName:    pin.database,
-		DatabaseType:    pin.dbType,
-		Owner:           pin.owner(),
-		Repository:      pin.repo,
-		PullRequest:     pin.pr,
-		PendingPlanID:   found.PendingPlanID,
-		DisclosedCopies: found.DisclosedCopies,
-	}
-	err := h.service.Storage().Locks().AcquireIfPendingPlanID(ctx, restore, pin.planID)
+	_, err := h.service.PinConfirmation(ctx, api.ConfirmationPin{Database: pin.database, DatabaseType: pin.dbType, Repository: pin.repo, PullRequest: pin.pr,
+		PlanID: found.PendingPlanID, DisclosedCopies: found.DisclosedCopies}, &storage.Lock{ID: found.ID, PendingPlanID: pin.planID})
 	switch {
 	case err == nil:
 		h.logger.Info("pinned the PR's lock to its earlier plan again after the apply was refused", pin.logAttrs(reason)...)
