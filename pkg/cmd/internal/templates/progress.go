@@ -258,7 +258,7 @@ func WriteProgress(data ProgressData) {
 
 	// Show remediation guidance for failed applies
 	if data.State == state.Apply.Failed {
-		writeFailureGuidance(data.IsRollback())
+		writeFailureGuidance(data.IsRollback(), data.Tables)
 	}
 	// A shard that failed while others still run can be retried once they
 	// settle. Watch offers the stop key, so no stop command is printed here.
@@ -426,14 +426,16 @@ func FormatVSchemaDiff(diff, indent string) string {
 // writeFailureGuidance prints remediation instructions for failed applies. A
 // failed rollback gets the steps that finish the undo, since a new apply of
 // the schema files as they stand would plan the change again.
-func writeFailureGuidance(rollback bool) {
+func writeFailureGuidance(rollback bool, tables []TableProgress) {
 	fmt.Println()
 	if rollback {
 		fmt.Printf("%sTo recover:%s %s\n", ANSIBold(), ANSIReset(), presentation.RollbackFailedRecovery)
 		return
 	}
-	fmt.Printf("%sTo recover:%s Fix the issue above, then run a new apply.\n", ANSIBold(), ANSIReset())
-	fmt.Printf("The new apply %s.\n", presentation.NewApplyRunsWhatRemains)
+	if scope := retryScope(tables); scope != "" {
+		fmt.Println(scope)
+	}
+	fmt.Printf("%sTo recover:%s %s\n", ANSIBold(), ANSIReset(), retryStep)
 }
 
 // FormatProgressState formats the state for display with color.

@@ -3863,7 +3863,7 @@ func writeDeploymentDrift(sb *strings.Builder, drift *DeploymentDriftData, revie
 	}
 
 	if !drift.Computed {
-		sb.WriteString(glyph.Attention + " **Could not verify deployment drift** — the plan check is failing closed until it can be confirmed.\n\n")
+		sb.WriteString(glyph.Attention + " **Could not verify deployment drift.** The plan check is failing closed until it can be confirmed.\n\n")
 		return
 	}
 
@@ -3903,9 +3903,9 @@ func writeDeploymentDrift(sb *strings.Builder, drift *DeploymentDriftData, revie
 		// only mirrored members can be out of agreement with each other. Calling
 		// an independent environment's failure "drift" would send an operator to
 		// reconcile targets that are supposed to differ.
-		sb.WriteString(glyph.Attention + " **Some targets could not be planned** — every target must have a plan before an apply can run, so the plan check is failing closed:\n\n")
+		sb.WriteString(glyph.Attention + " **Some targets could not be planned.** Every target must have a plan before an apply can run, so the plan check is failing closed:\n\n")
 	default:
-		sb.WriteString(glyph.Attention + " **Deployment drift detected** — some deployments no longer match this plan, so the plan check is failing closed:\n\n")
+		sb.WriteString(glyph.Attention + " **Deployment drift detected.** Some deployments no longer match this plan, so the plan check is failing closed:\n\n")
 	}
 	// A clean rollup has nothing more to say unless some member will refuse a
 	// change at apply, which the per-member list below is the only place to
