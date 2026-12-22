@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 362 functions over the limit, 4482 branches over it in total. Both should only go down.
+# Progress: 362 functions over the limit, 4480 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -211,7 +211,7 @@ pkg/storage/internal/sqlstore/applies.go applyStore.lockUndrivenApplies 17
 pkg/storage/internal/sqlstore/applies.go applyStore.updateOnce 33
 pkg/storage/internal/sqlstore/applies.go insertApplyTasksAndOperations 18
 pkg/storage/internal/sqlstore/apply_operations.go applyOperationStore.SaveExternalID 17
-pkg/storage/internal/sqlstore/apply_operations.go applyOperationStore.claimNextApplyOperation 24
+pkg/storage/internal/sqlstore/apply_operations.go applyOperationStore.claimNextApplyOperation 22
 pkg/storage/internal/sqlstore/checks.go checkRowUnchanged 24
 pkg/storage/internal/sqlstore/control_requests.go controlRequestStore.recordRemoteFailure 18
 pkg/storage/internal/sqlstore/control_requests.go controlRequestStore.requestPending 30
