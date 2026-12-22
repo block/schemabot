@@ -3,6 +3,8 @@ package livee2e
 import (
 	"regexp"
 	"strings"
+
+	"github.com/block/schemabot/pkg/state"
 )
 
 // Comment is one pull request conversation comment.
@@ -29,6 +31,11 @@ const (
 	StatusFailed            = "Failed"
 	StatusReverted          = "Reverted"
 	StatusRolledBack        = "Rolled Back"
+
+	// StatusInProgressDegraded is a rollout still copying after one of its
+	// deployments failed. The runner waits only for StatusInProgress, so a run
+	// whose apply degrades times out rather than reading the rollout as healthy.
+	StatusInProgressDegraded = StatusInProgress + " " + state.DegradedQualifier
 )
 
 var (

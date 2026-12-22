@@ -14,6 +14,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 )
@@ -1559,6 +1560,11 @@ type Plan struct {
 
 	// CreatedAt is when the plan was generated.
 	CreatedAt time.Time
+}
+
+// MemberID names the rollout member the plan was made for.
+func (p *Plan) MemberID() string {
+	return routing.ExecutionTarget{Deployment: p.Deployment, Target: p.Target}.MemberID()
 }
 
 // HasWork reports whether applying the plan would change anything: a table

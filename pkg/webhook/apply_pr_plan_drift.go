@@ -9,9 +9,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/block/schemabot/pkg/api"
 	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
-	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/action"
@@ -204,7 +204,7 @@ func showsTheShardsOf(plan, current *storage.Plan) bool {
 // on, how each runs, its unsafe verdict, and the finalizers and VSchema.
 func prPlanChanged(shown, current *storage.Plan) bool {
 	shown, current = narrowedApplyWork(shown, current)
-	return memberWorkDifference(shown, current) != workUnchanged
+	return api.MemberWorkDifference(shown, current) != api.WorkUnchanged
 }
 
 // prRoundOtherTargetsChanged reports whether a target other than the primary
@@ -268,7 +268,7 @@ func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.Paused
 	shown, current = narrowedApplyWork(shown, current)
 	entries := planDriftEntries(planDriftStatements(storedPlanIdentities(current)), planDriftStatements(storedPlanIdentities(shown)), "")
 	entries = append(entries, shardStatementEntries(shown, current)...)
-	entries = append(entries, changedObjectEntries(objectsChangedSinceReview(shown, current), "")...)
+	entries = append(entries, changedObjectEntries(api.ObjectsChangedSinceReview(shown, current), "")...)
 	if len(entries) == 0 {
 		entries = targetPlanDriftEntries(shown, current, "")
 	}
@@ -339,7 +339,7 @@ func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChang
 	})
 	sameConsent := func(current storage.TableChange) func(storage.TableChange) bool {
 		return func(shown storage.TableChange) bool {
-			return sameUnsafeReason(shown.UnsafeReason, current.UnsafeReason) && maps.Equal(shown.Metadata, current.Metadata)
+			return api.SameUnsafeReason(shown.UnsafeReason, current.UnsafeReason) && maps.Equal(shown.Metadata, current.Metadata)
 		}
 	}
 	var notShown []templates.UnsafeChangeData
@@ -400,9 +400,9 @@ func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChang
 // or a target that now has an unsafe change had no plan in shown's round to hold
 // it against, which returns an *unplannedUnsafeTargetsError naming them.
 func (h *Handler) roundUnsafeChangesNotShown(ctx context.Context, shown, current *storage.Plan, environment string) ([]templates.UnsafeChangeData, error) {
-	if primaryTargetChanged(shown, current) {
+	if shown.MemberID() != current.MemberID() {
 		return nil, fmt.Errorf("plan %s was made for target %s, not the target of plan %s",
-			shown.PlanIdentifier, memberIDOf(shown), current.PlanIdentifier)
+			shown.PlanIdentifier, shown.MemberID(), current.PlanIdentifier)
 	}
 	shownMembers, err := h.service.MemberPlansForReviewRound(ctx, shown, environment)
 	if err != nil {
@@ -430,7 +430,7 @@ func (h *Handler) roundUnsafeChangesNotShown(ctx context.Context, shown, current
 		if len(changes) == 0 {
 			continue
 		}
-		name := roundMemberName(plan, round)
+		name := api.RoundMemberName(plan, round)
 		if !paired {
 			unplanned = append(unplanned, name)
 			continue
@@ -446,7 +446,7 @@ func (h *Handler) roundUnsafeChangesNotShown(ctx context.Context, shown, current
 	if len(memberChanges) > 0 {
 		// An entry with no target reads as a change every target carries, so
 		// once another target is named the primary's changes are named too.
-		primary := roundMemberName(current, round)
+		primary := api.RoundMemberName(current, round)
 		for i := range primaryChanges {
 			primaryChanges[i].Targets = []string{primary}
 		}
@@ -476,11 +476,6 @@ func unsafeConsentUnplannedTargets(err error) []string {
 	return nil
 }
 
-// memberIDOf is the identity a plan's target has within its rollout round.
-func memberIDOf(plan *storage.Plan) string {
-	return routing.ExecutionTarget{Deployment: plan.Deployment, Target: plan.Target}.MemberID()
-}
-
 // shardStatementEntries names each shard whose own statements differ between
 // the two plans, including a shard only one of them has.
 func shardStatementEntries(was, is *storage.Plan) []string {
@@ -506,7 +501,7 @@ func shardStatementEntries(was, is *storage.Plan) []string {
 	})
 	var entries []string
 	for _, key := range sorted {
-		if slices.EqualFunc(before[key], after[key], sameStatement) {
+		if slices.EqualFunc(before[key], after[key], api.SameStatement) {
 			continue
 		}
 		entries = append(entries, fmt.Sprintf("Shard `%s/%s`: its statements changed", key.namespace, key.shard))

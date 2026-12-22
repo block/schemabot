@@ -306,6 +306,9 @@ not understand.
 Tolerance stops at the wire, deliberately. The HTTP JSON API and the server config both reject
 fields they do not recognize, because there an unknown field is a caller's mistake or an
 operator's typo rather than a peer on a different release, and ignoring it would swallow intent.
+A config key an earlier release accepted is not unknown: it is retired, parsed and ignored with
+a startup warning, unless ignoring it would replace a choice the operator made, and then startup
+fails naming the key and its remedy.
 *Enforced:* the additive-only proto and storage-schema rules, checked before a tag
 ([release.md](release.md)); strict decoding of the request body of every route `ConfigureRoutes` registers through
 `decodeStrictJSONBody` (`pkg/api/health_handlers.go`), whose strictness
@@ -2078,6 +2081,9 @@ left, a table's ETA, and the watch view's running timers agree. *Enforced:* the 
 and its rules (`pkg/glyph`), the shared bar and its colors (`pkg/ui`), the shared duration
 formatter (`FormatHumanDuration` in `pkg/ui`, pinned by `TestDurationsReadTheSameOnEverySurface`
 and, for the watch view's timers, `TestWatchModel_TimersReadAsHumanDurations`),
+the shared degraded-rollout qualifier (`DegradedQualifier` and `WithDegradedQualifier` in `pkg/state`,
+which the CLI, PR comment, apply history and rollout labels all derive from, pinned by
+`TestDegradedRolloutStateReadsTheSameOnEverySurface`),
 the shared rollup (`pkg/presentation`), the shared cancelled reading (`ReadCancelledTask` in
 `pkg/presentation`, pinned by `TestShardedCancelledTableReadsTheSameOnEverySurface`), and a custom analyzer run by the pre-commit hook that blocks a commit
 introducing a severity glyph as a literal outside its home package
@@ -2430,7 +2436,7 @@ against it before acting (`reviewedAdoptionForApply` and `indexReplacementForApp
 The re-plan an apply runs after a confirmation, or after an automatic apply posts its plan, holds
 each statement the confirmed plan ran to the engine's record of the objects it acts on: a record
 that differs refuses the confirmation, or stops the automatic apply for manual confirmation
-(`memberWorkDifference` and `objectsChangedSinceReview` in `pkg/webhook/apply_member_work.go`,
+(`MemberWorkDifference` and `ObjectsChangedSinceReview` in `pkg/api/plan_work.go`,
 called from `executeApply` in `pkg/webhook/apply_execute.go`).
 An automatic apply whose plan for any rollout target differs from that target's plan in the round
 the PR last showed, or whose earlier plans cannot be read, waits for manual confirmation against a
@@ -2489,8 +2495,8 @@ primary target and each member, in `pkg/webhook/apply_pr_plan_drift.go`, called 
 from or confirmed against (`compareUnsafeConsent`, called from `postAutoConfirmDowngrade` in
 `pkg/webhook/apply_execute.go`), the refusal, at plan and again at apply creation, of a `drop_tables` entry that names a working table of an apply on the same database and environment that has not settled, a stopped one included, since a drop discloses no copy it discards (`refuseDropsOfUnsettledApplyWorkTables` in `pkg/api/drop_tables_work_tables.go`), and the refusal, at plan and again at apply creation, of a `drop_tables` entry that names the cutover sentinel table, since dropping it runs a deferred cutover nobody requested (`NewDroppedTables` in `pkg/engine/drop_tables.go`, re-checked by `createStoredApply` in `pkg/api/plan_handlers.go`), the re-check that the work of every rollout member, the
 primary target's included, is what the confirmation, or the comment an automatic apply posted,
-was given against and carries no consequence it did not disclose (`confirmedConvergedTargetRound`, `confirmationCoversPrimaryTarget`, `confirmationCoversMemberWork` and `memberWorkRefusal` in
-`pkg/webhook/apply_member_work.go`), with an automatic apply running other members' work only once that comment has landed (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), where every member's discarded copies take the same two-step confirm as the primary plan's, consent being recorded copy by copy with the target each is on and a copy the confirmation did not name stopping the apply again (`rolloutDisclosedCopies` and `undisclosedDiscards` in `pkg/webhook/apply_member_work.go`, recorded on the lock as `DisclosedCopies`, disclosed under each target's plan by `writeTargetDiscardedCopies` in `pkg/webhook/templates/plan.go`) and a member counts as disclosing its copies only when its engine read the target for every one (`MemberCopiesUnreported` and `MemberDiscardedCopies` in `pkg/api/plan_rollup_work.go`, fed by `engine.PlanResult.ExistingCopiesChecked`); every rollout
+was given against and carries no consequence it did not disclose (`memberWorkRefusal` in
+`pkg/webhook/apply_member_work.go`, over `PRApplyMemberRefusal` in `pkg/api/apply_members.go`, and `ConfirmationCoversMemberWork`, `ConfirmationCoversPrimaryTarget` and `ConfirmedConvergedTargetRound` in `pkg/api/confirmed_round.go`), with an automatic apply running other members' work only once that comment has landed (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), where every member's discarded copies take the same two-step confirm as the primary plan's, consent being recorded copy by copy with the target each is on and a copy the confirmation did not name stopping the apply again (`rolloutDisclosedCopies` and `undisclosedDiscards` in `pkg/webhook/apply_member_work.go`, recorded on the lock as `DisclosedCopies`, disclosed under each target's plan by `writeTargetDiscardedCopies` in `pkg/webhook/templates/plan.go`) and a member counts as disclosing its copies only when its engine read the target for every one (`MemberCopiesUnreported` and `MemberDiscardedCopies` in `pkg/api/plan_rollup_work.go`, fed by `engine.PlanResult.ExistingCopiesChecked`); every rollout
 member's unsafe change requiring the same opt-in as the primary plan's, both at the PR gate
 (`blockUnsafeWithoutOptIn` in `pkg/webhook/apply_member_work.go`, over the per-target disclosure
 `TargetPlanUnsafeChanges` in `pkg/webhook/templates/plan.go`) and at apply creation
@@ -2584,8 +2590,8 @@ member's own direct changes disclosed under that member's plan (`deploymentPlanG
 `pkg/webhook/plan_drift.go`; for a plan requested through the API, members grouped on their
 verdicts as well as their work by `planGroupKey` in `pkg/api/plan_rollout.go` and disclosed by
 `directChangeNotices` in `pkg/cmd/commands/plan.go`), with a pull request apply refusing or
-pausing a member whose execution modes differ from the reviewed round's (`roundCoversWork` in
-`pkg/webhook/apply_member_work.go`), and apply creation refusing a member's own direct change for
+pausing a member whose execution modes differ from the reviewed round's (`RoundCoversWork` in
+`pkg/api/plan_work.go`), and apply creation refusing a member's own direct change for
 any caller other than that pull request apply (`rejectUnconfirmedMemberDirectExecution` in
 `pkg/api/plan_handlers.go`).
 

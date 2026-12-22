@@ -196,16 +196,16 @@ func PreviewCommentShardedApplyFailedManyShards() string {
 }
 
 // PreviewCommentShardedApplyRunningPastFailure renders a 16-shard apply where
-// three shards failed while four others still copy: the callout names the
-// failure, and the footer offers stop and says a retry waits for the apply to
-// settle.
+// three shards failed while four others still copy: the rollout is degraded, so
+// the status line reads "In Progress (degraded)". The callout names the failure,
+// and the footer offers stop and says a retry waits for the apply to settle.
 func PreviewCommentShardedApplyRunningPastFailure() string {
 	failed := presentation.Operation{State: state.ApplyOperation.Failed, Error: previewUniqueKeyDuplicates}
 	running := presentation.Operation{State: state.ApplyOperation.Running}
 	return RenderShardedApplyComment(ShardedApplyData{
-		State: state.Apply.Running, Environment: "production", Database: "cdb_resolute",
+		State: state.Apply.RunningDegraded, Environment: "production", Database: "cdb_resolute",
 		ApplyID: "apply-a1b2c3d4e5f6", RequestedBy: previewRequestedBy,
-		Keyspaces: []ShardedKeyspace{previewManyShards(state.Apply.Running, []presentation.Operation{
+		Keyspaces: []ShardedKeyspace{previewManyShards(state.Apply.RunningDegraded, []presentation.Operation{
 			failed, failed, failed, running, running, running, running,
 		})},
 	})
