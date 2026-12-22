@@ -1925,13 +1925,24 @@ block recovery. These safeguards do not order publications for the same commit
 or make the reads and GitHub writes atomic. MG-3 is therefore a per-fold rule,
 not a guarantee that the visible Check Run always reflects the newest state.
 
+A fold that publishes a pass reads the stored check state again once the pass
+has landed. If a row turned blocking meanwhile, the fold folds once more from
+the stored state. That narrows the window in which a stale pass is the last
+write, and it does not close it: a row that turns blocking after that read can
+still lose to the pass. The re-read sends no GitHub request unless the
+aggregate is folded again. If the read fails, the fold reports the failure, so
+SchemaBot folds the aggregate again later instead of treating the pass as
+checked. The read covers the per-database rows only. A guard block stored after
+the fold's own write holds the aggregate, and a held aggregate publishes
+nothing, so folding again would leave the pass in place as well.
+
 Existing bounded retries and event-triggered folds can repair stale output, but
-a successful stale write does not itself schedule a corrective fold. Recovery
-requires another fold and is not guaranteed within a fixed interval. Re-running
-the check or using guarded checks backfill can recompute the current state; it
-cannot undo a merge that a stale passing result already allowed. Requiring each
-applicable environment check separately adds protection, but does not eliminate
-publication races within those checks.
+a stale pass the re-read did not catch does not itself schedule a corrective
+fold. Recovery requires another fold and is not guaranteed within a fixed
+interval. Re-running the check or using guarded checks backfill can recompute
+the current state; it cannot undo a merge that a stale passing result already
+allowed. Requiring each applicable environment check separately adds
+protection, but does not eliminate publication races within those checks.
 
 ## Branch Protection Setup
 
