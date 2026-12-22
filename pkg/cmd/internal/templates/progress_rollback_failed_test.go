@@ -48,8 +48,7 @@ func TestWriteProgressFailedApplyOffersANewApply(t *testing.T) {
 		WriteProgress(ParseProgressResponse(failedProgress(nil)))
 	}), "")
 
-	assert.Contains(t, output, "To recover: Fix the issue above, then run a new apply.\n")
-	assert.Contains(t, output, "The new apply "+presentation.NewApplyRunsWhatRemains+".\n")
+	assert.Contains(t, output, "To recover: Fix the error above, then run a new apply.\n")
 	assert.Regexp(t, `State:\s+Failed\s+│`, output, "a failed apply that is not a rollback reads as failed")
 	assert.NotContains(t, output, "The rollback did not finish")
 }
@@ -57,11 +56,25 @@ func TestWriteProgressFailedApplyOffersANewApply(t *testing.T) {
 // The watch view's failure footer names a failed rollback as one and gives
 // the same recovery as the progress output.
 func TestFormatApplyFailedNamesARollback(t *testing.T) {
-	rollback := ansiEscape.ReplaceAllString(FormatApplyFailed(true), "")
+	rollback := ansiEscape.ReplaceAllString(FormatApplyFailed(true, nil), "")
 	assert.Equal(t, "✗ Rollback failed\n\n"+presentation.RollbackFailedRecovery, rollback)
 
-	apply := ansiEscape.ReplaceAllString(FormatApplyFailed(false), "")
-	assert.Equal(t, "✗ Apply failed\n\nFix the issue above, then run a new apply.\nThe new apply "+presentation.NewApplyRunsWhatRemains+".", apply)
+	apply := ansiEscape.ReplaceAllString(FormatApplyFailed(false, nil), "")
+	assert.Equal(t, "✗ Apply failed\n\nFix the error above, then run a new apply.", apply)
+}
+
+// A failed apply that finished some tables names them, and the ones a retry
+// changes, before the recovery step.
+func TestFormatApplyFailedNamesWhatARetryChanges(t *testing.T) {
+	tables := []TableProgress{
+		{TableName: "orders", ChangeType: "alter", Status: "completed"},
+		{TableName: "users", ChangeType: "alter", Status: "failed"},
+		{TableName: "products", ChangeType: "alter", Status: "pending"},
+	}
+
+	out := ansiEscape.ReplaceAllString(FormatApplyFailed(false, tables), "")
+
+	assert.Equal(t, "✗ Apply failed\n\n'orders' is already changed. A retry changes only 'users' and 'products'.\nFix the error above, then run a new apply.", out)
 }
 
 // An apply between automatic retries shows why the last attempt failed under

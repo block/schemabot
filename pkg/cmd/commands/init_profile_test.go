@@ -160,7 +160,7 @@ func TestInitSaveProfileRegistersBeforeAFailedWrite(t *testing.T) {
 
 	cmd := &InitCmd{Sample: true, ReuseSchema: true, Runtime: "local"}
 	_, err := cmd.saveProfile(root, "schemabot-sample-example")
-	require.ErrorContains(t, err, "pass --profile schemabot-sample-example to plan and apply")
+	require.ErrorContains(t, err, "Pass --profile schemabot-sample-example to plan and apply")
 	cfg, err := client.LoadConfig()
 	require.NoError(t, err)
 	assert.Contains(t, cfg.Profiles, "schemabot-sample-example", "the profile the error names is saved")

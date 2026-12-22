@@ -93,7 +93,7 @@ func CanonicalizePostgresIdentityKeys(ctx context.Context, db *sql.DB, logger *s
 		return fmt.Errorf("check target for storage tables: %w", err)
 	}
 	if len(missing) == len(tables) {
-		return fmt.Errorf("none of the %d storage tables exist in the target database; it does not look like SchemaBot's storage database", len(tables))
+		return fmt.Errorf("none of the %d storage tables exist in the target database. It does not look like SchemaBot's storage database", len(tables))
 	}
 	missingSet := make(map[string]bool, len(missing))
 	for _, table := range missing {
@@ -120,7 +120,7 @@ func CanonicalizePostgresIdentityKeys(ctx context.Context, db *sql.DB, logger *s
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == postgresErrUniqueViolation {
-				return fmt.Errorf("fold identity keys on storage table %q: rows that differ only by case collide on unique index %q; resolve the duplicate rows by hand, then rerun the canonicalization: %w",
+				return fmt.Errorf("fold identity keys on storage table %q: rows that differ only by case collide on unique index %q (%w). Resolve the duplicate rows by hand, then rerun the canonicalization",
 					table, pgErr.ConstraintName, err)
 			}
 			return fmt.Errorf("fold identity keys on storage table %q: %w", table, err)

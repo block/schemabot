@@ -87,7 +87,7 @@ func applyConflictMessage(conflict *ternv1.ApplyConflict, holderApplyID string) 
 	message := fmt.Sprintf("%s is held by a schema change (%s)%s",
 		conflictSubject(conflict), state.Label(conflict.BlockingState), conflictHolder(conflict))
 	if hold := state.Hold(conflict.BlockingState); hold != "" {
-		message += "; " + hold
+		message += ", and " + hold
 	}
 	message += "."
 	if holderApplyID != "" {

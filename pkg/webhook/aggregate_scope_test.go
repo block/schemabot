@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -214,8 +214,7 @@ func newQuotaReserveFoldHandler(t *testing.T, store *foldCheckStore) (*Handler, 
 	}
 	plain, mux := setupGitHubServer(t)
 	reserve := &refuseSchemaReadsOutsidePublication{}
-	client := gh.NewClient(&http.Client{Transport: reserve})
-	client.BaseURL = plain.BaseURL
+	client := newGitHubClient(t, gh.WithTransport(reserve), gh.WithURLs(new(plain.BaseURL()), nil))
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")
 	h := &Handler{
 		service:   api.New(&foldStorage{checks: store}, cfg, nil, testLogger()),
@@ -476,8 +475,9 @@ func TestAggregateScopeRejectsMovingPR(t *testing.T) {
 					}
 				}
 				require.NoError(t, json.NewEncoder(w).Encode(gh.PullRequest{
-					Head: &gh.PullRequestBranch{SHA: new(head)},
-					Base: &gh.PullRequestBranch{Ref: new(base), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+					AuthorAssociation: new("MEMBER"),
+					Head:              &gh.PullRequestBranch{SHA: new(head)},
+					Base:              &gh.PullRequestBranch{Ref: new(base), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
 				}))
 			})
 			serveAggregateScopeInputs(t, mux, []string{"README.md"}, "")

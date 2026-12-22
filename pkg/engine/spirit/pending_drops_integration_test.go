@@ -484,7 +484,7 @@ func TestEngine_ResumeDropPhase_SkipsTableAlreadyQuarantined(t *testing.T) {
 	applyLog.mu.Lock()
 	defer applyLog.mu.Unlock()
 	assert.Contains(t, applyLog.lines,
-		fmt.Sprintf("resume_quarantined_first: table already quarantined as `%s`.`%s` earlier in this schema change; nothing left to quarantine",
+		fmt.Sprintf("resume_quarantined_first: table already quarantined as `%s`.`%s` earlier in this schema change, so nothing is left to quarantine",
 			pendingdrops.Database, firstCopy),
 		"the skip must tell the apply log where the table was quarantined: %v", applyLog.lines)
 }
@@ -1007,7 +1007,7 @@ func TestEngine_ResumeDropPhase_FailsWhenRecordedCopyWasRemoved(t *testing.T) {
 		"DROP TABLE target `removed_copy` does not exist and the pending drops copy this attempt recorded for it, `"+
 			pendingdrops.Database+"`.`20260101000000_removed_copy`, is not present")
 	assert.Contains(t, message, "retention period has removed it")
-	assert.Contains(t, message, "plan the schema change again against the live schema before resuming it")
+	assert.Contains(t, message, "Plan the schema change again against the live schema before resuming it")
 	assert.Empty(t, listQuarantinedTables(t, db), "a failed replay must not quarantine anything")
 }
 

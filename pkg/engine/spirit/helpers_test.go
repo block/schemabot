@@ -43,7 +43,7 @@ func TestNamespaceForTable(t *testing.T) {
 	t.Run("multi-namespace with no declaration refuses naming every namespace", func(t *testing.T) {
 		for range 50 {
 			ns, err := namespaceForTable("dropped_table", declaredIn, sf, "shop")
-			require.EqualError(t, err, `DROP TABLE "dropped_table" cannot be placed: namespaces [billing users] all diff against database "shop". Keep this database's schema files in one namespace directory, or ask whoever runs SchemaBot to use a target with no database in its DSN`)
+			require.EqualError(t, err, `DROP TABLE "dropped_table" cannot be placed: namespaces [billing users] all diff against database "shop". Keep this database's schema files in one namespace directory, or give the target a DSN with no database in it`)
 			assert.Empty(t, ns)
 		}
 	})
@@ -122,4 +122,14 @@ func TestGroupChangesByNamespace_SingleNamespace(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, got)
 	})
+}
+
+// installRunningSchemaChange publishes rm as the engine's tracked schema
+// change without starting a run, for tests that set up the change's state by
+// hand.
+func (e *Engine) installRunningSchemaChange(rm *runningSchemaChange) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.runningSchemaChange = rm
+	e.drainedOutcome = nil
 }

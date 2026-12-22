@@ -1,0 +1,12 @@
+# Intentional exceptions to `make check-docs-refs`: a reference a doc makes on
+# purpose that does not resolve in this checkout. One entry per line, as
+# `[doc] reference  # why`. Leave the doc out to allow the reference in every
+# doc. An entry that no longer matches anything fails the check.
+
+# The configuration guide tells operators where GitHub looks for CODEOWNERS in
+# their own repository, not in this one.
+docs/configuration.md .github/CODEOWNERS  # location in the operator's repository
+docs/configuration.md docs/CODEOWNERS     # location in the operator's repository
+
+# A path inside the Spirit dependency, not this repository.
+docs/release.md pkg/checkpoint  # Spirit's checkpoint package

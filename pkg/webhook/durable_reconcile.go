@@ -59,20 +59,32 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/panicsafe"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 const (
+	// defaultWebhookReconcileInterval is the time between reconciler passes.
+	//
+	// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 	defaultWebhookReconcileInterval = 30 * time.Minute
 
 	// defaultWebhookReconcileLookback bounds how far back the updated-descending
 	// PR listing is walked. It also suppresses a permanent false-positive class:
 	// open PRs whose last activity predates the inbox feature never have rows.
+	//
+	// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 	defaultWebhookReconcileLookback = 48 * time.Hour
 
 	// defaultWebhookReconcileGrace skips PRs updated moments ago, whose webhook
 	// delivery may legitimately still be in flight to the inbox.
+	//
+	// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 	defaultWebhookReconcileGrace = 15 * time.Minute
 
+	// defaultWebhookReconcileMaxPages is the page budget per repository per
+	// pass, and webhookReconcilePageSize is the pull requests in one page.
+	//
+	// Documented in docs/webhook-recovery.md (The reconciler); update it in the same change.
 	defaultWebhookReconcileMaxPages = 5
 	webhookReconcilePageSize        = 100
 
@@ -81,12 +93,16 @@ const (
 	// resumed scan's reserve, and each needs a page of its own: with one page
 	// the reserve takes it and the newest page, where new activity lands,
 	// would go unexamined until the cycle completes.
+	//
+	// Documented in docs/webhook-recovery.md (Page budget and the cursor); update it in the same change.
 	MinWebhookReconcileMaxPages = 2
 
 	// defaultWebhookReconcileScanClaim is how long one pass's claim on a
 	// repository's scan excludes other replicas. It outlasts any single pass
 	// yet expires before the claimant's own next tick, so a replica that dies
 	// mid-pass costs the repository at most one interval of coverage.
+	//
+	// Documented in docs/webhook-recovery.md (Page budget and the cursor); update it in the same change.
 	defaultWebhookReconcileScanClaim = defaultWebhookReconcileInterval / 2
 )
 
@@ -362,8 +378,10 @@ func (h *Handler) startWebhookReconciler(ctx context.Context, stop <-chan struct
 			"interval", h.webhookReconcileInterval,
 			"lookback", h.webhookReconcileLookback,
 			"grace", h.webhookReconcileGrace)
-		// The stuck-processing sweep is a single cheap DB UPDATE, not a GitHub
-		// list scan, so it runs once at startup rather than waiting a full
+		// The stuck-processing sweep reads and updates only the rows wedged
+		// in processing, and posts at most one comment per row it moves, so
+		// its GitHub cost is bounded by those rows rather than by a list
+		// scan. It therefore runs once at startup rather than waiting a full
 		// interval. A fleet that crash-loops faster than the reconcile interval
 		// would otherwise never reclaim the rows those very crashes wedged. The
 		// missing-delivery scan still waits for the first tick (see the
@@ -474,23 +492,157 @@ func (h *Handler) reconcileWebhookInbox(ctx context.Context) {
 // yet died before recording completion. The reason stays agnostic between those.
 const webhookReconcileStuckReason = "terminated by reconciler: processing lease expired at attempt cap without a terminal write"
 
+// Answers a swept command gets. The sweep cannot see what the command did, so
+// it claims a failure only when storage shows the apply the command was about
+// to start was never created.
+const (
+	sweptCommandOutcomeUnknownMessage = "SchemaBot stopped before it recorded whether this command finished. " +
+		"Check the latest SchemaBot comments on this PR for its result before you comment the command again."
+	sweptApplyNeverStartedMessage = "SchemaBot stopped before the apply this command started was created, so nothing ran. " +
+		"Comment the command again to run it."
+)
+
+// sweptCommandAnswer is what the PR is told about one swept command.
+type sweptCommandAnswer int
+
+const (
+	// sweptAnswerNone posts nothing: the PR already shows the command's answer.
+	sweptAnswerNone sweptCommandAnswer = iota
+	// sweptAnswerOutcomeUnknown says the command may or may not have finished.
+	sweptAnswerOutcomeUnknown
+	// sweptAnswerApplyNeverStarted says the apply was never created.
+	sweptAnswerApplyNeverStarted
+)
+
 // terminateStuckWebhookEvents marks failed every inbox row parked in processing
 // with an expired lease at the attempt cap — the driver reached the cap and its
 // lease expired without a terminal write. FindNext stops reclaiming a processing row once attempts reach the
 // cap, so without this sweep such a row stays unclaimable forever and its
 // delivery GUID deduplicates every redelivery. Terminalizing it emits the row
 // as a failure and makes it eligible for the redeliver-reopen path.
+//
+// A swept PR comment command is answered on the PR once GitHub accepts the
+// comment (AV-7). What the answer says follows what the command recorded
+// before its driver stopped (sweptCommandAnswerFor), since the sweep cannot see
+// what the command did. The sweep answers only the rows it moved, so two pods
+// sweeping at once post one comment per row. A comment that cannot be posted
+// is logged and never undoes the sweep or holds back the other rows, and a pod
+// that stops between the sweep and the post leaves that row unanswered.
 func (h *Handler) terminateStuckWebhookEvents(ctx context.Context, store storage.WebhookEventStore) {
 	terminated, err := store.TerminateStuckProcessing(ctx, webhookReconcileStuckReason)
 	if err != nil {
-		h.logger.Warn("webhook reconciler failed to terminate stuck processing events", "error", err)
+		h.logger.Warn("webhook reconciler failed to terminate stuck processing events",
+			"terminated_before_error", len(terminated), "error", err)
+	}
+	if len(terminated) == 0 {
 		return
 	}
-	if terminated == 0 {
+	h.logger.Warn("webhook reconciler terminated stuck processing events", "terminated", len(terminated))
+	metrics.RecordWebhookReconcileStuckTerminated(ctx, int64(len(terminated)))
+	for _, event := range terminated {
+		h.logger.Warn("webhook reconciler terminated a stuck processing event",
+			"delivery_id", event.DeliveryID, "event", event.Event, "action", event.Action,
+			"repo", event.Repository, "pr", event.PullRequest, "attempts", event.Attempts)
+		if event.Event != "issue_comment" {
+			h.logger.Debug("webhook reconciler posted no comment for the swept event because it is not a PR comment command",
+				"delivery_id", event.DeliveryID, "event", event.Event, "repo", event.Repository, "pr", event.PullRequest)
+			continue
+		}
+		switch h.sweptCommandAnswerFor(ctx, event) {
+		case sweptAnswerNone:
+			h.logger.Info("webhook reconciler posted no comment for the swept command because the PR already shows its answer",
+				"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest)
+		case sweptAnswerApplyNeverStarted:
+			h.postSweptCommandAnswer(event, sweptApplyNeverStartedMessage, true)
+		case sweptAnswerOutcomeUnknown:
+			h.postSweptCommandAnswer(event, sweptCommandOutcomeUnknownMessage, false)
+		}
+	}
+}
+
+// sweptCommandAnswerFor decides what to tell the PR about a swept command from
+// the progress it recorded:
+//
+//   - A pending confirmation recorded as posted, with no hand-over, is the
+//     command's answer: it asks for a confirm, and nothing ran.
+//   - A command handed over to an apply, or one whose comment announces an
+//     automatic apply or is of unknown kind, may have created that apply. The
+//     apply's own comment answers the PR when it exists. When storage shows it
+//     was never created, the PR is told nothing ran.
+//   - Anything else, including a command that recorded no progress, may have
+//     finished, so the PR is told the outcome is unknown.
+func (h *Handler) sweptCommandAnswerFor(ctx context.Context, event *storage.WebhookEvent) sweptCommandAnswer {
+	progress := event.CommandProgress
+	if progress == nil || progress.PlanID == "" {
+		return sweptAnswerOutcomeUnknown
+	}
+	if progress.HandedOverAt == nil && progress.CommentKind == storage.WebhookCommandCommentPendingConfirmation {
+		if progress.CommentPostedAt != nil {
+			return sweptAnswerNone
+		}
+		return sweptAnswerOutcomeUnknown
+	}
+	stored, err := h.sweptCommandApplyStored(ctx, progress)
+	if err != nil {
+		h.logger.Warn("webhook reconciler could not tell whether the swept command created its apply; telling the PR its outcome is unknown",
+			"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest,
+			"plan_id", progress.PlanID, "error", err)
+		return sweptAnswerOutcomeUnknown
+	}
+	if stored {
+		return sweptAnswerNone
+	}
+	return sweptAnswerApplyNeverStarted
+}
+
+// sweptCommandApplyStored reports whether an apply was created against the
+// plan a swept command pinned, found the way a re-driven apply command finds
+// it: on the lock of the plan's database, under the recorded pin.
+func (h *Handler) sweptCommandApplyStored(ctx context.Context, progress *storage.WebhookCommandProgress) (bool, error) {
+	store := h.service.Storage()
+	plan, err := store.Plans().Get(ctx, progress.PlanID)
+	if err != nil {
+		return false, fmt.Errorf("read plan %s: %w", progress.PlanID, err)
+	}
+	if plan == nil {
+		return false, fmt.Errorf("plan %s is not stored", progress.PlanID)
+	}
+	lock, err := store.Locks().Get(ctx, plan.Database, plan.DatabaseType)
+	if err != nil {
+		return false, fmt.Errorf("read lock for database %s: %w", plan.Database, err)
+	}
+	if lock == nil {
+		return false, fmt.Errorf("database %s holds no lock to find the apply on", plan.Database)
+	}
+	applies, err := store.Applies().GetByLockAndPendingPlan(ctx, lock.ID, progress.PlanID)
+	if err != nil {
+		return false, fmt.Errorf("read applies of plan %s: %w", progress.PlanID, err)
+	}
+	return len(applies) > 0, nil
+}
+
+// postSweptCommandAnswer posts message as the answer to a swept command,
+// headed as a failure when failed and as an unknown outcome otherwise.
+func (h *Handler) postSweptCommandAnswer(event *storage.WebhookEvent, message string, failed bool) {
+	result, repo, pr, installationID, requestedBy, err := durableIssueCommentCommand(event)
+	if err != nil {
+		h.logger.Warn("webhook reconciler could not prepare the answer to the swept command; the PR gets no answer",
+			"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest, "error", err)
 		return
 	}
-	h.logger.Warn("webhook reconciler terminated stuck processing events", "terminated", terminated)
-	metrics.RecordWebhookReconcileStuckTerminated(ctx, terminated)
+	commandName := durableTerminalCommandName(result)
+	if failed {
+		h.postCommandError(repo, pr, installationID, commandName, result.Environment, requestedBy, message)
+		return
+	}
+	h.postCommentBestEffortID(repo, pr, installationID, templates.RenderCommandOutcomeUnknown(templates.SchemaErrorData{
+		RequestedBy:  requestedBy,
+		Timestamp:    templates.NowFunc().UTC().Format("2006-01-02 15:04:05"),
+		Environment:  result.Environment,
+		Environments: h.deploymentEnvironmentScope(result.Environment),
+		CommandName:  commandName,
+		ErrorDetail:  message,
+	}))
 }
 
 // reconcileRepoWebhookInbox scans one repository's recently updated open PRs

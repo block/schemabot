@@ -238,7 +238,7 @@ func RollupDeploymentDiffs(diffs []DeploymentPlanDiff, expectedMembers []routing
 	for i, member := range expectedMembers {
 		got := routing.ExecutionTarget{Deployment: diffs[i].Deployment, Target: diffs[i].Target}
 		if got.Deployment != member.Deployment || got.Target != member.Target {
-			return PlanRollup{}, fmt.Errorf("member diff %d is %q, expected %q; diffs must be in rollout order with the primary first and every configured member present", i, got.MemberID(), member.MemberID())
+			return PlanRollup{}, fmt.Errorf("member diff %d is %q, but %q was expected. Diffs must be in rollout order with the primary first and every configured member present", i, got.MemberID(), member.MemberID())
 		}
 	}
 
@@ -310,7 +310,7 @@ func RollupDeploymentDiffs(diffs []DeploymentPlanDiff, expectedMembers []routing
 			// producer stamps one database's single configured type onto every
 			// deployment, so a mixed-dialect rollup only reaches here through a
 			// producer bug or a hand-built result.
-			entry.markErrored(fmt.Errorf("deployment database type %q (dialect %q) differs from the primary's %q (dialect %q); cannot compare change sets across dialects",
+			entry.markErrored(fmt.Errorf("deployment database type %q (dialect %q) differs from the primary's %q (dialect %q), and change sets cannot be compared across dialects",
 				d.DatabaseType, schema.DialectForDatabaseType(d.DatabaseType), diffs[0].DatabaseType, baselineDialect))
 			clean = false
 		default:

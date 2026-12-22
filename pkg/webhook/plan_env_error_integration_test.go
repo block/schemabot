@@ -7,14 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -673,11 +671,7 @@ func TestPostFailingAggregatesWithBlockReportsWhetherTheBlockLanded(t *testing.T
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := setupE2EServiceWithConfig(t, &api.ServerConfig{Repos: tt.repos})
-			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
-			t.Cleanup(server.Close)
-			client := gh.NewClient(nil)
-			client.BaseURL, _ = url.Parse(server.URL + "/")
+			mux, client := newFakeGitHub(t)
 			h := newE2EHandler(t, svc, client)
 			installClient := ghclient.NewInstallationClient(client, h.logger)
 
@@ -709,9 +703,10 @@ func TestPostFailingAggregatesWithBlockReportsWhetherTheBlockLanded(t *testing.T
 					cancelRun()
 				}
 				_ = json.NewEncoder(w).Encode(gh.PullRequest{
-					Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(tt.headSHA)},
-					Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-					User: &gh.User{Login: new("testuser")},
+					AuthorAssociation: new("MEMBER"),
+					Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(tt.headSHA)},
+					Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+					User:              &gh.User{Login: new("testuser")},
 				})
 			})
 			mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, _ *http.Request) {

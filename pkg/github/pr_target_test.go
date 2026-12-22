@@ -768,18 +768,24 @@ func writeStatus(status int, body string) func(t *testing.T, w http.ResponseWrit
 func TestFetchPullRequestRetriesADroppedConnection(t *testing.T) {
 	t.Cleanup(SetUnavailableReadRetryDelayForTest(time.Millisecond))
 	for _, tc := range []struct {
-		name    string
-		partial string
+		name     string
+		partial  string
+		unframed bool
 	}{
 		{name: "before the answer"},
 		{name: "partway through the answer", partial: `{"number":1,"state":`},
+		{name: "partway through an answer framed only by the connection closing", partial: `{"number":1,"state":`, unframed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, mux := setupRateLimitedTestGitHubServer(t)
 			var reads atomic.Int32
 			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 				if reads.Add(1) == 1 {
-					dropConnection(tc.partial)(t, w)
+					if tc.unframed {
+						cutUnframedAnswer(tc.partial)(t, w)
+					} else {
+						dropConnection(tc.partial)(t, w)
+					}
 					return
 				}
 				_, err := io.WriteString(w, `{"number":1,"state":"closed","head":{"sha":"abc123","ref":"topic"},"base":{"ref":"main","repo":{"default_branch":"main"}}}`)
@@ -795,6 +801,23 @@ func TestFetchPullRequestRetriesADroppedConnection(t *testing.T) {
 		})
 	}
 
+	t.Run("a whole answer that is not JSON is final", func(t *testing.T) {
+		client, mux := setupRateLimitedTestGitHubServer(t)
+		var reads atomic.Int32
+		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+			reads.Add(1)
+			_, err := io.WriteString(w, "<html>not json</html>")
+			assert.NoError(t, err)
+		})
+		ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+		_, err := ic.FetchPullRequest(t.Context(), "octocat/hello-world", 1)
+
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrGitHubUnavailable)
+		assert.Equal(t, int32(1), reads.Load())
+	})
+
 	t.Run("on every attempt", func(t *testing.T) {
 		client, mux := setupRateLimitedTestGitHubServer(t)
 		mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
@@ -807,6 +830,22 @@ func TestFetchPullRequestRetriesADroppedConnection(t *testing.T) {
 		require.ErrorIs(t, err, ErrGitHubUnavailable)
 		assert.False(t, IsNotFoundError(err))
 	})
+}
+
+// cutUnframedAnswer sends a 200 whose body has no length and is framed only by
+// the connection closing, then closes the connection partway through partial's
+// JSON, so the client reads a body that ends cleanly but is cut off.
+func cutUnframedAnswer(partial string) func(t *testing.T, w http.ResponseWriter) {
+	return func(t *testing.T, w http.ResponseWriter) {
+		hijacker, ok := w.(http.Hijacker)
+		require.True(t, ok, "the test server must allow taking over the connection")
+		conn, buf, err := hijacker.Hijack()
+		require.NoError(t, err)
+		_, err = fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n%s", partial)
+		assert.NoError(t, err)
+		assert.NoError(t, buf.Flush())
+		assert.NoError(t, conn.Close())
+	}
 }
 
 // dropConnection closes the connection mid-request. With an empty partial it

@@ -137,7 +137,7 @@ func TestGRPCClientSettlePendingDrop(t *testing.T) {
 		answering := &pendingDropSettlingClient{err: errors.New("settle on 10.0.4.17:3306 timed out: Error 1045: Access denied for user 'tern'")}
 		client := newRetryTestClient(t, NewServer(answering, logger))
 		_, err := client.SettlePendingDrop(t.Context(), req)
-		require.ErrorContains(t, err, "settle pending drop failed; see data plane logs")
+		require.ErrorContains(t, err, "settle pending drop failed. See data plane logs")
 		assert.NotContains(t, err.Error(), "10.0.4.17")
 		assert.NotContains(t, err.Error(), "Access denied")
 		assert.Equal(t, 1, answering.calls)

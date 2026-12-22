@@ -2,6 +2,7 @@ package templates
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -109,11 +110,7 @@ func RenderFailureLogs(groups []LogGroupData, available int) string {
 	omitted := 0
 	hasOlder := droppedGroups > 0
 	for i, group := range groups {
-		lines := make([]string, len(group.Entries))
-		for j, entry := range group.Entries {
-			lines[j] = formatLogEntryLine(entry)
-		}
-		lines, dropped := trimLogLinesToBudget(lines, share)
+		lines, dropped := recentLogLinesWithinBudget(group.Entries, share)
 		omitted += dropped
 		hasOlder = hasOlder || group.HasOlder
 		total += len(lines)
@@ -342,26 +339,32 @@ func LogLevelTag(level string) string {
 	}
 }
 
-// trimLogLinesToBudget drops the earliest lines until the joined block fits
-// the budget, returning the kept lines and how many were dropped. The newest
-// lines always survive; when the last remaining line alone exceeds the budget
-// (a single enormous engine error message), it is truncated to fit rather than
-// carried oversize — the block must never exceed the budget.
-func trimLogLinesToBudget(lines []string, budget int) ([]string, int) {
+// recentLogLinesWithinBudget formats the newest entries that fit the budget,
+// oldest first, and returns how many earlier entries it left out. The newest
+// line always survives; when it alone exceeds the budget (a single enormous
+// engine error message), it is truncated to fit rather than carried oversize,
+// since the block must never exceed the budget. It formats from the newest
+// entry back and stops once the budget is spent, so an account with far more
+// lines than its share never formats or redacts the lines it would drop.
+func recentLogLinesWithinBudget(entries []LogEntryData, budget int) ([]string, int) {
+	if len(entries) == 0 {
+		return nil, 0
+	}
+	var newestFirst []string
 	total := 0
-	for _, line := range lines {
+	for i := len(entries) - 1; i >= 0; i-- {
+		line := formatLogEntryLine(entries[i])
+		if total+len(line)+1 > budget {
+			if len(newestFirst) == 0 {
+				newestFirst = append(newestFirst, truncateToBytes(line, budget-len("…")-1)+"…")
+			}
+			break
+		}
+		newestFirst = append(newestFirst, line)
 		total += len(line) + 1
 	}
-	omitted := 0
-	for total > budget && len(lines) > 1 {
-		total -= len(lines[0]) + 1
-		lines = lines[1:]
-		omitted++
-	}
-	if len(lines) == 1 && total > budget {
-		lines[0] = truncateToBytes(lines[0], budget-len("…")-1) + "…"
-	}
-	return lines, omitted
+	slices.Reverse(newestFirst)
+	return newestFirst, len(entries) - len(newestFirst)
 }
 
 // truncateToBytes cuts text to at most maxBytes without splitting a UTF-8

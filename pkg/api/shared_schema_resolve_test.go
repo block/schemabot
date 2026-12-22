@@ -55,7 +55,8 @@ func TestServiceResolveNamespaces(t *testing.T) {
 		}}
 		_, err := twoDeploymentService(t, eu, &mockTernClient{}).ResolveNamespaces(t.Context(), "testapp", "production", member, []string{"shop"})
 		require.ErrorIs(t, err, tern.ErrResolveNamespacesUnimplemented)
-		assert.ErrorContains(t, err, `the data plane of deployment "eu" cannot report which schemas the namespaces of database "testapp" address on target "testapp". Upgrade that data plane`)
+		assert.ErrorContains(t, err, `the data plane of deployment "eu" cannot report which schemas the namespaces of database "testapp" address on target "testapp" (`)
+		assert.ErrorContains(t, err, `). Upgrade that data plane`)
 	})
 
 	t.Run("a data plane whose engine cannot answer", func(t *testing.T) {

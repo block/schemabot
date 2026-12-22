@@ -7,14 +7,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1030,7 +1029,7 @@ func TestSchemaPathsChangedSinceMergeBaseFollowsDiscoveredSymlinks(t *testing.T)
 			}
 			for sha, target := range tt.links {
 				mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/"+sha, func(w http.ResponseWriter, _ *http.Request) {
-					require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{Content: new(target), Encoding: new("utf-8")}))
+					require.NoError(t, json.NewEncoder(w).Encode(gh.Blob{Content: target, Encoding: new("utf-8")}))
 				})
 			}
 			schemaPaths := tt.schemaPaths
@@ -1100,11 +1099,7 @@ func setupRateLimitedTestGitHubServer(t *testing.T) (*gh.Client, *http.ServeMux)
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(&http.Client{Transport: newGitHubRateLimitTransport(http.DefaultTransport)})
-	client.DisableRateLimitCheck = true
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newGitHubClient(t, gh.WithTransport(newGitHubRateLimitTransport(http.DefaultTransport)), gh.WithDisableRateLimitCheck(), gh.WithURLs(new(server.URL+"/"), nil))
 
 	return client, mux
 }

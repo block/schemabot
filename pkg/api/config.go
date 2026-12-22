@@ -500,6 +500,8 @@ const (
 	// purged delivery run as a first delivery. It also clears what the webhook
 	// reconciler reads with its default lookback; a raised lookback is checked
 	// in serve.Build, which is where the lookback is resolved.
+	//
+	// Documented in docs/webhook-recovery.md (How a delivery moves through the inbox); update it in the same change.
 	MinStorageRetentionWebhookEvents = 72 * time.Hour
 
 	// MinStorageRetentionApplyLogs bounds storage_retention.apply_logs from
@@ -545,8 +547,8 @@ func (c *ServerConfig) StorageRetentionWebhookEvents() (time.Duration, error) {
 		return 0, err
 	}
 	if window < MinStorageRetentionWebhookEvents {
-		return 0, fmt.Errorf("storage_retention.webhook_events is %s, shorter than the %s GitHub keeps a delivery redeliverable: "+
-			"a redelivery of a purged delivery would run its side effects again; set storage_retention.webhook_events to at least %s",
+		return 0, fmt.Errorf("storage_retention.webhook_events is %s, shorter than the %s GitHub keeps a delivery redeliverable. "+
+			"A redelivery of a purged delivery would run its side effects again. Set storage_retention.webhook_events to at least %s",
 			window, MinStorageRetentionWebhookEvents, MinStorageRetentionWebhookEvents)
 	}
 	return window, nil
@@ -565,8 +567,8 @@ func (c *ServerConfig) StorageRetentionApplyLogs() (time.Duration, bool, error) 
 		return 0, false, err
 	}
 	if window < MinStorageRetentionApplyLogs {
-		return 0, false, fmt.Errorf("storage_retention.apply_logs is %s, shorter than the %s the missing-summary repair still reads an apply's failure log lines for; "+
-			"set storage_retention.apply_logs to at least %s",
+		return 0, false, fmt.Errorf("storage_retention.apply_logs is %s, shorter than the %s the missing-summary repair still reads an apply's failure log lines for. "+
+			"Set storage_retention.apply_logs to at least %s",
 			window, MinStorageRetentionApplyLogs, MinStorageRetentionApplyLogs)
 	}
 	return window, true, nil
@@ -1141,7 +1143,7 @@ func resolveConfiguredPreviousSecret(key, ref string) (string, error) {
 		return "", fmt.Errorf("resolve %s: %w", key, err)
 	}
 	if secret == "" {
-		return "", fmt.Errorf("%s is set but resolved to an empty value; set it to the secret being rotated out, or remove it", key)
+		return "", fmt.Errorf("%s is set but resolved to an empty value. Set it to the secret being rotated out, or remove it", key)
 	}
 	return secret, nil
 }
@@ -1151,10 +1153,10 @@ func resolveConfiguredPreviousSecret(key, ref string) (string, error) {
 // only one accepted.
 func (g *GitHubConfig) validatePreviousWebhookSecrets(scope string) error {
 	if g.PreviousWebhookSecret != "" && g.WebhookSecret == "" {
-		return fmt.Errorf("%s: previous-webhook-secret is set but webhook-secret is not; set webhook-secret to the new secret", scope)
+		return fmt.Errorf("%s: previous-webhook-secret is set but webhook-secret is not. Set webhook-secret to the new secret", scope)
 	}
 	if g.PreviousRepoWebhookSecret != "" && g.RepoWebhookSecret == "" {
-		return fmt.Errorf("%s: previous-repo-webhook-secret is set but repo-webhook-secret is not; set repo-webhook-secret to the new secret", scope)
+		return fmt.Errorf("%s: previous-repo-webhook-secret is set but repo-webhook-secret is not. Set repo-webhook-secret to the new secret", scope)
 	}
 	return nil
 }
@@ -1653,6 +1655,23 @@ type DatabaseConfig struct {
 	// must never move into repo-editable configuration, where a database team
 	// could grant themselves direct write with a self-merged PR.
 	OperatorGroups []string `yaml:"operator_groups,omitempty"`
+
+	// ControlGroups are forwarded identity groups (see auth.forward_auth)
+	// whose members may run the control commands (stop, start, cutover,
+	// cancel, release, revert and skip-revert) from the direct API/CLI
+	// against this database only, in every environment the database has.
+	// These commands act on an apply that was already reviewed and approved,
+	// so the grant carries no plan or apply access and needs no
+	// auth.forward_auth.operator_environments entry. Two of them still reach
+	// further than a stop: release lets a rollout paused after a failed
+	// deployment go on to its remaining deployments, and skip-revert gives up
+	// the revert window for good. Members also get the read tier. The grant
+	// needs a verified identity, so the loopback break-glass lane never uses
+	// it. Requires auth type "forward_auth".
+	//
+	// Like OperatorGroups, these are server-instance values owned by the
+	// platform operator, never repo-editable configuration.
+	ControlGroups []string `yaml:"control_groups,omitempty"`
 
 	// ReviewPolicy opts this database into the review gate on this server
 	// instance when the instance-wide review_policy leaves it off. It can
@@ -2491,7 +2510,7 @@ func (e *TargetEntry) UnmarshalYAML(node *yaml.Node) error {
 			return fmt.Errorf("line %d: decode targets entry: %w", node.Line, err)
 		}
 		if namespacesKey != nil && entry.Namespaces == nil {
-			return fmt.Errorf("line %d: targets entry %q has a namespaces key with no list; list the namespaces the target holds, or omit the key to cover every namespace the schema files declare", namespacesKey.Line, entry.Target)
+			return fmt.Errorf("line %d: targets entry %q has a namespaces key with no list. List the namespaces the target holds, or omit the key to cover every namespace the schema files declare", namespacesKey.Line, entry.Target)
 		}
 		*e = TargetEntry(entry)
 		return nil
@@ -2603,10 +2622,10 @@ func resolveTargetList(what, target string, targets []TargetEntry) ([]TargetEntr
 			return nil, fmt.Errorf("%s targets entry %d is empty", what, i)
 		}
 		if strings.Contains(t, storage.OperationKeyDelimiter) {
-			return nil, fmt.Errorf("%s targets entry %d %q contains reserved delimiter %q; a target's name leads the operation keys of the members that address it, so it cannot contain the character that separates their components", what, i, t, storage.OperationKeyDelimiter)
+			return nil, fmt.Errorf("%s targets entry %d %q contains reserved delimiter %q. A target's name leads the operation keys of the members that address it, so it cannot contain the character that separates their components", what, i, t, storage.OperationKeyDelimiter)
 		}
 		if seen[t] {
-			return nil, fmt.Errorf("%s lists target %q more than once; a rollout member is identified by its deployment and target together, so one deployment cannot address the same target twice", what, t)
+			return nil, fmt.Errorf("%s lists target %q more than once. A rollout member is identified by its deployment and target together, so one deployment cannot address the same target twice", what, t)
 		}
 		seen[t] = true
 	}
@@ -2622,7 +2641,7 @@ func validateTargetNamespaces(what string, namespaces []string) error {
 		return nil
 	}
 	if len(namespaces) == 0 {
-		return fmt.Errorf("%s namespaces list is empty; omit it to cover every namespace the schema files declare", what)
+		return fmt.Errorf("%s namespaces list is empty. Omit it to cover every namespace the schema files declare", what)
 	}
 	seen := make(map[string]bool, len(namespaces))
 	for i, namespace := range namespaces {
@@ -2630,7 +2649,7 @@ func validateTargetNamespaces(what string, namespaces []string) error {
 			return fmt.Errorf("%s namespaces entry %d is empty", what, i)
 		}
 		if strings.Contains(namespace, storage.OperationKeyDelimiter) {
-			return fmt.Errorf("%s namespaces entry %d %q contains reserved delimiter %q; a namespace is a component of the operation keys of the work it holds, so it cannot contain the character that separates their components", what, i, namespace, storage.OperationKeyDelimiter)
+			return fmt.Errorf("%s namespaces entry %d %q contains reserved delimiter %q. A namespace is a component of the operation keys of the work it holds, so it cannot contain the character that separates their components", what, i, namespace, storage.OperationKeyDelimiter)
 		}
 		if seen[namespace] {
 			return fmt.Errorf("%s lists namespace %q more than once", what, namespace)
@@ -2659,7 +2678,7 @@ func LoadServerConfig() (*ServerConfig, error) {
 	path := os.Getenv(ConfigFileEnvVar)
 	switch {
 	case inlineSet && path != "":
-		return nil, fmt.Errorf("both %s and %s are set; set only one", ConfigEnvVar, ConfigFileEnvVar)
+		return nil, fmt.Errorf("both %s and %s are set. Set only one", ConfigEnvVar, ConfigFileEnvVar)
 	case inlineSet:
 		if strings.TrimSpace(inline) == "" {
 			return nil, fmt.Errorf("%s is set but empty", ConfigEnvVar)
@@ -2697,7 +2716,7 @@ func ParseServerConfig(data []byte) (*ServerConfig, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&config); err != nil {
 		if key, ok := removedSpiritKey(data); ok {
-			return nil, fmt.Errorf("invalid config: spirit.%s was removed: Spirit now chooses this itself; delete the key from the spirit block: %w", key, err)
+			return nil, fmt.Errorf("invalid config: spirit.%s was removed, because Spirit now chooses this itself (%w). Delete the key from the spirit block", key, err)
 		}
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
@@ -2775,7 +2794,7 @@ func (c *ServerConfig) ValidateExperimentalStrata() error {
 	}
 	check := func(location, databaseType string) error {
 		if strings.ToLower(strings.TrimSpace(databaseType)) == storage.DatabaseTypeStrata {
-			return fmt.Errorf("%s: Strata is experimental; set experimental-strata-enabled: true in the server configuration to enable it", location)
+			return fmt.Errorf("%s: Strata is experimental. Set experimental-strata-enabled: true in the server configuration to enable it", location)
 		}
 		return nil
 	}
@@ -2943,7 +2962,7 @@ func (c *ServerConfig) Validate() error {
 			if c.ExperimentalStrataEnabled {
 				types = "mysql, postgres, vitess, or strata (experimental)"
 			}
-			return fmt.Errorf("database %q has invalid type %q; choose %s", name, dbConfig.Type, types)
+			return fmt.Errorf("database %q has invalid type %q. Choose %s", name, dbConfig.Type, types)
 		}
 		if len(dbConfig.Environments) == 0 {
 			return fmt.Errorf("database %q has no environments configured", name)
@@ -3002,7 +3021,7 @@ func (c *ServerConfig) Validate() error {
 				}
 			}
 			if envConfig.TableOwner != "" && !hasDSN {
-				return fmt.Errorf("database %q environment %q sets table_owner without a local dsn; set table_owner on the target instead", name, env)
+				return fmt.Errorf("database %q environment %q sets table_owner without a local dsn. Set table_owner on the target instead", name, env)
 			}
 			switch {
 			case hasDSN && (hasScalarRouting || hasMapRouting):
@@ -3066,6 +3085,9 @@ func (c *ServerConfig) Validate() error {
 	}
 
 	if err := c.validateOperatorScoping(); err != nil {
+		return err
+	}
+	if err := c.validateControlScoping(); err != nil {
 		return err
 	}
 	if err := c.validateFreeze(); err != nil {
@@ -3288,7 +3310,7 @@ func (a *AuthConfig) Validate() error {
 	// Tokens under another type would be ignored, leaving the API to that
 	// type's rules, which for "none" means open to every caller.
 	if len(a.Tokens) > 0 && a.Type != "token" {
-		return fmt.Errorf("auth.tokens is set but auth.type is %q; set auth.type: token to use the tokens, or remove them", a.Type)
+		return fmt.Errorf("auth.tokens is set but auth.type is %q. Set auth.type: token to use the tokens, or remove them", a.Type)
 	}
 	switch a.Type {
 	case "", "none":
@@ -3573,7 +3595,7 @@ func (c *ServerConfig) validateNoLocalRemoteRouteCollision() error {
 			if remoteEnvironments[environment] == "" {
 				continue
 			}
-			return fmt.Errorf("database %q environment %q uses a local dsn but tern_deployments also defines deployment %q for that environment; rename the database or deployment to avoid ambiguous routing", database, environment, database)
+			return fmt.Errorf("database %q environment %q uses a local dsn but tern_deployments also defines deployment %q for that environment. Rename the database or deployment to avoid ambiguous routing", database, environment, database)
 		}
 	}
 	return nil
@@ -3595,7 +3617,7 @@ func (c *ServerConfig) validateGitHubAppsConfig() error {
 	hasApps := c.Apps != nil
 
 	if hasGitHub && hasApps {
-		return fmt.Errorf("github: and apps: are mutually exclusive; configure one or the other")
+		return fmt.Errorf("github: and apps: are mutually exclusive. Configure one or the other")
 	}
 
 	if hasGitHub {
@@ -3631,7 +3653,7 @@ func (c *ServerConfig) validateGitHubAppsConfig() error {
 				return fmt.Errorf("app %q missing webhook-secret", name)
 			}
 			if app.PreviousRepoWebhookSecret != "" {
-				return fmt.Errorf("app %q sets previous-repo-webhook-secret, but repository webhooks are not served when apps: is configured; remove it", name)
+				return fmt.Errorf("app %q sets previous-repo-webhook-secret, but repository webhooks are not served when apps: is configured. Remove it", name)
 			}
 			if err := validateUniqueNames(fmt.Sprintf("app %q trusted-check-app-slugs", name), app.TrustedCheckAppSlugs); err != nil {
 				return err
@@ -3668,7 +3690,7 @@ func (c *ServerConfig) validateGitHubAppsConfig() error {
 // typo: a reserve below zero would hold nothing back.
 func (g GitHubConfig) validateQuotaReserve(context string) error {
 	if g.QuotaReserve < 0 {
-		return fmt.Errorf("%s quota-reserve must not be negative, got %d; set 0 to disable the reserve", context, g.QuotaReserve)
+		return fmt.Errorf("%s quota-reserve must not be negative, got %d. Set 0 to disable the reserve", context, g.QuotaReserve)
 	}
 	return nil
 }
@@ -3684,7 +3706,7 @@ func (g GitHubConfig) validatePromotionCheckName(context string) error {
 		return nil
 	}
 	if len(g.TrustedCheckAppSlugs) == 0 {
-		return fmt.Errorf("%s sets promotion-check-name %q, which differs from its own check-name base %q, but trusted-check-app-slugs is empty; the promotion gate only accepts that Check Run from a trusted sibling App, so every apply would be blocked", context, name, g.CheckRunNameBase())
+		return fmt.Errorf("%s sets promotion-check-name %q, which differs from its own check-name base %q, but trusted-check-app-slugs is empty. The promotion gate only accepts that Check Run from a trusted sibling App, so every apply would be blocked", context, name, g.CheckRunNameBase())
 	}
 	return nil
 }
@@ -3707,7 +3729,7 @@ func (c *ServerConfig) validateDatabaseEnvironmentOrder(name string, db Database
 	}
 	for env := range db.Environments {
 		if !slices.Contains(db.EnvironmentOrder, env) {
-			return fmt.Errorf("database %q environment %q is configured but missing from the database environment_order; applies to it will be blocked as unlisted", name, env)
+			return fmt.Errorf("database %q environment %q is configured but missing from the database environment_order. Applies to it will be blocked as unlisted", name, env)
 		}
 	}
 	for _, env := range db.EnvironmentOrder {
@@ -3715,7 +3737,7 @@ func (c *ServerConfig) validateDatabaseEnvironmentOrder(name string, db Database
 			continue
 		}
 		if _, ok := db.Environments[env]; !ok {
-			return fmt.Errorf("database %q environment_order lists %q but the database does not configure it; applies to later environments will wait on a prior check that can never exist", name, env)
+			return fmt.Errorf("database %q environment_order lists %q but the database does not configure it. Applies to later environments will wait on a prior check that can never exist", name, env)
 		}
 	}
 	return nil
@@ -3789,7 +3811,7 @@ func (c *ServerConfig) validateRequiredChecksNotAggregate() error {
 	for _, name := range c.RequiredChecks {
 		for _, base := range bases {
 			if isAggregateCheckName(name, base) {
-				return fmt.Errorf("required_checks entry %q names SchemaBot's own aggregate check (base %q); SchemaBot checks are excluded from the passing-checks gate, so this entry would never be enforced", name, base)
+				return fmt.Errorf("required_checks entry %q names SchemaBot's own aggregate check (base %q). SchemaBot checks are excluded from the passing-checks gate, so this entry would never be enforced", name, base)
 			}
 		}
 	}
@@ -3918,7 +3940,7 @@ func (c *ServerConfig) ResolveDatabaseTarget(database, environment string) (rout
 		return routing.ExecutionTarget{}, err
 	}
 	if len(targets) != 1 {
-		return routing.ExecutionTarget{}, fmt.Errorf("database %q environment %q resolves to %d deployments; use ResolveDatabaseTargets", database, environment, len(targets))
+		return routing.ExecutionTarget{}, fmt.Errorf("database %q environment %q resolves to %d deployments. Use ResolveDatabaseTargets", database, environment, len(targets))
 	}
 	return targets[0], nil
 }
@@ -4694,7 +4716,7 @@ func (c *ServerConfig) StorageSchemaDSNFor(poolDSN string) (string, error) {
 		return "", fmt.Errorf("storage dsn: %w", err)
 	}
 	if schemaTarget != poolTarget {
-		return "", fmt.Errorf("storage.schema_dsn names %s but storage.dsn names %s; both must name the same storage database", schemaTarget, poolTarget)
+		return "", fmt.Errorf("storage.schema_dsn names %s but storage.dsn names %s. Both must name the same storage database", schemaTarget, poolTarget)
 	}
 	return schemaDSN, nil
 }
@@ -4745,7 +4767,7 @@ func (c StorageConfig) validateLocalDSNConfig(context string) error {
 	// driver can parse, so the combination fails at validation instead of at
 	// the first connection attempt.
 	if dialect != schema.DialectMySQL && c.DSNFrom != nil {
-		return fmt.Errorf("%s dsn_from builds a MySQL DSN and is not supported with dialect %q; use dsn", context, dialect)
+		return fmt.Errorf("%s dsn_from builds a MySQL DSN and is not supported with dialect %q. Use dsn", context, dialect)
 	}
 	// On PostgreSQL the same host and database can still resolve to another
 	// schema (search_path, role defaults), and the pool's session affinity is
@@ -4759,7 +4781,7 @@ func (c StorageConfig) validateLocalDSNConfig(context string) error {
 	// leave the two naming different databases and stop every instance at
 	// startup, so the combination is refused at config load.
 	if c.SchemaDSN != "" && c.DSNFrom != nil {
-		return fmt.Errorf("%s cannot configure schema_dsn with dsn_from; set dsn instead of dsn_from to use schema_dsn", context)
+		return fmt.Errorf("%s cannot configure schema_dsn with dsn_from. Set dsn instead of dsn_from to use schema_dsn", context)
 	}
 	return c.Pool.Validate(context)
 }
@@ -4985,17 +5007,17 @@ func (c *DSNFromConfig) Validate(context, databaseType string) error {
 	switch schema.DialectForDatabaseType(databaseType) {
 	case schema.DialectMySQL:
 		if c.ConfigPaths.DBName != "" {
-			return fmt.Errorf("%s dsn_from config_paths.dbname is only supported for postgres databases; use config_paths.database", context)
+			return fmt.Errorf("%s dsn_from config_paths.dbname is only supported for postgres databases. Use config_paths.database", context)
 		}
 	case schema.DialectPostgres:
 		if c.ConfigPaths.Database != "" {
-			return fmt.Errorf("%s dsn_from config_paths.database is not supported for postgres databases; use config_paths.dbname", context)
+			return fmt.Errorf("%s dsn_from config_paths.database is not supported for postgres databases. Use config_paths.dbname", context)
 		}
 		if err := inventory.ValidatePostgresDSNParams(c.Params); err != nil {
 			return fmt.Errorf("%s dsn_from: %w", context, err)
 		}
 	default:
-		return fmt.Errorf("%s dsn_from is not supported with database type %q; use dsn", context, databaseType)
+		return fmt.Errorf("%s dsn_from is not supported with database type %q. Use dsn", context, databaseType)
 	}
 	return nil
 }
