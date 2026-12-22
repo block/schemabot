@@ -304,7 +304,7 @@ func (h *Handler) planRemovedSchemaTarget(ctx context.Context, client *ghclient.
 // errors or a refusal, and no rollout member has work, or drift from it.
 func planProvesTargetMatches(databaseType string, planResp *apitypes.PlanResponse, drift reviewDriftOutcome) bool {
 	ranClean := !planNarrowed(planResp) && len(planResp.Errors) == 0 && !planRefusalFailsCheck(databaseType, planResp)
-	return ranClean && !drift.blocks() && !planResp.HasChanges() && drift.work.pending == 0
+	return ranClean && rolloutDecision(drift, nil, planResp) == api.RolloutUpToDate
 }
 
 // removedSchemaRequest reads row's database's schema files at its head. The

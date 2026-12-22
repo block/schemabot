@@ -169,16 +169,16 @@ comment says the change was not applied. The comment lists up to ten freezes
 and counts the rest. The API answers `409`; see
 [read a refusal](#read-a-refusal).
 
-A pull request warns you sooner. When a freeze covers the change, the plan
-comment names it above the DDL, before anyone comments an apply, and its apply
-command already carries `--override "<why it can't wait>"`. Replace the
-placeholder with your reason: SchemaBot refuses a reason still in angle
-brackets, so a command pasted unedited never overrides a freeze. A freeze that
-is scheduled but has not started is named with when it starts, so you can
-apply, and let the change finish, before it does. The notice only informs: the
-apply checks the freezes again, and that check decides. If an apply is refused
-for an unsafe change first, the retry command it offers carries `--override`
-too.
+A pull request warns you sooner. When a freeze in effect covers the change,
+the plan comment names it above the DDL, before anyone comments an apply, and
+its apply command already carries `--override "<why it can't wait>"`. Replace
+the placeholder with your reason: SchemaBot refuses a reason still in angle
+brackets, so a command pasted unedited never overrides a freeze. An upcoming
+freeze is named below the plan, just above the apply command, with the time
+it starts. An apply that starts before the freeze keeps running through it.
+The notice only informs: the apply checks the freezes again, and that check
+decides. If an apply is refused for an unsafe change first, the retry command
+it offers carries `--override` too.
 
 `schemabot plan` warns you the same way. Under the plan, it names the freezes
 in effect and those scheduled, and says to apply with `--override "<reason>"`

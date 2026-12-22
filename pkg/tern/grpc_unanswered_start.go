@@ -139,7 +139,7 @@ func (c *GRPCClient) startRemoteDeferredDeploy(ctx context.Context, scope applyT
 	if taken {
 		return nil
 	}
-	if _, err := c.client.Start(ctx, &ternv1.StartRequest{ApplyId: remoteID, Environment: apply.Environment}); err != nil {
+	if err := remoteStartAnswer(c.client.Start(ctx, &ternv1.StartRequest{ApplyId: remoteID, Environment: apply.Environment, CommandId: remoteStartCommandID(send.request)})); err != nil {
 		if isStartOutcomeUnknownError(err) {
 			return c.holdUnansweredRemoteStart(ctx, send, err)
 		}

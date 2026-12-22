@@ -131,19 +131,9 @@ func progressUnit(tables []TableProgressData) string {
 	return "statement"
 }
 
-// changesTable reports whether a row's statement changes a table. A row with
-// no recorded action predates the action column and is read as a table, as it
-// always was.
+// changesTable reports whether a row's statement changes a table.
 func changesTable(t TableProgressData) bool {
-	if t.ChangeType == "" {
-		return true
-	}
-	switch ddl.OpToStatementType(t.ChangeType) {
-	case ddl.StatementCreateTable, ddl.StatementAlterTable, ddl.StatementDropTable,
-		ddl.StatementRenameTable, ddl.StatementTruncateTable:
-		return true
-	}
-	return false
+	return presentation.ChangesTable(t.ChangeType)
 }
 
 // countReadyForCutover returns how many rows are parked at the cutover
@@ -1646,7 +1636,7 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 			writeCutoverFooterAction(sb, "To proceed with cutover:", "this cutover", data.ApplyID, data.Environment, data.Tenant, data.CutoverFreeze)
 		} else {
 			sb.WriteString("\n---\n\n")
-			sb.WriteString("SchemaBot triggers cutover automatically — no action needed.\n")
+			sb.WriteString("SchemaBot runs the cutover automatically. No action is needed.\n")
 		}
 	case state.Apply.Recovering:
 		sb.WriteString("\n---\n\n")
@@ -1688,7 +1678,7 @@ func writeApplyFooter(sb *strings.Builder, data ApplyStatusCommentData) {
 		fmt.Fprintf(sb, "\nTo revert:\n```\n%s\n```\n", AppendTenantFlag(fmt.Sprintf("schemabot revert %s -e %s", data.ApplyID, data.Environment), data.Tenant))
 	case state.Apply.SkippingRevert:
 		sb.WriteString("\n---\n\n")
-		sb.WriteString("Skip-revert was requested — closing the revert window and making this schema change permanent. This can no longer be reverted.\n")
+		sb.WriteString("Skip-revert was requested. SchemaBot is closing the revert window and making this schema change permanent. This can no longer be reverted.\n")
 	}
 }
 
@@ -1760,9 +1750,9 @@ func writeSummaryCompleted(sb *strings.Builder, data ApplyStatusCommentData, tot
 func completedOutcomeMessage(singular, rollback bool) string {
 	if rollback {
 		if singular {
-			return "Rolled back successfully — the schema change has been reverted."
+			return "Rolled back successfully. The schema change has been reverted."
 		}
-		return "Rolled back successfully — the schema changes have been reverted."
+		return "Rolled back successfully. The schema changes have been reverted."
 	}
 	if singular {
 		return "Applied successfully — your schema change is live!"
@@ -1813,18 +1803,34 @@ const failedRollbackFooterLabel = presentation.RollbackFailedLeftInPlace +
 	" Push, then run:"
 
 // failedFooterLabel is the label over the command that recovers a failed
-// apply: a retry, or for a rollback the steps that finish the undo.
-func failedFooterLabel(rollback bool) string {
+// apply: a retry, or for a rollback the steps that finish the undo. rows say
+// what the failed apply already changed; nil leaves that out.
+func failedFooterLabel(rollback bool, rows []presentation.RetryRow) string {
 	if rollback {
 		return failedRollbackFooterLabel
 	}
-	return presentation.RetryLabel + ":"
+	return presentation.RetryLabel(presentation.RetryScope(rows, ui.CodeSpan)) + ":"
+}
+
+// retryRows reads the comment's tables for the retry guidance. A table
+// whose constraints were removed is not done: its change is not whole.
+func retryRows(tables []TableProgressData) []presentation.RetryRow {
+	rows := make([]presentation.RetryRow, len(tables))
+	for i, t := range tables {
+		rows[i] = presentation.RetryRow{
+			Namespace:  t.Namespace,
+			Table:      t.TableName,
+			ChangeType: t.ChangeType,
+			Done:       state.NormalizeTaskStatus(t.Status) == state.Task.Completed && !t.ConstraintsRemoved,
+		}
+	}
+	return rows
 }
 
 // writeFailedFooterAction writes the command that recovers a failed apply.
 func writeFailedFooterAction(sb *strings.Builder, data ApplyStatusCommentData) {
 	command := AppendTenantFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.Tenant)
-	writeMemberFooterAction(sb, data, failedFooterLabel(data.Rollback), command)
+	writeMemberFooterAction(sb, data, failedFooterLabel(data.Rollback, retryRows(data.Tables)), command)
 }
 
 // writeTablesStoppedAtCutover explains, under a failed apply's error, the

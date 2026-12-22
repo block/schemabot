@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 362 functions over the limit, 4559 branches over it in total. Both should only go down.
+# Progress: 362 functions over the limit, 4491 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -104,7 +104,7 @@ pkg/cmd/commands/status.go StatusCmd.Run 17
 pkg/cmd/commands/stop.go StopCmd.Run 17
 pkg/cmd/commands/storage_schema.go StorageApplyCmd.Run 21
 pkg/cmd/commands/unlock.go UnlockCmd.Run 27
-pkg/cmd/commands/watch_tui.go WatchModel.Update 62
+pkg/cmd/commands/watch_tui.go WatchModel.Update 59
 pkg/cmd/commands/watch_tui_view.go WatchModel.progressSections 94
 pkg/cmd/internal/templates/pending_drop_restore.go WritePendingDropRestore 19
 pkg/cmd/internal/templates/plan.go WritePlanHeader 16
@@ -134,7 +134,7 @@ pkg/engine/planetscale/branch.go Engine.diffKeyspace 19
 pkg/engine/planetscale/branch_cleanup.go Engine.ReclaimCancelledResumeState 16
 pkg/engine/planetscale/plan.go Engine.Plan 17
 pkg/engine/planetscale/planetscale.go deployStateToMessage 19
-pkg/engine/planetscale/progress.go Engine.Progress 34
+pkg/engine/planetscale/progress.go Engine.Progress 32
 pkg/engine/planetscale/progress.go Engine.showVitessMigrationsForKeyspace 19
 pkg/engine/planetscale/progress.go aggregateShardProgress 27
 pkg/engine/planetscale/progress.go selectSchemaChangeContext 17
@@ -294,12 +294,12 @@ pkg/vschema/mutations.go Mutations 17
 pkg/webhook/actor_authorization.go Handler.authorizeConfiguredDatabaseActor 20
 pkg/webhook/aggregate_scope.go Handler.discoverAggregatePRScope 27
 pkg/webhook/apply_check_records.go Handler.updateCheckRecordForApplyStart 19
-pkg/webhook/apply_execute.go Handler.executeApply 93
+pkg/webhook/apply_execute.go Handler.executeApply 91
 pkg/webhook/apply_execute.go dispatchErrorMessage 18
 pkg/webhook/apply_execute.go newlyDirectChanges 19
 pkg/webhook/apply_execute.go targetPlanDriftEntries 17
-pkg/webhook/apply_handlers.go Handler.applyCommandCore 123
-pkg/webhook/apply_handlers.go Handler.applyConfirmCommandCore 46
+pkg/webhook/apply_handlers.go Handler.applyCommandCore 89
+pkg/webhook/apply_handlers.go Handler.applyConfirmCommandCore 19
 pkg/webhook/apply_handlers.go Handler.unlockCommandCore 39
 pkg/webhook/apply_pr_plan_drift.go unsafeChangesNotShown 21
 pkg/webhook/check_aggregate_render.go Handler.refreshAggregateRolloutCounts 23
