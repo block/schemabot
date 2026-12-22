@@ -85,6 +85,15 @@ func sameObjects(a, b storage.TableChange) bool {
 	return SameStatement(a, b) && maps.Equal(a.Metadata, b.Metadata)
 }
 
+// memberWorkDifferenceAndTables reports MemberWorkDifference and, only when
+// the difference is WorkObjects, the tables ObjectsChangedSinceReview names.
+func memberWorkDifferenceAndTables(pinned, current *storage.Plan) (WorkDifference, []string) {
+	if difference := MemberWorkDifference(pinned, current); difference != WorkObjects {
+		return difference, nil
+	}
+	return WorkObjects, ObjectsChangedSinceReview(pinned, current)
+}
+
 // ObjectsChangedSinceReview returns, sorted, the tables on which current runs a
 // statement that reviewed also ran but with an engine record of its objects
 // that reviewed never carried for it. A statement reviewed did not run is not
