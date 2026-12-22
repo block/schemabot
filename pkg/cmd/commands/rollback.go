@@ -169,26 +169,23 @@ func (cmd *RollbackCmd) run(ctx context.Context, g *Globals) error {
 		return fmt.Errorf("check lock: %w", err)
 	}
 	if existingLock != nil && existingLock.Owner != owner {
-		templates.WriteLockConflict(templates.LockConflictData{
-			Database:     database,
-			DatabaseType: dbType,
-			Owner:        existingLock.Owner,
-			Repository:   existingLock.Repository,
-			PullRequest:  existingLock.PullRequest,
-			CreatedAt:    existingLock.CreatedAt,
-		})
-		return fmt.Errorf("database is locked")
+		return refuseHeldLock(database, dbType, existingLock)
 	}
 
 	var lockCreated bool
 	var lockID int64
+	// answered is the lock the server answered with: the lock taken, or, when
+	// another owner holds the database, that owner's lock.
+	var answered *client.LockInfo
 	err = withLoading("Acquiring database lock...", cmd.Output != OutputFormatJSON, func() error {
-		acquired, created, lockErr := client.AcquireLock(ep, database, dbType, owner, "", 0)
-		lockCreated, lockID = created, acquiredLockID(acquired)
+		var created bool
+		var lockErr error
+		answered, created, lockErr = client.AcquireLock(ep, database, dbType, owner, "", 0)
+		lockCreated, lockID = created, acquiredLockID(answered)
 		return lockErr
 	})
 	if errors.Is(err, client.ErrLockHeld) {
-		return fmt.Errorf("database is locked by another user")
+		return refuseHeldLock(database, dbType, answered)
 	}
 	if client.ServerMayHaveActed(err) {
 		return reportUnansweredLockAcquire(ep, database, dbType, owner, existingLock, cmd.Output != OutputFormatJSON, err)

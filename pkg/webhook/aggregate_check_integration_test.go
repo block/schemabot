@@ -137,6 +137,7 @@ func TestE2EAggregateCheckStaleCleanup(t *testing.T) {
 	// PR info with new HEAD SHA
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
+			AuthorAssociation: new("MEMBER"),
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: new("newsha222"),
@@ -422,6 +423,7 @@ func TestE2EAggregateCheckStaleCleanupBlocksStartedApply(t *testing.T) {
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
+			AuthorAssociation: new("MEMBER"),
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: new("newsha222"),
@@ -577,9 +579,10 @@ func TestE2EPassingAggregateOnNonSchemaPR(t *testing.T) {
 			// PR info
 			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 				_ = json.NewEncoder(w).Encode(gh.PullRequest{
-					Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-					Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-					User: &gh.User{Login: new("testuser")},
+					AuthorAssociation: new("MEMBER"),
+					Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+					Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+					User:              &gh.User{Login: new("testuser")},
 				})
 			})
 
@@ -681,9 +684,10 @@ func TestE2EParticipantSilentOnNonSchemaPR(t *testing.T) {
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User: &gh.User{Login: new("testuser")},
+			AuthorAssociation: new("MEMBER"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
 		})
 	})
 
@@ -734,10 +738,11 @@ func TestE2ECheckRunRerequestReplansCurrentPR(t *testing.T) {
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			State: new("open"),
-			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User:  &gh.User{Login: new("testuser")},
+			AuthorAssociation: new("MEMBER"),
+			State:             new("open"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
 		})
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
@@ -789,10 +794,11 @@ func TestE2ECheckRunRerequestIgnoresStaleHeadSHA(t *testing.T) {
 	var fileListCalls atomic.Int64
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			State: new("open"),
-			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("newsha222")},
-			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User:  &gh.User{Login: new("testuser")},
+			AuthorAssociation: new("MEMBER"),
+			State:             new("open"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("newsha222")},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
 		})
 	})
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
@@ -847,9 +853,10 @@ func TestE2EPassingAggregateSynchronizeUpdatesNewSHA(t *testing.T) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		headSHA := currentHead.Load().(string)
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: &headSHA},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User: &gh.User{Login: new("testuser")},
+			AuthorAssociation: new("MEMBER"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: &headSHA},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
 		})
 	})
 
@@ -940,6 +947,7 @@ func TestE2EAggregateUpdateSkipsStaleHeadSHA(t *testing.T) {
 	// GitHub reports that the PR is now on a newer commit.
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
+			AuthorAssociation: new("MEMBER"),
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: new("newsha222"),
@@ -1090,9 +1098,10 @@ func TestE2EPassingAggregateOnSQLWithoutSchemabotYAML(t *testing.T) {
 	// PR info
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User: &gh.User{Login: new("testuser")},
+			AuthorAssociation: new("MEMBER"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
 		})
 	})
 
@@ -1147,9 +1156,10 @@ func TestE2EPassingAggregateWithoutAllowedEnvs(t *testing.T) {
 	// PR info
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User: &gh.User{Login: new("testuser")},
+			AuthorAssociation: new("MEMBER"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
 		})
 	})
 
@@ -1270,9 +1280,10 @@ func setupFakeGitHubHeadAndCheckRuns(t *testing.T, mux *http.ServeMux, headSHA s
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
-			Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User: &gh.User{Login: new("testuser")},
+			AuthorAssociation: new("MEMBER"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
 		})
 	})
 

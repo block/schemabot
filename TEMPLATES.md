@@ -2065,6 +2065,18 @@ Choose one:
 </details>
 
 <details>
+<summary><a name="plan-not-generated-pr-from-a-fork"></a><strong>Plan Not Generated (PR From A Fork)</strong></summary>
+
+
+## ⚠️ Plan Not Generated
+
+Automatic plans run only on a branch of this repository, or on a fork whose author is an owner, member, or collaborator. This PR comes from the fork `stranger/orders-service`, and @stranger is not an owner, member, or collaborator of this repository.
+
+An owner, member, or collaborator can comment `schemabot plan` to plan this commit. Applies follow the same rule without that exception, so to apply this change, push it to a branch of this repository and open a PR from that branch.
+
+</details>
+
+<details>
 <summary><a name="vitess-plan"></a><strong>Vitess Plan</strong></summary>
 
 
@@ -4037,7 +4049,7 @@ The targets' plans are too large to show in one comment, so each target is liste
 #### Target `us/shop_001`
 
 ⚠️ **Issues**: 1 unsafe change detected
-1. `orders`: Index `idx_legacy_001` should be made invisible before dropping
+1. `orders`: Index `idx_legacy_001` on columns (`status`) should be made invisible before dropping
 
 #### Target `us/shop_007`
 
@@ -4224,7 +4236,7 @@ ALTER TABLE `estimates`
 1. `estimates`: Unsafe operation detected: `` DROP COLUMN `held_version` ``
 
 💡 **Lint Warnings**: 1 advisory finding
-1. `estimates` in schemas `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`, `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12` on targets `us/quotes-002`, `us/quotes-003`: Index `estimates_series` should be made invisible before dropping to ensure it is not in use
+1. `estimates` in schemas `quotes_5`, `quotes_6`, `quotes_7`, `quotes_8`, `quotes_9`, `quotes_10`, `quotes_11`, `quotes_12` on targets `us/quotes-002`, `us/quotes-003`: Index `estimates_series` on columns (`quote_id`) should be made invisible before dropping to ensure it is not in use
 
 📋 **Plan**: **12** tables to alter · rolling out to all 3 targets
 
@@ -5082,6 +5094,17 @@ A stop sent after this start keeps apply `apply-a1b2c3d4e5f6` stopped. To resume
 *Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
 
 A stop was sent after this start, so SchemaBot did not run it. Apply `apply-a1b2c3d4e5f6` is now `running`. The PR progress comment shows where it is.
+</details>
+
+<details>
+<summary><a name="command-outcome-unknown"></a><strong>Command Outcome Unknown</strong></summary>
+
+
+## ⚠️ Unlock Outcome Unknown
+
+*Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
+
+SchemaBot stopped before it recorded whether this command finished. Check the latest SchemaBot comments on this PR for its result before you comment the command again.
 </details>
 
 <details>
@@ -6878,6 +6901,51 @@ Reopen this PR, or open a new PR with the schema change, and apply from there.
 This PR is already merged, so applies can no longer run from it. SchemaBot only applies schema changes from open PRs.
 
 If the schema change still needs to be applied, open a new PR with it and apply from there.
+
+</details>
+
+<details>
+<summary><a name="apply-blocked-pr-draft"></a><strong>Apply Blocked: PR Draft</strong></summary>
+
+
+## ⛔ Apply Blocked: PR Is a Draft — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR is a draft. SchemaBot applies schema changes only from PRs that are ready for review.
+
+Mark this PR ready for review, then run the command again.
+
+</details>
+
+<details>
+<summary><a name="plan-blocked-pr-from-a-fork"></a><strong>Plan Blocked: PR From A Fork</strong></summary>
+
+
+## ⛔ Plan Blocked: PR Is From a Fork — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+This PR comes from the fork `stranger/orders-service`, and @stranger is not an owner, member, or collaborator of this repository. On such a PR, a plan runs only when an owner, member, or collaborator comments `schemabot plan`.
+
+To plan this change without that, push it to a branch of this repository and open a PR from that branch.
+
+</details>
+
+<details>
+<summary><a name="apply-blocked-pr-from-a-fork"></a><strong>Apply Blocked: PR From A Fork</strong></summary>
+
+
+## ⛔ Apply Blocked: PR Is From a Fork — Staging
+
+
+*Requested by @jackjackbits at 2026-03-15 14:30:00 UTC*
+
+Applies run only on a branch of this repository, or on a fork whose author is an owner, member, or collaborator. This PR comes from the fork `stranger/orders-service`, and @stranger is not an owner, member, or collaborator of this repository.
+
+Push this change to a branch of this repository, open a PR from that branch, and apply from there.
 
 </details>
 

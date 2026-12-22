@@ -139,14 +139,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.acknowledgeCommandActPoint(repo, pr, installationID, result)
 	}
 
-	if blocked, gateErr := h.enforceOpenPR(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply command open-PR gate %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		return false, nil
-	}
-
-	if blocked, gateErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, schemaResult.Database, schemaResult.Type, environment, action.Apply, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply command actor authorization gate %s#%d: %w", repo, pr, gateErr)
+	if blocked, gateErr := h.enforcePRMayApply(ctx, client, repo, pr, installationID, action.Apply, environment, schemaResult.Database, schemaResult.Type, requestedBy, result.SuppressRetryComments); gateErr != nil {
+		return true, fmt.Errorf("apply command admission gates %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		return false, nil
 	}
@@ -489,52 +483,27 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return false, nil
 	}
 
-	// --defer-cutover only affects engine-driven statements; an apply whose
-	// every target runs only direct statements has no cutover to defer, so
-	// reject the flag instead of silently ignoring it. The apply has pinned
-	// nothing yet, so a plan that cannot be read leaves the command retryable.
+	// A refused --defer-cutover is refused before the lock is taken, so the
+	// command holds nothing and the operator re-runs it without the flag. A
+	// check that could not run leaves the command retryable.
 	if result.DeferCutover {
-		nothingToDefer, deferErr := h.deferCutoverHasNothingToDefer(ctx, planResp, environment, runsMemberWork)
-		if deferErr != nil {
-			h.logger.Error("apply rejected: could not read every target's plan to tell whether --defer-cutover has a cutover to defer",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-				"plan_id", planResp.PlanID, "error", deferErr)
-			if !result.SuppressRetryComments {
-				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-					msgOtherTargetPlansUnverified)
-			}
-			return true, fmt.Errorf("apply command defer-cutover check %s#%d: %w", repo, pr, deferErr)
-		}
-		if nothingToDefer {
+		err := h.service.RefuseDeferredCutover(ctx, api.ApplyRequest{
+			Environment: environment,
+			Options:     map[string]string{"defer_cutover": "true"},
+			Caller:      formatGitHubCaller(requestedBy, repo, pr),
+			Target:      result.Target,
+		}, planResp, runsMemberWork)
+		var refused *api.DeferredCutoverCapacityError
+		switch {
+		case err == nil:
+		case errors.Is(err, api.ErrNothingToDefer):
 			h.logger.Info("apply rejected: --defer-cutover on an apply whose every target runs only direct changes",
 				"repo", repo, "pr", pr, "database", database, "environment", environment,
 				"plan_id", planResp.PlanID, "runs_other_targets", runsMemberWork)
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
 				msgDeferCutoverAllDirect)
 			return false, nil
-		}
-		// An apply that would keep more drivers waiting at its cutover than it
-		// can have is refused before the operator is asked to confirm it, so
-		// the remedy is to re-run this command without the flag. Apply
-		// creation checks again, so this only moves the refusal earlier.
-		refused, capacityErr := h.service.DeferredCutoverCapacityRefusal(ctx, api.ApplyRequest{
-			PlanID:      planResp.PlanID,
-			Environment: environment,
-			Options:     map[string]string{"defer_cutover": "true"},
-			Caller:      formatGitHubCaller(requestedBy, repo, pr),
-			Target:      result.Target,
-		})
-		if capacityErr != nil {
-			h.logger.Error("apply rejected: could not check whether the fleet has the drivers --defer-cutover would keep waiting",
-				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-				"plan_id", planResp.PlanID, "error", capacityErr)
-			if !result.SuppressRetryComments {
-				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-					msgDeferredCutoverCapacityUnverified)
-			}
-			return true, fmt.Errorf("apply command deferred cutover capacity check %s#%d: %w", repo, pr, capacityErr)
-		}
-		if refused != nil {
+		case errors.As(err, &refused):
 			h.logger.Info("apply rejected: --defer-cutover would keep more drivers waiting at the cutover than the apply can have",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "operations", refused.Operations, "drivers", refused.Drivers,
@@ -542,6 +511,18 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
 				deferredCutoverCapacityMessage(refused, action.Apply, environment, h.deploymentTenant()))
 			return false, nil
+		default:
+			h.logger.Error("apply rejected: could not tell whether --defer-cutover is refused",
+				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+				"plan_id", planResp.PlanID, "error", err)
+			msg := msgOtherTargetPlansUnverified
+			if errors.Is(err, api.ErrDeferredCutoverCapacityUnverified) {
+				msg = msgDeferredCutoverCapacityUnverified
+			}
+			if !result.SuppressRetryComments {
+				h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy, msg)
+			}
+			return true, fmt.Errorf("apply command defer-cutover check %s#%d: %w", repo, pr, err)
 		}
 	}
 
@@ -951,12 +932,12 @@ func (h *Handler) refuseApplyByChangeGate(ctx context.Context, client *ghclient.
 	}
 	if _, isRefusal := errors.AsType[*api.ChangeGateRefusedError](gateErr); !isRefusal {
 		h.logger.Error("apply stopped before it pinned its plan on the lock: a change gate could not decide; the command stays retryable", attrs...)
-		h.postGatedApplyRetryable(a, h.changeGateRefusalBody(action.Apply, a.environment, requestedBy, gateErr))
+		h.postGatedApplyRetryable(a, h.changeGateRefusalBody(repo, action.Apply, a.environment, requestedBy, gateErr))
 		return true, true, fmt.Errorf("apply command change gate check %s#%d: %w", repo, pr, gateErr)
 	}
 	h.logger.Info("apply refused by a change gate before it pinned its plan on the lock", attrs...)
 	retry, err = h.postTerminalAnswer(repo, pr, a.installationID, a.result,
-		h.changeGateRefusalBody(action.Apply, a.environment, requestedBy, gateErr))
+		h.changeGateRefusalBody(repo, action.Apply, a.environment, requestedBy, gateErr))
 	return true, retry, err
 }
 
@@ -1016,18 +997,19 @@ func (h *Handler) storeGateRefusedApplyCheck(ctx context.Context, client *ghclie
 }
 
 // stopApplyOnClosedPR answers an apply whose check state store found the PR
-// closed. The closed-PR gate passed earlier in the command, so the PR closed
+// closed. The ready-to-apply gate passed earlier in the command, so the PR closed
 // while the apply was being planned. Nothing has run yet: the lock this plan
 // pinned is released, since close cleanup has already run and will not
-// release it, and the author gets the same closed-PR answer the gate gives. A
-// PR that is open again by the time the answer is read stays retryable.
+// release it, and the author gets the answer the gate gives for the PR's state
+// now: closed, or a draft if it was reopened as one. A PR that is open and
+// ready for review again by the time the answer is read stays retryable.
 func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, database, dbType, environment, planID, requestedBy string, suppressRetryComments bool) (bool, error) {
-	h.logger.Info("apply stopped before anything ran because the PR is closed; its check state is not stored and the lock is released",
+	h.logger.Info("apply stopped before anything ran because the PR closed while it was planned; its check state is not stored, the lock is released, and the PR's current state decides the answer",
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID)
 	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, "PR closed before the apply check state was stored")
-	blocked, err := h.enforceOpenPR(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, suppressRetryComments)
+	_, blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, suppressRetryComments)
 	if err != nil {
-		return true, fmt.Errorf("apply command closed-PR answer %s#%d: %w", repo, pr, err)
+		return true, fmt.Errorf("apply command answer for a PR closed during planning %s#%d: %w", repo, pr, err)
 	}
 	if !blocked {
 		h.logger.Warn("PR is open again after the apply found it closed; nothing was applied and the command stays retryable",
@@ -1164,14 +1146,11 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 		return true, fmt.Errorf("apply-confirm command attach server environments %s#%d: %w", repo, pr, err)
 	}
 
-	if blocked, gateErr := h.enforceOpenPR(ctx, client, repo, pr, installationID, action.ApplyConfirm, environment, requestedBy, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply-confirm command open-PR gate %s#%d: %w", repo, pr, gateErr)
-	} else if blocked {
-		return false, nil
-	}
-
-	if blocked, gateErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, schemaResult.Database, schemaResult.Type, environment, action.ApplyConfirm, result.SuppressRetryComments); gateErr != nil {
-		return true, fmt.Errorf("apply-confirm command actor authorization gate %s#%d: %w", repo, pr, gateErr)
+	// The apply that took the lock passed these gates already. Checking again
+	// covers a PR closed or turned back to a draft, and an author or
+	// commenter whose access was removed, between apply and apply-confirm.
+	if blocked, gateErr := h.enforcePRMayApply(ctx, client, repo, pr, installationID, action.ApplyConfirm, environment, schemaResult.Database, schemaResult.Type, requestedBy, result.SuppressRetryComments); gateErr != nil {
+		return true, fmt.Errorf("apply-confirm command admission gates %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
 		return false, nil
 	}

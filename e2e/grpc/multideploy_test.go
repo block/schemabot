@@ -50,8 +50,8 @@ func requireMultiDeploy(t *testing.T) {
 
 func TestGRPCMultiDeploy_SchemaBot_Health(t *testing.T) {
 	requireMultiDeploy(t)
-	resp := grpcGet(t, "/health") //nolint:bodyclose // closed via utils.CloseAndLog
-	defer utils.CloseAndLog(resp.Body)
+	resp := grpcGet(t, "/health")
+	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	var result map[string]string
 	grpcDecodeJSON(t, resp, &result)
@@ -61,9 +61,9 @@ func TestGRPCMultiDeploy_SchemaBot_Health(t *testing.T) {
 func TestGRPCMultiDeploy_TernHealth_BothDeployments(t *testing.T) {
 	requireMultiDeploy(t)
 	for _, deployment := range []string{"eu", "us"} {
-		resp := grpcGet(t, "/tern-health/"+deployment+"/production") //nolint:bodyclose // closed via utils.CloseAndLog
+		resp := grpcGet(t, "/tern-health/"+deployment+"/production")
 		func() {
-			defer utils.CloseAndLog(resp.Body)
+			defer resp.Body.Close()
 			require.Equalf(t, http.StatusOK, resp.StatusCode, "tern-health for deployment %q", deployment)
 			var result map[string]string
 			grpcDecodeJSON(t, resp, &result)

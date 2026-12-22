@@ -76,6 +76,24 @@ func waitForCopyProgress(t *testing.T, eng *Engine, wantRowsCopied int64) int64 
 	return 0
 }
 
+// waitForCheckpoint waits until the running change has written a checkpoint.
+// A copy can report rows copied before its low watermark is set, and a stop
+// that lands then cannot checkpoint, so a test that needs a checkpoint waits
+// for one rather than for copy progress.
+func waitForCheckpoint(t *testing.T, eng *Engine) {
+	t.Helper()
+
+	eng.mu.Lock()
+	var runner *spiritmigration.Runner
+	if rm := eng.runningSchemaChange; rm != nil && len(rm.runners) > 0 {
+		runner = rm.runners[0]
+	}
+	eng.mu.Unlock()
+	require.NotNil(t, runner, "no Spirit runner is running to checkpoint")
+	require.Eventually(t, func() bool { return runner.DumpCheckpoint(t.Context()) == nil },
+		copyProgressPollDeadline, 10*time.Millisecond, "the change did not write a checkpoint")
+}
+
 func TestMain(m *testing.M) {
 	ctx := context.Background()
 
@@ -2436,6 +2454,7 @@ func TestEngine_Stop_RepeatedStopReportsTheResumeWindow(t *testing.T) {
 	require.True(t, applyResult.Accepted, "Apply not accepted: %s", applyResult.Message)
 
 	waitForCopyProgress(t, eng, 1)
+	waitForCheckpoint(t, eng)
 
 	first, err := eng.Stop(ctx, &engine.ControlRequest{Database: "testdb"})
 	require.NoError(t, err, "first Stop()")

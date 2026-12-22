@@ -23,8 +23,10 @@ import (
 	"github.com/block/spirit/pkg/utils"
 
 	"github.com/block/schemabot/pkg/api"
+	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 // An apply command starts an automatic apply. The apply comment says who
@@ -134,7 +136,7 @@ func TestE2EApplyRejectedOnClosedPR(t *testing.T) {
 	assert.Nil(t, lock)
 }
 
-// TestE2EApplyConfirmRejectedOnClosedPR verifies the closed-PR gate also
+// TestE2EApplyConfirmRejectedOnClosedPR verifies the ready-to-apply gate also
 // covers the manual confirmation path: apply-confirm on a closed PR is
 // rejected before any lock or freshness handling, so a confirmation comment
 // cannot execute a pending apply after the PR closes.
@@ -177,7 +179,161 @@ func TestE2EApplyConfirmRejectedOnClosedPR(t *testing.T) {
 	assert.Nil(t, lock)
 }
 
-// TestE2EApplyRejectedOnMergedPR verifies the closed-PR gate's merged flavor:
+// TestE2EApplyRejectedOnDraftPR verifies the draft-PR apply gate: an apply or
+// apply-confirm comment on an open draft PR is refused before any plan, lock,
+// or execution work, and the comment tells the operator to mark the PR ready
+// for review. A draft is still being written, so applying from it would change
+// the database ahead of the review the PR is waiting for.
+func TestE2EApplyRejectedOnDraftPR(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command string
+		dbName  string
+	}{
+		{name: "apply", command: "schemabot apply -e staging", dbName: "webhook_apply_draft_pr"},
+		{name: "apply-confirm", command: "schemabot apply-confirm -e staging", dbName: "webhook_applyconfirm_draft_pr"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := setupE2EService(t, tc.dbName)
+
+			mux, client := newFakeGitHub(t)
+
+			schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", tc.dbName)
+			schemaFiles := map[string]string{
+				"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+			}
+
+			result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, tc.dbName)
+			result.PRDraft.Store(true)
+
+			h := newSluglessE2EHandler(t, svc, client)
+
+			req := buildWebhookRequest(t, webhookPayloadOpts{
+				comment: tc.command,
+				isPR:    true,
+			}, nil)
+
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			require.Equal(t, http.StatusOK, rr.Code)
+
+			select {
+			case body := <-result.comments:
+				assert.Contains(t, body, "Apply Blocked: PR Is a Draft")
+				assert.Contains(t, body, "Mark this PR ready for review, then run the command again.")
+				assert.NotContains(t, body, "Applying now")
+			case <-time.After(30 * time.Second):
+				require.FailNow(t, "timed out waiting for draft-PR rejection comment")
+			}
+
+			lock, err := svc.Storage().Locks().Get(t.Context(), tc.dbName, "mysql")
+			require.NoError(t, err)
+			assert.Nil(t, lock)
+		})
+	}
+}
+
+// TestApplyRefusedWhenPRLeavesReadyDuringReplan covers a PR that was open and
+// ready when the apply command passed its gate, then turned back to a draft or
+// was closed while the apply re-planned. The final PR read before the apply
+// starts sees the change, so nothing runs against the database, the comment
+// says why, and the lock stays pinned to the plan the operator confirmed
+// (AZ-15).
+func TestApplyRefusedWhenPRLeavesReadyDuringReplan(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		leave   func(*planFlowResult)
+		refusal string
+	}{
+		{name: "draft", leave: func(f *planFlowResult) { f.PRDraft.Store(true) }, refusal: "Apply Blocked: PR Is a Draft"},
+		{name: "closed", leave: func(f *planFlowResult) { f.PRState.Store(new("closed")) }, refusal: "Apply Blocked: PR Is Closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := "webhook_replan_leaves_ready_" + tc.name
+			svc := setupE2EService(t, database)
+			ddl := "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+			seedTargetTable(t, database, ddl)
+			planID := "plan-pending-" + database
+			seedPendingConfirmation(t, svc, database, planID, "staging")
+
+			mux, client := newFakeGitHub(t)
+			fixture := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ddl + ";"}, fmt.Sprintf("database: %s\ntype: mysql\n", database), database)
+			ic := ghclient.NewInstallationClient(client, testLogger())
+			h := NewHandler(svc, &fakeClientFactory{client: ic}, nil, testLogger(), WithInsecureSkipSignatureVerification())
+
+			schema, err := h.createManagedSchemaRequestFromPR(t.Context(), ic, "octocat/hello-world", 1, "staging", database, action.ApplyConfirm)
+			require.NoError(t, err)
+			require.NoError(t, h.attachServerEnvironments(schema, "staging"))
+			disclosed, err := svc.Storage().Plans().Get(t.Context(), planID)
+			require.NoError(t, err)
+			// The confirm command hands the apply the lock it found, as
+			// applyConfirmCommandCore does.
+			pinned, err := svc.Storage().Locks().Get(t.Context(), database, "mysql")
+			require.NoError(t, err)
+			require.NotNil(t, pinned)
+			tc.leave(fixture)
+			h.executeApply(t.Context(), ic, "octocat/hello-world", 1, schema, nil, "staging", 12345, "alice", CommandResult{LockFound: pinned}, nil, disclosed, planID, nil, nil)
+
+			body := requireComment(t, fixture.comments, tc.name+" PR refusal")
+			assert.Contains(t, body, tc.refusal)
+			assert.NotContains(t, body, "Applying now")
+			lock, err := svc.Storage().Locks().Get(t.Context(), database, "mysql")
+			require.NoError(t, err)
+			require.NotNil(t, lock)
+			assert.Equal(t, planID, lock.PendingPlanID)
+			applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
+			require.NoError(t, err)
+			assert.Empty(t, applies)
+		})
+	}
+}
+
+// TestApplyStoppedWhenPRClosedDuringPlanningAnswersItsCurrentState covers a PR
+// that closed while an apply was being planned and was reopened before the
+// answer was read. Nothing ran, so the lock the plan pinned is released either
+// way. A PR reopened as a draft gets the draft refusal, which is the command's
+// answer. A PR reopened ready for review gets a retry message, and the command
+// stays retryable.
+func TestApplyStoppedWhenPRClosedDuringPlanningAnswersItsCurrentState(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		draft     bool
+		comment   string
+		retryable bool
+	}{
+		{name: "reopened as draft", draft: true, comment: "Apply Blocked: PR Is a Draft"},
+		{name: "reopened ready", comment: "closed and reopened while this apply was being planned", retryable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := "webhook_closed_planning_" + strings.ReplaceAll(tc.name, " ", "_")
+			svc := setupE2EService(t, database)
+			planID := "plan-pinned-" + database
+			seedPendingConfirmation(t, svc, database, planID, "staging")
+
+			mux, client := newFakeGitHub(t)
+			fixture := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": "CREATE TABLE `users` (`id` bigint unsigned NOT NULL PRIMARY KEY) ENGINE=InnoDB;"}, fmt.Sprintf("database: %s\ntype: mysql\n", database), database)
+			fixture.PRDraft.Store(tc.draft)
+			ic := ghclient.NewInstallationClient(client, testLogger())
+			h := NewHandler(svc, &fakeClientFactory{client: ic}, nil, testLogger(), WithInsecureSkipSignatureVerification())
+
+			retry, err := h.stopApplyOnClosedPR(t.Context(), ic, "octocat/hello-world", 1, 12345, database, "mysql", "staging", planID, "alice", false)
+			assert.Equal(t, tc.retryable, retry)
+			if tc.retryable {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			body := requireComment(t, fixture.comments, tc.name+" answer")
+			assert.Contains(t, body, tc.comment)
+			lock, err := svc.Storage().Locks().Get(t.Context(), database, "mysql")
+			require.NoError(t, err)
+			assert.Nil(t, lock, "nothing ran, so the plan's lock is released")
+		})
+	}
+}
+
+// TestE2EApplyRejectedOnMergedPR verifies the ready-to-apply gate's merged flavor:
 // GitHub reports a merged PR as closed, so the gate still blocks the apply,
 // but the rejection copy must not tell the operator to reopen the PR (a
 // merged PR cannot be reopened) or claim its changes can never merge (they
@@ -624,6 +780,7 @@ func TestE2EUnlockForceInfersDatabaseForCLILock(t *testing.T) {
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
+			AuthorAssociation: new("MEMBER"),
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: new("abc123"),
