@@ -229,7 +229,7 @@ func renderUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBudget) st
 	writePlanMetadata(&sb, data)
 	writePlanAttribution(&sb, data)
 	sb.WriteString("\n")
-	writePlanFreezes(&sb, data.Environment, data.Freezes)
+	writeInEffectFreezes(&sb, data.Environment, data.Freezes)
 
 	// Count and show changes, every target's when the apply runs them.
 	summary := data
@@ -259,6 +259,7 @@ func renderUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBudget) st
 		writeLintViolations(&sb, data.LintViolations)
 	}
 	writeRelatedGuidance(&sb, data.disclosesEverySeverity())
+	writeUpcomingFreezes(&sb, data.Environment, data.Freezes)
 
 	applyCmd := appendNarrowingFlags(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target, data.Shards)
 	if data.Tenant != "" {
