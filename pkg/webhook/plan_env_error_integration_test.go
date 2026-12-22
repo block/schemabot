@@ -703,9 +703,10 @@ func TestPostFailingAggregatesWithBlockReportsWhetherTheBlockLanded(t *testing.T
 					cancelRun()
 				}
 				_ = json.NewEncoder(w).Encode(gh.PullRequest{
-					Head: &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(tt.headSHA)},
-					Base: &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-					User: &gh.User{Login: new("testuser")},
+					AuthorAssociation: new("MEMBER"),
+					Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(tt.headSHA)},
+					Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+					User:              &gh.User{Login: new("testuser")},
 				})
 			})
 			mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, _ *http.Request) {

@@ -34,7 +34,7 @@ func (h *Handler) annotatePlanFreezes(ctx context.Context, data *templates.PlanC
 	notice := &templates.PlanFreezeNotice{OverrideOnReason: true} // the default policy
 	if config, ok := h.serverConfig(); ok {
 		notice.OverrideOnReason = config.Freeze.OverrideOnReason()
-		notice.Approvers = config.Freeze.GitHubTeams
+		notice.Approvers = config.FreezeApproverTeams(repo)
 	}
 	for _, freeze := range freezes.InEffect {
 		notice.InEffect = append(notice.InEffect, templates.RefusingFreeze{
@@ -72,7 +72,7 @@ func (h *Handler) cutoverFreezeForApply(ctx context.Context, apply *storage.Appl
 	freeze := templates.CutoverFreeze{Held: true, ApprovedFor: hold.ApprovedFor, OverrideOnReason: true} // the default policy
 	if config, ok := h.serverConfig(); ok {
 		freeze.OverrideOnReason = config.Freeze.OverrideOnReason()
-		freeze.Approvers = config.Freeze.GitHubTeams
+		freeze.Approvers = config.FreezeApproverTeams(apply.Repository)
 	}
 	return freeze
 }

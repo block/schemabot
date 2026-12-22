@@ -583,7 +583,7 @@ func TestCheckReviewGateRetriesEarlierApprovalRefusedByQuotaReserve(t *testing.T
 	result, err := h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
 
 	require.ErrorIs(t, err, ghclient.ErrGitHubQuotaReserved)
-	require.NotErrorIs(t, err, errApprovalNotComparable)
+	require.NotErrorIs(t, err, api.ErrApprovalNotComparable)
 	assert.Nil(t, result, "no block is returned, so no comment asks for an approval of the latest commit")
 	assert.Positive(t, reserve.refused.Load(), "the comparison reached a read the quota reserve refused")
 }
