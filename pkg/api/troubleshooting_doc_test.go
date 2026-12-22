@@ -56,6 +56,18 @@ func TestTroubleshootingDocMatchesCode(t *testing.T) {
 		}
 	})
 
+	t.Run("operator health probes", func(t *testing.T) {
+		var patterns []string
+		for _, route := range (&Service{}).apiRoutes() {
+			patterns = append(patterns, route.pattern)
+		}
+		for _, path := range []string{"/livez", "/health", "/tern-health/{deployment}/{environment}"} {
+			assert.Contains(t, patterns, "GET "+path)
+			example := strings.NewReplacer("{", "<", "}", ">").Replace(path)
+			assert.Contains(t, doc, `"<server-url>`+example+`"`)
+		}
+	})
+
 	t.Run("quoted log lines exist", func(t *testing.T) {
 		dispatch, err := os.ReadFile("../tern/grpc_client.go")
 		require.NoError(t, err)

@@ -26,6 +26,7 @@
 | Another PR holds the database lock | [Database locks](locks.md) |
 | The plan reports `schema_refused` or lists lint issues | [Plan refusals](apply-lifecycle.md#refused-at-plan-time) · [Lint severity levels](lint-and-safety-levels.md#lint-severity-levels) |
 | You need to pause, resume or cancel a running change | [Intervene in a running apply](#intervene-in-a-running-apply) |
+| Requests time out or writes block during a change | [Reduce the load now](#if-the-database-is-under-pressure) |
 | Progress has stopped and commands have no effect | [An apply is stuck](#an-apply-is-stuck) |
 | A MySQL copy stopped or its checkpoint expired | [Check the deadline to resume](#stop-and-resume-a-mysql-copy) |
 | `Cancel requested` appears but the change keeps running | [Check a pending cancel](#cancel-requested) |
@@ -262,12 +263,65 @@ PR changes several databases.
 
 ## An apply is stuck
 
+If requests time out or writes block, [reduce the load now](#if-the-database-is-under-pressure).
+Otherwise, [check for normal waits](#check-that-it-is-not-just-slow-or-paused).
+
+### If the database is under pressure
+
+Keep the PR open and leave the database lock in place. If you cannot
+control the change, start your incident response process immediately.
+Give the database operator the apply ID, environment, affected targets
+and the last command you sent.
+
+[Check the apply ID](#find-it-and-read-its-state) and use the row for your
+engine. If you already asked for a stop or cancel, check the [status](#find-it-and-read-its-state)
+and any [pending cancel](#cancel-requested) before sending another command.
+
+| Engine | How to reduce the load | How to check the result |
+|---|---|---|
+| MySQL | For a row copy, run `schemabot stop <apply-id> -e <environment>` to keep the checkpoint. | Look for `Stopped` in [status](#stop-and-resume-a-mysql-copy). Check write latency and replica lag. A [throttled copy](mysql.md#throttling) can resume on its own. |
+| Vitess | In PlanetScale, match the deploy request to the affected target and [increase throttling](vitess.md#throttling). If you need to end it permanently, run `schemabot cancel <apply-id> -e <environment>`. | Check the [deploy request in PlanetScale](vitess.md#failure-and-recovery). It can keep running while SchemaBot is offline. |
+| PostgreSQL | To end the apply, run `schemabot cancel <apply-id> -e <environment>`. It can interrupt an index build or lock wait. [Other running statements](postgresql.md#control-operations) finish first. | Check lock waits in `pg_stat_activity` and index builds in `pg_stat_progress_create_index` on the target. A build can [outlive its worker](postgresql.md#if-schemabot-restarts-mid-build). |
+
+**If SchemaBot cannot reach the engine**, the database operator can still
+[throttle a Vitess deploy request](vitess.md#throttling) in PlanetScale.
+If cancellation is necessary, verify the exact request before cancelling
+it there. For PostgreSQL, [interrupting a statement directly](postgresql.md#unsupported-workflow-features)
+can trigger a retry. Check for new activity even after the statement ends.
+
+**If other changes could add load**, someone with [freeze access](freeze.md#who-can-do-what)
+can hold new changes to this database. Check existing freezes first.
+If an active freeze already covers the database, leave it in place.
+If SchemaBot is unavailable, pause automated schema submissions at their
+source until you can verify the freeze.
+
+```bash
+schemabot freeze list -e <environment>
+```
+
+To set a new [freeze](freeze.md#how-a-freeze-works), run the commands below.
+Save the freeze ID and verify its scope. This freeze lets existing work
+continue. A caller with an override can still start a change.
+
+```bash
+schemabot freeze -e <environment> --database <database> --reason "Investigating database load"
+schemabot freeze show <freeze-id>
+```
+
+**Check application errors, write latency and replica lag.** If they stay
+above normal, involve the database operator immediately. Check for lock
+waits and competing workloads. Pause nonessential batch jobs you control
+if they are adding load. If the command has no effect or the CLI is down,
+[check the server](#if-the-apply-still-wont-end) in parallel.
+
+Keep any freeze you set until [the database is stable](#when-to-lift-the-freeze).
+
+### Check that it is not just slow or paused
+
 Run `schemabot status <apply-id> -e <environment>` three times, a few
 minutes apart. Compare the state, the current step and the row counts.
 If any of them advance, keep watching. If they all stay the same, rule
 out the waits below before you intervene.
-
-### Check that it is not just slow or paused
 
 A **driver** is a worker that runs an apply or one part of it and handles
 its commands. A **lease** is the driver's temporary claim on that work.
@@ -363,63 +417,88 @@ Use the same steps for `start` if you requested a resume.
 - If the request shows `failed`, read `error_message` before deciding what
   to do next.
 
-If the entry is missing or stays pending, [save the evidence](#if-the-apply-still-wont-end)
-and [check for normal waits](#check-that-it-is-not-just-slow-or-paused).
+If the entry is missing or stays pending, [check for normal waits](#check-that-it-is-not-just-slow-or-paused)
+and [check the server](#if-the-apply-still-wont-end).
 
 ### What to do, in order
 
-Save the output of `schemabot status <apply-id> -e <environment>` and
-`schemabot logs <apply-id> -e <environment>` before the next step changes
-it. With a remote data plane, save the [engine log](#watch-it) too.
+If the change is [affecting application traffic](#if-the-database-is-under-pressure),
+reduce the load first. Otherwise, save the output of
+`schemabot status <apply-id> -e <environment>` and
+`schemabot logs <apply-id> -e <environment>`. With a remote data plane,
+save the [engine log](#watch-it) too.
 
-1. **Request a cancel or a stop.** To end the apply permanently, run
-   `schemabot cancel <apply-id> -e <environment>`. Confirm with `yes`.
-   For scripts, `-y` skips confirmation. To keep a MySQL copy instead,
-   run `schemabot stop <apply-id> -e <environment>`.
-
-   If you see [Cancel requested](#cancel-requested), give the driver time to act.
-   Run `schemabot status <apply-id> -e <environment>` a few minutes later.
-   If you requested a stop and the copy shows `Stopped`, [check the resume
-   deadline](#stop-and-resume-a-mysql-copy). If you requested a cancel,
-   [check its outcome](#cancel-requested). Once the apply ends, skip to
-   [the PR check](#once-the-apply-ends). Continue only if the
-   request still has no effect and the waits above don't explain it.
-2. **If the data plane is stuck, have its operator restart the affected
-   service.** Skip this step in local mode or if the control plane is
-   already passing the apply between workers. Wait for another worker to
-   claim the work. If it stalls on the same operation, stop restarting it.
-3. **If the apply still won't end, [save the evidence](#if-the-apply-still-wont-end).**
-   Keep the database lock in place.
-4. Once the apply ends, [check the lock and refresh the PR check](#once-the-apply-ends).
+1. **Request a stop or a cancel.** To keep a MySQL copy, run
+   `schemabot stop <apply-id> -e <environment>`. To end the apply permanently,
+   run `schemabot cancel <apply-id> -e <environment>`. Confirm with `yes`.
+   For scripts, `-y` skips confirmation.
+2. **Check the result.** Run `schemabot status <apply-id> -e <environment>`.
+   For a stop, wait for `Stopped` and [check the resume deadline](#stop-and-resume-a-mysql-copy).
+   For a cancel, [check the request](#cancel-requested). If the command
+   has no effect and the [normal waits](#check-that-it-is-not-just-slow-or-paused)
+   don't explain it, continue below.
+3. **[Restore communication with the worker](#if-the-apply-still-wont-end).**
+   Keep the database lock in place. Once the apply ends,
+   [check the lock and refresh the PR check](#once-the-apply-ends).
 
 ### If the apply still won't end
 
-**Stop here before starting another apply or releasing the lock.** Save
-the [status and logs](#what-to-do-in-order) and run
-`schemabot status <apply-id> -e <environment> --json`. Include the apply
-ID, environment, affected targets and the last command you sent when you
-share the results with the operator who runs this SchemaBot server.
+**If you use SchemaBot through the CLI or a PR**, keep the lock in place.
+Give the operator who runs this server the apply ID, environment,
+[logs](#watch-it) and the last command you sent. If the CLI responds,
+save the output of `schemabot status <apply-id> -e <environment> --json`.
+If traffic is suffering, [reduce the load now](#if-the-database-is-under-pressure).
 
-**If you operate SchemaBot**, check each target directly.
-A [Vitess deploy request](vitess.md#failure-and-recovery) or a [PostgreSQL index
-build](postgresql.md#if-schemabot-restarts-mid-build) can keep running
-after a driver disappears. An expired lease alone cannot confirm
-that the work has ended.
+**If you operate SchemaBot**, check the affected server instance directly.
+Use its API URL, including the scheme, for `<server-url>`. Run the last
+command only for a remote deployment. Use the control plane's API URL for it.
 
+```bash
+curl -i --max-time 10 "<server-url>/livez"
+curl -i --max-time 10 "<server-url>/health"
+curl -i --max-time 10 "<server-url>/tern-health/<deployment>/<environment>"
+```
+
+| What you see | What to do |
+|---|---|
+| `/livez` does not respond | Verify the address and network path. If the process itself is unresponsive, restart the affected instance and check again. |
+| `/livez` returns 200 and `/health` returns 503 | Restore the server's [connection to its internal storage](storage-outage-behavior.md#probes-liveness-vs-readiness). Check credentials and network access. Restarting the server cannot fix a storage outage. |
+| `/tern-health` returns 404 or 503 | For 404, verify the deployment and environment. For 503, check the control plane logs, the [gRPC address](configuration.md#grpc-mode) and connectivity to that deployment. |
+| All applicable probes return 200 | Check [driver capacity](configuration.md#drivers) and the [engine logs](#watch-it). If all drivers are busy and the targets can take more work, add a replica or increase `drivers`. If one worker is unresponsive, restart only its instance. |
+
+Repeat the probes after the fix. Allow time for [another driver to take over](#check-that-it-is-not-just-slow-or-paused).
+Run `schemabot status <apply-id> -e <environment> --json` again.
+Check the request and the current state before repeating a command
+sent during the outage. If the same operation stalls again, stop
+restarting workers. A successful probe alone cannot confirm recovery.
+
+**Check every target before releasing the lock or starting another apply.**
 In the JSON output, match each entry in `operations` to its deployment
-and target. Check `control_requests` for pending commands. If you need
-to inspect SchemaBot's internal storage database, use read-only access.
-For a remote data plane, use the operation's `external_id` to find the
-apply there.
+and target. Check `control_requests` for pending commands. For a remote
+data plane, use `external_id` to find the apply there. Keep any inspection
+of SchemaBot's internal storage read-only. Changing a record cannot stop
+work on the target.
 
-**Do not edit storage to mark an apply cancelled.** Changing the record
-cannot stop work in the target database.
+- If the copy stopped as requested, verify that no start or cancel is
+  pending and [check its deadline](#stop-and-resume-a-mysql-copy).
+- If the apply ended, confirm the outcome on every target. Check which
+  changes landed before you [refresh the PR check](#once-the-apply-ends).
+- If SchemaBot and the targets still disagree, keep the affected database
+  on hold. Use your incident response process to restore the failed
+  dependency or investigate the worker error with the database operator.
+  SchemaBot has no command to force a stuck apply into a final state.
 
-If the apply remains stuck or the engine and SchemaBot disagree,
-[open a bug report](https://github.com/block/schemabot/issues/new?template=bug-report.md).
-Include the SchemaBot version, the engine, the outcome on each target
-and relevant excerpts from the saved status and logs. Remove credentials,
-tokens, hostnames and other sensitive details before posting.
+### When to lift the freeze
+
+Check that error rates, latency and replica lag are back to normal.
+Confirm that SchemaBot agrees with each target and no pending command
+can restart the work. When you are ready for new changes, lift only the
+freeze you set for this incident. Confirm it is no longer in effect.
+
+```bash
+schemabot unfreeze <freeze-id> --reason "Database load recovered and target states verified"
+schemabot freeze list -e <environment>
+```
 
 ### Once the apply ends
 
@@ -442,6 +521,10 @@ and confirm the remaining changes are still wanted before commenting
 several databases. [Check the result](#find-out-why-a-pr-is-blocked) on
 the current commit.
 
+After service has recovered, you can [report a defect](https://github.com/block/schemabot/issues/new?template=bug-report.md).
+Include the SchemaBot version, engine, outcome on each target and relevant
+log excerpts. Remove credentials, tokens, hostnames and other sensitive details.
+
 ## GitHub is down or checks are stuck
 
 If checks stall across repositories, including on PRs that change no
@@ -455,7 +538,7 @@ blocked PR, [inspect its check](#find-out-why-a-pr-is-blocked).
 1. **See what is running.** Save `schemabot status -e <environment>`
    output for each environment. Running applies continue even when GitHub
    can't update their PRs.
-2. **Let changes finish** unless one is harming the database. The CLI talks
+2. **Let changes finish** unless one is [harming the database](#if-the-database-is-under-pressure). The CLI talks
    directly to SchemaBot. With [control access](auth.md#who-can-run-control-commands),
    use the [commands for a running apply](#act-on-it-gentlest-first).
    GitHub may deliver an earlier comment later. Check
