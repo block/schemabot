@@ -1075,7 +1075,7 @@ func TestLocalClient_FinalizerProgressOutageDispositionFollowsDatabaseType(t *te
 			// allowance, so the drive ends at the poll budget.
 			f.client.finalizerOutageAllowanceOverride = time.Nanosecond
 			f.eng.applyResult = &engine.ApplyResult{Accepted: true, ResumeState: &engine.ResumeState{MigrationContext: "deploy-ns-0"}}
-			f.eng.progressErr = fmt.Errorf("get deploy request: connection reset")
+			f.eng.progressErr = engine.NewOutageError(fmt.Errorf("get deploy request: connection reset"))
 
 			err := f.client.ResumeApplyOperation(f.opCtx, f.apply, f.finalizerID)
 			if tt.wantState == state.ApplyOperation.FailedRetryable {
@@ -1100,7 +1100,7 @@ func TestLocalClient_FinalizerOutageAllowanceRunsFromTheStoredStartTime(t *testi
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
-	connectionReset := fmt.Errorf("get deploy request: connection reset")
+	connectionReset := engine.NewOutageError(fmt.Errorf("get deploy request: connection reset"))
 	startedAgo := func(t *testing.T, f *finalizerControlFixture, ago time.Duration) {
 		t.Helper()
 		_, err := f.leaseDB.ExecContext(t.Context(), `UPDATE apply_operations SET started_at = UTC_TIMESTAMP() - INTERVAL ? SECOND WHERE id = ?`,

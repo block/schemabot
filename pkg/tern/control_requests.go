@@ -876,10 +876,9 @@ func failPendingControlRequests(ctx context.Context, store storage.Storage, appl
 // only while its row still carries the revision the caller evaluated, so a
 // drive that decided on one command never settles a later command re-armed on
 // the same row. A row that has moved on is left to the drive evaluating the
-// command it now carries. remoteIDs are the remote applies a failure message
-// may name, kept out of the operator-facing text.
-func settlePendingControlRequestRevision(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string, remoteIDs ...string) error {
-	_, err := settleControlRequestRevisionIfCurrent(ctx, store, logger, apply, controlReq, status, errorMessage, remoteIDs...)
+// command it now carries.
+func settlePendingControlRequestRevision(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string) error {
+	_, err := settleControlRequestRevisionIfCurrent(ctx, store, logger, apply, controlReq, status, errorMessage)
 	return err
 }
 
@@ -1066,33 +1065,53 @@ func cutoverOutcomeStillUnknown(err error, since time.Time) bool {
 	return engine.IsOutcomeUnknown(err) || (engine.IsNotReady(err) && !since.IsZero())
 }
 
-// holdCutoverRequestWithUnknownOutcome keeps a cutover request pending after
-// a send whose outcome is unknown, and reports when the request has been
+// holdControlRequestWithUnknownOutcome keeps a cutover or start request pending
+// after a send whose outcome is unknown, and reports when the request has been
 // unknown for longer than cutoverOutcomeUnknownWindow so the caller settles
 // it. operationID names the operation the send was for, 0 for a request not
 // bound to one. since is when that operation's send first lost its answer,
 // zero for the send that just did: that send stamps the request row, so the
 // window survives a lease handover and an error from a later resend is never
-// read as the outcome of the send that may have started the cutover.
-func holdCutoverRequestWithUnknownOutcome(ctx context.Context, store storage.Storage, apply *storage.Apply, controlReq *storage.ApplyControlRequest, operationID int64, since, now time.Time, sendErr error, logger *slog.Logger, attrs ...any) (settle bool, err error) {
-	attrs = append(append(apply.MutableLogAttrs(), attrs...), "requested_by", controlRequestCaller(controlReq), "error", sendErr)
+// read as the outcome of the send that may have taken effect.
+func holdControlRequestWithUnknownOutcome(ctx context.Context, store storage.Storage, apply *storage.Apply, controlReq *storage.ApplyControlRequest, operationID int64, since, now time.Time, sendErr error, logger *slog.Logger, attrs ...any) (settle bool, err error) {
+	attrs = append(append(apply.MutableLogAttrs(), attrs...), "operation", controlReq.Operation, "requested_by", controlRequestCaller(controlReq),
+		"sent_again", unknownOutcomeResend(controlReq.Operation), "error", sendErr)
 	if since.IsZero() {
-		if err := stampOutcomeUnknown(ctx, store, apply, controlReq, operationID, now, logger); err != nil {
+		stampCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outcomeStampTimeout)
+		err := stampOutcomeUnknown(stampCtx, store, apply, controlReq, operationID, now, logger)
+		cancel()
+		if err != nil {
 			return false, err
 		}
-		logger.Warn("pending cutover request has an unknown outcome; the request stays pending and is sent again at the next progress tick", attrs...)
+		logger.Warn("pending control request has an unknown outcome; the request stays pending and is sent again", attrs...)
 		return false, nil
 	}
 	unknownFor := now.Sub(since)
 	if unknownFor < cutoverOutcomeUnknownWindow {
-		logger.Warn("pending cutover request still has an unknown outcome; the request stays pending and is sent again at the next progress tick",
+		logger.Warn("pending control request still has an unknown outcome; the request stays pending and is sent again",
 			append(attrs, "unknown_for", unknownFor)...)
 		return false, nil
 	}
-	logger.Error("pending cutover request outcome could not be confirmed within the window; the request is settled as unconfirmed",
+	logger.Error("pending control request outcome could not be confirmed within the window; the request is settled as unconfirmed",
 		append(attrs, "unknown_for", unknownFor, "window", cutoverOutcomeUnknownWindow)...)
 	return true, nil
 }
+
+// unknownOutcomeResend says when a held request is sent again. A cutover's
+// apply is running, so the drive polls it and resends at the next progress
+// tick. A held start leaves its apply parked, so it waits for the next claim.
+func unknownOutcomeResend(operation storage.ControlOperation) string {
+	if operation == storage.ControlOperationStart {
+		return "by the next drive that claims the apply"
+	}
+	return "at the next progress tick"
+}
+
+// outcomeStampTimeout bounds the write that stamps a lost answer. The write
+// does not inherit the drive's cancellation, since a send most often loses its
+// answer because the drive's context ended, and the next drive relies on the
+// stamp to keep the window instead of reading a later error as the outcome.
+const outcomeStampTimeout = 10 * time.Second
 
 // stampOutcomeUnknown records on controlReq's row when its send for
 // operationID (0 for a request not bound to an operation) lost its answer. A

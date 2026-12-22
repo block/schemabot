@@ -187,7 +187,8 @@ func setupFakeGitHubForPlanComments(t *testing.T) (*ghclient.InstallationClient,
 	// verify head freshness see the branch state the test laid out.
 	mux.HandleFunc("GET /repos/", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			State: new("open"),
+			AuthorAssociation: new("MEMBER"),
+			State:             new("open"),
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: new(fake.currentHead()),

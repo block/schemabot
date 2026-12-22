@@ -1645,12 +1645,15 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 			"Auto-triggering cutover (defer_cutover not set)", "", "")
 		ps.cutoverTriggerLogged = true
 	}
-	_, err := eng.Cutover(ctx, controlReq)
+	result, err := eng.Cutover(ctx, controlReq)
 	// A cancelled drive is why the cutover call returned, so the error says
 	// nothing about the backend's willingness to cut over. The driver that
 	// reclaims the apply reattempts it from the stored state.
 	if err != nil && c.driveCancelled(ctx, apply, "while triggering cutover") {
 		return true
+	}
+	if err == nil {
+		err = cutoverRefusal(result)
 	}
 	switch {
 	case err == nil:
@@ -1709,6 +1712,28 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 		return true
 	}
 	return false
+}
+
+// cutoverRefusal returns an error for a cutover the engine answered without
+// taking it on, and nil for one it accepted. The engine is not cutting over
+// after a refusal, so the drive counts it as a failed attempt rather than a
+// success. A missing answer reads as a refusal, as it does for an operator's
+// cutover. Neither settles the apply at once, which makes this the exception
+// to the ControlResult contract: the drive sends the cutover again up to the
+// consecutive-failure bound, as it does after a hard rejection, so one bound
+// covers every answer that is not an acceptance. A missing answer says nothing
+// about what the engine did, so it is not settled on a single call either.
+func cutoverRefusal(result *engine.ControlResult) error {
+	if result == nil {
+		return errors.New("cutover not accepted: no response from engine")
+	}
+	if result.Accepted {
+		return nil
+	}
+	if result.Message == "" {
+		return errors.New("cutover not accepted")
+	}
+	return fmt.Errorf("cutover not accepted: %s", result.Message)
 }
 
 // markRevertSkipped records skip-revert on the apply at the given time so

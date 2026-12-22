@@ -2119,6 +2119,34 @@ func (c *GRPCClient) Start(ctx context.Context, req *ternv1.StartRequest) (*tern
 	return c.client.Start(ctx, req)
 }
 
+// remoteStartCommandID names the operator command a pending start request
+// carries, the same on every send of it, as remoteCutoverCommandID does for a
+// cutover. A caller may hold a request it read before the operator issued the
+// start again. Its send then carries the older revision's id, which the data
+// plane reads as a delayed send of that command and joins to the newer pending
+// request, so the stale id never revives or refuses the newer start.
+func remoteStartCommandID(controlReq *storage.ApplyControlRequest) string {
+	return storage.NewControlCommandID(controlReq.ID, controlReq.Revision)
+}
+
+// remoteStartAnswer is the outcome of a Start call: the call's error, or a
+// refusal when the data plane answered without accepting the start. A data
+// plane answers a re-send of a start it already failed that way, with the
+// failure's reason.
+func remoteStartAnswer(resp *ternv1.StartResponse, err error) error {
+	if err != nil {
+		return err
+	}
+	if !resp.GetAccepted() {
+		reason := resp.GetErrorMessage()
+		if reason == "" {
+			reason = "it gave no reason. The cause is in the data plane's server log"
+		}
+		return fmt.Errorf("the data plane did not accept the start: %s", reason)
+	}
+	return nil
+}
+
 func (c *GRPCClient) Revert(ctx context.Context, req *ternv1.RevertRequest) (*ternv1.RevertResponse, error) {
 	return c.client.Revert(ctx, req)
 }
@@ -3542,7 +3570,7 @@ func (c *GRPCClient) startStoppedTasklessRemoteApply(ctx context.Context, apply 
 				"remote_apply_id", remoteID, "remote_state", resp.State.String())...)
 		return false, nil
 	}
-	if _, err := c.client.Start(ctx, &ternv1.StartRequest{ApplyId: remoteID, Environment: apply.Environment, Caller: startReq.RequestedBy}); err != nil {
+	if err := remoteStartAnswer(c.client.Start(ctx, &ternv1.StartRequest{ApplyId: remoteID, Environment: apply.Environment, Caller: startReq.RequestedBy, CommandId: remoteStartCommandID(startReq)})); err != nil {
 		if isStartOutcomeUnknownError(err) {
 			// The data plane records a start durably before it answers, so a
 			// call that ended without a verdict may be resuming the operation.
@@ -3942,10 +3970,11 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 			if deferred, err := c.completePendingStopBeforeRemoteStart(ctx, apply, scope); err != nil || deferred {
 				return err
 			}
-			_, err := c.client.Start(ctx, &ternv1.StartRequest{
+			err := remoteStartAnswer(c.client.Start(ctx, &ternv1.StartRequest{
 				ApplyId:     remoteID,
 				Environment: apply.Environment,
-			})
+				CommandId:   remoteStartCommandID(startControlReq),
+			}))
 			if err != nil {
 				if isStartOutcomeUnknownError(err) {
 					// The data plane records a start durably before it answers, so a
@@ -4713,11 +4742,14 @@ func isTerminalRemoteProgressError(err error) bool {
 	}
 
 	switch st.Code() {
-	case codes.InvalidArgument, codes.AlreadyExists, codes.PermissionDenied, codes.Unauthenticated,
-		codes.FailedPrecondition, codes.OutOfRange, codes.Unimplemented, codes.DataLoss:
+	case codes.InvalidArgument, codes.AlreadyExists, codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss:
 		return true
+	// The data plane never answers Progress with PermissionDenied, Unauthenticated, or
+	// Unimplemented. They come from the path to it, such as an expired certificate or a
+	// mesh policy change, and say nothing about the apply itself.
 	case codes.OK, codes.NotFound, codes.Internal, codes.Unknown, codes.Unavailable, codes.ResourceExhausted,
-		codes.Aborted, codes.Canceled, codes.DeadlineExceeded:
+		codes.Aborted, codes.Canceled, codes.DeadlineExceeded,
+		codes.PermissionDenied, codes.Unauthenticated, codes.Unimplemented:
 		return false
 	default:
 		return false

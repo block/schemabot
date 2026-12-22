@@ -683,14 +683,15 @@ func TestAggregateSummary_FailedApplyNamesThePlanThatClearsIt(t *testing.T) {
 		assert.NotContains(t, summary, "rollback")
 	})
 
-	t.Run("one rolled-back database keeps the rollup from offering a reapply", func(t *testing.T) {
+	t.Run("one rolled-back database turns the rollup to matching the target", func(t *testing.T) {
 		mixed := []*storage.Check{
 			checks[0],
 			{Environment: "staging", DatabaseType: "mysql", DatabaseName: "users", ApplyID: 9, Status: checkStatusCompleted, Conclusion: checkConclusionFailure,
 				BlockingReason: checkstate.BlockRollbackCompleted},
 		}
 		_, summary := aggregateSummary(mixed, checkConclusionFailure, nil, nil, "")
-		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging")+"\n")
+		assert.Contains(t, summary, "**To clear this:** "+checkstate.MatchTargetRemedy("schemabot plan -e staging")+
+			" A failed apply whose change is still in the pull request can be planned and applied again instead.\n")
 		assert.NotContains(t, summary, "apply the change again")
 	})
 
@@ -842,5 +843,88 @@ func TestAggregateSummaryNamesAReplanForAChangedSchema(t *testing.T) {
 					"the database's row names the re-plan too")
 			})
 		}
+	}
+}
+
+// A PR's apply created four tables in staging, then a push removed the change
+// from the PR. Stale cleanup kept the apply's row blocking. The aggregate says
+// the database needs reconciliation and ends with the remedy `checks show`
+// gives the row, instead of calling the settled apply pending and leaving its
+// four creates in the Change column.
+func TestAggregateSummaryNamesTheReconciliationARemovedSchemaChangeOwes(t *testing.T) {
+	removed := &storage.Check{DatabaseName: "orders", DatabaseType: "mysql", Environment: "staging", ApplyID: 9,
+		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, HasChanges: true,
+		BlockingReason: schemaRemovedAfterApplyBlock.blockingReason, ErrorMessage: schemaRemovedAfterApplyBlock.message,
+		ChangeSummary: "4 creates"}
+	pendingApply := &storage.Check{DatabaseName: "users", DatabaseType: "mysql", Environment: "staging",
+		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, HasChanges: true, ChangeSummary: "1 alter"}
+	remedy := "**To clear this:** " + checkstate.MatchTargetRemedy(checkstate.PlanEnvironmentCommand("staging", ""))
+
+	conclusion, status := computeAggregate([]*storage.Check{removed}, nil)
+	require.Equal(t, checkStatusCompleted, status)
+	require.Equal(t, checkConclusionActionRequired, conclusion, "the check keeps blocking merge")
+	title, summary := aggregateSummary([]*storage.Check{removed}, conclusion, nil, nil, "")
+	assert.Equal(t, "1 database needs reconciliation", title)
+	assert.Contains(t, summary, "Needs reconciliation")
+	assert.NotContains(t, summary, "4 creates", "the settled apply's summary is not work the PR still asks for")
+	assert.NotContains(t, summary, "Pending")
+	assert.Contains(t, summary, remedy)
+	assert.Equal(t, remedy, "**To clear this:** "+checkstate.Diagnose(removed, removed.HeadSHA, nil, "", "").Remedy,
+		"the Check Run and checks show give the same remedy")
+
+	title, summary = aggregateSummary([]*storage.Check{removed, pendingApply}, conclusion, nil, nil, "")
+	assert.Equal(t, "1 apply pending, reconciliation needed", title)
+	assert.Contains(t, summary, "1 alter")
+	assert.Contains(t, summary, remedy)
+}
+
+// A PR's apply created a table in staging, then a push removed the change from
+// the PR, and another database's row keeps the aggregate from settling on
+// reconciliation alone: its plan failed, its apply failed in production, or
+// its apply is still running. The summary still ends with the plan that clears
+// the removed change, named once, and covers the failed apply with it.
+func TestAggregateSummaryNamesTheReconciliationBesideOtherBlockers(t *testing.T) {
+	removed := &storage.Check{DatabaseName: "orders", DatabaseType: "mysql", Environment: "staging", ApplyID: 9,
+		Status: checkStatusCompleted, Conclusion: checkConclusionActionRequired, HasChanges: true,
+		BlockingReason: schemaRemovedAfterApplyBlock.blockingReason, ErrorMessage: schemaRemovedAfterApplyBlock.message}
+	failedPlan := &storage.Check{DatabaseName: "users", DatabaseType: "mysql", Environment: "staging",
+		Status: checkStatusCompleted, Conclusion: checkConclusionFailure, ErrorMessage: "plan failed"}
+	failedApply := &storage.Check{DatabaseName: "users", DatabaseType: "mysql", Environment: "production", ApplyID: 10,
+		Status: checkStatusCompleted, Conclusion: checkConclusionFailure, HasChanges: true, ErrorMessage: "apply failed"}
+	running := &storage.Check{DatabaseName: "users", DatabaseType: "mysql", Environment: "staging", ApplyID: 11,
+		Status: checkStatusInProgress, HasChanges: true}
+	removedWhileRunning := &storage.Check{DatabaseName: "orders", DatabaseType: "mysql", Environment: "staging", ApplyID: 12,
+		Status: checkStatusInProgress, HasChanges: true,
+		BlockingReason: schemaRemovedAfterApplyBlock.blockingReason, ErrorMessage: schemaRemovedAfterApplyBlock.message}
+	stagingOnly := "**To clear this:** " + checkstate.MatchTargetRemedy(checkstate.PlanEnvironmentCommand("staging", ""))
+	bothEnvironments := "**To clear this:** " + checkstate.MatchTargetRemedy(
+		checkstate.PlanEnvironmentCommand("production", ""), checkstate.PlanEnvironmentCommand("staging", "")) +
+		" A failed apply whose change is still in the pull request can be planned and applied again instead."
+	failedApplyOnly := "**To clear this:** " + checkstate.ReconciliationRemedy(checkstate.PlanCommand("production", "users", ""))
+
+	for _, tc := range []struct {
+		name       string
+		checks     []*storage.Check
+		conclusion string
+		remedy     string
+	}{
+		{name: "failed plan", checks: []*storage.Check{removed, failedPlan}, conclusion: checkConclusionFailure, remedy: stagingOnly},
+		{name: "failed apply", checks: []*storage.Check{removed, failedApply}, conclusion: checkConclusionFailure, remedy: bothEnvironments},
+		{name: "running apply", checks: []*storage.Check{removed, running}, conclusion: "", remedy: stagingOnly},
+		{name: "failed apply beside a running apply", checks: []*storage.Check{failedApply, running}, conclusion: "", remedy: failedApplyOnly},
+		{name: "removed change whose apply still runs", checks: []*storage.Check{removedWhileRunning}, conclusion: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conclusion, _ := computeAggregate(tc.checks, nil)
+			require.Equal(t, tc.conclusion, conclusion)
+			_, summary := aggregateSummary(tc.checks, conclusion, nil, nil, "")
+			if tc.remedy == "" {
+				assert.NotContains(t, summary, "**To clear this:**", "nothing is reconciled until the apply settles")
+				assert.NotContains(t, summary, "Needs reconciliation")
+				return
+			}
+			assert.Contains(t, summary, tc.remedy)
+			assert.Equal(t, 1, strings.Count(summary, "**To clear this:**"), "one remedy covers every blocked row")
+		})
 	}
 }

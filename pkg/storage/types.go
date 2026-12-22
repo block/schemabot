@@ -14,6 +14,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 )
@@ -402,6 +403,10 @@ func MergeGateBlockingReasons() []string {
 // an apply started. CompleteForApply keeps a row carrying this reason blocked,
 // so an apply finishing after stale cleanup recorded it cannot write it away.
 const SchemaRemovedAfterApplyStartedBlockingReason = "schema_removed_after_apply_started"
+
+// PlanPendingSummary is the Check.ChangeSummary MarkPlanPending stores on a
+// row that waits for a fresh plan, when the caller names no summary of its own.
+const PlanPendingSummary = "Waiting for a fresh plan"
 
 type Check struct {
 	// ID is the unique identifier (BIGINT AUTO_INCREMENT).
@@ -1555,6 +1560,11 @@ type Plan struct {
 
 	// CreatedAt is when the plan was generated.
 	CreatedAt time.Time
+}
+
+// MemberID names the rollout member the plan was made for.
+func (p *Plan) MemberID() string {
+	return routing.ExecutionTarget{Deployment: p.Deployment, Target: p.Target}.MemberID()
 }
 
 // HasWork reports whether applying the plan would change anything: a table

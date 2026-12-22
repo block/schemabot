@@ -719,6 +719,9 @@ func prFilePaths(files []ghclient.PRFile) []string {
 // once more from the stored check state read again. A rollout's target counts are re-read the
 // same way, so a target that finishes while the fold publishes is not left
 // out of the counts the run shows.
+//
+// A fold that published a pass reads the stored check state again instead, and
+// folds once more if a row stopped passing meanwhile.
 func (h *Handler) upsertAggregateCheckRunOnce(
 	ctx context.Context, client *ghclient.InstallationClient,
 	repo string, pr int, headSHA string,
@@ -729,7 +732,9 @@ func (h *Handler) upsertAggregateCheckRunOnce(
 		return err
 	}
 	if !anyApplyOwnedInProgress(folded.contributions) {
-		return nil
+		// A fold that published a pass holds no in-progress apply-owned row.
+		fold := aggregateFoldRef{repo: repo, pr: pr, headSHA: headSHA, checkName: checkName, environment: environment, inputs: dbChecks}
+		return h.refoldIfPublishedPassStopped(ctx, client, fold, folded)
 	}
 	current, err := h.loadStoppedApplies(ctx, repo, pr)
 	if err != nil {
@@ -769,6 +774,61 @@ func (h *Handler) upsertAggregateCheckRunOnce(
 		"repo", repo, "pr", pr, "check_name", checkName,
 		"environment", environment, "head_sha", headSHA)
 	return h.refoldAggregateFromCurrentState(ctx, client, repo, pr, headSHA, dbChecks, checkName, environment)
+}
+
+// refoldIfPublishedPassStopped reads the PR's stored check state again after a
+// fold published a pass, and folds once more if the aggregate would no longer
+// pass. A row that turned blocking while the fold published (a plan marked
+// pending, or an apply claiming the row) belongs to a fold that may have
+// published before this one, so the pass would otherwise be the last write.
+// It does nothing for a fold that published anything else.
+//
+// The re-read narrows that window and does not close it: a row that turns
+// blocking after the re-read can still lose to this fold's pass until the next
+// fold. A pass that still holds costs storage reads and no GitHub request. A
+// re-read that fails returns its error, so the caller arms the bounded re-fold
+// rather than leaving an unchecked pass standing as if it held.
+func (h *Handler) refoldIfPublishedPassStopped(ctx context.Context, client *ghclient.InstallationClient, fold aggregateFoldRef, folded aggregateFold) error {
+	if !folded.publishedPass {
+		return nil
+	}
+	stillPasses, err := h.publishedPassStillHolds(ctx, fold)
+	if err != nil {
+		return fmt.Errorf("re-check passing aggregate %s on %s#%d: %w", fold.checkName, fold.repo, fold.pr, err)
+	}
+	if stillPasses {
+		return nil
+	}
+	h.logger.Info("re-folding aggregate check: stored check state stopped passing while the fold published a pass",
+		"repo", fold.repo, "pr", fold.pr, "check_name", fold.checkName,
+		"environment", fold.environment, "head_sha", fold.headSHA)
+	return h.refoldAggregateFromCurrentState(ctx, client, fold.repo, fold.pr, fold.headSHA, fold.inputs, fold.checkName, fold.environment)
+}
+
+// publishedPassStillHolds reports whether the PR's stored per-database rows,
+// as they are now, would still fold into a pass. Only the rows are re-checked.
+// A guard block stored after the fold's own write holds any re-fold, which then
+// publishes nothing over the pass, so reading the block here could not repair
+// the pass either.
+func (h *Handler) publishedPassStillHolds(ctx context.Context, fold aggregateFoldRef) (bool, error) {
+	current, err := h.currentContributions(ctx, fold.repo, fold.pr, fold.headSHA, fold.environment, fold.inputs)
+	if err != nil {
+		return false, fmt.Errorf("re-read stored check state after publishing a pass: %w", err)
+	}
+	_, _, _, conclusion, status := h.aggregateOutcome(ctx, fold.repo, fold.pr, fold.headSHA, current)
+	return isPassingOutcome(status, conclusion), nil
+}
+
+// aggregateFoldRef names the aggregate one fold publishes: the PR and head
+// commit it folds for, its Check Run name, the environment key it stores its
+// state under, and the checks it folded.
+type aggregateFoldRef struct {
+	repo        string
+	pr          int
+	headSHA     string
+	checkName   string
+	environment string
+	inputs      []*storage.Check
 }
 
 // refoldAggregateFromCurrentState folds the aggregate once more after the
@@ -937,6 +997,15 @@ type aggregateFold struct {
 	contributions []*storage.Check
 	stopped       stoppedApplyIDs
 	progress      rolloutProgress
+	// publishedPass is set when the fold published a completed, successful
+	// Check Run.
+	publishedPass bool
+}
+
+// isPassingOutcome reports whether a status and conclusion pair is the
+// completed, successful result that satisfies branch protection.
+func isPassingOutcome(status, conclusion string) bool {
+	return status == checkStatusCompleted && conclusion == checkConclusionSuccess
 }
 
 // aggregateOutcome folds dbChecks into the conclusion and status the
@@ -979,7 +1048,7 @@ func (h *Handler) aggregateWouldPass(ctx context.Context, repo string, pr int, h
 		return false, nil
 	}
 	_, _, _, conclusion, status := h.aggregateOutcome(ctx, repo, pr, headSHA, checks)
-	return status == checkStatusCompleted && conclusion == checkConclusionSuccess, nil
+	return isPassingOutcome(status, conclusion), nil
 }
 
 // foldAggregateCheckRun folds the given checks into one aggregate and publishes
@@ -1256,7 +1325,12 @@ func (h *Handler) foldAggregateCheckRun(
 		"check_status", status, "conclusion", conclusion,
 		"per_database_checks", len(dbChecks))
 	recordAggregateWritten(ctx, environment)
-	return aggregateFold{contributions: contributions, stopped: stopped, progress: render.Progress}, nil
+	return aggregateFold{
+		contributions: contributions,
+		stopped:       stopped,
+		progress:      render.Progress,
+		publishedPass: isPassingOutcome(status, conclusion),
+	}, nil
 }
 
 // rewindsConcludedCheckRun reports whether publishing the recomputed status to

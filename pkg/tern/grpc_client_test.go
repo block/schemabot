@@ -554,6 +554,11 @@ type capturingTernServer struct {
 	// cutoverEchoesCommandID answers Cutover with the request's command id,
 	// as a data plane that records each command once does.
 	cutoverEchoesCommandID bool
+
+	// progressErrSequence holds the errors the first Progress calls return, in call
+	// order, before progressErr applies.
+	progressErrSequence []error
+
 	// duringCutover runs while a Cutover call is in flight, before it answers.
 	duringCutover  func()
 	cutoverMessage string
@@ -586,6 +591,12 @@ type capturingTernServer struct {
 	progressNeverStarts bool
 	cutoverReq          *ternv1.CutoverRequest
 	cutoverCalls        int
+
+	// startCommandIDs are the command ids every Start carried, in order.
+	startCommandIDs []string
+	// startRefusal, when set, answers every Start as not accepted with this
+	// reason, as a data plane answers a re-send of a start it already failed.
+	startRefusal string
 }
 
 // dispatchOperationKeyEcho mirrors the data plane's operation key derivation
@@ -663,6 +674,7 @@ func (s *capturingTernServer) Start(_ context.Context, req *ternv1.StartRequest)
 	s.startCalled = true
 	s.startCalls++
 	s.startCaller = req.Caller
+	s.startCommandIDs = append(s.startCommandIDs, req.CommandId)
 	err := s.startErr
 	if s.startHook != nil {
 		err = s.startHook(s.startCalls)
@@ -670,6 +682,10 @@ func (s *capturingTernServer) Start(_ context.Context, req *ternv1.StartRequest)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
+	}
+	if s.startRefusal != "" {
+		s.mu.Unlock()
+		return &ternv1.StartResponse{Accepted: false, ErrorMessage: s.startRefusal}, nil
 	}
 	// After Start succeeds, transition to COMPLETED so the poller exits.
 	s.progressState = ternv1.State_STATE_COMPLETED
@@ -786,6 +802,10 @@ func (s *capturingTernServer) Progress(_ context.Context, req *ternv1.ProgressRe
 	applyState := s.progressApplyState
 	neverStarts := s.progressNeverStarts
 	err := s.progressErr
+	if len(s.progressErrSequence) > 0 {
+		err = s.progressErrSequence[0]
+		s.progressErrSequence = s.progressErrSequence[1:]
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -9660,34 +9680,40 @@ func TestGRPCClient_ResumeApply_SkipsStartWhenNotStopped(t *testing.T) {
 func TestGRPCClient_ResumeApplyDoesNotStartWhenStoppedStateCheckFails(t *testing.T) {
 	// A stale stored stopped state is not enough to issue Start. If the remote
 	// state check fails, leave the apply stopped and let a later attempt retry
-	// with a fresh view of the data plane.
-	server := &capturingTernServer{
-		progressErr: status.Error(codes.Unavailable, "remote progress unavailable"),
+	// with a fresh view of the data plane. An auth or routing refusal on the
+	// way to the data plane says nothing about the apply, so it is handled the
+	// same way as an outage.
+	for _, code := range []codes.Code{codes.Unavailable, codes.PermissionDenied, codes.Unauthenticated, codes.Unimplemented} {
+		t.Run(code.String(), func(t *testing.T) {
+			server := &capturingTernServer{
+				progressErr: status.Error(code, "remote progress refused"),
+			}
+			client, cleanup := testCapturingGRPCClient(t, server)
+			defer cleanup()
+
+			logs := &mockApplyLogStore{}
+			client.storage = &mockStorage{logs: logs}
+			apply := &storage.Apply{
+				ID:              1,
+				ApplyIdentifier: "apply-stopped-check-error",
+				Database:        "testdb",
+				Environment:     "staging",
+				ExternalID:      "remote_tern_xyz",
+				State:           state.Apply.Stopped,
+			}
+
+			err := client.ResumeApply(t.Context(), apply)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "check stopped gRPC apply")
+
+			server.mu.Lock()
+			startCalled := server.startCalled
+			server.mu.Unlock()
+			assert.False(t, startCalled, "Start should not be called when the remote state check fails")
+			assert.Equal(t, state.Apply.Stopped, apply.State)
+			assert.True(t, hasLogMessageContaining(logs.logs, "Remote stopped-state check failed before operator start"))
+		})
 	}
-	client, cleanup := testCapturingGRPCClient(t, server)
-	defer cleanup()
-
-	logs := &mockApplyLogStore{}
-	client.storage = &mockStorage{logs: logs}
-	apply := &storage.Apply{
-		ID:              1,
-		ApplyIdentifier: "apply-stopped-check-error",
-		Database:        "testdb",
-		Environment:     "staging",
-		ExternalID:      "remote_tern_xyz",
-		State:           state.Apply.Stopped,
-	}
-
-	err := client.ResumeApply(t.Context(), apply)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "check stopped gRPC apply")
-
-	server.mu.Lock()
-	startCalled := server.startCalled
-	server.mu.Unlock()
-	assert.False(t, startCalled, "Start should not be called when the remote state check fails")
-	assert.Equal(t, state.Apply.Stopped, apply.State)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Remote stopped-state check failed before operator start"))
 }
 
 func TestGRPCClient_ResumeApplyFailsWhenStoppedRemoteHasNoActiveProgress(t *testing.T) {

@@ -41,6 +41,7 @@ func setupFakeGitHubForReviewGate(
 	// PR info
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
+			AuthorAssociation: new("MEMBER"),
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: new("abc123"),
@@ -146,7 +147,7 @@ func setupFakeGitHubForReviewGate(
 	// Blob content
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/", func(w http.ResponseWriter, r *http.Request) {
 		sha := r.URL.Path[len("/repos/octocat/hello-world/git/blobs/"):]
-		c, ok := blobContents[sha] //nolint:staticcheck // c is used via new() generic helper
+		c, ok := blobContents[sha]
 		if !ok {
 			http.NotFound(w, r)
 			return
