@@ -72,7 +72,7 @@ func (s *Service) ConfirmedConvergedTargetRound(ctx context.Context, confirm App
 		return ConvergedRoundAccepts, "", err
 	}
 	if pinned.MemberID() != current.MemberID() {
-		s.LogConfirmedPrimaryTargetChanged(pinned, current, confirm.Environment)
+		s.logConfirmedPrimaryTargetChanged(pinned, current, confirm.Environment)
 		return ConvergedRoundPrimaryMoved, RoundMemberName(current, members), nil
 	}
 	return ConvergedRoundPrimaryGainedWork, RoundMemberName(pinned, members), nil
@@ -105,7 +105,7 @@ func (s *Service) ConfirmationCoversPrimaryTarget(ctx context.Context, confirm A
 		return WorkUnchanged, nil, err
 	}
 	if pinned.MemberID() != current.MemberID() {
-		s.LogConfirmedPrimaryTargetChanged(pinned, current, confirm.Environment)
+		s.logConfirmedPrimaryTargetChanged(pinned, current, confirm.Environment)
 		return WorkTarget, nil, nil
 	}
 	if !rolloutAtConfirm {
@@ -130,9 +130,54 @@ func (s *Service) ConfirmationCoversPrimaryTarget(ctx context.Context, confirm A
 	return difference, tables, nil
 }
 
-// LogConfirmedPrimaryTargetChanged logs an apply-confirm refused because the
+// ConfirmationCoversMemberWork judges whether the comment behind an apply was
+// posted with the member work it is about to run. confirm.PinnedPlanID is the
+// plan the lock pins: on apply-confirm, the one the confirmation was given
+// against, and on an automatic apply, the one the apply command just posted.
+//
+// A pinned plan covers another target's work only through the rollout round
+// stored with it. The apply command runs that round before pinning, and
+// whenever another target has work the comment it posts renders every target's
+// plan, so a round whose members have work is one whose plans the operator was
+// shown. A pin without such a round covers no other target's work.
+//
+// The targets are planned again before the apply runs, and a schema can change
+// in between, so the primary target, when it still has work, and each member
+// with work now must run the work the confirmed round planned for it.
+func (s *Service) ConfirmationCoversMemberWork(ctx context.Context, confirm ApplyConfirm) (UncoveredWork, error) {
+	pinned, err := s.storage.Plans().Get(ctx, confirm.PinnedPlanID)
+	if err != nil {
+		return UncoveredWork{}, fmt.Errorf("load confirmed plan %s: %w", confirm.PinnedPlanID, err)
+	}
+	// Unlike StoredPlan, a missing pinned plan refuses the apply rather than failing it.
+	if pinned == nil {
+		return UncoveredWork{ConfirmedPlanMissing: true}, nil
+	}
+	current, err := s.StoredPlan(ctx, confirm.CurrentPlanID, "confirm-time plan")
+	if err != nil {
+		return UncoveredWork{}, err
+	}
+	// The two plans alone settle the primary member's identity, so a changed
+	// primary is refused before the member plans are read: a read that fails
+	// afterwards would keep a confirmation already known not to cover the work.
+	if pinned.MemberID() != current.MemberID() {
+		s.logConfirmedPrimaryTargetChanged(pinned, current, confirm.Environment)
+		return UncoveredWork{Difference: WorkTarget}, nil
+	}
+	confirmed, err := s.MemberPlansForReviewRound(ctx, pinned, confirm.Environment)
+	if err != nil {
+		return UncoveredWork{}, fmt.Errorf("load member plans of the confirmed round: %w", err)
+	}
+	now, err := s.MemberPlansForReviewRound(ctx, current, confirm.Environment)
+	if err != nil {
+		return UncoveredWork{}, fmt.Errorf("load member plans of the confirm-time round: %w", err)
+	}
+	return RoundCoversWork(pinned, current, confirmed, now), nil
+}
+
+// logConfirmedPrimaryTargetChanged logs an apply-confirm refused because the
 // rollout is led by another member than the one the confirmation was given under.
-func (s *Service) LogConfirmedPrimaryTargetChanged(pinned, current *storage.Plan, environment string) {
+func (s *Service) logConfirmedPrimaryTargetChanged(pinned, current *storage.Plan, environment string) {
 	s.logger.Info("apply-confirm refused: the primary member changed; a fresh apply must review the current targets",
 		"repo", current.Repository, "pr", current.PullRequest, "head_sha", current.HeadSHA,
 		"database", current.Database, "database_type", current.DatabaseType, "environment", environment,

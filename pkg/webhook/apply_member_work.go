@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -370,94 +369,21 @@ func unconfirmedWorkMessage(work memberWork, reason string) string {
 	return message
 }
 
-// confirmationCoversMemberWork reports whether the comment behind an apply was
-// posted with the member work it is about to run, with a reason for the log
-// when it was not. confirm.PinnedPlanID is the plan the lock pins: on apply-confirm, the
-// one the confirmation was given against, and on an automatic apply, the one the
-// apply command just posted.
-//
-// A pinned plan covers another target's work only through the rollout round
-// stored with it. The apply command runs that round before pinning, and
-// whenever another target has work the comment it posts renders every target's
-// plan, so a round whose members have work is one whose plans the operator was
-// shown. A pin without such a round covers no other target's work.
-//
-// The targets are planned again before the apply runs, and a target's schema
-// can change in between. So the primary target, when it still has work, and each member with
-// work now must have been planned with the same work in the confirmed round,
-// and work the confirmed comment did not show never runs on the strength of
-// that confirmation.
-//
-// primary names the target current was planned against. It is called only to
-// build a refusal, so naming the target costs nothing on a confirmation that
-// covers the work.
-func (h *Handler) confirmationCoversMemberWork(ctx context.Context, confirm api.ApplyConfirm, primary func() string) (bool, string, error) {
-	pinned, err := h.service.Storage().Plans().Get(ctx, confirm.PinnedPlanID)
-	if err != nil {
-		return false, "", fmt.Errorf("load confirmed plan %s: %w", confirm.PinnedPlanID, err)
+// uncoveredWorkReason is the refusal reason for work a confirmation does not
+// cover, naming each target as the comment names it, or "" when it covers the
+// work. primary is called only when the reason names the primary target.
+func uncoveredWorkReason(uncovered api.UncoveredWork, primary func() string) string {
+	switch {
+	case uncovered.Covered():
+		return ""
+	case uncovered.ConfirmedPlanMissing:
+		return "the confirmed plan no longer exists"
+	case uncovered.Member == "":
+		return primaryTargetDifferenceReason(primary(), uncovered.Difference)
+	case uncovered.Unplanned:
+		return fmt.Sprintf("target %s has work the confirmed round did not plan", ui.CodeSpan(uncovered.Member))
 	}
-	// Unlike StoredPlan, a missing pinned plan refuses the apply rather than failing it.
-	if pinned == nil {
-		return false, "the confirmed plan no longer exists", nil
-	}
-	current, err := h.service.StoredPlan(ctx, confirm.CurrentPlanID, "confirm-time plan")
-	if err != nil {
-		return false, "", err
-	}
-	// The two plans alone settle the primary member's identity, so a changed
-	// primary is refused before the member plans are read: a read that fails
-	// afterwards would keep a confirmation already known not to cover the work.
-	if pinned.MemberID() != current.MemberID() {
-		h.service.LogConfirmedPrimaryTargetChanged(pinned, current, confirm.Environment)
-		return false, primaryTargetDifferenceReason(primary(), api.WorkTarget), nil
-	}
-	confirmed, err := h.service.MemberPlansForReviewRound(ctx, pinned, confirm.Environment)
-	if err != nil {
-		return false, "", fmt.Errorf("load member plans of the confirmed round: %w", err)
-	}
-	now, err := h.service.MemberPlansForReviewRound(ctx, current, confirm.Environment)
-	if err != nil {
-		return false, "", fmt.Errorf("load member plans of the confirm-time round: %w", err)
-	}
-	covered, reason := roundCoversWork(primary, pinned, current, confirmed, now)
-	return covered, reason, nil
-}
-
-// roundCoversWork reports whether the confirm-time round runs only work the
-// confirmed round planned, with a reason naming the target and the part of its
-// work that differs when it does not. primary names the target current was
-// planned against, called only when the refusal names it. The primary member must still be the reviewed member, even
-// when it converged while other targets still have work. With that identity
-// fixed, only targets with work are compared.
-//
-// The identity check is part of what this comparison means, so it is made here
-// as well as by confirmationCoversMemberWork, which refuses a changed primary
-// before reading the member plans this function compares. That earlier refusal
-// is the enforcement point; this one keeps the comparison complete on its own
-// for any caller that has the plans already.
-func roundCoversWork(primary func() string, pinned, current *storage.Plan, confirmed, now map[string]*storage.Plan) (bool, string) {
-	if pinned.MemberID() != current.MemberID() {
-		return false, primaryTargetDifferenceReason(primary(), api.WorkTarget)
-	}
-	if current.HasWork() {
-		if difference := api.MemberWorkDifference(pinned, current); difference != api.WorkUnchanged {
-			return false, primaryTargetDifferenceReason(primary(), difference)
-		}
-	}
-	for _, member := range slices.Sorted(maps.Keys(now)) {
-		plan := now[member]
-		if !plan.HasWork() {
-			continue
-		}
-		was, ok := confirmed[member]
-		if !ok {
-			return false, fmt.Sprintf("target %s has work the confirmed round did not plan", ui.CodeSpan(member))
-		}
-		if difference := api.MemberWorkDifference(was, plan); difference != api.WorkUnchanged {
-			return false, fmt.Sprintf("the plan of target %s differs from what the confirmed round planned, in %s", ui.CodeSpan(member), difference)
-		}
-	}
-	return true, ""
+	return fmt.Sprintf("the plan of target %s differs from what the confirmed round planned, in %s", ui.CodeSpan(uncovered.Member), uncovered.Difference)
 }
 
 // primaryTargetDifferenceReason is the refusal reason for a primary target,

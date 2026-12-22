@@ -160,3 +160,50 @@ func unsafeReasonFindings(reason string) []string {
 	slices.Sort(findings)
 	return findings
 }
+
+// UncoveredWork is the work a confirmation does not cover, zero when it covers
+// all of it: Member's work differs in Difference from what the confirmed round
+// planned, or was not planned at all, or the confirmed plan is no longer
+// stored. An empty Member means the primary target: member plans are keyed by
+// member ID, which is never empty.
+type UncoveredWork struct {
+	Member               string
+	Difference           WorkDifference
+	Unplanned            bool
+	ConfirmedPlanMissing bool
+}
+
+// Covered reports whether the confirmation covers all of the work.
+func (u UncoveredWork) Covered() bool { return u == UncoveredWork{} }
+
+// RoundCoversWork reports the work in the confirm-time round that the
+// confirmed round did not plan, naming the target and the part of its work
+// that differs. The primary member must still be the reviewed member, even
+// when it converged while other targets still have work. With that identity
+// fixed, only targets with work are compared.
+//
+// ConfirmationCoversMemberWork refuses a changed primary before it reads the
+// member plans; the identity check here keeps the comparison complete on its
+// own for any caller that has the plans already.
+func RoundCoversWork(pinned, current *storage.Plan, confirmed, now map[string]*storage.Plan) UncoveredWork {
+	if pinned.MemberID() != current.MemberID() {
+		return UncoveredWork{Difference: WorkTarget}
+	}
+	if difference := MemberWorkDifference(pinned, current); current.HasWork() && difference != WorkUnchanged {
+		return UncoveredWork{Difference: difference}
+	}
+	for _, member := range slices.Sorted(maps.Keys(now)) {
+		plan := now[member]
+		if !plan.HasWork() {
+			continue
+		}
+		was, ok := confirmed[member]
+		if !ok {
+			return UncoveredWork{Member: member, Unplanned: true}
+		}
+		if difference := MemberWorkDifference(was, plan); difference != WorkUnchanged {
+			return UncoveredWork{Member: member, Difference: difference}
+		}
+	}
+	return UncoveredWork{}
+}
