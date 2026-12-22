@@ -992,8 +992,8 @@ applies remain authoritative through a target change.
 *Enforced:* effective-target and protection discovery (`pkg/github/pr_target.go`);
 shared command and recovery policy (`pkg/webhook/pr_target.go`); auto-plan and
 aggregate publishers (`pkg/webhook/pull_request.go`, `pkg/webhook/check_publisher.go`);
-fresh-snapshot and uncached apply-acceptance gates (`pkg/webhook/apply_handlers.go`,
-`pkg/webhook/apply_execute.go`).
+fresh-snapshot and uncached apply-acceptance gates (`admitApplyChecks` in
+`pkg/webhook/apply_admission.go`, `pkg/webhook/apply_handlers.go`, `pkg/webhook/apply_execute.go`).
 
 ### MG-14: Databases that share a schema pass only while each withholds the other's tables
 
@@ -1011,7 +1011,8 @@ it is applied the other database's next plan proposes dropping it. *Enforced:*
 `ResolveNamespaces` (`pkg/tern/local_client.go`), run before the plan by
 `verifySharedSchemaIgnoreLists` (`pkg/webhook/shared_schema.go`) from the single- and
 multi-environment plans in `pkg/webhook/plan.go`, and before an apply or apply-confirm by
-`enforceSharedSchemaIgnoreLists` in `pkg/webhook/apply_handlers.go`, whose comparison holds only
+`enforceSharedSchemaIgnoreLists` (`pkg/webhook/shared_schema.go`) from `admitApplyGates` in
+`pkg/webhook/apply_admission.go`, whose comparison holds only
 while `assertBaseSchemaStillCurrent` (`pkg/webhook/schema_freshness.go`) finds no base branch
 change to the other database's inputs.
 
