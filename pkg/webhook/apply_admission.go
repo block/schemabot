@@ -6,7 +6,9 @@ import (
 	"fmt"
 
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
+	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
 // applyAdmission is an apply or apply-confirm command on its way through the
@@ -150,4 +152,95 @@ func (h *Handler) postApplyCommandError(a applyAdmission, message string) {
 		return
 	}
 	h.postCommandError(a.repo, a.pr, a.installationID, a.action, a.environment, a.requestedBy, message)
+}
+
+// admitApplyGates runs the gates apply and apply-confirm share after admission:
+// shared schema ignore lists, the review gate, then admitApplyChecks. Apply
+// first reconciles checks a crashed apply left in progress. A nil PR means a
+// gate answered the command, and retry and err are the command's result.
+func (h *Handler) admitApplyGates(ctx context.Context, client *ghclient.InstallationClient, a applyAdmission, schema *ghclient.SchemaRequestResult) (_ []sharedSchemaPeerInputs, _ *ghclient.PullRequestInfo, retry bool, err error) {
+	peers, blocked, err := h.enforceSharedSchemaIgnoreLists(ctx, client, a.repo, a.pr, a.installationID, a.environment, a.requestedBy, a.action, schema, a.result.SuppressRetryComments)
+	if h.gateAnswered(a, "shared schema ignore_tables check", blocked, err) {
+		return nil, nil, err != nil, a.gateError("shared schema ignore_tables check", err)
+	}
+	if a.action == action.Apply {
+		if err := h.reconcileStaleChecks(ctx, client, a.repo, a.pr); err != nil {
+			h.logger.Error("failed to reconcile stale status checks", "repo", a.repo, "pr", a.pr, "error", err)
+			h.postApplyCommandError(a, "Failed to reconcile stale status checks. Retry, and see server logs if it persists.")
+			return nil, nil, true, a.gateError("reconcile stale checks", err)
+		}
+	}
+	blocked, err = h.enforceReviewGate(ctx, client, a.repo, a.pr, a.installationID, schema, a.environment, a.requestedBy, a.action, a.result.SuppressRetryComments)
+	if h.gateAnswered(a, "review gate", blocked, err) {
+		return nil, nil, err != nil, a.gateError("review gate", err)
+	}
+	prInfo, retry, err := h.admitApplyChecks(ctx, client, a, schema)
+	return peers, prInfo, retry, err
+}
+
+// admitApplyChecks runs the CI checks gate against the PR's head. A confirmation
+// can come long after its apply, so apply-confirm reads the PR uncached, not the
+// head discovery saw, and re-checks the PR's target first.
+func (h *Handler) admitApplyChecks(ctx context.Context, client *ghclient.InstallationClient, a applyAdmission, schema *ghclient.SchemaRequestResult) (_ *ghclient.PullRequestInfo, retry bool, err error) {
+	confirm := a.action == action.ApplyConfirm
+	fetch := client.FetchPullRequest
+	if confirm {
+		fetch = client.FetchPullRequestNoCache
+	}
+	prInfo, err := fetch(ctx, a.repo, a.pr)
+	if err != nil {
+		h.logger.Error("failed to fetch PR for checks gate", "repo", a.repo, "pr", a.pr, "database", schema.Database, "database_type", schema.Type, "environment", a.environment, "error", err)
+		h.postApplyCommandError(a, "Failed to fetch PR info. Retry, and see server logs if it persists.")
+		return nil, true, a.gateError("fetch PR for checks gate", err)
+	}
+	suppress := a.result.SuppressRetryComments
+	if confirm {
+		blocked, err := h.enforcePRTargetSnapshot(ctx, client, a.repo, a.pr, a.installationID, prInfo, a.action, a.environment, a.requestedBy, false, suppress)
+		if h.gateAnswered(a, "PR target check", blocked, err) {
+			return nil, err != nil, a.gateError("PR target check", err)
+		}
+	}
+	blocked, err := h.enforcePassingChecks(ctx, client, a.repo, a.pr, a.installationID, prInfo.HeadSHA, a.environment, suppress)
+	if h.gateAnswered(a, "checks gate", blocked, err) {
+		return nil, err != nil, a.gateError("checks gate", err)
+	}
+	return prInfo, false, nil
+}
+
+// gateAnswered reports whether a gate stopped the command, by refusing it or
+// by failing. The gate has already told the operator why.
+func (h *Handler) gateAnswered(a applyAdmission, gate string, blocked bool, err error) bool {
+	if err != nil {
+		return true
+	}
+	if blocked {
+		h.logger.Info(a.action+" refused by "+gate, "repo", a.repo, "pr", a.pr, "environment", a.environment, "database", a.database, "requested_by", a.requestedBy)
+	}
+	return blocked
+}
+
+// gateError names the command and the gate in a gate's failure, if it failed.
+func (a applyAdmission) gateError(gate string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s command %s %s#%d: %w", a.action, gate, a.repo, a.pr, err)
+}
+
+// postApplyLockConflict says another PR holds the database's lock.
+func (h *Handler) postApplyLockConflict(ctx context.Context, a applyAdmission, lock *storage.Lock, dbType string) {
+	h.logger.Info(a.action+" blocked by lock conflict", "repo", a.repo, "pr", a.pr, "database", lock.DatabaseName, "lock_owner", lock.Owner)
+	h.postComment(a.repo, a.pr, a.installationID, templates.RenderApplyBlockedByOtherPR(templates.ApplyLockConflictData{
+		Database:     lock.DatabaseName,
+		DatabaseType: dbType,
+		Environment:  a.environment,
+		RequestedBy:  a.requestedBy,
+		LockOwner:    lock.Owner,
+		LockRepo:     lock.Repository,
+		LockPR:       lock.PullRequest,
+		LockCreated:  lock.CreatedAt,
+		CLIName:      h.cliName(),
+		Tenant:       h.deploymentTenant(),
+		LockedApply:  h.lockedDatabaseApplyForComment(ctx, a.repo, a.pr, a.environment, lock),
+	}))
 }
