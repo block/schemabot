@@ -84,8 +84,10 @@ func TestLocalClientPostgresCancelAfterAHaltDropsTheHaltedBuildsIndex(t *testing
 	driveDone := make(chan error, 1)
 	go func() { driveDone <- clientA.ResumeApply(driveCtx, claimed) }()
 
-	require.Eventually(t, func() bool { return indexBuildsRunning(t, targetDB) == 1 },
-		postgresCancelDeadline, 50*time.Millisecond, "the index build never started")
+	// The build reports progress before its catalog entry is visible, so the
+	// halt waits for both: halted earlier, it would leave no index to drop.
+	require.Eventually(t, func() bool { return indexBuildsRunning(t, targetDB) == 1 && invalidIndexesOn(t, targetDB) == 1 },
+		postgresCancelDeadline, 50*time.Millisecond, "the index build never created its invalid catalog entry")
 
 	haltCtx, haltCancel := context.WithTimeout(t.Context(), postgresCancelDeadline)
 	defer haltCancel()

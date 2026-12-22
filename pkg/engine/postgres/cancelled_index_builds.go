@@ -89,48 +89,99 @@ func (r indexBuildRelease) concurrentBuildIndex(statement string) (string, bool)
 	return index, true
 }
 
+// Why the release did not drop an index, said in the apply log after naming
+// the index. None offers a statement to run: the release drops only an index
+// pg-sprite proves abandoned, so any other is the operator's to judge.
+const (
+	indexStillBuildingReason = "A backend is still building it. Wait for that build to finish or fail, then check pg_index.indisvalid for the index before you drop it."
+	indexNotDroppableReason  = "PostgreSQL cannot drop it concurrently, because it is a partitioned table's index, an index partition, or the index of a constraint. Check what depends on it before you remove it."
+	indexUnprovenReason      = "SchemaBot could not prove that no build is still using it. If it is still on the table and invalid, PostgreSQL maintains it on every write. Check pg_index.indisvalid and pg_stat_progress_create_index for the table before you drop it. It may now be named pgsprite_abandoned_ followed by its OID."
+)
+
 // dropAbandonedIndexBuild drops the invalid index statement's build left under
 // index on the release's table. An invalid index of that name that sits on
-// another table is not this build's and stays. One the drop cannot remove is
-// recorded as remaining, with the statement that drops it by hand, and
-// returned.
+// another table is not this build's and stays. Every entry the drop reports
+// removed or skipped is recorded, even when it then fails, and an index it
+// did not remove is recorded as remaining, with why, and returned.
 func (r indexBuildRelease) dropAbandonedIndexBuild(ctx context.Context, index, statement string) error {
 	dropCtx, cancel := context.WithTimeout(ctx, cancelledIndexCleanupBound)
 	defer cancel()
+	// The drop renames the build's entry to a quarantine name before it
+	// removes it, and also sweeps entries an earlier recovery quarantined on
+	// the table. Its identity, read first, tells the two apart in the report.
+	build := r.readBuildIndex(dropCtx, index)
 	report, err := concurrentIndex.drop(dropCtx, r.pool, statement, executor.ConcurrentBudget{CallerOwned: true})
+	r.recordSweep(report, build)
 	if err != nil {
 		return r.recordFailedIndexDrop(err, index)
 	}
 	if len(report.Dropped) == 0 && len(report.Skipped) == 0 {
 		slog.Debug("no invalid index to release: the stopped schema change's build left none",
 			r.logAttrs("index", index)...)
-		return nil
-	}
-	if len(report.Dropped) > 0 {
-		slog.Debug("dropped the invalid index the stopped schema change's build left on the table",
-			r.logAttrs("index", index)...)
-		r.result.RemovedIndexes = append(r.result.RemovedIndexes, quoteName(r.namespace, index))
-	}
-	// The server refuses to drop a skipped entry concurrently, so it stays
-	// quarantined and goes on checking every write.
-	for _, entry := range report.Skipped {
-		slog.Warn("left an invalid index on the table: the server refuses to drop it concurrently",
-			r.logAttrs("index", index, "quarantined", entry.Index)...)
-		r.result.RemainingIndexes = append(r.result.RemainingIndexes, engine.EngineIndex{
-			Name:    quoteName(entry.Schema, entry.Index),
-			Removal: dropIndexStatement(entry.Schema, entry.Index),
-		})
 	}
 	return nil
 }
 
+// buildIndex is the index a build created, by the name the build gave it and
+// its catalog identity. The identity is zero when there is no such index or
+// it cannot be read, which only costs the report the build's own name for an
+// entry it removed.
+type buildIndex struct {
+	name string
+	oid  uint32
+}
+
+// readBuildIndex reads the identity of the index named index in the
+// release's schema.
+func (r indexBuildRelease) readBuildIndex(ctx context.Context, index string) buildIndex {
+	build := buildIndex{name: index}
+	err := r.pool.QueryRow(ctx, `
+		SELECT c.oid FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('i', 'I')`, r.namespace, index).Scan(&build.oid)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		slog.Debug("could not read the build's index identity, so a removed entry is named by its quarantine name",
+			r.logAttrs("index", index, "error", err)...)
+	}
+	return build
+}
+
+// recordSweep records each entry the drop removed and each it stepped over
+// because the server refuses to drop it concurrently. The build's own entry,
+// matched by identity, is named as the build named it, and any other by the
+// quarantine name an earlier recovery gave it.
+func (r indexBuildRelease) recordSweep(report executor.IndexRecoveryReport, build buildIndex) {
+	name := func(entry executor.QuarantinedIndex) string {
+		if build.oid != 0 && entry.IndexOID == build.oid {
+			return quoteName(r.namespace, build.name)
+		}
+		return quoteName(entry.Schema, entry.Index)
+	}
+	for _, entry := range report.Dropped {
+		slog.Debug("dropped an invalid index the release proved abandoned on the table",
+			r.logAttrs("index", build.name, "dropped", entry.Index)...)
+		dropped := executor.QuarantinedIndex{Schema: entry.Schema, Index: entry.Index, IndexOID: entry.IndexOID}
+		r.result.RemovedIndexes = append(r.result.RemovedIndexes, name(dropped))
+	}
+	for _, entry := range report.Skipped {
+		slog.Warn("left an invalid index on the table: the server refuses to drop it concurrently",
+			r.logAttrs("index", build.name, "quarantined", entry.Index)...)
+		r.result.RemainingIndexes = append(r.result.RemainingIndexes, engine.EngineIndex{
+			Name: name(entry), Reason: indexNotDroppableReason,
+		})
+	}
+}
+
 // recordFailedIndexDrop turns a drop pg-sprite refused or could not finish
-// into the release's account of it. A verdict that names the index says where
-// the entry still is, which is the name it was quarantined under when the drop
-// failed after that step.
+// into the release's account of it. Every outcome but an index on another
+// table leaves an index this build may have left, so it is recorded as
+// remaining, under the name the verdict gives when there is one.
 func (r indexBuildRelease) recordFailedIndexDrop(err error, index string) error {
 	verdict, ok := errors.AsType[*executor.InvalidIndexError](err)
 	if !ok {
+		r.result.RemainingIndexes = append(r.result.RemainingIndexes, engine.EngineIndex{
+			Name: quoteName(r.namespace, index), Reason: indexUnprovenReason,
+		})
 		return fmt.Errorf("drop the invalid index %s a stopped schema change's build may have left on %s.%s: %w",
 			quoteName(r.namespace, index), r.namespace, r.table, err)
 	}
@@ -140,15 +191,20 @@ func (r indexBuildRelease) recordFailedIndexDrop(err error, index string) error 
 		return nil
 	}
 	r.result.RemainingIndexes = append(r.result.RemainingIndexes, engine.EngineIndex{
-		Name:    quoteName(verdict.Schema, verdict.Index),
-		Removal: dropIndexStatement(verdict.Schema, verdict.Index),
+		Name: quoteName(verdict.Schema, verdict.Index), Reason: refusedDropReason(verdict),
 	})
-	return fmt.Errorf("drop the invalid index %s a stopped schema change's build left on %s.%s: %w",
+	return fmt.Errorf("drop the invalid index %s a stopped schema change's build may have left on %s.%s: %w",
 		quoteName(verdict.Schema, verdict.Index), r.namespace, r.table, err)
 }
 
-// dropIndexStatement is the statement that drops index from namespace, with
-// every identifier quoted.
-func dropIndexStatement(namespace, index string) string {
-	return "DROP INDEX CONCURRENTLY " + pgx.Identifier{namespace, index}.Sanitize()
+// refusedDropReason says why pg-sprite refused to drop an index.
+func refusedDropReason(verdict *executor.InvalidIndexError) string {
+	switch {
+	case errors.Is(verdict.Cleanup, executor.ErrInvalidIndexBuildInFlight):
+		return indexStillBuildingReason
+	case errors.Is(verdict.Cleanup, executor.ErrInvalidIndexNotDroppable):
+		return indexNotDroppableReason
+	default:
+		return indexUnprovenReason
+	}
 }

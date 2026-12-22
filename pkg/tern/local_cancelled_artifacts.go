@@ -572,22 +572,22 @@ func (c *LocalClient) recordReleaseResult(ctx context.Context, apply *storage.Ap
 }
 
 // recordIndexRelease writes the indexes one schema's release dropped, and the
-// ones it found and could not drop, to the server log and the apply log. Each
+// ones it tried to drop and did not, to the server log and the apply log. Each
 // index is named with its schema. An index left in place goes on being
 // maintained on every write, which the operator cannot know unless something
-// says so.
+// says so, and the engine says why it left each one.
 func (c *LocalClient) recordIndexRelease(ctx context.Context, apply *storage.Apply, outcome string, result *engine.ReleaseArtifactsResult) {
 	for _, index := range result.RemovedIndexes {
-		c.logger.Info("removed an invalid index the schema change's build left on a live table",
+		c.logger.Info("removed an invalid index a stopped index build left on a live table",
 			append(apply.LogAttrs(), "outcome", outcome, "index", index)...)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventInfo, storage.LogSourceSchemaBot,
-			fmt.Sprintf("Removed invalid index %s. The %s schema change's build left it, and it was maintained on every write", index, outcome), "", "")
+			fmt.Sprintf("Removed invalid index %s after the %s schema change. A stopped index build left it, and PostgreSQL maintained it on every write.", index, outcome), "", "")
 	}
 	for _, index := range result.RemainingIndexes {
-		c.logger.Warn("an invalid index the schema change's build left is still on a live table",
-			append(apply.LogAttrs(), "outcome", outcome, "index", index.Name)...)
+		c.logger.Warn("did not drop an invalid index the schema change's build may have left on a live table",
+			append(apply.LogAttrs(), "outcome", outcome, "index", index.Name, "reason", index.Reason)...)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
-			fmt.Sprintf("Invalid index %s is still on the target. The %s schema change's build left it, and it is maintained on every write until it is dropped. Drop it with: %s", index.Name, outcome, index.Removal), "", "")
+			fmt.Sprintf("SchemaBot did not drop index %s after the %s schema change. %s", index.Name, outcome, index.Reason), "", "")
 	}
 }
 

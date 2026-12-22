@@ -460,18 +460,21 @@ type ReleaseArtifactsResult struct {
 	// RemovedIndexes names each index the release dropped, as schema.index:
 	// the unfinished index a started statement left on a live table.
 	RemovedIndexes []string
-	// RemainingIndexes names each such index the release found and could not
-	// drop, with the statement that drops it by hand. It still checks the
+	// RemainingIndexes names each such index the release tried to drop and
+	// did not, with why. One that is still there goes on checking the
 	// application's writes.
 	RemainingIndexes []EngineIndex
 }
 
-// EngineIndex is an index a stopped schema change left on a live table.
+// EngineIndex is an index a stopped schema change may have left on a live
+// table, which the release did not drop.
 type EngineIndex struct {
 	// Name is the index's name, as schema.index.
 	Name string
-	// Removal is the statement that drops the index by hand.
-	Removal string
+	// Reason says, in full sentences, why the release did not drop it and
+	// what to check before removing it by hand. It names no statement to
+	// run, since the release could not prove the index safe to drop.
+	Reason string
 }
 
 // EngineConstraint is a constraint an engine added to a live table as a step

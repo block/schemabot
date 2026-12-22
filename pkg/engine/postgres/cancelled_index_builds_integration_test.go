@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -77,6 +78,13 @@ func TestEngineReleaseDropsTheInvalidIndexOfAStartedBuild(t *testing.T) {
 			assert.Empty(t, result.RemovedIndexes, "the apply stated no started statement, so nothing is removed on its account")
 			assert.Equal(t, 1, invalidIndexCount(t, db, "orders"))
 
+			req.StartedStatements = map[string][]string{"orders": {"CREATE UNIQUE INDEX orders_note_idx ON public.orders (note)"}}
+			result, err = tc.release(eng, t.Context(), req)
+			require.NoError(t, err)
+			assert.Empty(t, result.RemovedIndexes, "a build that is not concurrent leaves no invalid index, so the release drops nothing on its account")
+			assert.Empty(t, result.RemainingIndexes)
+			assert.Equal(t, 1, invalidIndexCount(t, db, "orders"))
+
 			req.StartedStatements = map[string][]string{"orders": {"ALTER TABLE public.orders ADD COLUMN extra text", orderNoteIndexBuild}}
 			result, err = tc.release(eng, t.Context(), req)
 			require.NoError(t, err)
@@ -98,4 +106,69 @@ func TestEngineReleaseDropsTheInvalidIndexOfAStartedBuild(t *testing.T) {
 			assert.Equal(t, 1, valid)
 		})
 	}
+}
+
+// startedIndexBuildRelease is a cancel's release of the orders_note_idx build
+// on public.orders, which the stopped apply began.
+func startedIndexBuildRelease(dsn string) *engine.ReleaseArtifactsRequest {
+	return &engine.ReleaseArtifactsRequest{Database: "public", Tables: []string{"orders"}, Credentials: &engine.Credentials{DSN: dsn},
+		StartedStatements: map[string][]string{"orders": {orderNoteIndexBuild}}}
+}
+
+// A transaction holding orders keeps the drop from getting the table lock
+// that proves the build's index abandoned. The index stays, and the release
+// names it, with what to check before removing it, rather than a statement to
+// run, since nothing proved it safe to drop.
+func TestEngineReleaseNamesTheIndexItCouldNotLockToDrop(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "release_index_build_locked_test")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.orders (id bigint PRIMARY KEY, note text);
+		INSERT INTO public.orders VALUES (1, 'a'), (2, 'a')`)
+	require.NoError(t, err)
+	leaveAnInvalidIndex(t, db, "orders", "orders_note_idx")
+	holder, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = holder.Rollback() })
+	_, err = holder.ExecContext(t.Context(), "LOCK TABLE public.orders IN SHARE MODE")
+	require.NoError(t, err)
+
+	result, err := New().ReleaseCancelledArtifacts(t.Context(), startedIndexBuildRelease(dsn))
+	require.Error(t, err)
+	assert.Empty(t, result.RemovedIndexes)
+	assert.Equal(t, []engine.EngineIndex{{Name: `"public"."orders_note_idx"`, Reason: indexUnprovenReason}}, result.RemainingIndexes)
+	assert.Equal(t, 1, invalidIndexCount(t, db, "orders"))
+}
+
+// Another backend is still building orders_note_idx when the release runs.
+// pg-sprite refuses to drop an index a live build is writing, and the release
+// says to wait for that build, with no statement to run: once the build
+// finishes, the index is valid.
+func TestEngineReleaseLeavesAnIndexStillBeingBuilt(t *testing.T) {
+	dsn, db := testutil.StartSharedPostgres(t, "release_index_build_in_flight_test")
+	_, err := db.ExecContext(t.Context(), `
+		CREATE TABLE public.orders (id bigint PRIMARY KEY, note text);
+		INSERT INTO public.orders VALUES (1, 'a'), (2, 'b')`)
+	require.NoError(t, err)
+	// An older writer keeps the build waiting after its catalog entry exists.
+	blocker, err := db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = blocker.Rollback() })
+	_, err = blocker.ExecContext(t.Context(), "UPDATE public.orders SET note = 'x' WHERE id = 1")
+	require.NoError(t, err)
+	buildDone := make(chan error, 1)
+	go func() {
+		_, err := db.ExecContext(t.Context(), orderNoteIndexBuild)
+		buildDone <- err
+	}()
+	require.Eventually(t, func() bool { return invalidIndexCount(t, db, "orders") == 1 },
+		20*time.Second, 50*time.Millisecond, "the build never created its catalog entry")
+
+	result, err := New().ReleaseCancelledArtifacts(t.Context(), startedIndexBuildRelease(dsn))
+	require.Error(t, err)
+	assert.Empty(t, result.RemovedIndexes)
+	assert.Equal(t, []engine.EngineIndex{{Name: `"public"."orders_note_idx"`, Reason: indexStillBuildingReason}}, result.RemainingIndexes)
+
+	require.NoError(t, blocker.Rollback())
+	require.NoError(t, <-buildDone, "the build the release left alone finishes")
+	assert.Zero(t, invalidIndexCount(t, db, "orders"), "the index is valid once its build finishes")
 }
