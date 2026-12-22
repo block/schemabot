@@ -76,9 +76,9 @@ func TestUnknownApplyIsReportedAsNotFound(t *testing.T) {
 	routes := []struct {
 		name, spelling, environment, want string
 	}{
-		{"routed to staging", "-e", "staging", "apply " + controlTestApplyID + " isn't in staging; it may have run in another environment. Rerun with -e <environment>."},
-		{"routed to development", "--environment", "development", "apply " + controlTestApplyID + " isn't in development; it may have run in another environment. Rerun with -e <environment>."},
-		{"not routed on -e", "", "", `no schema change found for apply "` + controlTestApplyID + `" on this server; check the ID against the applies schemabot status lists`},
+		{"routed to staging", "-e", "staging", "apply " + controlTestApplyID + " isn't in staging. It may have run in another environment. Rerun with -e <environment>."},
+		{"routed to development", "--environment", "development", "apply " + controlTestApplyID + " isn't in development. It may have run in another environment. Rerun with -e <environment>."},
+		{"not routed on -e", "", "", `no schema change found for apply "` + controlTestApplyID + `" on this server. Check the ID against the applies schemabot status lists`},
 	}
 	for _, route := range routes {
 		for name, run := range commands {
@@ -265,7 +265,7 @@ func environmentServer(t *testing.T) *httptest.Server {
 func TestApplyReadsSayWhenTheNamedEnvironmentIsNotTheOneTheApplyRanIn(t *testing.T) {
 	server := environmentServer(t)
 	g := &Globals{Endpoint: server.URL}
-	mismatch := controlTestApplyID + " ran in development, not staging; showing it anyway.\n"
+	mismatch := controlTestApplyID + " ran in development, not staging. Showing it anyway.\n"
 
 	reads := map[string]func(environment string, json bool) error{
 		"status": func(environment string, json bool) error {

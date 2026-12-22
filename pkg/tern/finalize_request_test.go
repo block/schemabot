@@ -251,11 +251,11 @@ func TestFinalizeParityFailsClosedOnEitherSide(t *testing.T) {
 
 	err := compareFinalizeParity(finalizeNamespacesFromPlanResult(c, &engine.PlanResult{}), finalizeNamespacesFromApplyRequest(c, dispatched))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "reviewed keyspace finalizations this deployment would not plan: [payments]")
+	assert.Contains(t, err.Error(), "this deployment would not plan reviewed keyspace finalizations ([payments])")
 
 	err = compareFinalizeParity(finalizeNamespacesFromPlanResult(c, replanned), finalizeNamespacesFromApplyRequest(c, nil))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "keyspace finalizations this deployment would plan that were not reviewed: [payments]")
+	assert.Contains(t, err.Error(), "would plan keyspace finalizations that were not reviewed ([payments])")
 }
 
 // Two deployments of one database agree on their DDL, but only one of them

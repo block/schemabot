@@ -60,9 +60,9 @@ func (e *Engine) noChangesApplyResult(req *engine.ApplyRequest, org, message, mi
 // created is the operator's to delete; an operator-supplied branch is kept.
 const (
 	noChangesLeftInPlaceMsg = "no-changes deploy request never deploys, so SchemaBot leaves it and its branch in place " +
-		"(the branch's auto-delete does not fire); close the deploy request and delete the branch in PlanetScale"
+		"(the branch's auto-delete does not fire). Close the deploy request and delete the branch in PlanetScale"
 	noChangesLeftInPlaceOperatorBranchMsg = "no-changes deploy request never deploys, so SchemaBot leaves it in place " +
-		"and keeps the operator-supplied branch; close the deploy request in PlanetScale"
+		"and keeps the operator-supplied branch. Close the deploy request in PlanetScale"
 )
 
 // logNoChangesDeployRequestLeftInPlace records the deploy request and branch a
@@ -1883,7 +1883,7 @@ func isDeployRequestNotFound(err error) bool {
 func (e *Engine) failRecoveredDeployRequestNotFound(req *engine.ApplyRequest, meta *psMetadata, err error) error {
 	e.applyLogger(req).Error("deploy request not found on resume; failing the apply rather than starting a second schema change",
 		"database", req.Database, "branch", meta.BranchName, "deploy_request", meta.DeployRequestID, "error", err)
-	return engine.NewPermanentError("Deploy request #%d was not found on resume. Check that the credentials can read it, then plan and apply again: %w", meta.DeployRequestID, err)
+	return engine.NewPermanentError("Deploy request #%d was not found on resume (%w). Check that the credentials can read it, then plan and apply again", meta.DeployRequestID, err)
 }
 
 // deployRequestNeedsResumeDeploy reports whether a recovered deploy request must

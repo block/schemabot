@@ -29,7 +29,7 @@ const message = "inline markdown header `## ...` in handler code — move this b
 // legitimately contain `## ...` substrings.
 var Analyzer = &analysis.Analyzer{
 	Name:     "webhookheaders",
-	Doc:      "flags inline `## ...` markdown header strings; move them to pkg/webhook/templates and render via templates.Render…",
+	Doc:      "flags inline `## ...` markdown header strings. Move them to pkg/webhook/templates and render via templates.Render…",
 	Requires: []*analysis.Analyzer{inspect.Analyzer},
 	Run:      run,
 }

@@ -56,13 +56,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 
 	dr, err := e.getDeployRequest(ctx, client, credOrg(req.Credentials), req.Database, meta.DeployRequestID)
 	if err != nil {
-		// Deploy request not found is permanent (e.g., server restarted
-		// with fresh LocalScale state but stale apply record).
-		var psErr *ps.Error
-		if errors.As(err, &psErr) && psErr.Code == ps.ErrNotFound {
-			return nil, engine.NewPermanentError("deploy request #%d not found: %w", meta.DeployRequestID, err)
-		}
-		return nil, fmt.Errorf("get deploy request: %w", err)
+		return nil, deployRequestReadError(meta.DeployRequestID, err)
 	}
 
 	engineState, knownState := deployStateToEngineState(dr.DeploymentState)
@@ -255,6 +249,22 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 	return result, nil
 }
 
+// deployRequestReadError classifies a failed read of the deploy request that
+// Progress follows. A deploy request PlanetScale no longer has is permanent,
+// as when the server restarted with fresh LocalScale state but a stale apply
+// record. A provider that could not be reached, or answered as unavailable or
+// throttled, is reported as an engine.OutageError. Anything else is retryable.
+func deployRequestReadError(deployRequestID uint64, err error) error {
+	var psErr *ps.Error
+	if errors.As(err, &psErr) && psErr.Code == ps.ErrNotFound {
+		return engine.NewPermanentError("deploy request #%d not found: %w", deployRequestID, err)
+	}
+	if isProviderOutage(err) {
+		return engine.NewOutageError(fmt.Errorf("get deploy request: %w", err))
+	}
+	return fmt.Errorf("get deploy request: %w", err)
+}
+
 // cancelInFlightWarnAfter is how long a deploy request may sit in
 // in_progress_cancel before each progress poll warns that the cancel has not
 // settled. The apply stays active for as long as the cancel is in flight, and
@@ -262,7 +272,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 // stuck cancel visible to an operator.
 const cancelInFlightWarnAfter = 15 * time.Minute
 
-const cancelInFlightTooLongLog = "deploy request cancel has not settled; the apply stays active until PlanetScale reports the deploy request cancelled or failed; check the deploy request's deployment status in PlanetScale"
+const cancelInFlightTooLongLog = "deploy request cancel has not settled. The apply stays active until PlanetScale reports the deploy request cancelled or failed. Check the deploy request's deployment status in PlanetScale"
 
 // warnOnCancelInFlightTooLong warns when a deploy request has stayed in
 // in_progress_cancel for longer than cancelInFlightWarnAfter. The outcome is

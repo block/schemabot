@@ -168,7 +168,7 @@ func requireSecureConfigMode(path string, mode os.FileMode) error {
 		return nil
 	}
 	if perm := mode.Perm(); perm&0o077 != 0 {
-		return fmt.Errorf("config file %s caches a token but is accessible by other users (mode %#o); restrict it with: chmod 600 %s", path, perm, path)
+		return fmt.Errorf("config file %s caches a token but is accessible by other users (mode %#o). Restrict it with: chmod 600 %s", path, perm, path)
 	}
 	return nil
 }
@@ -483,7 +483,7 @@ func ResolveBearerToken(ctx context.Context, tokenFlag, endpointFlag, profileFla
 		if expiryErr != nil {
 			return token, fmt.Errorf("read cached ID token expiry for profile %q (run `%s login`): %w", profileName, cliname.Name(), expiryErr)
 		}
-		return token, fmt.Errorf("token for profile %q is expired or about to expire according to this computer and cannot be refreshed; check the local clock or run `%s login`", profileName, cliname.Name())
+		return token, fmt.Errorf("token for profile %q is expired or about to expire according to this computer and cannot be refreshed. Check the local clock, or run `%s login`", profileName, cliname.Name())
 	}
 	if sourceErr != nil {
 		return token, fmt.Errorf("token for profile %q cannot be refreshed (run `%s login`): %w", profileName, cliname.Name(), sourceErr)
@@ -499,7 +499,7 @@ func ResolveBearerToken(ctx context.Context, tokenFlag, endpointFlag, profileFla
 	if err := UpdateConfig(context.WithoutCancel(ctx), func(latest *Config) error {
 		current, exists := latest.Profiles[profileName]
 		if !exists || !reflect.DeepEqual(current, profile) {
-			return fmt.Errorf("profile %q changed during token refresh; the newer profile was preserved", profileName)
+			return fmt.Errorf("profile %q changed during token refresh. The newer profile was preserved", profileName)
 		}
 		current.Token = result.IDToken
 		current.RefreshToken = result.RefreshToken
@@ -510,7 +510,7 @@ func ResolveBearerToken(ctx context.Context, tokenFlag, endpointFlag, profileFla
 		return result.IDToken, fmt.Errorf("could not persist the refreshed token for profile %q: %w", profileName, err)
 	}
 	if !result.Expiry.After(time.Now()) {
-		return result.IDToken, fmt.Errorf("refreshed ID token for profile %q is already expired according to this computer; check the local clock and the provider's ID token lifetime", profileName)
+		return result.IDToken, fmt.Errorf("refreshed ID token for profile %q is already expired according to this computer. Check the local clock and the provider's ID token lifetime", profileName)
 	}
 	return result.IDToken, nil
 }

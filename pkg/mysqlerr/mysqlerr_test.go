@@ -288,7 +288,7 @@ func TestEveryKnownReasonRendersWithItsCode(t *testing.T) {
 func TestPointToRenderedLogsRedirectsTheGenericReason(t *testing.T) {
 	assert.Equal(t, GenericRenderedLogs+" (error 1105)", PointToRenderedLogs(ReasonFromText("Error 1105 (HY000): something went wrong")))
 	assert.Equal(t, GenericRenderedLogs, PointToRenderedLogs(Generic))
-	assert.Equal(t, GenericRenderedLogs+" (error 1105)", PointToRenderedLogs(storedGeneric+" (error 1105)"),
+	assert.Equal(t, GenericRenderedLogs+" (error 1105)", PointToRenderedLogs("The schema change failed on the target; see the server logs for the reason. (error 1105)"),
 		"a reason stored under the earlier wording is still the generic one")
 }
 
@@ -316,7 +316,7 @@ func TestPointToRenderedLogsLeavesEveryOtherReasonAlone(t *testing.T) {
 func TestOnShardNamesTheShardInTheGenericReason(t *testing.T) {
 	assert.Equal(t, GenericOnShard, OnShard(Generic))
 	assert.Equal(t, GenericOnShard+" (error 1105)", OnShard(ReasonFromText("Error 1105 (HY000): something went wrong")))
-	assert.Equal(t, GenericOnShard+" (error 1105)", OnShard(storedGeneric+" (error 1105)"),
+	assert.Equal(t, GenericOnShard+" (error 1105)", OnShard("The schema change failed on the target; see the server logs for the reason. (error 1105)"),
 		"a reason stored under the earlier wording is still the generic one")
 }
 

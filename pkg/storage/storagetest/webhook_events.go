@@ -1725,7 +1725,7 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 
 		terminated, err := store.WebhookEvents().TerminateStuckProcessing(ctx, "reconciler sweep")
 		require.NoError(t, err)
-		assert.Equal(t, int64(1), terminated, "only the cap-exhausted expired-lease row should be terminated")
+		require.Len(t, terminated, 1, "only the cap-exhausted expired-lease row should be terminated")
 
 		got, err := store.WebhookEvents().GetByDeliveryID(ctx, storage.ProviderGitHub, "stuck")
 		require.NoError(t, err)
@@ -1749,7 +1749,7 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 
 		terminated, err = store.WebhookEvents().TerminateStuckProcessing(ctx, "reconciler sweep")
 		require.NoError(t, err)
-		assert.Equal(t, int64(0), terminated, "a second sweep finds nothing left to terminate")
+		assert.Empty(t, terminated, "a second sweep finds nothing left to terminate")
 	})
 
 	t.Run("Create_DBError", func(t *testing.T) {

@@ -44,7 +44,7 @@ func (e *RolloutShapeRefusedError) Error() string {
 		return fmt.Sprintf("%s/%s rolls out to %d targets, and --defer-cutover is not supported on an apply to more than one target. Apply again without --defer-cutover, or apply one target with --target",
 			e.Database, e.Environment, e.Targets)
 	case RolloutMultiTargetDeploymentsRefused:
-		return fmt.Sprintf("%s/%s rolls out to %d targets across %d deployments, and an apply to more than one deployment is not supported yet when a deployment has several targets; apply one target at a time, starting with --target %s",
+		return fmt.Sprintf("%s/%s rolls out to %d targets across %d deployments, and an apply to more than one deployment is not supported yet when a deployment has several targets. Apply one target at a time, starting with --target %s",
 			e.Database, e.Environment, e.Targets, e.Deployments, e.FirstTarget)
 	}
 	return fmt.Sprintf("%s/%s: this rollout shape is not supported", e.Database, e.Environment)

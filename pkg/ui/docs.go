@@ -49,6 +49,11 @@ const (
 	// and the fix for each statement it may not. Rendered under a plan that
 	// refuses statements in PostgreSQL schema files.
 	PostgresSchemaFileDocURL = DocsBaseURL + "postgresql.md#what-a-schema-file-holds"
+
+	// ResumeWindowDocURL explains a stopped MySQL schema change's checkpoint:
+	// what sets the deadline to resume it and how to keep it longer. Linked
+	// from the checkpoint named in a stopped change's deadline to resume.
+	ResumeWindowDocURL = DocsBaseURL + "mysql.md#checkpointing-and-resuming-a-change"
 )
 
 // DocLinks is every documentation link rendered on a user-facing surface. The
@@ -61,6 +66,7 @@ var DocLinks = []string{
 	PrimaryKeyDocURL,
 	RenameDocURL,
 	PostgresSchemaFileDocURL,
+	ResumeWindowDocURL,
 }
 
 // DocRef is the short form a documentation link is displayed as on a terminal:

@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
-	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/clock"
 	"github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
@@ -45,6 +45,9 @@ type CommentObserver struct {
 	// stated on a running rollout's counts. Nil, or a zero result, leaves it
 	// unstated.
 	operationsAtOnce OperationsAtOnceFunc
+	// cutoverFreeze says whether a freeze holds an apply's cutover. Nil
+	// leaves the cutover footer as it is with no freeze.
+	cutoverFreeze CutoverFreezeFunc
 	// plans remembers the plan rows this apply's members run, so the progress
 	// comment reads each once for the observer's life, not once per render.
 	plans planIdentities
@@ -344,6 +347,11 @@ type CommentObserverConfig struct {
 	// comment states it beside its counts. Nil leaves it unstated.
 	OperationsAtOnce OperationsAtOnceFunc
 
+	// CutoverFreeze says whether a freeze holds an apply's deferred cutover,
+	// so a footer offering the cutover command offers the one that gets
+	// through it. Nil leaves the footer as it is with no freeze.
+	CutoverFreeze CutoverFreezeFunc
+
 	// shardedPlans is the sharded plan cache shared with every other
 	// comment render in the process. Nil gives the observer a cache of its own.
 	shardedPlans *shardedPlanCache
@@ -455,6 +463,7 @@ func NewCommentObserver(cfg CommentObserverConfig) *CommentObserver {
 		tenant:            cfg.Tenant,
 		engineLogs:        cfg.EngineLogs,
 		operationsAtOnce:  cfg.OperationsAtOnce,
+		cutoverFreeze:     cfg.CutoverFreeze,
 		shardedPlans:      shardedPlans,
 		logger:            cfg.Logger,
 		OnTerminalHook:    cfg.OnTerminalHook,
@@ -1039,7 +1048,7 @@ func (o *CommentObserver) statusCommentFromOps(apply *storage.Apply, ops []*stor
 			"apply_id", o.applyID, "error", opsErr)
 		body = formatProgressComment(apply, tasks, shardsByTable, o.tenant, updateCadence)
 	} else {
-		body = formatApplyStatusComment(apply, ops, o.resolveReleased(apply, ops), tasks, o.resolveDisplay(apply, ops), shardsByTable, o.resolveShardedPlan(apply, ops), o.tenant, o.cliName, o.resolveStoppedByFreeze(apply), o.resolveOperationsAtOnce(apply, ops), updateCadence)
+		body = formatApplyStatusComment(apply, ops, o.resolveReleased(apply, ops), tasks, o.resolveDisplay(apply, ops), shardsByTable, o.resolveShardedPlan(apply, ops), o.tenant, o.cliName, o.resolveFreezes(apply, ops), o.resolveOperationsAtOnce(apply, ops), updateCadence)
 	}
 	return body + controlRejectionSection(context.Background(), o.stor, o.logger, apply, body)
 }
@@ -1064,14 +1073,37 @@ func (o *CommentObserver) resolveReleased(apply *storage.Apply, ops []*storage.A
 	return releasedForApply(ctx, o.stor, apply, ops, o.logger)
 }
 
-// resolveStoppedByFreeze names the freeze that stopped the apply, for the
-// stopped comment. It uses a short, independent deadline so a slow storage
-// read degrades to an ordinary stopped comment rather than blocking the
-// update.
-func (o *CommentObserver) resolveStoppedByFreeze(apply *storage.Apply) *apitypes.FreezeStopRef {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	return api.StoppedByFreeze(ctx, o.stor, o.logger, apply)
+// resolveFreezes reads what the freezes say about the progress comment: the
+// freeze that stopped the apply, for the stopped comment, and whether a freeze
+// holds the cutover an apply waiting for its cutover command offers. Each read
+// has its own short deadline, so a slow storage read degrades only its own
+// part of the comment rather than blocking the update or starving the other
+// read.
+func (o *CommentObserver) resolveFreezes(apply *storage.Apply, ops []*storage.ApplyOperation) *applyFreezeFacts {
+	facts := &applyFreezeFacts{}
+	func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		facts.StoppedBy = api.StoppedByFreeze(ctx, o.stor, o.logger, apply)
+	}()
+	if o.cutoverFreeze != nil && waitsForCutoverCommand(apply, ops) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		facts.Cutover = o.cutoverFreeze(ctx, apply)
+	}
+	return facts
+}
+
+// waitsForCutoverCommand reports whether the apply, or one of its operations,
+// waits for a cutover command, so its footer may offer one.
+func waitsForCutoverCommand(apply *storage.Apply, ops []*storage.ApplyOperation) bool {
+	waiting := func(s string) bool {
+		return state.IsState(s, state.Apply.WaitingForCutover) || state.IsState(s, state.Apply.WaitingForDeploy)
+	}
+	if waiting(apply.State) {
+		return true
+	}
+	return slices.ContainsFunc(ops, func(op *storage.ApplyOperation) bool { return waiting(op.State) })
 }
 
 // resolveShardedPlan loads what the stored plan says about a sharded apply's
@@ -1085,26 +1117,10 @@ func (o *CommentObserver) resolveShardedPlan(apply *storage.Apply, ops []*storag
 	return o.shardedPlans.resolve(ctx, o.stor, apply, ops)
 }
 
-// formatTerminalSummaryComment renders the apply's terminal summary comment,
-// choosing the single- or multi-deployment layout by the apply's operation-row
-// count via formatApplySummaryComment. It loads the operation rows (as returned
-// by ListByApply) so a multi-deployment apply renders the aggregated summary;
-// a single operation (every apply today, until the fan-out lands) renders the
-// single-deployment summary byte-for-byte. A load failure falls back to the
-// single-deployment summary so a transient storage error never blocks the
-// terminal comment.
-func (o *CommentObserver) formatTerminalSummaryComment(apply *storage.Apply) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	ops, err := o.stor.ApplyOperations().ListByApply(ctx, o.applyID)
-	return o.summaryCommentFromOps(ctx, apply, ops, err, nil, o.shardsByTable(ctx, apply, ops))
-}
-
 // summaryCommentFromOps renders the terminal summary from already-loaded
-// operation rows, applying the same single-deployment fallback as
-// formatTerminalSummaryComment when the load failed. Callers that already hold
-// the operation set (e.g. OnTerminal) use this to avoid re-reading
-// apply_operations. A failed apply's summary carries the collapsed recent-logs
+// operation rows, choosing the single- or multi-deployment layout by their
+// count. When the load failed it renders the single-deployment layout, so a
+// transient storage error never blocks the terminal comment. A failed apply's summary carries the collapsed recent-logs
 // section, appended after whichever layout rendered, so triage data lands on
 // the PR without an extra operator step.
 func (o *CommentObserver) summaryCommentFromOps(ctx context.Context, apply *storage.Apply, ops []*storage.ApplyOperation, opsErr error, tasks []*storage.Task, shardsByTable map[string][]*storage.Task) string {
@@ -2756,6 +2772,10 @@ func (o *CommentObserver) markSummaryPosted(apply *storage.Apply, editedCommentS
 		o.logError(apply, "observer: failed to upsert summary marker", "error", err, "comment_state", state.Comment.Summary)
 	}
 }
+
+// CutoverFreezeFunc reports whether a freeze holds an apply's deferred
+// cutover.
+type CutoverFreezeFunc func(ctx context.Context, apply *storage.Apply) templates.CutoverFreeze
 
 // OperationsAtOnceFunc reports how many of an apply's operations run at once,
 // given its operation rows.

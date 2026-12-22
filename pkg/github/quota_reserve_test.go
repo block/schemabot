@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -16,7 +15,7 @@ import (
 	"time"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -88,11 +87,7 @@ func newQuotaReserveTestServer(t *testing.T, reserve int64) *quotaReserveTestSer
 	if reserved, ok := rt.(*quotaReserveTransport); ok {
 		reserved.now = func() time.Time { return time.Unix(0, s.clock.Load()) }
 	}
-	client := gh.NewClient(&http.Client{Transport: rt})
-	client.DisableRateLimitCheck = true
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newFakeGitHubClient(t, server.URL, gh.WithTransport(rt), gh.WithDisableRateLimitCheck())
 	s.ic = NewInstallationClientWithSlug(client, slog.New(slog.NewTextHandler(io.Discard, nil)), "test-app")
 	return s
 }
@@ -337,11 +332,7 @@ func TestQuotaReserveWrapsInstallationTokenTransport(t *testing.T) {
 	require.True(t, ok, "the quota reserve sends through the token transport, got %T", reserve.base)
 	tokenTransport.BaseURL = server.URL
 
-	client := gh.NewClient(&http.Client{Transport: transport})
-	client.DisableRateLimitCheck = true
-	baseURL, err := url.Parse(server.URL + "/")
-	require.NoError(t, err)
-	client.BaseURL = baseURL
+	client := newFakeGitHubClient(t, server.URL, gh.WithTransport(transport), gh.WithDisableRateLimitCheck())
 	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	for range 2 {

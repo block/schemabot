@@ -231,7 +231,7 @@ const blockedSizeUnknownReason = ". Direct execution is on, but SchemaBot could 
 // blockedPolicyDisabledReason is the mode-reason suffix when the policy turns
 // direct execution off, which leaves the engine's refusal standing. It names
 // the setting that would run the statement as native MySQL DDL.
-const blockedPolicyDisabledReason = ". Direct execution is off for this database. Ask whoever runs SchemaBot to turn on `direct_execution` in its server config, then plan again."
+const blockedPolicyDisabledReason = ". Direct execution is off for this database. Turn on `direct_execution` for it in the SchemaBot server config, then plan again."
 
 // blockedSizeLimitReason is the mode-reason suffix of a statement on a table
 // above the policy's bound: the configured limit, then the setting that admits
@@ -502,9 +502,12 @@ func (e *Engine) NewExecutionVerdicts(creds *engine.Credentials) (*ExecutionVerd
 // apply runs, rather than from change.Operation. The table's current
 // definition is read from the target, as the apply's routing reads it. A
 // statement the engine runs on its default path is left with an empty verdict,
-// and so are CREATE TABLE and DROP TABLE, which the engine never refuses. A
-// table the target cannot describe is an error rather than a verdict, as it is
-// for the apply's routing, which fails the apply on it.
+// and so is DROP TABLE, which the engine never refuses. A CREATE TABLE is
+// judged only for the privileges it needs (recordPrivileges), which reads the
+// target user's grants, so recording any CREATE TABLE needs a reachable
+// target, as recording an ALTER does. A table the
+// target cannot describe is an error rather than a verdict, as it is for the
+// apply's routing, which fails the apply on it.
 //
 // A verdict is one target's, so change must be judged against exactly one
 // target. A caller planning the same statement for several targets, such as
@@ -519,6 +522,9 @@ func (v *ExecutionVerdicts) Record(ctx context.Context, change *engine.TableChan
 	stmtType, _, err := ddl.ClassifyStatement(change.DDL)
 	if err != nil {
 		return fmt.Errorf("execution verdict for table %q in database %q: classify statement: %w", change.Table, v.database, err)
+	}
+	if stmtType == ddl.StatementCreateTable {
+		return v.recordPrivileges(ctx, change)
 	}
 	if !verdictApplies(stmtType) {
 		return nil
@@ -535,10 +541,75 @@ func (v *ExecutionVerdicts) Close() {
 	v.target.close()
 }
 
+// recordPrivileges blocks a CREATE TABLE the target's user lacks a privilege
+// for, such as REFERENCES on a table one of its foreign keys references. MySQL
+// checks a privilege however the statement runs, so the apply fails on it
+// whatever the direct execution policy says, and the verdict is blocked under
+// every policy. The reason names the table and the grant to add.
+func (v *ExecutionVerdicts) recordPrivileges(ctx context.Context, change *engine.TableChange) error {
+	refusal, err := privilegeRefusal(ctx, v.engine.logger, v.target, v.database, change.DDL)
+	if err != nil {
+		return fmt.Errorf("execution verdict for table %q in database %q: %w", change.Table, v.database, err)
+	}
+	if refusal == nil {
+		return nil
+	}
+	change.ExecutionMode = engine.ExecutionModeBlocked
+	change.ModeReason = engine.SanitizeBlockedCause(refusalReason(refusal))
+	v.engine.logger.Info("plan contains a statement the target's user lacks a privilege for; the apply will fail on it",
+		"database", v.database, "table", change.Table, "reason", refusal)
+	return nil
+}
+
+// privilegeRefusal returns the engine's refusal when the target's user lacks a
+// privilege stmt needs (check.PrivilegeRefusal), and nil when it holds them.
+// An error says the privileges could not be read and is never a refusal.
+func privilegeRefusal(ctx context.Context, logger *slog.Logger, target *lazyTargetDB, database, stmt string) (refusal error, err error) {
+	db, err := target.get(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("connect to the target to read the user's privileges: %w", err)
+	}
+	refusal, err = check.PrivilegeRefusal(ctx, db, database, stmt, logger)
+	if err != nil {
+		return nil, fmt.Errorf("read the privileges the statement needs: %w", err)
+	}
+	return refusal, nil
+}
+
+// refusalReason words a privilege refusal for a plan, where it follows the
+// table's name. A missing REFERENCES grant gets a sentence naming the
+// privilege and the tables it is missing on. Any other refusal keeps the
+// engine's own text.
+func refusalReason(refusal error) string {
+	var missing *check.MissingReferencesError
+	if !errors.As(refusal, &missing) {
+		return refusal.Error()
+	}
+	parents := make([]string, len(missing.Parents))
+	for i, parent := range missing.Parents {
+		parents[i] = fmt.Sprintf("`%s`.`%s`", parent.Schema, parent.Table)
+	}
+	foreignKeys := "its foreign key"
+	if len(parents) > 1 {
+		foreignKeys = "its foreign keys"
+	}
+	return fmt.Sprintf("to create %s, the MySQL user SchemaBot connects as needs the `REFERENCES` privilege on %s.", foreignKeys, joinWithAnd(parents))
+}
+
+// joinWithAnd joins items as an English list: "a", "a and b", "a, b and c".
+func joinWithAnd(items []string) string {
+	if len(items) <= 1 {
+		return strings.Join(items, "")
+	}
+	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
+}
+
 // verdictApplies reports whether a statement of stmtType can carry an
-// execution-mode verdict. The apply runs every statement other than CREATE
-// TABLE and DROP TABLE in its ALTER phase (see classifyDDLPhases), where each
-// one passes the engine's refusal check, so each of those can be refused.
+// execution-mode verdict from the engine's refusal check. The apply runs every
+// statement other than CREATE TABLE and DROP TABLE in its ALTER phase (see
+// classifyDDLPhases), where each one passes that check, so each of those can
+// be refused. A CREATE TABLE skips the refusal check but can still be blocked
+// for a missing privilege, which Record judges separately (recordPrivileges).
 func verdictApplies(stmtType ddl.StatementType) bool {
 	return stmtType != ddl.StatementCreateTable && stmtType != ddl.StatementDropTable
 }
@@ -967,9 +1038,6 @@ func directForceExecConfig(lockWaitSeconds int64) *dbconn.DBConfig {
 	cfg.InnodbLockWaitTimeout = int(lockWaitSeconds)
 	cfg.MaxRetries = directMaxAttempts
 	cfg.MaxOpenConnections = directExecutionPoolSize
-	// mysqlconn interpolates parameters client-side for every connection
-	// SchemaBot makes; dbconn would otherwise turn it back off.
-	cfg.InterpolateParams = true
 	cfg.StrictSQLMode = true
 	return cfg
 }

@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +16,7 @@ import (
 	"time"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -77,15 +76,12 @@ func TestFindInstallationErrorClassifiesOnlyA404AsNotInstalled(t *testing.T) {
 				_, _ = io.WriteString(w, `{"message":"status"}`)
 			}))
 			t.Cleanup(server.Close)
-			client := gh.NewClient(server.Client())
-			baseURL, err := url.Parse(server.URL + "/")
-			require.NoError(t, err)
-			client.BaseURL = baseURL
+			client := newGitHubClient(t, gh.WithHTTPClient(server.Client()), gh.WithURLs(new(server.URL+"/"), nil))
 
-			_, _, lookupErr := client.Apps.FindRepositoryInstallation(t.Context(), "octo", "repo")
+			_, _, lookupErr := client.Apps.GetRepositoryInstallation(t.Context(), "octo", "repo")
 			require.Error(t, lookupErr)
 
-			err = findInstallationError("octo/repo", lookupErr)
+			err := findInstallationError("octo/repo", lookupErr)
 			assert.Equal(t, tc.notInstalled, errors.Is(err, ErrAppNotInstalled))
 			assert.Contains(t, err.Error(), "find installation for octo/repo")
 			assert.Contains(t, err.Error(), strconv.Itoa(tc.status), "the GitHub status stays in the error for triage")
@@ -503,11 +499,7 @@ func TestInstallationTokenStatusThroughTheTokenTransport(t *testing.T) {
 			tokenTransport, ok := transport.(*ghinstallation.Transport)
 			require.True(t, ok, "the token transport is outermost without listen-only repositories or a quota reserve, got %T", transport)
 			tokenTransport.BaseURL = server.URL
-			client := gh.NewClient(&http.Client{Transport: transport})
-			client.DisableRateLimitCheck = true
-			baseURL, err := url.Parse(server.URL + "/")
-			require.NoError(t, err)
-			client.BaseURL = baseURL
+			client := newFakeGitHubClient(t, server.URL, gh.WithTransport(transport), gh.WithDisableRateLimitCheck())
 			ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 			_, err = ic.FetchPullRequest(t.Context(), "octocat/hello-world", 1)

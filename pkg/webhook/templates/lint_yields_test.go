@@ -50,7 +50,7 @@ func TestPlanCommentLintYieldsToTheDDL(t *testing.T) {
 	shown := strings.Count(body, "for consistency*")
 	require.Positive(t, shown)
 	require.Less(t, shown, findings)
-	assert.Contains(t, body, fmt.Sprintf("_%d more findings did not fit GitHub's comment size limit; `schemabot plan -e production` lists every finding._", findings-shown),
+	assert.Contains(t, body, fmt.Sprintf("_%d more findings did not fit GitHub's comment size limit. `schemabot plan -e production` lists every finding._", findings-shown),
 		"each finding left out is counted, and every finding shown keeps its advice")
 }
 
@@ -69,7 +69,7 @@ func TestPlanCommentLintYieldsAllItsRoomBeforeTheDDLIsCut(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(body, ddlTruncatedMarker))
 	assert.Contains(t, body, "<b>Lint Warnings</b>: 300 advisory findings")
 	assert.NotContains(t, body, "in table `events_000` uses collation", "no finding is shown while the DDL is cut")
-	assert.Contains(t, body, "_300 more findings did not fit GitHub's comment size limit; `schemabot plan -e staging` lists every finding._")
+	assert.Contains(t, body, "_300 more findings did not fit GitHub's comment size limit. `schemabot plan -e staging` lists every finding._")
 }
 
 // Findings that fit alongside the DDL render in full, with no note.
@@ -96,7 +96,7 @@ func TestLintSectionLeavesOutFindingsFromTheEnd(t *testing.T) {
 
 	assert.Contains(t, cut.String(), "**`events_004`**\n\n5. Column `note_004`")
 	assert.NotContains(t, cut.String(), "`events_005`")
-	assert.Contains(t, cut.String(), "_3 more findings did not fit GitHub's comment size limit; `schemabot plan -e staging` lists every finding._\n</details>")
+	assert.Contains(t, cut.String(), "_3 more findings did not fit GitHub's comment size limit. `schemabot plan -e staging` lists every finding._\n</details>")
 	head, _, found := strings.Cut(full.String(), "**`events_005`**")
 	require.True(t, found, "the full list has a heading for every table")
 	assert.True(t, strings.HasPrefix(cut.String(), head), "the shown findings render as the full list renders them")
@@ -124,7 +124,7 @@ func TestMultiEnvPlanCommentLintYieldsToTheDDL(t *testing.T) {
 	assert.NotContains(t, body, ddlTruncatedMarker, "no statement is cut while findings can yield the room")
 	assert.Contains(t, body, "CREATE TABLE `staging_events_021`")
 	assert.Contains(t, body, "CREATE TABLE `events_021`")
-	assert.Contains(t, body, "did not fit GitHub's comment size limit; `schemabot plan -e production` lists every finding._")
+	assert.Contains(t, body, "did not fit GitHub's comment size limit. `schemabot plan -e production` lists every finding._")
 }
 
 // The fit loop never cuts DDL while any lint section still shows a finding,

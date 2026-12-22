@@ -28,7 +28,7 @@ func RegisterLocalProfile(name, runtimeID string) (bool, error) {
 			if reflect.DeepEqual(existing, wanted) {
 				return nil
 			}
-			return fmt.Errorf("profile %q already has a different connection; choose another profile name", name)
+			return fmt.Errorf("profile %q already has a different connection. Choose another profile name", name)
 		}
 		if len(cfg.Profiles) == 0 && cfg.DefaultProfile == "" {
 			cfg.DefaultProfile = name

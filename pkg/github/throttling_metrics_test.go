@@ -18,7 +18,7 @@ import (
 
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/gofri/go-github-ratelimit/v2/github_ratelimit/github_primary_ratelimit"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
@@ -550,8 +550,7 @@ func TestGitHubDeclinedCooldownThenSuccessfulOuterRetry(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Header: http.Header{}, Request: req, Body: io.NopCloser(strings.NewReader(`{"encoding":"base64","content":"aGVsbG8="}`))}, nil
 	}))
-	client := gh.NewClient(&http.Client{Transport: rt})
-	client.DisableRateLimitCheck = true
+	client := newGitHubClient(t, gh.WithTransport(rt), gh.WithDisableRateLimitCheck())
 	ic := NewInstallationClientWithSlug(client, nil, "test-app")
 	ic.installationID = 42
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

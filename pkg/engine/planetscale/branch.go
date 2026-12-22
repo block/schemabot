@@ -982,7 +982,7 @@ func (e *Engine) verifyAdoptedDeployRequestHoldsCutover(ctx context.Context, cli
 		if ctx.Err() != nil {
 			return fmt.Errorf("adopted deploy request #%d was not deployed because reading its auto-cutover setting was interrupted: %w", number, err)
 		}
-		return engine.NewPermanentError("Deploy request #%d was not deployed. SchemaBot did not create it and could not confirm that its auto-cutover is off. Close it in PlanetScale, then plan and apply again: %w", number, err)
+		return engine.NewPermanentError("Deploy request #%d was not deployed. SchemaBot did not create it and could not confirm that its auto-cutover is off (%w). Close it in PlanetScale, then plan and apply again", number, err)
 	}
 	if autoCutover {
 		return engine.NewPermanentError("Deploy request #%d was not deployed. SchemaBot did not create it, and its auto-cutover is on, so it would swap the schema as soon as the deploy finishes. Auto-cutover can't be changed after a deploy request is created. Close it in PlanetScale, then plan and apply again.", number)
