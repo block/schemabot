@@ -223,7 +223,7 @@ func TestFormatSummaryComment_Failed(t *testing.T) {
 
 	assert.Contains(t, body, "duplicate column")
 	assert.Contains(t, body, "Failed")
-	assert.Contains(t, body, "To retry")
+	assert.Contains(t, body, "retry with:")
 }
 
 func TestBuildApplyCommentData(t *testing.T) {

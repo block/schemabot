@@ -530,7 +530,7 @@ func TestFormatApplyStatusComment_MultiKeyspaceRendersKeyspaceSections(t *testin
 	assert.Contains(t, out, "#### Keyspace `contacts_lookup`")
 	assert.Contains(t, out, "#### Keyspace `contacts_sharded`")
 	assert.Contains(t, out, "**Shards**:", "the histogram spans every keyspace's shards")
-	assert.Contains(t, out, "**Status**: In Progress — 1 of 4 changes applied",
+	assert.Contains(t, out, "**Status**: In Progress · 1 of 4 changes applied",
 		"three table units plus the VSchema update make four changes, one landed")
 	assert.Contains(t, out, "**`entries`**: ✅ Complete", "each keyspace section renders its tables")
 	assert.Contains(t, out, "**`entries_lookup`**: 🔄 Row copy in progress")
