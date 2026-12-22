@@ -7,29 +7,28 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
-// PriorEnvironments returns the environments that must be clean before an
-// apply to environment, in the database's promotion order: its
-// environment_order override when configured, otherwise the server-wide order,
-// since databases promote through different environment sequences.
+// PriorEnvironments returns the order an apply to environment is gated on and
+// the environments in it that must be clean first. The order is the database's
+// environment_order override when configured, otherwise the server-wide order.
 //
-// On a scoped instance (allowed_environments is configured) the database's
-// promotion order is the only source of which environments precede the
-// target, because other instances own the rest. A target that order leaves out
-// is reported unlisted: its prior environments cannot be known, so the caller
-// refuses the apply rather than check a local-only order that omits the
-// environments other instances own.
-func (c *ServerConfig) PriorEnvironments(database, environment string, environments []string) (prior []string, unlisted bool) {
-	if c == nil {
-		return environmentsBefore(environments, environment), false
-	}
-	if len(c.AllowedEnvironments) > 0 {
-		order := c.PromotionOrderForDatabase(database)
+// On a scoped instance (allowed_environments is configured) other instances
+// own some environments, so the database's promotion order is the only source
+// of which environments precede the target. A target that order leaves out is
+// unlisted: its prior environments cannot be known, so the caller refuses the
+// apply rather than check a local-only order that omits the others.
+func (c *ServerConfig) PriorEnvironments(database, environment string, environments []string) (order, prior []string, unlisted bool) {
+	switch {
+	case c == nil:
+		order = environments
+	case len(c.AllowedEnvironments) > 0:
+		order = c.PromotionOrderForDatabase(database)
 		if !slices.Contains(order, environment) {
-			return nil, true
+			return order, nil, true
 		}
-		return environmentsBefore(order, environment), false
+	default:
+		order = c.OrderedEnvironmentsForDatabase(database, environments)
 	}
-	return environmentsBefore(c.OrderedEnvironmentsForDatabase(database, environments), environment), false
+	return order, environmentsBefore(order, environment), false
 }
 
 func environmentsBefore(order []string, environment string) []string {
@@ -42,11 +41,11 @@ func environmentsBefore(order []string, environment string) []string {
 
 // PriorEnvVerdict is what a prior environment's stored check state says about
 // an apply to a later environment. Every verdict but PriorEnvClean blocks the
-// apply.
+// apply, the zero value included, so a path that forgets to set one blocks.
 type PriorEnvVerdict string
 
 const (
-	PriorEnvClean           PriorEnvVerdict = ""
+	PriorEnvClean           PriorEnvVerdict = "clean"
 	PriorEnvMissing         PriorEnvVerdict = "missing"
 	PriorEnvRunning         PriorEnvVerdict = "running"
 	PriorEnvOnAnotherCommit PriorEnvVerdict = "on another commit"

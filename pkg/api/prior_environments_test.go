@@ -30,22 +30,23 @@ func TestPriorEnvironments(t *testing.T) {
 	}
 	unscoped := &ServerConfig{EnvironmentOrder: []string{"qa", "staging", "production"}, Databases: map[string]DatabaseConfig{"bureau": bureau}}
 	cases := []struct {
-		name                  string
-		config                *ServerConfig
-		database, environment string
-		environments, prior   []string
-		unlisted              bool
+		name                       string
+		config                     *ServerConfig
+		database, environment      string
+		environments, order, prior []string
+		unlisted                   bool
 	}{
-		{"override gates a sandbox apply on qa only", scoped, "bureau", "sandbox", []string{"qa", "sandbox"}, []string{"qa"}, false},
-		{"database without an override keeps the server order", scoped, "orders", "load", []string{"qa", "staging", "load"}, []string{"qa", "staging"}, false},
-		{"target missing from the server order is unlisted", scoped, "orders", "sandbox", nil, nil, true},
-		{"target missing from the override is unlisted", scoped, "bureau", "staging", nil, nil, true},
-		{"unscoped instance orders enabled environments by the override", unscoped, "bureau", "sandbox", []string{"sandbox", "qa"}, []string{"qa"}, false},
-		{"first environment has no prior environments", unscoped, "bureau", "qa", []string{"sandbox", "qa"}, nil, false},
-		{"nil config keeps the environments' order", nil, "bureau", "qa", []string{"staging", "qa"}, []string{"staging"}, false},
+		{"override gates a sandbox apply on qa only", scoped, "bureau", "sandbox", []string{"qa", "sandbox"}, []string{"qa", "sandbox", "production"}, []string{"qa"}, false},
+		{"database without an override keeps the server order", scoped, "orders", "staging", []string{"qa", "staging", "load"}, []string{"qa", "staging", "load", "production"}, []string{"qa"}, false},
+		{"target missing from the server order is unlisted", scoped, "orders", "sandbox", nil, []string{"qa", "staging", "load", "production"}, nil, true},
+		{"target missing from the override is unlisted", scoped, "bureau", "staging", nil, []string{"qa", "sandbox", "production"}, nil, true},
+		{"unscoped instance orders enabled environments by the override", unscoped, "bureau", "sandbox", []string{"sandbox", "qa"}, []string{"qa", "sandbox"}, []string{"qa"}, false},
+		{"first environment has no prior environments", unscoped, "bureau", "qa", []string{"sandbox", "qa"}, []string{"qa", "sandbox"}, nil, false},
+		{"nil config keeps the environments' order", nil, "bureau", "qa", []string{"staging", "qa"}, []string{"staging", "qa"}, []string{"staging"}, false},
 	}
 	for _, tc := range cases {
-		prior, unlisted := tc.config.PriorEnvironments(tc.database, tc.environment, tc.environments)
+		order, prior, unlisted := tc.config.PriorEnvironments(tc.database, tc.environment, tc.environments)
+		assert.Equal(t, tc.order, order, tc.name)
 		assert.Equal(t, tc.prior, prior, tc.name)
 		assert.Equal(t, tc.unlisted, unlisted, tc.name)
 	}
@@ -74,6 +75,7 @@ func TestJudgeStoredPriorEnvCheck(t *testing.T) {
 		{completed(checkstate.ConclusionActionRequired, "head"), "head", PriorEnvPendingChanges},
 		{completed(checkstate.ConclusionFailure, "head"), "head", PriorEnvFailed},
 	}
+	assert.NotEqual(t, PriorEnvClean, PriorEnvVerdict(""), "an unset verdict must block")
 	for _, tc := range cases {
 		assert.Equal(t, tc.want, JudgeStoredPriorEnvCheck(tc.check, tc.headSHA), "%+v head=%q", tc.check, tc.headSHA)
 		mayChange := tc.want == PriorEnvMissing || tc.want == PriorEnvRunning || tc.want == PriorEnvOnAnotherCommit

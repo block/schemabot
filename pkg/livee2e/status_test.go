@@ -441,7 +441,7 @@ func renderApplyRejections() map[string]string {
 		"failing checks":                  templates.RenderApplyBlockedByNonPassingChecks("development", failing),
 		"pending checks":                  templates.RenderApplyBlockedByInProgressChecks("development", failing, nil),
 		"check status error":              templates.RenderApplyBlockedByCheckStatusError("development", errors.New("unavailable"), nil),
-		"prior environment":               templates.RenderApplyBlockedByPriorEnv("testdb", "production", "staging", "pending", "apply"),
+		"prior environment":               templates.RenderApplyBlockedByPriorEnv("testdb", "production", "staging", false),
 		"prior environment check error":   templates.RenderApplyBlockedByPriorEnvCheckError("staging", "unavailable"),
 		"prior environment check missing": templates.RenderApplyBlockedByMissingPriorEnvCheck("staging"),
 		"prior environment check stale":   templates.RenderApplyBlockedByStalePriorEnvCheck("staging", "aaaaaaa", "bbbbbbb"),

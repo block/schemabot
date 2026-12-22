@@ -54,9 +54,8 @@ func (h *Handler) checkPriorEnvironments(
 ) (blocked bool, err error) {
 	config := h.service.Config()
 
-	prior, unlisted := config.PriorEnvironments(database, environment, environments)
+	order, prior, unlisted := config.PriorEnvironments(database, environment, environments)
 	if unlisted {
-		order := config.PromotionOrderForDatabase(database)
 		h.logger.Warn("target environment is absent from the configured promotion order, blocking apply",
 			"repo", repo, "pr", pr,
 			"database", database, "database_type", dbType,
@@ -69,24 +68,20 @@ func (h *Handler) checkPriorEnvironments(
 	}
 
 	for _, priorEnv := range prior {
+		// This instance reads its own environments from storage, and another
+		// instance's environments from the Check Run that instance publishes.
+		var blocked bool
+		var err error
 		if config.IsEnvironmentAllowed(priorEnv) {
-			// This instance owns the prior environment — check local database
-			blocked, err := h.checkPriorEnvViaLocal(ctx, repo, pr, headSHA, database, dbType, environment, priorEnv, installationID, suppressRetryComments, retry)
-			if err != nil {
-				return false, err
-			}
-			if blocked {
-				return true, nil
-			}
+			blocked, err = h.checkPriorEnvViaLocal(ctx, repo, pr, headSHA, database, dbType, environment, priorEnv, installationID, suppressRetryComments, retry)
 		} else {
-			// Another instance owns this environment — check GitHub Checks API
-			blocked, err := h.checkPriorEnvViaGitHub(ctx, repo, pr, database, environment, priorEnv, installationID, suppressRetryComments, retry)
-			if err != nil {
-				return false, err
-			}
-			if blocked {
-				return true, nil
-			}
+			blocked, err = h.checkPriorEnvViaGitHub(ctx, repo, pr, database, environment, priorEnv, installationID, suppressRetryComments, retry)
+		}
+		if err != nil {
+			return false, err
+		}
+		if blocked {
+			return true, nil
 		}
 	}
 
@@ -175,14 +170,8 @@ func (h *Handler) checkPriorEnvViaLocal(
 	case verdict == api.PriorEnvPendingDatabase && validCommandArg.MatchString(database):
 		h.postComment(repo, pr, installationID, templates.RenderPendingPriorDatabases(database, environment, priorEnv, h.deploymentTenant(), []string{database}))
 	default:
-		status := "has pending changes"
-		action := fmt.Sprintf("Apply %s first", priorEnv)
-		if verdict == api.PriorEnvFailed {
-			status = "failed"
-			action = fmt.Sprintf("Fix the issue and re-apply %s", priorEnv)
-		}
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, action))
+			templates.RenderApplyBlockedByPriorEnv(database, environment, priorEnv, verdict == api.PriorEnvFailed))
 	}
 	return true, nil
 }
@@ -370,14 +359,8 @@ func (h *Handler) checkPriorEnvViaGitHub(
 		h.postComment(repo, pr, installationID, comment)
 		return true, nil
 	default:
-		status := "has pending changes"
-		action := fmt.Sprintf("Apply %s first", priorEnv)
-		if checkResult.Conclusion == checkConclusionFailure {
-			status = "failed"
-			action = fmt.Sprintf("Fix the issue and re-apply %s", priorEnv)
-		}
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByPriorEnv(database, environment, priorEnv, status, action))
+			templates.RenderApplyBlockedByPriorEnv(database, environment, priorEnv, checkResult.Conclusion == checkConclusionFailure))
 		return true, nil
 	}
 }
