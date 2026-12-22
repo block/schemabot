@@ -130,7 +130,7 @@ func reviewRoundListing(plan *storage.Plan, environment string) storage.ListPlan
 // ReviewRoundPlans loads the primary target's plan stored as planID and the
 // plans its rollout round stored for the other targets, keyed by target.
 func (s *Service) ReviewRoundPlans(ctx context.Context, planID, environment string) (*storage.Plan, map[string]*storage.Plan, error) {
-	plan, err := s.storedPlan(ctx, planID, "primary target's plan")
+	plan, err := s.StoredPlan(ctx, planID, "primary target's plan")
 	if err != nil {
 		return nil, nil, err
 	}

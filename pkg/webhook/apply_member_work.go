@@ -372,7 +372,7 @@ func unconfirmedWorkMessage(work memberWork, reason string) string {
 
 // confirmationCoversMemberWork reports whether the comment behind an apply was
 // posted with the member work it is about to run, with a reason for the log
-// when it was not. pinnedPlanID is the plan the lock pins: on apply-confirm, the
+// when it was not. confirm.PinnedPlanID is the plan the lock pins: on apply-confirm, the
 // one the confirmation was given against, and on an automatic apply, the one the
 // apply command just posted.
 //
@@ -391,34 +391,30 @@ func unconfirmedWorkMessage(work memberWork, reason string) string {
 // primary names the target current was planned against. It is called only to
 // build a refusal, so naming the target costs nothing on a confirmation that
 // covers the work.
-func (h *Handler) confirmationCoversMemberWork(ctx context.Context, pinnedPlanID, currentPlanID, environment string, primary func() string) (bool, string, error) {
-	plans := h.service.Storage().Plans()
-	pinned, err := plans.Get(ctx, pinnedPlanID)
+func (h *Handler) confirmationCoversMemberWork(ctx context.Context, confirm api.ApplyConfirm, primary func() string) (bool, string, error) {
+	pinned, err := h.service.Storage().Plans().Get(ctx, confirm.PinnedPlanID)
 	if err != nil {
-		return false, "", fmt.Errorf("load confirmed plan %s: %w", pinnedPlanID, err)
+		return false, "", fmt.Errorf("load confirmed plan %s: %w", confirm.PinnedPlanID, err)
 	}
 	if pinned == nil {
 		return false, "the confirmed plan no longer exists", nil
 	}
-	current, err := plans.Get(ctx, currentPlanID)
+	current, err := h.service.StoredPlan(ctx, confirm.CurrentPlanID, "confirm-time plan")
 	if err != nil {
-		return false, "", fmt.Errorf("load confirm-time plan %s: %w", currentPlanID, err)
-	}
-	if current == nil {
-		return false, "", fmt.Errorf("confirm-time plan %s was not stored", currentPlanID)
+		return false, "", err
 	}
 	// The two plans alone settle the primary member's identity, so a changed
 	// primary is refused before the member plans are read: a read that fails
 	// afterwards would keep a confirmation already known not to cover the work.
 	if pinned.MemberID() != current.MemberID() {
-		h.service.LogConfirmedPrimaryTargetChanged(pinned, current, environment)
-		return false, primaryTargetDifferenceReason(primary(), workTarget), nil
+		h.service.LogConfirmedPrimaryTargetChanged(pinned, current, confirm.Environment)
+		return false, primaryTargetDifferenceReason(primary(), api.WorkTarget), nil
 	}
-	confirmed, err := h.service.MemberPlansForReviewRound(ctx, pinned, environment)
+	confirmed, err := h.service.MemberPlansForReviewRound(ctx, pinned, confirm.Environment)
 	if err != nil {
 		return false, "", fmt.Errorf("load member plans of the confirmed round: %w", err)
 	}
-	now, err := h.service.MemberPlansForReviewRound(ctx, current, environment)
+	now, err := h.service.MemberPlansForReviewRound(ctx, current, confirm.Environment)
 	if err != nil {
 		return false, "", fmt.Errorf("load member plans of the confirm-time round: %w", err)
 	}
@@ -440,10 +436,10 @@ func (h *Handler) confirmationCoversMemberWork(ctx context.Context, pinnedPlanID
 // for any caller that has the plans already.
 func roundCoversWork(primary func() string, pinned, current *storage.Plan, confirmed, now map[string]*storage.Plan) (bool, string) {
 	if pinned.MemberID() != current.MemberID() {
-		return false, primaryTargetDifferenceReason(primary(), workTarget)
+		return false, primaryTargetDifferenceReason(primary(), api.WorkTarget)
 	}
 	if current.HasWork() {
-		if difference := memberWorkDifference(pinned, current); difference != workUnchanged {
+		if difference := api.MemberWorkDifference(pinned, current); difference != api.WorkUnchanged {
 			return false, primaryTargetDifferenceReason(primary(), difference)
 		}
 	}
@@ -456,7 +452,7 @@ func roundCoversWork(primary func() string, pinned, current *storage.Plan, confi
 		if !ok {
 			return false, fmt.Sprintf("target %s has work the confirmed round did not plan", ui.CodeSpan(member))
 		}
-		if difference := memberWorkDifference(was, plan); difference != workUnchanged {
+		if difference := api.MemberWorkDifference(was, plan); difference != api.WorkUnchanged {
 			return false, fmt.Sprintf("the plan of target %s differs from what the confirmed round planned, in %s", ui.CodeSpan(member), difference)
 		}
 	}
@@ -467,8 +463,8 @@ func roundCoversWork(primary func() string, pinned, current *storage.Plan, confi
 // named as the comment names it, whose confirm-time re-plan differs from the
 // plan the confirmation was given against, naming the part of its work that
 // differs, or saying that the confirmed plan reviewed another target.
-func primaryTargetDifferenceReason(primary string, difference workDifference) string {
-	if difference == workTarget {
+func primaryTargetDifferenceReason(primary string, difference api.WorkDifference) string {
+	if difference == api.WorkTarget {
 		return fmt.Sprintf("target %s is not the target the confirmed plan reviewed", ui.CodeSpan(primary))
 	}
 	return fmt.Sprintf("the re-plan of target %s differs from the confirmed plan in %s", ui.CodeSpan(primary), difference)
@@ -478,7 +474,7 @@ func primaryTargetDifferenceReason(primary string, difference workDifference) st
 // statements now act on objects the confirmed plan did not record, naming the
 // tables those statements change.
 func objectsDifferenceReason(primary string, tables []string) string {
-	reason := primaryTargetDifferenceReason(primary, workObjects)
+	reason := primaryTargetDifferenceReason(primary, api.WorkObjects)
 	if len(tables) == 0 {
 		return reason
 	}
@@ -491,216 +487,6 @@ func objectsDifferenceReason(primary string, tables []string) string {
 		named = append(named[:planDriftEntryCap:planDriftEntryCap], fmt.Sprintf("%d more", remaining))
 	}
 	return fmt.Sprintf("%s (%s)", reason, strings.Join(named, ", "))
-}
-
-// confirmationCoversPrimaryTarget reports how the primary target's
-// confirm-time re-plan, stored as currentPlanID, differs from the plan the
-// pending confirmation was given against, when that confirmation was given on a
-// rollout's comment. workUnchanged means the confirmation covers the re-plan.
-//
-// Whether it was is read from the confirmed round as well as from the rollout
-// at confirm: rolloutAtConfirm says the environment still has several targets,
-// and a confirmed round that stored plans for other targets was a rollout's
-// even when the topology has since shrunk to the primary target alone. A
-// confirmation that neither marks as a rollout's was given for a single target,
-// whose re-plan runs under the single-target gates only while it still addresses
-// the reviewed member and each statement the confirmed plan also ran still acts
-// on the objects that plan recorded. A pinned or confirm-time
-// plan that no longer loads is an error: what the comment showed, or what the
-// apply would run, cannot be told. When the objects differ, tables names the
-// tables whose statements now act on objects the confirmed plan did not
-// record, so the refusal can name them.
-func (h *Handler) confirmationCoversPrimaryTarget(ctx context.Context, pinnedPlanID, currentPlanID, environment string, rolloutAtConfirm bool) (difference workDifference, tables []string, err error) {
-	plans := h.service.Storage().Plans()
-	pinned, err := plans.Get(ctx, pinnedPlanID)
-	if err != nil {
-		return workUnchanged, nil, fmt.Errorf("load confirmed plan %s: %w", pinnedPlanID, err)
-	}
-	if pinned == nil {
-		return workUnchanged, nil, fmt.Errorf("confirmed plan %s no longer exists", pinnedPlanID)
-	}
-	current, err := plans.Get(ctx, currentPlanID)
-	if err != nil {
-		return workUnchanged, nil, fmt.Errorf("load confirm-time plan %s: %w", currentPlanID, err)
-	}
-	if current == nil {
-		return workUnchanged, nil, fmt.Errorf("confirm-time plan %s was not stored", currentPlanID)
-	}
-	if pinned.MemberID() != current.MemberID() {
-		h.service.LogConfirmedPrimaryTargetChanged(pinned, current, environment)
-		return workTarget, nil, nil
-	}
-	if !rolloutAtConfirm {
-		confirmedRound, err := h.service.MemberPlansForReviewRound(ctx, pinned, environment)
-		if err != nil {
-			return workUnchanged, nil, fmt.Errorf("load member plans of the confirmed round %s: %w", pinnedPlanID, err)
-		}
-		if len(confirmedRound) == 0 {
-			if tables := objectsChangedSinceReview(pinned, current); len(tables) > 0 {
-				h.logger.Info("apply-confirm refused: a reviewed statement now acts on objects the confirmed plan did not record",
-					"database", pinned.Database, "environment", environment, "pending_plan_id", pinnedPlanID, "plan_id", currentPlanID, "tables", tables)
-				return workObjects, tables, nil
-			}
-			h.logger.Debug("apply-confirm: the confirmed plan was reviewed for a single target, so its re-plan runs under the single-target gates",
-				"database", pinned.Database, "environment", environment, "pending_plan_id", pinnedPlanID, "plan_id", currentPlanID)
-			return workUnchanged, nil, nil
-		}
-		h.logger.Info("apply-confirm: the confirmed round planned other targets that the rollout no longer has; comparing the primary target's re-plan with the confirmed plan",
-			"database", pinned.Database, "environment", environment, "pending_plan_id", pinnedPlanID, "plan_id", currentPlanID, "confirmed_member_plans", len(confirmedRound))
-	}
-	if difference := memberWorkDifference(pinned, current); difference != workObjects {
-		return difference, nil, nil
-	}
-	return workObjects, objectsChangedSinceReview(pinned, current), nil
-}
-
-// workDifference names the part of a target's work in which two plans for it
-// differ, or that the plans address different primary members. The zero value,
-// workUnchanged, means the plans run the same work.
-type workDifference string
-
-const (
-	workUnchanged     workDifference = ""
-	workTarget        workDifference = "which primary target it addresses"
-	workStatements    workDifference = "its statements"
-	workObjects       workDifference = "the objects its statements act on"
-	workExecutionMode workDifference = "how its statements run"
-	workUnsafe        workDifference = "which of its statements are unsafe"
-	workFinalizer     workDifference = "which namespaces it finalizes"
-	workVSchema       workDifference = "the VSchema it writes"
-)
-
-// memberWorkDifference reports the first part of the work in which two plans
-// for one target differ, or workUnchanged when they run the same work. It
-// compares everything an apply created from the plan executes and the comment
-// shows: the table changes and each shard's own changes, byte for byte, then
-// the engine's record of the objects each statement acts on, then how each of
-// those statements runs, then each statement's unsafe verdict and
-// reason, which the target's schema decides and can change without changing
-// the statement, then which namespaces end with a
-// finalizer, and the VSchema each of those writes with the record of what that
-// VSchema change does. A difference in spelling alone refuses too, which only
-// ever sends the operator back to review.
-func memberWorkDifference(a, b *storage.Plan) workDifference {
-	for _, field := range []struct {
-		same       func(x, y storage.TableChange) bool
-		difference workDifference
-	}{{sameStatement, workStatements}, {sameObjects, workObjects}, {sameTableChange, workExecutionMode}, {sameUnsafeVerdict, workUnsafe}} {
-		if !slices.EqualFunc(a.FlatDDLChanges(), b.FlatDDLChanges(), field.same) || !sameShardChanges(a.Shards, b.Shards, field.same) {
-			return field.difference
-		}
-	}
-	if !slices.Equal(a.FinalizerNamespaces(), b.FinalizerNamespaces()) {
-		return workFinalizer
-	}
-	for _, namespace := range a.FinalizerNamespaces() {
-		if !sameVSchemaChange(a.Namespaces[namespace], b.Namespaces[namespace]) {
-			return workVSchema
-		}
-	}
-	return workUnchanged
-}
-
-// sameShardChanges reports whether two plans' per-shard changes target the
-// same shards with changes that same reports equal.
-func sameShardChanges(a, b []storage.ShardPlan, same func(x, y storage.TableChange) bool) bool {
-	return slices.EqualFunc(a, b, func(x, y storage.ShardPlan) bool {
-		return x.Namespace == y.Namespace && x.Shard == y.Shard && slices.EqualFunc(x.Changes, y.Changes, same)
-	})
-}
-
-// sameVSchemaChange reports whether two plans of one namespace write the same
-// VSchema with the same recorded effect: the document the finalizer applies,
-// and the diff, removals and vindex mutations the comment rendered from it.
-func sameVSchemaChange(a, b *storage.NamespacePlanData) bool {
-	return a.Artifacts[storage.VSchemaArtifactName] == b.Artifacts[storage.VSchemaArtifactName] && maps.Equal(a.Metadata, b.Metadata)
-}
-
-// sameStatement reports whether two table changes run the same statement on
-// the same table, however each is executed.
-func sameStatement(a, b storage.TableChange) bool {
-	return a.Namespace == b.Namespace && a.Table == b.Table && a.Operation == b.Operation && a.DDL == b.DDL
-}
-
-// sameObjects reports whether two table changes run the same statement against
-// the same objects, as the engine recorded them at plan time. An engine records
-// only the identity of what a statement acts on, never anything that changes
-// between two plans of the same objects, so a different record means the
-// statement now reaches an object the operator did not review.
-func sameObjects(a, b storage.TableChange) bool {
-	return sameStatement(a, b) && maps.Equal(a.Metadata, b.Metadata)
-}
-
-// objectsChangedSinceReview returns, sorted, the tables on which current runs a
-// statement that reviewed also ran but with an engine record of its objects
-// that reviewed never carried for it. A statement reviewed did not run is not
-// compared: it has no record to hold it to, and the gates for new work decide
-// it.
-func objectsChangedSinceReview(reviewed, current *storage.Plan) []string {
-	type statementKey struct{ namespace, shard, table, operation, ddl string }
-	keyOf := func(shard string, c storage.TableChange) statementKey {
-		return statementKey{c.Namespace, shard, c.Table, c.Operation, c.DDL}
-	}
-	recorded := make(map[statementKey][]map[string]string)
-	for _, c := range reviewed.FlatDDLChanges() {
-		recorded[keyOf("", c)] = append(recorded[keyOf("", c)], c.Metadata)
-	}
-	for _, shard := range reviewed.Shards {
-		for _, c := range shard.Changes {
-			recorded[keyOf(shard.Shard, c)] = append(recorded[keyOf(shard.Shard, c)], c.Metadata)
-		}
-	}
-	changed := make(map[string]bool)
-	check := func(shard string, c storage.TableChange) {
-		records, ok := recorded[keyOf(shard, c)]
-		if !ok {
-			return
-		}
-		if !slices.ContainsFunc(records, func(r map[string]string) bool { return maps.Equal(r, c.Metadata) }) {
-			changed[c.Table] = true
-		}
-	}
-	for _, c := range current.FlatDDLChanges() {
-		check("", c)
-	}
-	for _, shard := range current.Shards {
-		for _, c := range shard.Changes {
-			check(shard.Shard, c)
-		}
-	}
-	return slices.Sorted(maps.Keys(changed))
-}
-
-// sameTableChange reports whether two table changes run the same statement the
-// same way.
-func sameTableChange(a, b storage.TableChange) bool {
-	return sameStatement(a, b) && a.ExecutionMode == b.ExecutionMode
-}
-
-// sameUnsafeVerdict reports whether two table changes run the same statement
-// the same way and carry the same unsafe verdict and reason, so an opt-in given
-// for one consents to exactly the consequences of the other.
-func sameUnsafeVerdict(a, b storage.TableChange) bool {
-	return sameTableChange(a, b) && a.IsUnsafe == b.IsUnsafe && sameUnsafeReason(a.UnsafeReason, b.UnsafeReason)
-}
-
-// sameUnsafeReason reports whether two unsafe reasons name the same findings,
-// compared as the lists the comment renders from them, each on its own line,
-// with order ignored. Engines that normalize their reasons already sort the
-// findings, but a reason can also come from a plan stored before that, or from
-// an engine that does not normalize, so the order of a reason's findings is
-// never taken to mean anything. How many times a finding appears does mean
-// something: the same message raised on two columns is two findings, and a
-// plan that gains the second is not the plan the opt-in was given for.
-func sameUnsafeReason(a, b string) bool {
-	return slices.Equal(unsafeReasonFindings(a), unsafeReasonFindings(b))
-}
-
-// unsafeReasonFindings returns the findings an unsafe reason names, sorted.
-func unsafeReasonFindings(reason string) []string {
-	findings := ui.LintReasons(reason)
-	slices.Sort(findings)
-	return findings
 }
 
 // unsupportedRolloutShape is apply creation's refusal of the rollout an apply

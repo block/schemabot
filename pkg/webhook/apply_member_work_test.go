@@ -41,32 +41,32 @@ func TestMemberWorkDifference(t *testing.T) {
 		}}
 	}
 
-	assert.Equal(t, workUnchanged, memberWorkDifference(plan(nil), plan(nil)))
-	assert.Equal(t, workStatements, memberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkUnchanged, api.MemberWorkDifference(plan(nil), plan(nil)))
+	assert.Equal(t, api.WorkStatements, api.MemberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
 		c.DDL = "ALTER TABLE `orders` ADD COLUMN `region` varchar(32)"
 	})), "a different statement")
-	assert.Equal(t, workStatements, memberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkStatements, api.MemberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
 		c.Table = "refunds"
 	})), "a different table")
-	assert.Equal(t, workObjects, memberWorkDifference(plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkObjects, api.MemberWorkDifference(plan(func(c *storage.TableChange) {
 		c.Metadata = map[string]string{"reviewed_object": "column region, position 4"}
 	}), plan(func(c *storage.TableChange) {
 		c.Metadata = map[string]string{"reviewed_object": "column region, position 9"}
 	})), "the same statement, now acting on an object the confirmed plan did not record")
-	assert.Equal(t, workExecutionMode, memberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkExecutionMode, api.MemberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
 		c.ExecutionMode = "direct"
 	})), "the same statement, now run as direct execution")
-	assert.Equal(t, workExecutionMode, memberWorkDifference(plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkExecutionMode, api.MemberWorkDifference(plan(func(c *storage.TableChange) {
 		c.ExecutionMode = "direct"
 	}), plan(func(c *storage.TableChange) {
 		c.ExecutionMode = "blocked"
 	})), "the same statement, now blocked")
-	assert.Equal(t, workStatements, memberWorkDifference(plan(nil), &storage.Plan{}), "work the confirmed round did not plan")
-	assert.Equal(t, workUnsafe, memberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkStatements, api.MemberWorkDifference(plan(nil), &storage.Plan{}), "work the confirmed round did not plan")
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(plan(nil), plan(func(c *storage.TableChange) {
 		c.IsUnsafe = true
 		c.UnsafeReason = "drop_index: index idx_email is visible"
 	})), "the same statement, now unsafe on this target's schema")
-	assert.Equal(t, workUnsafe, memberWorkDifference(plan(func(c *storage.TableChange) {
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(plan(func(c *storage.TableChange) {
 		c.IsUnsafe = true
 		c.UnsafeReason = "has_timestamp: column created_at uses TIMESTAMP"
 	}), plan(func(c *storage.TableChange) {
@@ -81,31 +81,31 @@ func TestMemberWorkDifference(t *testing.T) {
 	}
 	const createdAt = "Column `created_at` uses `TIMESTAMP`"
 	const updatedAt = "Column `updated_at` uses `TIMESTAMP`"
-	assert.Equal(t, workUnchanged, memberWorkDifference(unsafeFor(createdAt+"; "+updatedAt), unsafeFor(updatedAt+"; "+createdAt)),
+	assert.Equal(t, api.WorkUnchanged, api.MemberWorkDifference(unsafeFor(createdAt+"; "+updatedAt), unsafeFor(updatedAt+"; "+createdAt)),
 		"the same findings reported in another order")
-	assert.Equal(t, workUnsafe, memberWorkDifference(unsafeFor(createdAt+"; "+updatedAt), unsafeFor(createdAt)),
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(unsafeFor(createdAt+"; "+updatedAt), unsafeFor(createdAt)),
 		"a finding the confirmed round showed is gone")
-	assert.Equal(t, workUnsafe, memberWorkDifference(unsafeFor(createdAt), unsafeFor(createdAt+"; "+updatedAt)),
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(unsafeFor(createdAt), unsafeFor(createdAt+"; "+updatedAt)),
 		"a finding the confirmed round did not show")
 	const sameOnTwoColumns = "Column uses `TIMESTAMP`"
-	assert.Equal(t, workUnsafe, memberWorkDifference(unsafeFor(sameOnTwoColumns), unsafeFor(sameOnTwoColumns+"; "+sameOnTwoColumns)),
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(unsafeFor(sameOnTwoColumns), unsafeFor(sameOnTwoColumns+"; "+sameOnTwoColumns)),
 		"the same message raised on a second column is a second finding")
 
 	sharded := plan(nil)
 	sharded.Shards = []storage.ShardPlan{{Shard: "-80", Namespace: "payments", Changes: sharded.FlatDDLChanges()}}
-	assert.Equal(t, workStatements, memberWorkDifference(plan(nil), sharded), "a shard's own changes")
+	assert.Equal(t, api.WorkStatements, api.MemberWorkDifference(plan(nil), sharded), "a shard's own changes")
 	directShard := plan(nil)
 	directShard.Shards = []storage.ShardPlan{{Shard: "-80", Namespace: "payments", Changes: directShard.FlatDDLChanges()}}
 	directShard.Shards[0].Changes[0].ExecutionMode = "direct"
-	assert.Equal(t, workExecutionMode, memberWorkDifference(sharded, directShard), "a shard's change that now runs as direct execution")
+	assert.Equal(t, api.WorkExecutionMode, api.MemberWorkDifference(sharded, directShard), "a shard's change that now runs as direct execution")
 	unsafeShard := plan(nil)
 	unsafeShard.Shards = []storage.ShardPlan{{Shard: "-80", Namespace: "payments", Changes: unsafeShard.FlatDDLChanges()}}
 	unsafeShard.Shards[0].Changes[0].IsUnsafe = true
-	assert.Equal(t, workUnsafe, memberWorkDifference(sharded, unsafeShard), "a shard's change that is now unsafe")
+	assert.Equal(t, api.WorkUnsafe, api.MemberWorkDifference(sharded, unsafeShard), "a shard's change that is now unsafe")
 
 	finalized := plan(nil)
 	finalized.Namespaces["payments"].Finalize = true
-	assert.Equal(t, workFinalizer, memberWorkDifference(plan(nil), finalized), "a finalizer")
+	assert.Equal(t, api.WorkFinalizer, api.MemberWorkDifference(plan(nil), finalized), "a finalizer")
 
 	vschema := func(document, diff string) *storage.Plan {
 		p := plan(nil)
@@ -117,10 +117,10 @@ func TestMemberWorkDifference(t *testing.T) {
 		return p
 	}
 	const hashed = `{"vindexes":{"hash":{"type":"hash"}}}`
-	assert.Equal(t, workUnchanged, memberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(hashed, "+ vindex hash")))
-	assert.Equal(t, workVSchema, memberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(`{"vindexes":{"xxhash":{"type":"xxhash"}}}`, "+ vindex hash")),
+	assert.Equal(t, api.WorkUnchanged, api.MemberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(hashed, "+ vindex hash")))
+	assert.Equal(t, api.WorkVSchema, api.MemberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(`{"vindexes":{"xxhash":{"type":"xxhash"}}}`, "+ vindex hash")),
 		"a different VSchema document in a namespace that changes its VSchema either way")
-	assert.Equal(t, workVSchema, memberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(hashed, "- vindex lookup\n+ vindex hash")),
+	assert.Equal(t, api.WorkVSchema, api.MemberWorkDifference(vschema(hashed, "+ vindex hash"), vschema(hashed, "- vindex lookup\n+ vindex hash")),
 		"the same document with a different recorded effect")
 }
 
@@ -298,7 +298,7 @@ func TestRoundCoversWorkRequiresTheReviewedPrimaryMember(t *testing.T) {
 	current.Namespaces = nil
 	covered, reason = roundCoversWork(staticName("us"), pinned, current, members, members)
 	assert.False(t, covered, "a changed primary with no work still requires a fresh rollout confirmation")
-	assert.Equal(t, primaryTargetDifferenceReason("us", workTarget), reason)
+	assert.Equal(t, primaryTargetDifferenceReason("us", api.WorkTarget), reason)
 
 	current.Target = "eu"
 	covered, reason = roundCoversWork(staticName("us"), pinned, current, members, members)
@@ -357,17 +357,17 @@ func TestConfirmationRequiresTheReviewedPrimaryMember(t *testing.T) {
 			logger := slog.New(slog.NewTextHandler(&logs, nil))
 			h := &Handler{service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, logger), logger: logger}
 
-			covered, reason, err := h.confirmationCoversMemberWork(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", staticName(tc.deployment))
+			covered, reason, err := h.confirmationCoversMemberWork(t.Context(), api.ApplyConfirm{PinnedPlanID: pinned.PlanIdentifier, CurrentPlanID: current.PlanIdentifier, Environment: "production"}, staticName(tc.deployment))
 			require.NoError(t, err)
 			assert.Equal(t, !tc.changed, covered)
-			wantDifference := workUnchanged
+			wantDifference := api.WorkUnchanged
 			if tc.changed {
-				wantDifference = workTarget
+				wantDifference = api.WorkTarget
 				assert.Equal(t, "target `"+tc.deployment+"` is not the target the confirmed plan reviewed", reason)
 			} else {
 				assert.Empty(t, reason)
 			}
-			difference, _, err := h.confirmationCoversPrimaryTarget(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", tc.rolloutAtConfirm)
+			difference, _, err := h.service.ConfirmationCoversPrimaryTarget(t.Context(), api.ApplyConfirm{PinnedPlanID: pinned.PlanIdentifier, CurrentPlanID: current.PlanIdentifier, Environment: "production"}, tc.rolloutAtConfirm)
 			require.NoError(t, err)
 			assert.Equal(t, wantDifference, difference)
 			if tc.changed {
@@ -403,7 +403,7 @@ func TestChangedPrimaryIsRefusedBeforeMemberPlansAreRead(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	h := &Handler{service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, logger), logger: logger}
 
-	covered, reason, err := h.confirmationCoversMemberWork(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", staticName("us"))
+	covered, reason, err := h.confirmationCoversMemberWork(t.Context(), api.ApplyConfirm{PinnedPlanID: pinned.PlanIdentifier, CurrentPlanID: current.PlanIdentifier, Environment: "production"}, staticName("us"))
 	require.NoError(t, err)
 	assert.False(t, covered)
 	assert.Equal(t, "target `us` is not the target the confirmed plan reviewed", reason)
@@ -411,7 +411,7 @@ func TestChangedPrimaryIsRefusedBeforeMemberPlansAreRead(t *testing.T) {
 	assert.Contains(t, logs.String(), "current_deployment=us current_target=payments")
 
 	current.Deployment = "eu"
-	_, _, err = h.confirmationCoversMemberWork(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", staticName("eu"))
+	_, _, err = h.confirmationCoversMemberWork(t.Context(), api.ApplyConfirm{PinnedPlanID: pinned.PlanIdentifier, CurrentPlanID: current.PlanIdentifier, Environment: "production"}, staticName("eu"))
 	require.ErrorContains(t, err, "member plan listing unavailable", "an unchanged primary still needs the member plans to decide")
 }
 
@@ -486,7 +486,7 @@ func TestPrimaryTargetName(t *testing.T) {
 // A changed primary gets target-change guidance rather than claiming its
 // identical statements changed. The preview uses that same curated reason.
 func TestUnconfirmedWorkMessageForAChangedPrimary(t *testing.T) {
-	message := unconfirmedWorkMessage(memberWork{}, primaryTargetDifferenceReason("us", workTarget))
+	message := unconfirmedWorkMessage(memberWork{}, primaryTargetDifferenceReason("us", api.WorkTarget))
 	assert.Equal(t,
 		"This confirmation no longer covers what the apply would run: target `us` is not the target the confirmed plan reviewed, so nothing was applied. Run apply again for this environment to review and confirm each target's own plan.", message)
 	preview := PreviewConfirmationPrimaryTargetChanged()
@@ -555,12 +555,12 @@ func TestSingleTargetConfirmationRefusesAStatementWhoseObjectsChanged(t *testing
 	for _, tc := range []struct {
 		name    string
 		current []storage.TableChange
-		want    workDifference
+		want    api.WorkDifference
 	}{
-		{name: "the reviewed column was replaced", current: []storage.TableChange{drop("attnum 7")}, want: workObjects},
-		{name: "the reviewed column is still there", current: []storage.TableChange{drop("attnum 3")}, want: workUnchanged},
+		{name: "the reviewed column was replaced", current: []storage.TableChange{drop("attnum 7")}, want: api.WorkObjects},
+		{name: "the reviewed column is still there", current: []storage.TableChange{drop("attnum 3")}, want: api.WorkUnchanged},
 		{name: "a statement the confirmed plan did not run", current: []storage.TableChange{drop("attnum 3"),
-			{Namespace: "public", Table: "users", Operation: "alter", DDL: addNote}}, want: workUnchanged},
+			{Namespace: "public", Table: "users", Operation: "alter", DDL: addNote}}, want: api.WorkUnchanged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pinned := planOf(1, "plan_reviewed", drop("attnum 3"))
@@ -571,13 +571,13 @@ func TestSingleTargetConfirmationRefusesAStatementWhoseObjectsChanged(t *testing
 			var logs bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&logs, nil))
 			h := &Handler{service: api.New(&rollbackConfirmTestStorage{plans: store}, &api.ServerConfig{}, nil, logger), logger: logger}
-			difference, tables, err := h.confirmationCoversPrimaryTarget(t.Context(), pinned.PlanIdentifier, current.PlanIdentifier, "production", false)
+			difference, tables, err := h.service.ConfirmationCoversPrimaryTarget(t.Context(), api.ApplyConfirm{PinnedPlanID: pinned.PlanIdentifier, CurrentPlanID: current.PlanIdentifier, Environment: "production"}, false)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, difference)
-			if tc.want != workObjects {
+			if tc.want != api.WorkObjects {
 				assert.Empty(t, tables)
 			}
-			if tc.want == workObjects {
+			if tc.want == api.WorkObjects {
 				assert.Equal(t, []string{"users"}, tables)
 				assert.Contains(t, logs.String(), "a reviewed statement now acts on objects the confirmed plan did not record")
 				assert.Contains(t, logs.String(), "pending_plan_id=plan_reviewed plan_id=plan_current tables=[users]")
@@ -608,7 +608,7 @@ func TestObjectsChangedSinceReview(t *testing.T) {
 		}}},
 		Shards: []storage.ShardPlan{{Namespace: "public", Shard: "-80", Changes: []storage.TableChange{change("events", "a")}}},
 	}
-	assert.Empty(t, objectsChangedSinceReview(reviewed, same))
+	assert.Empty(t, api.ObjectsChangedSinceReview(reviewed, same))
 
 	changed := &storage.Plan{
 		Namespaces: map[string]*storage.NamespacePlanData{"public": {Tables: []storage.TableChange{
@@ -619,6 +619,6 @@ func TestObjectsChangedSinceReview(t *testing.T) {
 			{Namespace: "public", Shard: "80-", Changes: []storage.TableChange{change("events", "z")}},
 		},
 	}
-	assert.Equal(t, []string{"events", "users"}, objectsChangedSinceReview(reviewed, changed),
+	assert.Equal(t, []string{"events", "users"}, api.ObjectsChangedSinceReview(reviewed, changed),
 		"shard 80- ran no reviewed statement, so only shard -80's record is compared")
 }

@@ -2724,9 +2724,9 @@ func (s *Service) EnqueueAuthorizedApply(ctx context.Context, req ApplyRequest) 
 	return s.queueValidatedApply(ctx, span, plan, req)
 }
 
-// storedPlan loads the plan stored as planID, which what names in the error,
+// StoredPlan loads the plan stored as planID, which what names in the error,
 // and errs when no row carries it.
-func (s *Service) storedPlan(ctx context.Context, planID, what string) (*storage.Plan, error) {
+func (s *Service) StoredPlan(ctx context.Context, planID, what string) (*storage.Plan, error) {
 	plan, err := s.storage.Plans().Get(ctx, planID)
 	if err != nil {
 		return nil, fmt.Errorf("load %s %s: %w", what, planID, err)

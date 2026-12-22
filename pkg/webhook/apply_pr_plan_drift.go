@@ -204,7 +204,7 @@ func showsTheShardsOf(plan, current *storage.Plan) bool {
 // on, how each runs, its unsafe verdict, and the finalizers and VSchema.
 func prPlanChanged(shown, current *storage.Plan) bool {
 	shown, current = narrowedApplyWork(shown, current)
-	return memberWorkDifference(shown, current) != workUnchanged
+	return api.MemberWorkDifference(shown, current) != api.WorkUnchanged
 }
 
 // prRoundOtherTargetsChanged reports whether a target other than the primary
@@ -268,7 +268,7 @@ func planChangedSincePRPlanCause(shown, current *storage.Plan) *templates.Paused
 	shown, current = narrowedApplyWork(shown, current)
 	entries := planDriftEntries(planDriftStatements(storedPlanIdentities(current)), planDriftStatements(storedPlanIdentities(shown)), "")
 	entries = append(entries, shardStatementEntries(shown, current)...)
-	entries = append(entries, changedObjectEntries(objectsChangedSinceReview(shown, current), "")...)
+	entries = append(entries, changedObjectEntries(api.ObjectsChangedSinceReview(shown, current), "")...)
 	if len(entries) == 0 {
 		entries = targetPlanDriftEntries(shown, current, "")
 	}
@@ -339,7 +339,7 @@ func unsafeChangesNotShown(shown, current *storage.Plan) []templates.UnsafeChang
 	})
 	sameConsent := func(current storage.TableChange) func(storage.TableChange) bool {
 		return func(shown storage.TableChange) bool {
-			return sameUnsafeReason(shown.UnsafeReason, current.UnsafeReason) && maps.Equal(shown.Metadata, current.Metadata)
+			return api.SameUnsafeReason(shown.UnsafeReason, current.UnsafeReason) && maps.Equal(shown.Metadata, current.Metadata)
 		}
 	}
 	var notShown []templates.UnsafeChangeData
@@ -501,7 +501,7 @@ func shardStatementEntries(was, is *storage.Plan) []string {
 	})
 	var entries []string
 	for _, key := range sorted {
-		if slices.EqualFunc(before[key], after[key], sameStatement) {
+		if slices.EqualFunc(before[key], after[key], api.SameStatement) {
 			continue
 		}
 		entries = append(entries, fmt.Sprintf("Shard `%s/%s`: its statements changed", key.namespace, key.shard))
