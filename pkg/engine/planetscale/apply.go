@@ -295,27 +295,10 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 			return
 		}
 		if ctx.Err() != nil {
-			// A deploy request no landed save names is still found by a resume
-			// from the branch the stored state names, which adopts the open
-			// deploy request it finds there; nothing else can find it.
-			switch {
-			case recordedDeployRequest == createdDeployRequest:
-				e.applyLogger(req).Info("drive ended after the deploy request was created; leaving the deploy request to the driver or control operation that takes over the apply",
-					"organization", org, "planetscale_database", req.Database, "deploy_request", createdDeployRequest, "branch", branchName, "apply_error", retErr)
-			case recordedBranch == branchName && !engine.CancelledByOperator(ctx):
-				e.applyLogger(req).Info("drive ended after the deploy request was created, but no save naming it landed; the driver that resumes the apply finds it open on the branch and adopts it",
-					"organization", org, "planetscale_database", req.Database, "deploy_request", createdDeployRequest, "branch", branchName, "apply_error", retErr)
-			case deployRequestBranch != "" && !engine.CancelledByOperator(ctx):
-				// The branch name is a function of the database and the plan, so a
-				// drive that starts the apply again finds the name taken and lists
-				// the branch's open deploy requests before it does anything else
-				// (createBranchOrResumeReused).
-				e.applyLogger(req).Info("drive ended after the deploy request was created, but no save naming it landed; the driver that starts the apply again finds the branch name taken, finds the deploy request open on the branch, and adopts it",
-					"organization", org, "planetscale_database", req.Database, "deploy_request", createdDeployRequest, "branch", branchName, "apply_error", retErr)
-			default:
-				e.applyLogger(req).Warn("drive ended after the deploy request was created, but no save naming it landed and no driver resumes the apply from its branch; close it by hand",
-					"organization", org, "planetscale_database", req.Database, "deploy_request", createdDeployRequest, "branch", branchName, "apply_error", retErr)
-			}
+			e.logDeployRequestLeftToSuccessor(ctx, req, handedBackDeployRequest{
+				org: org, branch: branchName, deployRequest: createdDeployRequest, deployRequestBranch: deployRequestBranch,
+				recordedDeployRequest: recordedDeployRequest, recordedBranch: recordedBranch,
+			}, retErr)
 			return
 		}
 		if engine.IsOutcomeUnknown(retErr) {
@@ -639,6 +622,43 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 	}, nil
 }
 
+// handedBackDeployRequest describes a deploy request a drive created and then
+// handed back unretired because its context ended: the branch it is on, the
+// branch it took over from the drive (empty for an operator-supplied one), and
+// what the drive's last landed save names.
+type handedBackDeployRequest struct {
+	org                   string
+	branch                string
+	deployRequest         uint64
+	deployRequestBranch   string
+	recordedDeployRequest uint64
+	recordedBranch        string
+}
+
+// logDeployRequestLeftToSuccessor logs how the driver that takes over the
+// apply finds a deploy request this drive created and left in place. A deploy
+// request no landed save names is still found by a resume from the branch the
+// stored state names, which adopts the open deploy request it finds there, or
+// by a drive that starts the apply again on a branch SchemaBot generated. The
+// branch name is a function of the database and the plan, so that drive finds
+// the name taken and lists the branch's open deploy requests before it does
+// anything else (createBranchOrResumeReused). Nothing else can find it, so
+// otherwise the log says to close it by hand.
+func (e *Engine) logDeployRequestLeftToSuccessor(ctx context.Context, req *engine.ApplyRequest, h handedBackDeployRequest, retErr error) {
+	attrs := []any{"organization", h.org, "planetscale_database", req.Database, "deploy_request", h.deployRequest, "branch", h.branch, "apply_error", retErr}
+	cancelled := engine.CancelledByOperator(ctx)
+	switch {
+	case h.recordedDeployRequest == h.deployRequest:
+		e.applyLogger(req).Info("drive ended after the deploy request was created; leaving the deploy request to the driver or control operation that takes over the apply", attrs...)
+	case h.recordedBranch == h.branch && !cancelled:
+		e.applyLogger(req).Info("drive ended after the deploy request was created, but no save naming it landed; the driver that resumes the apply finds it open on the branch and adopts it", attrs...)
+	case h.deployRequestBranch != "" && !cancelled:
+		e.applyLogger(req).Info("drive ended after the deploy request was created, but no save naming it landed; the driver that starts the apply again finds the branch name taken, finds the deploy request open on the branch, and adopts it", attrs...)
+	default:
+		e.applyLogger(req).Warn("drive ended after the deploy request was created, but no save naming it landed and no driver resumes the apply from its branch; close it by hand", attrs...)
+	}
+}
+
 // createBranchOrResumeReused creates the generated branch for a fresh apply, or
 // resumes the apply when the branch name is already taken and the branch carries
 // a deploy request. A non-nil result is the outcome of that resume, and the
@@ -692,6 +712,14 @@ func (e *Engine) createBranchOrResumeReused(ctx context.Context, client psclient
 	}
 	req.ResumeState = &engine.ResumeState{MigrationContext: migrationContext, Metadata: encoded}
 	resumed, err := e.resumeApply(ctx, client, org, req)
+	if errors.Is(err, engine.ErrReattachFailed) {
+		// A transient failure to reattach leaves the deploy request deploying.
+		// The resume callers pause on it, but this is a first dispatch, whose
+		// caller pauses only on an unknown outcome and fails the apply on any
+		// other error (AV-4). Reported as an unknown outcome, the apply pauses,
+		// and its recovery adopts the same deploy request again.
+		return nil, engine.NewOutcomeUnknownError("reattach to the open deploy request on reused branch %s: %w", branchName, err)
+	}
 	if err != nil {
 		return nil, err
 	}

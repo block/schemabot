@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	ps "github.com/planetscale/planetscale-go/planetscale"
 	"github.com/stretchr/testify/assert"
@@ -207,6 +208,17 @@ func (c *nameTakenBranchClient) CreateBranch(context.Context, *ps.CreateDatabase
 	return nil, c.createErr
 }
 
+// deployingNameTakenClient is a nameTakenBranchClient whose deploy request
+// reads fail with getErr, as when PlanetScale is briefly unavailable.
+type deployingNameTakenClient struct {
+	nameTakenBranchClient
+	getErr error
+}
+
+func (c *deployingNameTakenClient) GetDeployRequest(context.Context, *ps.GetDeployRequestRequest) (*ps.DeployRequest, error) {
+	return nil, c.getErr
+}
+
 // An earlier drive of an apply can create the branch and its deploy request and
 // lose every save naming them. The drive that starts the apply again generates
 // the same branch name and finds it taken, so it lists the branch's open deploy
@@ -252,6 +264,22 @@ func TestApply_ReusedBranchWithOpenDeployRequests(t *testing.T) {
 		assert.Equal(t, uint64(58), stored.DeployRequestID)
 		assert.Equal(t, branch, stored.BranchName)
 		assert.True(t, stored.DeployRequestAdopted)
+		assert.Equal(t, "apply-1a2b3c4d5e6f7890", result.ResumeState.MigrationContext, "the resume keeps the apply's schema change context")
+	})
+
+	t.Run("a deploying request that cannot be re-read pauses the apply and keeps the branch", func(t *testing.T) {
+		started := time.Now()
+		client := &deployingNameTakenClient{nameTakenBranchClient: *newClient(t), getErr: errors.New("planetscale unavailable")}
+		client.openDeployRequests = []*ps.DeployRequest{{Number: 58, Branch: branch, IntoBranch: "main", State: deployRequestOpen, DeploymentState: deployState.InProgress, DeployedAt: &started}}
+
+		_, err := conformanceEngine(client).Apply(t.Context(), applyRequest())
+
+		require.Error(t, err)
+		assert.True(t, engine.IsOutcomeUnknown(err), "a first dispatch pauses only on an unknown outcome, and the deploy request keeps deploying")
+		assert.True(t, engine.IsRetryable(err))
+		assert.ErrorIs(t, err, engine.ErrReattachFailed)
+		assert.Nil(t, client.lastCreate)
+		assert.Empty(t, client.deleteAttempts(), "the branch carries the deploying request, so it is not deleted")
 	})
 
 	t.Run("several open deploy requests are refused and the branch is kept", func(t *testing.T) {
