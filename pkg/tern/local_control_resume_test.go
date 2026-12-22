@@ -2218,6 +2218,8 @@ type acceptedCutoverEngine struct {
 	afterOutage   []*engine.ProgressResult
 	progressCalls int
 	reattached    []*engine.ResumeState
+	// reattachOptions holds the options each reattach was handed, in order.
+	reattachOptions []map[string]string
 }
 
 func (e *acceptedCutoverEngine) Name() string { return "accepted-cutover" }
@@ -2232,6 +2234,7 @@ func (e *acceptedCutoverEngine) Apply(_ context.Context, req *engine.ApplyReques
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.reattached = append(e.reattached, req.ResumeState)
+	e.reattachOptions = append(e.reattachOptions, req.Options)
 	return &engine.ApplyResult{Accepted: true, ResumeState: req.ResumeState}, nil
 }
 
@@ -2338,6 +2341,7 @@ func TestResumeReplanReattachesToAnAcceptedCutover(t *testing.T) {
 	require.Len(t, eng.reattached, 1, "the resume reattaches to the engine instead of settling the tables from the re-plan")
 	require.NotNil(t, eng.reattached[0])
 	assert.Equal(t, deployRequestResumeMetadata, eng.reattached[0].Metadata, "the engine is handed the stored deploy request")
+	assert.NotContains(t, eng.reattachOptions[0], engine.ApplyOptionReattachOnly, "a resume with no drift lets the engine start a deploy that never began")
 	assert.Contains(t, taskStore.states, state.Task.RevertWindow, "the reattached drive records the revert window")
 	assert.Less(t, slices.Index(taskStore.states, state.Task.RevertWindow), slices.Index(taskStore.states, state.Task.Completed),
 		"the tables complete only after the revert window, from engine progress")
@@ -2594,8 +2598,37 @@ func TestResumeReplanDriftKeepsTaskWithAcceptedDeployRequestActive(t *testing.T)
 			assert.Equal(t, []*storage.Task{orders}, rp.ActiveTasks)
 			assert.Equal(t, reviewedDDL, orders.DDL, "the task keeps its reviewed DDL, never the re-planned statement")
 			assert.Equal(t, state.Task.FailedRetryable, orders.State)
+			assert.True(t, rp.ReattachOnly, "the engine may only reattach to a deploy request that has started")
 		})
 	}
+}
+
+// The refused task stays active only when its resume state can be read and
+// names a deploy request, and only for a permanent refusal. A resume state
+// that cannot be read is reported as unavailable, so the recovery leaves the
+// apply as found instead of failing it over work it cannot rule out. A refusal
+// that is not permanent goes back to the caller, which pauses the apply for a
+// retry.
+func TestResumeReplanRefusalIsKeptOnlyForAReadablePermanentRefusal(t *testing.T) {
+	t.Run("an unreadable resume state is reported as unavailable", func(t *testing.T) {
+		client, apply, tasks, _ := acceptedCutoverFixture(storage.DatabaseTypeVitess, `{"deploy_request_id":`, state.Task.FailedRetryable, &acceptedCutoverEngine{})
+		client.planetscaleEngine = &replanTargetEngine{plan: driftedOrdersPlan()}
+
+		_, err := client.replanAndFilterTasks(t.Context(), apply, []*storage.Task{tasks[0]}, &storage.Plan{ID: 7})
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errGroupedResumeStateUnavailable)
+	})
+	t.Run("a refusal that is not permanent is returned as retryable", func(t *testing.T) {
+		client, apply, tasks, _ := acceptedCutoverFixture(storage.DatabaseTypeVitess, deployRequestResumeMetadata, state.Task.FailedRetryable, &acceptedCutoverEngine{})
+		tasks[0].DDL = "ALTER TABLE `orders` ADD COLUMN ("
+		client.planetscaleEngine = &replanTargetEngine{plan: driftedOrdersPlan()}
+
+		_, err := client.replanAndFilterTasks(t.Context(), apply, []*storage.Task{tasks[0]}, &storage.Plan{ID: 7})
+
+		require.Error(t, err)
+		assert.True(t, engine.IsRetryable(err), "a refusal that is not permanent is returned to the caller")
+	})
 }
 
 // A Vitess apply whose driver went away while PlanetScale was deploying is
@@ -2615,6 +2648,8 @@ func TestRecoveryReattachesToDeployRequestWhenReplanFindsDrift(t *testing.T) {
 
 	require.Len(t, eng.reattached, 1, "the recovery reattaches to the deploy request")
 	assert.Equal(t, deployRequestResumeMetadata, eng.reattached[0].Metadata, "the engine is handed the stored deploy request")
+	assert.Equal(t, "true", eng.reattachOptions[0][engine.ApplyOptionReattachOnly],
+		"the engine may only reattach, so a deploy request that never started is not started on the drifted target")
 	assert.Equal(t, state.Apply.Completed, applies.stored.State, "the apply ends as the provider reports")
 	for _, task := range tasks {
 		assert.Equal(t, state.Task.Completed, task.State, "table %s", task.TableName)
