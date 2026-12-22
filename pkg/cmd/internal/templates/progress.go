@@ -459,10 +459,8 @@ func FormatProgressState(s string) string {
 		return ANSICyan() + "🔄 Validating deploy request..." + ANSIReset()
 	case "idle":
 		return "Idle"
-	case state.Apply.Running:
-		return ANSICyan() + "🔄 Running" + ANSIReset()
-	case state.Apply.RunningDegraded:
-		return ANSICyan() + "🔄 Running (degraded)" + ANSIReset()
+	case state.Apply.Running, state.Apply.RunningDegraded:
+		return ANSICyan() + "🔄 " + state.WithDegradedQualifier(s, "Running") + ANSIReset()
 	case state.Apply.CatchingUp:
 		return ANSICyan() + "⏩ Catching up" + ANSIReset()
 	case state.Apply.Checksumming:

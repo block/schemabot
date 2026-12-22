@@ -198,7 +198,7 @@ func (f *finalizerOutageFixture) firstRedriveAt(t *testing.T) time.Duration {
 }
 
 func connectionRefused(time.Duration) (*engine.ProgressResult, error) {
-	return nil, errors.New("get deploy request: dial tcp 10.0.0.1:443: connect: connection refused")
+	return nil, engine.NewOutageError(errors.New("get deploy request: dial tcp 10.0.0.1:443: connect: connection refused"))
 }
 
 // The progress endpoint of a VSchema deploy the engine accepted goes down and
@@ -234,8 +234,8 @@ func TestGroupFinalizer_ProgressOutageSpendsNoAttemptUntilTheAllowanceRunsOut(t 
 	})
 }
 
-// A progress endpoint that fails with an error that is not a transport or
-// rate-limit error gets no allowance: each drive pauses after one run of
+// A progress endpoint that fails with an error the engine does not report as
+// a provider outage gets no allowance: each drive pauses after one run of
 // failed polls and each re-drive spends an attempt, so the whole budget is
 // spent in about ten minutes and the finalizer fails for good, even though
 // the allowance, measured from its start, has not run out.
@@ -254,7 +254,7 @@ func TestGroupFinalizer_NonTransportProgressErrorsSpendTheBudgetAtOnce(t *testin
 		budget := outageTestFailedPollRun + storage.MaxRecoveryAttempts*(outageTestOperatorPollInterval+outageTestFailedPollRun)
 		assert.Equal(t, budget, time.Since(f.start))
 		assert.Less(t, budget, finalizerProgressOutageAllowance)
-		assert.Contains(t, f.op.ErrorMessage, "not all of them connection or rate-limit errors", "the pause says why no allowance applied")
+		assert.Contains(t, f.op.ErrorMessage, "not all of them a provider outage", "the pause says why no allowance applied")
 		assert.Empty(t, f.ops.revivals, "no write moves a failed finalizer (ST-2)")
 	})
 }
@@ -279,9 +279,44 @@ func TestGroupFinalizer_OneNonTransportErrorEndsTheAllowanceForItsRun(t *testing
 		f.driveUntilSettled(t)
 
 		assert.Equal(t, state.ApplyOperation.Completed, f.op.State)
-		assert.Equal(t, 1, f.op.Attempt, "the run with a non-transport error spends an attempt")
+		assert.Equal(t, 1, f.op.Attempt, "the run with an error that is not an outage spends an attempt")
 		assert.Equal(t, outageTestOperatorPollInterval+outageTestFailedPollRun, f.firstRedriveAt(t))
 	})
+}
+
+// A 30-minute progress outage gets the allowance in either form an engine can
+// report it: by type whatever its text says, such as an edge's 502 page in
+// front of the provider's API, or, from an engine that does not report
+// outages by type such as one a host registers, as a transport failure in the
+// error's text. Either way the drive keeps polling past the poll budget and
+// follows the deploy to completion without a pause or a spent attempt.
+func TestGroupFinalizer_ProgressOutageGetsTheAllowanceTypedOrNot(t *testing.T) {
+	tests := []struct {
+		name   string
+		outage error
+	}{
+		{name: "reported by type", outage: engine.NewOutageError(errors.New("get deploy request: 502 Bad Gateway"))},
+		{name: "untyped transport failure", outage: errors.New("get deploy request: dial tcp 10.0.0.1:443: connect: connection refused")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const outage = 30 * time.Minute
+				f := newFinalizerOutageFixture(func(elapsed time.Duration) (*engine.ProgressResult, error) {
+					if elapsed < outage {
+						return nil, tt.outage
+					}
+					return &engine.ProgressResult{State: engine.StateCompleted}, nil
+				})
+
+				f.driveUntilSettled(t)
+
+				assert.Equal(t, state.ApplyOperation.Completed, f.op.State)
+				assert.Zero(t, f.op.Attempt, "the outage spends no attempt")
+				assert.Greater(t, len(f.eng.polls), 3*maxConsecutiveProgressPollErrors, "the drive kept polling past the poll budget")
+			})
+		})
+	}
 }
 
 // A progress outage that ends inside the allowance costs the finalizer
@@ -308,8 +343,8 @@ func TestGroupFinalizer_ProgressOutageInsideTheAllowanceCompletesWithoutSpending
 	})
 }
 
-// A poll that answers ends the run, and with it the mark a non-transport
-// error left on that run. A later outage inside the allowance therefore gets
+// A poll that answers ends the run, and with it the mark an error that is not
+// an outage left on that run. A later outage inside the allowance therefore gets
 // the allowance again: the drive follows the deploy to completion without a
 // pause or a spent attempt.
 func TestGroupFinalizer_AnsweredPollRestoresTheAllowanceForTheNextRun(t *testing.T) {

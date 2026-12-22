@@ -1723,10 +1723,13 @@ which answers them through the drive tail's own terminal sweep
 (`SettlePendingRequestsForTerminalApply`, `pkg/tern/control_requests.go`),
 the once-per-command recording of a command its caller can send more than once, which answers a
 re-send of a command that already settled instead of re-arming it (`RequestPendingCommand`,
-`pkg/storage/internal/sqlstore/control_requests.go`, reached from the cutover intake in
-`pkg/tern/local_control.go` and from the start, release, cutover, revert and skip-revert intakes
-in `pkg/api/control_handlers.go`, where a start, release, cutover, revert or skip-revert PR comment
-arrives named by its apply and comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
+`pkg/storage/internal/sqlstore/control_requests.go`, reached from the data plane's cutover and
+start intakes in `pkg/tern/local_control.go` and `pkg/tern/local_control_resume.go`, whose
+command ids the control plane sends on every send of a cutover or start and whose refusal it
+reads as final (`pkg/tern/grpc_client.go`, `pkg/tern/grpc_dispatch_after_stop.go`), and from
+the start, release, cutover, revert and skip-revert intakes in `pkg/api/control_handlers.go`,
+where a start, release, cutover, revert or skip-revert PR comment arrives named by its apply and
+comment (`prControlCommandID`, `pkg/webhook/control.go`), and where
 a start, release or cutover command that finds an earlier request of its kind pending, a release
 only while the rollout is still paused, is recorded on it without re-arming it, even when that
 request has settled since (`joinPendingControlCommand`, `joinPendingCutoverCommand`, which record it
@@ -2077,6 +2080,9 @@ left, a table's ETA, and the watch view's running timers agree. *Enforced:* the 
 and its rules (`pkg/glyph`), the shared bar and its colors (`pkg/ui`), the shared duration
 formatter (`FormatHumanDuration` in `pkg/ui`, pinned by `TestDurationsReadTheSameOnEverySurface`
 and, for the watch view's timers, `TestWatchModel_TimersReadAsHumanDurations`),
+the shared degraded-rollout qualifier (`DegradedQualifier` and `WithDegradedQualifier` in `pkg/state`,
+which the CLI, PR comment, apply history and rollout labels all derive from, pinned by
+`TestDegradedRolloutStateReadsTheSameOnEverySurface`),
 the shared rollup (`pkg/presentation`), the shared cancelled reading (`ReadCancelledTask` in
 `pkg/presentation`, pinned by `TestShardedCancelledTableReadsTheSameOnEverySurface`), and a custom analyzer run by the pre-commit hook that blocks a commit
 introducing a severity glyph as a literal outside its home package
@@ -2489,7 +2495,7 @@ from or confirmed against (`compareUnsafeConsent`, called from `postAutoConfirmD
 `pkg/webhook/apply_execute.go`), the refusal, at plan and again at apply creation, of a `drop_tables` entry that names a working table of an apply on the same database and environment that has not settled, a stopped one included, since a drop discloses no copy it discards (`refuseDropsOfUnsettledApplyWorkTables` in `pkg/api/drop_tables_work_tables.go`), and the refusal, at plan and again at apply creation, of a `drop_tables` entry that names the cutover sentinel table, since dropping it runs a deferred cutover nobody requested (`NewDroppedTables` in `pkg/engine/drop_tables.go`, re-checked by `createStoredApply` in `pkg/api/plan_handlers.go`), the re-check that the work of every rollout member, the
 primary target's included, is what the confirmation, or the comment an automatic apply posted,
 was given against and carries no consequence it did not disclose (`confirmedConvergedTargetRound`, `confirmationCoversPrimaryTarget`, `confirmationCoversMemberWork` and `memberWorkRefusal` in
-`pkg/webhook/apply_member_work.go`), with an automatic apply running other members' work only once that comment has landed (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), where every member's discarded copies take the same two-step confirm as the primary plan's, consent being recorded copy by copy with the target each is on and a copy the confirmation did not name stopping the apply again (`rolloutDisclosedCopies` and `undisclosedDiscards` in `pkg/webhook/apply_member_work.go`, recorded on the lock as `DisclosedCopies`, disclosed under each target's plan by `writeTargetDiscardedCopies` in `pkg/webhook/templates/plan.go`) and a member counts as disclosing its copies only when its engine read the target for every one (`MemberCopiesUnreported` and `MemberDiscardedCopies` in `pkg/api/plan_rollup_work.go`, fed by `engine.PlanResult.ExistingCopiesChecked`); every rollout
+`pkg/webhook/apply_member_work.go`, over `PRApplyMemberRefusal` in `pkg/api/apply_members.go`), with an automatic apply running other members' work only once that comment has landed (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), where every member's discarded copies take the same two-step confirm as the primary plan's, consent being recorded copy by copy with the target each is on and a copy the confirmation did not name stopping the apply again (`rolloutDisclosedCopies` and `undisclosedDiscards` in `pkg/webhook/apply_member_work.go`, recorded on the lock as `DisclosedCopies`, disclosed under each target's plan by `writeTargetDiscardedCopies` in `pkg/webhook/templates/plan.go`) and a member counts as disclosing its copies only when its engine read the target for every one (`MemberCopiesUnreported` and `MemberDiscardedCopies` in `pkg/api/plan_rollup_work.go`, fed by `engine.PlanResult.ExistingCopiesChecked`); every rollout
 member's unsafe change requiring the same opt-in as the primary plan's, both at the PR gate
 (`blockUnsafeWithoutOptIn` in `pkg/webhook/apply_member_work.go`, over the per-target disclosure
 `TargetPlanUnsafeChanges` in `pkg/webhook/templates/plan.go`) and at apply creation

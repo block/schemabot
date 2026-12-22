@@ -186,45 +186,23 @@ func (h *Handler) recordUpToDateRollout(ctx context.Context, client *ghclient.In
 }
 
 // memberWorkRefusal returns why the other targets' work in a rollout cannot run
-// from a PR apply, or "" when it can. planID names the round's primary plan,
-// and primaryTargetConverged says whether that plan is empty.
+// from a PR apply, or a zero refusal when it can. planID names the round's
+// primary plan, and primaryTargetConverged says whether that plan is empty.
 //
-// The apply runs each member's stored plan, and the comment behind the apply
-// renders those plans' statements with each target's direct and unsafe changes
-// and discarded copies under it. So only work the apply cannot run as planned,
-// or whose consent rests on a disclosure that comment cannot carry, refuses
-// here: a member whose data plane could not say whether its plan discards an
-// unfinished copy. A direct-execution, unsafe, or copy-discarding change is not
-// refused: the comment discloses it under the target that runs it, an unsafe
-// one needs --allow-unsafe as the primary plan's own does, and a discarded copy
-// needs the two-step confirm the primary plan's own does. It is asked before
-// the apply takes its lock, so a refusal never pins a confirmation that could
-// not succeed, and again against the re-plan the apply runs from.
-//
-// An unreported copy refuses whether or not the primary target has work. The
-// rest is what apply creation asks of each member, which depends on the primary
-// plan: an empty one can carry only per-member table work
-// (api.MemberWorkAConvergedPrimaryPlanCannotRun), and one with work holds each
-// member to its shape (api.MemberWorkThePrimaryPlanCannotRun). Neither refuses
-// a blocked change any less.
+// The comment behind the apply renders each target's plan with its direct and
+// unsafe changes and discarded copies, so only work the apply cannot run as
+// planned refuses (api.Service.PRApplyMemberRefusal), and, whether or not the
+// primary target has work, a member whose data plane could not say whether its
+// plan discards an unfinished copy: consent to that rests on a disclosure the
+// comment cannot carry. It is asked before the apply takes its lock, so a
+// refusal never pins a confirmation that could not succeed, and again against
+// the re-plan the apply runs from.
 func (h *Handler) memberWorkRefusal(ctx context.Context, planID, environment string, rollout reviewDriftOutcome, primaryTargetConverged bool) (memberRefusal, error) {
 	if rollout.work.copyAtStake.refuses() {
 		return rollout.work.copyAtStake, nil
 	}
-	plan, members, err := h.service.ReviewRoundPlans(ctx, planID, environment)
-	if err != nil {
-		return memberRefusal{}, err
-	}
-	for _, member := range slices.Sorted(maps.Keys(members)) {
-		memberPlan := members[member]
-		if !memberPlan.HasWork() {
-			continue
-		}
-		if reason := memberWorkPrimaryPlanCannotRun(plan, memberPlan, primaryTargetConverged); reason != "" {
-			return memberRefusal{target: member, reason: "its plan " + reason}, nil
-		}
-	}
-	return memberRefusal{}, nil
+	target, reason, err := h.service.PRApplyMemberRefusal(ctx, planID, environment, primaryTargetConverged)
+	return memberRefusal{target: target, reason: reason}, err
 }
 
 // memberRefusal says which target's plan a PR apply cannot run, and why. The
@@ -258,15 +236,6 @@ func (h *Handler) confirmCommandHasNoCutoverToDefer(ctx context.Context, repo st
 		return false
 	}
 	return nothingToDefer
-}
-
-// memberWorkPrimaryPlanCannotRun asks of one member's plan what apply creation
-// asks of it under the primary plan the apply is created from.
-func memberWorkPrimaryPlanCannotRun(primary, member *storage.Plan, primaryTargetConverged bool) string {
-	if primaryTargetConverged {
-		return api.MemberWorkAConvergedPrimaryPlanCannotRun(member)
-	}
-	return api.MemberWorkThePrimaryPlanCannotRun(primary, member)
 }
 
 // annotateMemberApplyRefusal records on a plan comment why a PR apply cannot
@@ -382,6 +351,8 @@ func pendingRolloutMessage(outcome reviewDriftOutcome, primaryTargetConverged bo
 	case outcome.blocks():
 		return fmt.Sprintf("SchemaBot could not confirm the plan of every target (%s), so nothing was applied. The schema check stays failing until every target is confirmed.", outcome.summary)
 	default:
+		// Only api.RolloutPending reaches here, and DecideRollout returns it
+		// for a converged primary target alone.
 		return fmt.Sprintf("Target %s already has this schema, but %s. The comment this apply acts on did not show those plans, so nothing was applied. Run apply again for this environment to review and confirm each target's own plan.", ui.CodeSpan(primary), outcome.work.pendingTargets())
 	}
 }
