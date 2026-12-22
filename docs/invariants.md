@@ -1660,7 +1660,8 @@ runs only a plan the operator was asked to confirm. Each write is conditional on
 carrying the command's own plan, so a lock another command released or pinned again meanwhile is
 left alone. *Enforced:* `restoreApplyLock` (`pkg/webhook/apply_execute.go`), and the acquire in
 `applyCommandCore` (`pkg/webhook/apply_handlers.go`), which pins the command's plan only on the
-row it found and only while that row still carries the plan it found (`AcquireIfPendingPlanID`,
+row it found and only while that row still carries the plan it found (`PinConfirmation` in
+`pkg/api/confirmation_pin.go`, over `AcquireIfPendingPlanID` in
 `pkg/storage/internal/sqlstore/locks.go`).
 
 ## Control operations (CO)

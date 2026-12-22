@@ -414,37 +414,11 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return retry, gateErr
 	}
 
-	// Acquire lock. PendingPlanID pins the confirmation plan this lock was
-	// posted with so apply-confirm can load the exact plan the human reviewed
-	// (not whatever happens to be newest in the plans table at confirm time).
-	// DisclosedCopies records which copies that plan's comment tells the
-	// operator are destroyed, so the apply can later tell a discard they agreed
-	// to from one that appeared after they were asked.
-	//
-	// The acquire is conditional on the lock still being as the apply found it
-	// before planning: free, or this PR's with the same pending plan. A rollback
-	// or another apply on this PR can pin the lock while this one plans, and the
-	// pin it holds must not be replaced by a plan the operator never saw
-	// alongside it. Re-pinning this PR's own lock keeps its row, and only that
-	// row: a lock an operator released while the apply planned is not
-	// re-created.
-	observedPendingPlanID := ""
-	var observedLockID int64
-	if existingLock != nil {
-		observedPendingPlanID = existingLock.PendingPlanID
-		observedLockID = existingLock.ID
-	}
-	lock := &storage.Lock{
-		ID:              observedLockID,
-		DatabaseName:    database,
-		DatabaseType:    dbType,
-		Owner:           lockOwner,
-		Repository:      repo,
-		PullRequest:     pr,
-		PendingPlanID:   planResp.PlanID,
-		DisclosedCopies: rolloutDisclosedCopies(planResp, rollout, runsMemberWork),
-	}
-	if err := h.service.Storage().Locks().AcquireIfPendingPlanID(ctx, lock, observedPendingPlanID); err != nil {
+	// Pin the plan this command posts, on the lock as the apply found it
+	// before planning (see api.PinConfirmation).
+	disclosed := rolloutDisclosedCopies(planResp, rollout, runsMemberWork)
+	if err := h.service.PinConfirmation(ctx, api.ConfirmationPin{Database: database, DatabaseType: dbType, Repository: repo, PullRequest: pr,
+		PlanID: planResp.PlanID, DisclosedCopies: disclosed}, existingLock); err != nil {
 		if errors.Is(err, storage.ErrLockHeld) {
 			// Another owner won the lock between the pre-check above and this
 			// acquire: the same answer the pre-check gives, so it is terminal.
@@ -739,7 +713,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// cancelled before the dispatch leaves the answer to the re-drive, which
 	// finds no apply stored against the pin and posts the pending
 	// confirmation.
-	if h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, storedPlan, storedPlan, planResp.PlanID, lock.DisclosedCopies, autoComment) {
+	if h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, storedPlan, storedPlan, planResp.PlanID, disclosed, autoComment) {
 		return true, fmt.Errorf("apply command %s#%d database %s environment %s: run cancelled while the apply was dispatched: %w",
 			repo, pr, database, environment, context.Cause(parent))
 	}
