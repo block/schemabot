@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -72,6 +72,22 @@ func serveConfigReads(t *testing.T, mux *http.ServeMux, commits map[string]map[s
 	return reads
 }
 
+// newReuseClient serves a recursive tree listing and Contents reads of the
+// configs in commits, and returns a client for it with the read counts.
+func newReuseClient(t *testing.T, commits map[string]map[string]reuseFile) (*InstallationClient, map[string]*atomic.Int64) {
+	t.Helper()
+	client, mux := setupConfigTestGitHubServer(t)
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/{commit}", func(w http.ResponseWriter, r *http.Request) {
+		var tree []any
+		for configPath, file := range commits[r.PathValue("commit")] {
+			tree = append(tree, map[string]any{"path": configPath, "type": "blob", "mode": file.mode, "sha": file.listed})
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"tree": tree}))
+	})
+	reads := serveConfigReads(t, mux, commits)
+	return NewInstallationClient(client, discardLogger()), reads
+}
+
 func readCounts(reads map[string]*atomic.Int64) map[string]int64 {
 	counts := make(map[string]int64, len(reads))
 	for configPath, n := range reads {
@@ -106,17 +122,7 @@ func TestFindAllConfigsReadsAnUnchangedConfigBlobOnlyOnce(t *testing.T) {
 	atB["svc/c/schemabot.yaml"] = regularConfig(configYAML("charlie2"))
 	atB["svc/link/schemabot.yaml"] = symlinkConfig("../a/schemabot.yaml", configYAML("linked2"))
 	commits := map[string]map[string]reuseFile{reuseCommitA: atA, reuseCommitB: atB}
-
-	client, mux := setupConfigTestGitHubServer(t)
-	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/{commit}", func(w http.ResponseWriter, r *http.Request) {
-		var tree []any
-		for configPath, file := range commits[r.PathValue("commit")] {
-			tree = append(tree, map[string]any{"path": configPath, "type": "blob", "mode": file.mode, "sha": file.listed})
-		}
-		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"tree": tree}))
-	})
-	reads := serveConfigReads(t, mux, commits)
-	ic := NewInstallationClient(client, discardLogger())
+	ic, reads := newReuseClient(t, commits)
 
 	first, err := ic.FindAllConfigs(t.Context(), "octocat/hello-world", reuseCommitA)
 	require.NoError(t, err)
@@ -141,6 +147,45 @@ func TestFindAllConfigsReadsAnUnchangedConfigBlobOnlyOnce(t *testing.T) {
 		"svc/c/schemabot.yaml": "charlie2", "svc/link/schemabot.yaml": "linked2",
 	}, databasesByPath(second))
 	assert.Equal(t, first.InvalidConfigs, second.InvalidConfigs)
+}
+
+// A config that is a symbolic link is always read from GitHub, even when the
+// link's own blob is in the blob cache. Resolving symlinks elsewhere caches
+// that blob, whose content is the target path, so serving it would parse
+// "../a/schemabot.yaml" as the config and report a valid linked config as
+// invalid.
+func TestFindAllConfigsReadsASymlinkConfigWhoseBlobIsCached(t *testing.T) {
+	link := symlinkConfig("../a/schemabot.yaml", configYAML("linked"))
+	ic, reads := newReuseClient(t, map[string]map[string]reuseFile{reuseCommitA: {"svc/link/schemabot.yaml": link}})
+	ic.blobs.put("octocat/hello-world", link.listed, "../a/schemabot.yaml")
+
+	result, err := ic.FindAllConfigs(t.Context(), "octocat/hello-world", reuseCommitA)
+
+	require.NoError(t, err)
+	assert.Empty(t, result.InvalidConfigs)
+	assert.Equal(t, map[string]string{"svc/link/schemabot.yaml": "linked"}, databasesByPath(result))
+	assert.Equal(t, map[string]int64{"svc/link/schemabot.yaml": 1}, readCounts(reads), "the link is read from GitHub, never from its cached blob")
+}
+
+// A config served from the blob cache during discovery is recorded in the
+// commit's config index, so a later read of the same path at that commit
+// costs no request (AV-15).
+func TestFindAllConfigsIndexesAConfigServedFromTheBlobCache(t *testing.T) {
+	config := regularConfig(configYAML("alpha"))
+	ic, reads := newReuseClient(t, map[string]map[string]reuseFile{
+		reuseCommitA: {"svc/a/schemabot.yaml": config},
+		reuseCommitB: {"svc/a/schemabot.yaml": config},
+	})
+	for _, commit := range []string{reuseCommitA, reuseCommitB} {
+		_, err := ic.FindAllConfigs(t.Context(), "octocat/hello-world", commit)
+		require.NoError(t, err)
+	}
+
+	got, err := ic.FetchConfig(t.Context(), "octocat/hello-world", "svc/a/schemabot.yaml", reuseCommitB)
+
+	require.NoError(t, err)
+	assert.Equal(t, "alpha", got.Database)
+	assert.Equal(t, map[string]int64{"svc/a/schemabot.yaml": 1}, readCounts(reads), "only the first commit's discovery reads the config")
 }
 
 // A repository GitHub cannot list in full is searched through its configured
