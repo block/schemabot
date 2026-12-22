@@ -63,7 +63,9 @@ func TestRenderPlanCommentFreezeWithNoApproverOffersNoOverride(t *testing.T) {
 }
 
 // A scheduled freeze, such as a planned code freeze, is named with when it
-// starts, so the author can apply before it does.
+// starts, so the author can apply before it does. Its notice says the
+// commands it holds need --override, while the apply command offered now
+// carries none.
 func TestRenderPlanCommentShowsAScheduledFreeze(t *testing.T) {
 	out := RenderPlanComment(frozenPlan("production", &PlanFreezeNotice{
 		Scheduled: []ScheduledFreeze{{
@@ -73,10 +75,22 @@ func TestRenderPlanCommentShowsAScheduledFreeze(t *testing.T) {
 		OverrideOnReason: true,
 	}))
 
-	assert.Contains(t, out, "❄️ **A freeze is scheduled in `production`.** Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs.")
+	assert.Contains(t, out, "❄️ **Upcoming freeze in `production`.** An apply that starts before the freeze keeps running through it. During the freeze, the `apply`, `start` and `cutover` commands need `--override`.")
 	assert.Contains(t, out, "| `freeze-8c41d2e9a7f03b56` | Whole environment | 2026-12-01T00:00:00Z | until 2026-12-02T00:00:00Z | Launch week code freeze |")
 	assert.NotContains(t, out, "is frozen", "nothing refuses the apply yet")
-	assert.NotContains(t, out, "--override", "an apply before the freeze starts needs no override")
+	assert.Contains(t, out, "```\nschemabot apply -e production\n```", "an apply before the freeze starts needs no override")
+}
+
+// Under a policy where no override can get a change through from the pull
+// request, the notice says SchemaBot refuses the commands and names no
+// --override.
+func TestRenderPlanCommentShowsAScheduledFreezeWithNoOverride(t *testing.T) {
+	out := RenderPlanComment(frozenPlan("production", &PlanFreezeNotice{
+		Scheduled: []ScheduledFreeze{{ID: "freeze-8c41d2e9a7f03b56", StartsAt: planFreezeEnd}},
+	}))
+
+	assert.Contains(t, out, "❄️ **Upcoming freeze in `production`.** An apply that starts before the freeze keeps running through it. During the freeze, SchemaBot refuses the `apply`, `start` and `cutover` commands.")
+	assert.NotContains(t, out, "--override")
 }
 
 // Freezes in effect and scheduled are both shown, each counted beyond the
@@ -92,7 +106,7 @@ func TestRenderPlanCommentShowsInEffectAndScheduledFreezes(t *testing.T) {
 
 	assert.Contains(t, out, "Wait for the freezes to end before you apply.")
 	assert.Contains(t, out, "2 more freezes also hold it.")
-	assert.Contains(t, out, "❄️ **Freezes are scheduled in `staging`.**")
+	assert.Contains(t, out, "❄️ **Upcoming freezes in `staging`.** An apply that starts before a freeze keeps running through it. During a freeze, the `apply`, `start` and `cutover` commands need `--override`.")
 	assert.Contains(t, out, "2 more freezes are scheduled.")
 	assert.Less(t, strings.Index(out, "is frozen"), strings.Index(out, "are scheduled"))
 }

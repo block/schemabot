@@ -1692,7 +1692,9 @@ not replace (CO-3), which is typed apart from a decline for the database type.
 stop and cancel paths (`failPendingRequestForSettledOutcome`, `pkg/tern/local_control.go`) and on
 the revert and skip-revert paths, which carry an engine answer that is not an acceptance as that
 refusal (`resolveOrRetryRevertPhaseRequest` and `resolveOrRetryAutoSkipRevert`,
-`pkg/tern/local_apply_grouped.go`), the
+`pkg/tern/local_apply_grouped.go`), the drive's consecutive-failure bound on its own automatic
+cutover, which counts an engine answer that is not an acceptance as a failed attempt
+(`autoTriggerCutover`, `pkg/tern/local_apply_grouped.go`), the
 terminal resolution of a typed unsupported-operation
 decline (`failPendingRequestForUnsupportedOperation`, `pkg/tern/local_control.go`), reached from
 the stop and cancel paths in that file and from the revert and skip-revert paths in
@@ -2253,6 +2255,16 @@ the operation and the start clearing it (`pkg/tern/stopped_resume_window.go`), c
 plane in gRPC mode (`pkg/tern/grpc_client.go`); and `TestResumeWindowReadsTheSameOnEverySurface` and
 `TestRolloutResumeWindowReadsTheSameOnEverySurface` in `pkg/cmd/internal/templates`.
 
+### UX-17: A message reads as plain English on the first pass
+
+Every message SchemaBot posts or prints, including the PR comments and check summaries it previews,
+is written so a reader understands each sentence the first time through. A sentence carries at most
+three clause breaks, never joins two clauses with a dash, and a longer thought is split into sentences
+of its own. Text another program wrote is shown as that program wrote it. *Enforced:*
+`TestRenderedPreviewsReadAsPlainEnglish` and `TestRenderedPreviewsDoNotSpliceClausesWithADash` in
+`pkg/webhook/templates`, over every preview in TEMPLATES.md, which `make check-templates` keeps
+current with the renderers. A message with no preview there is held to it in review.
+
 ## Recovery (RC)
 
 ### RC-1: Nothing is orphaned
@@ -2473,7 +2485,7 @@ from or confirmed against (`compareUnsafeConsent`, called from `postAutoConfirmD
 `pkg/webhook/apply_execute.go`), the refusal, at plan and again at apply creation, of a `drop_tables` entry that names a working table of an apply on the same database and environment that has not settled, a stopped one included, since a drop discloses no copy it discards (`refuseDropsOfUnsettledApplyWorkTables` in `pkg/api/drop_tables_work_tables.go`), and the refusal, at plan and again at apply creation, of a `drop_tables` entry that names the cutover sentinel table, since dropping it runs a deferred cutover nobody requested (`NewDroppedTables` in `pkg/engine/drop_tables.go`, re-checked by `createStoredApply` in `pkg/api/plan_handlers.go`), the re-check that the work of every rollout member, the
 primary target's included, is what the confirmation, or the comment an automatic apply posted,
 was given against and carries no consequence it did not disclose (`confirmedConvergedTargetRound`, `confirmationCoversPrimaryTarget`, `confirmationCoversMemberWork` and `memberWorkRefusal` in
-`pkg/webhook/apply_member_work.go`), with an automatic apply running other members' work only once that comment has landed (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), where every member's discarded copies take the same two-step confirm as the primary plan's, consent being recorded copy by copy with the target each is on and a copy the confirmation did not name stopping the apply again (`rolloutDiscardedCopies`, `rolloutDisclosedCopies` and `undisclosedDiscards` in `pkg/webhook/apply_member_work.go`, recorded on the lock as `DisclosedCopies`, disclosed under each target's plan by `writeTargetDiscardedCopies` in `pkg/webhook/templates/plan.go`) and a member counts as disclosing its copies only when its engine read the target for every one (`MemberCopiesUnreported` and `MemberDiscardedCopies` in `pkg/api/plan_rollup_work.go`, fed by `engine.PlanResult.ExistingCopiesChecked`); every rollout
+`pkg/webhook/apply_member_work.go`), with an automatic apply running other members' work only once that comment has landed (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), where every member's discarded copies take the same two-step confirm as the primary plan's, consent being recorded copy by copy with the target each is on and a copy the confirmation did not name stopping the apply again (`rolloutDisclosedCopies` and `undisclosedDiscards` in `pkg/webhook/apply_member_work.go`, recorded on the lock as `DisclosedCopies`, disclosed under each target's plan by `writeTargetDiscardedCopies` in `pkg/webhook/templates/plan.go`) and a member counts as disclosing its copies only when its engine read the target for every one (`MemberCopiesUnreported` and `MemberDiscardedCopies` in `pkg/api/plan_rollup_work.go`, fed by `engine.PlanResult.ExistingCopiesChecked`); every rollout
 member's unsafe change requiring the same opt-in as the primary plan's, both at the PR gate
 (`blockUnsafeWithoutOptIn` in `pkg/webhook/apply_member_work.go`, over the per-target disclosure
 `TargetPlanUnsafeChanges` in `pkg/webhook/templates/plan.go`) and at apply creation
@@ -2987,7 +2999,8 @@ a cached copy, and a state that cannot be read stops the command. Commands that 
 already started, such as stop, start, cutover and cancel, stay available, and so do rollback on a
 pull request closed without merging and unlock. *Enforced:* `NotReadyToApply` in
 `pkg/api/pr_admission.go`, which `enforcePRMayApply` in `pkg/webhook/apply_gating.go` checks before
-the apply and apply-confirm commands in `pkg/webhook/apply_handlers.go` plan, and which
+the apply and apply-confirm commands plan, from the admission both share (`admitApplyCommand` in
+`pkg/webhook/apply_admission.go`), and which
 `refusePRNotReadyToApply` checks on the final PR read in `pkg/webhook/apply_execute.go` after the
 re-plan.
 
