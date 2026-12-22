@@ -2077,6 +2077,9 @@ left, a table's ETA, and the watch view's running timers agree. *Enforced:* the 
 and its rules (`pkg/glyph`), the shared bar and its colors (`pkg/ui`), the shared duration
 formatter (`FormatHumanDuration` in `pkg/ui`, pinned by `TestDurationsReadTheSameOnEverySurface`
 and, for the watch view's timers, `TestWatchModel_TimersReadAsHumanDurations`),
+the shared degraded-rollout qualifier (`DegradedQualifier` and `WithDegradedQualifier` in `pkg/state`,
+which the CLI, PR comment, apply history and rollout labels all derive from, pinned by
+`TestDegradedRolloutStateReadsTheSameOnEverySurface`),
 the shared rollup (`pkg/presentation`), the shared cancelled reading (`ReadCancelledTask` in
 `pkg/presentation`, pinned by `TestShardedCancelledTableReadsTheSameOnEverySurface`), and a custom analyzer run by the pre-commit hook that blocks a commit
 introducing a severity glyph as a literal outside its home package
