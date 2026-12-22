@@ -10,11 +10,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -78,9 +77,7 @@ func closeAfterSettleHandler(t *testing.T, pr int, merged bool) (*Handler, stora
 	st := mysqlstore.New(db)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	svc := api.New(st, &api.ServerConfig{}, nil, logger)
-	ghc := gh.NewClient(nil)
-	ghc.BaseURL, err = url.Parse(server.URL + "/")
-	require.NoError(t, err)
+	ghc := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghc, logger)}
 	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 	drainWebhookWorkOnCleanup(t, h)
