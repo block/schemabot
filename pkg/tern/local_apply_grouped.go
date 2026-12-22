@@ -1276,22 +1276,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		return false
 	}
 
-	// Update apply state from persisted task state so recovery guards can keep
-	// storage ahead of stale engine progress until Spirit reaches the cutover wait again.
-	if len(tasks) == 0 {
-		apply.State = state.DeriveApplyState([]string{newState})
-	} else if derived, ok := c.deriveAggregateApplyState(ctx, apply, tasks); ok {
-		apply.State = derived
-	}
-	// Once skip-revert has been accepted, PlanetScale keeps reporting
-	// complete_pending_revert (which derives to revert_window) until it finishes
-	// discarding the staged revert. Surface that finalization as skipping_revert so
-	// the comment and CLI stop offering a resumable revert window and show that the
-	// change is being made permanent. It clears on its own: when the engine reports
-	// complete the aggregate derives completed and this override no longer applies.
-	if ps.revertSkipped && state.IsState(apply.State, state.Apply.RevertWindow) {
-		apply.State = state.Apply.SkippingRevert
-	}
+	c.projectAtomicApplyState(ctx, logger, apply, tasks, newState, ps)
 	apply.UpdatedAt = now
 	freshApply, err := c.storage.Applies().Get(ctx, apply.ID)
 	if err != nil {
@@ -1800,20 +1785,69 @@ func (c *LocalClient) retryUnstoredRevertSkip(ctx context.Context, logger *slog.
 // drive is the only one left to record it. This drive has not seen the
 // acceptance itself, so it takes it as accepted from here on, as it does for a
 // skip a previous driver recorded. A drive that accepted the skip itself keeps
-// its own retry (retryUnstoredRevertSkip) and reads nothing here. A failed
-// write is retried at the next progress tick.
+// its own retry (retryUnstoredRevertSkip) and reads nothing here. When the
+// write fails the skip is still accepted, so the drive takes it as accepted
+// at once, which keeps this tick from sending it again, and hands the write to
+// the same retry, which escalates a failure that persists.
 func (c *LocalClient) reconcileRevertSkipAcceptedElsewhere(ctx context.Context, logger *slog.Logger, apply *storage.Apply, ps *atomicPollState) {
 	if ps.revertSkipped {
 		return
 	}
-	recorded, err := reconcileAcceptedRevertSkip(ctx, c.storage, logger, apply)
-	if err != nil {
-		logger.Warn("recording the accepted skip-revert on the apply failed; the drive retries the write at the next progress tick",
-			append(apply.MutableLogAttrs(), "error", err)...)
+	acceptedAt, err := reconcileAcceptedRevertSkip(ctx, c.storage, logger, apply)
+	if acceptedAt == nil {
+		if err != nil {
+			logger.Warn("checking for a skip-revert accepted through the API failed; the drive checks again at the next progress tick",
+				append(apply.MutableLogAttrs(), "error", err)...)
+		}
 		return
 	}
-	if recorded {
-		ps.revertSkipped = true
+	ps.revertSkipped = true
+	if err != nil {
+		ps.unstoredRevertSkipAt = *acceptedAt
+		logger.Warn("the engine accepted a skip-revert through the API but recording it on the apply failed; the drive retries the write at every progress tick",
+			append(apply.MutableLogAttrs(), "error", err)...)
+	}
+}
+
+// projectAtomicApplyState sets the apply's state from its persisted task
+// state, so recovery guards can keep storage ahead of stale engine progress
+// until Spirit reaches the cutover wait again. Before a projection that settles
+// the apply, it makes the drive's last attempt to record an accepted
+// skip-revert, while the apply still shows its revert phase.
+func (c *LocalClient) projectAtomicApplyState(ctx context.Context, logger *slog.Logger, apply *storage.Apply, tasks []*storage.Task, newState string, ps *atomicPollState) {
+	projected := apply.State
+	if len(tasks) == 0 {
+		projected = state.DeriveApplyState([]string{newState})
+	} else if derived, ok := c.deriveAggregateApplyState(ctx, apply, tasks); ok {
+		projected = derived
+	}
+	if state.IsTerminalApplyState(projected) {
+		c.recordRevertSkipBeforeSettling(ctx, logger, apply, ps)
+	}
+	apply.State = projected
+	// Once skip-revert has been accepted, PlanetScale keeps reporting
+	// complete_pending_revert (which derives to revert_window) until it finishes
+	// discarding the staged revert. Surface that finalization as skipping_revert so
+	// the comment and CLI stop offering a resumable revert window and show that the
+	// change is being made permanent. It clears on its own: when the engine reports
+	// complete the aggregate derives completed and this override no longer applies.
+	if ps.revertSkipped && state.IsState(apply.State, state.Apply.RevertWindow) {
+		apply.State = state.Apply.SkippingRevert
+	}
+}
+
+// recordRevertSkipBeforeSettling makes a last attempt to record an accepted
+// skip-revert before the drive stores the apply's terminal state. No tick runs
+// after that, so this is the drive's last chance to record it. A write that
+// still fails is logged as an error: the apply settles without a record that
+// its revert was skipped, which changes what its progress shows and nothing
+// else.
+func (c *LocalClient) recordRevertSkipBeforeSettling(ctx context.Context, logger *slog.Logger, apply *storage.Apply, ps *atomicPollState) {
+	c.retryUnstoredRevertSkip(ctx, logger, apply, ps)
+	c.reconcileRevertSkipAcceptedElsewhere(ctx, logger, apply, ps)
+	if !ps.unstoredRevertSkipAt.IsZero() {
+		logger.Error("the apply is settling without a record of the skip-revert the engine accepted; its progress will not show the revert as skipped",
+			apply.MutableLogAttrs()...)
 	}
 }
 

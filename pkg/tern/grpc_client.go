@@ -6180,6 +6180,7 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 			c.mirrorRemoteControlRejections(ctx, apply, remoteID, resp.SettledControlRequests)
 
 			if remoteProgressIsTerminal(resp.State, resp.Tables) {
+				c.recordRevertSkipBeforeSettling(ctx, logger, apply, oldApplyState)
 				return c.reconcileTerminalRemoteProgress(ctx, apply, resp.Tables, now, scope)
 			}
 			storedTasks, err := c.loadApplyTasks(ctx, apply, scope)
@@ -6216,6 +6217,46 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 	}
 }
 
+// logUnrecordedRemoteRevertSkip logs a poll that could not record an accepted
+// skip-revert. A failure stays at Warn while the acceptance is recent and
+// becomes an Error once it has outlived autoSkipRevertEscalationAfter, as the
+// local drive's retry does. acceptedAt is nil when the poll could not tell
+// whether the skip was accepted.
+func logUnrecordedRemoteRevertSkip(ctx context.Context, logger *slog.Logger, apply *storage.Apply, acceptedAt *time.Time, err error) {
+	if acceptedAt == nil {
+		logger.WarnContext(ctx, "checking for an accepted skip-revert failed; the drive checks again at the next poll",
+			append(apply.MutableLogAttrs(), "error", err)...)
+		return
+	}
+	unrecordedFor := time.Since(*acceptedAt)
+	if unrecordedFor < autoSkipRevertEscalationAfter {
+		logger.WarnContext(ctx, "recording the accepted skip-revert on the apply failed; the drive retries at the next poll",
+			append(apply.MutableLogAttrs(), "unrecorded_for", unrecordedFor, "error", err)...)
+		return
+	}
+	logger.ErrorContext(ctx, "recording the accepted skip-revert on the apply has been failing beyond the escalation window; the apply does not show the revert as skipped, and the drive keeps retrying",
+		append(apply.MutableLogAttrs(), "unrecorded_for", unrecordedFor, "error", err)...)
+}
+
+// recordRevertSkipBeforeSettling makes the drive's last attempt to record an
+// accepted skip-revert before it stores the terminal state progress reported.
+// The skip can be accepted on the same poll that reports the apply terminal,
+// and no poll runs after it, so the per-poll repair would never see it. The
+// attempt reads the apply as it was before this poll, in its revert phase. A
+// write that still fails is logged as an error: the apply settles without a
+// record that its revert was skipped, which changes what its progress shows
+// and nothing else.
+func (c *GRPCClient) recordRevertSkipBeforeSettling(ctx context.Context, logger *slog.Logger, apply *storage.Apply, revertPhaseState string) {
+	inRevertPhase := *apply
+	inRevertPhase.State = revertPhaseState
+	acceptedAt, err := reconcileAcceptedRevertSkip(ctx, c.storage, logger, &inRevertPhase)
+	apply.RevertSkippedAt = inRevertPhase.RevertSkippedAt
+	if err != nil {
+		logger.ErrorContext(ctx, "the apply is settling without a record of a skip-revert the engine may have accepted; if it did, the apply's progress will not show the revert as skipped",
+			append(apply.MutableLogAttrs(), "skip_accepted", acceptedAt != nil, "error", err)...)
+	}
+}
+
 // processPendingControlRequestsAtPoll answers the control requests a remote
 // drive consumes on each progress poll: cancel or stop, then cutover,
 // skip-revert, and revert. The apply's pending requests are read once, and
@@ -6230,9 +6271,8 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 // one read a quiet poll makes beyond the pending read.
 func (c *GRPCClient) processPendingControlRequestsAtPoll(ctx context.Context, apply *storage.Apply, scope applyTaskScope, parked *parkedPoll) (standDown bool, err error) {
 	logger := c.applyLogger(apply)
-	if _, err := reconcileAcceptedRevertSkip(ctx, c.storage, logger, apply); err != nil {
-		logger.WarnContext(ctx, "recording the accepted skip-revert on the apply failed; the drive retries at the next poll",
-			append(apply.MutableLogAttrs(), "error", err)...)
+	if acceptedAt, err := reconcileAcceptedRevertSkip(ctx, c.storage, logger, apply); err != nil {
+		logUnrecordedRemoteRevertSkip(ctx, logger, apply, acceptedAt, err)
 	}
 	pending, err := loadPendingControlOperations(ctx, c.storage, apply)
 	if err != nil {

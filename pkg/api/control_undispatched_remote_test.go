@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
@@ -372,4 +373,17 @@ func TestSkipRevertCompletesRequestWhenRecordingTheSkipFails(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, stored)
 	assert.Equal(t, storage.ControlRequestCompleted, stored.Status, "the data plane accepted the skip, so the request completes")
+
+	// The apply still shows its revert window, so the operator runs skip-revert
+	// again. Re-arming the request and sending the repeat would let a refusal
+	// replace the one record of the accepted skip.
+	mock.skipRevertResp = &ternv1.SkipRevertResponse{Accepted: false, ErrorMessage: "revert window already closed"}
+	w = sendControlRequest(t, svc, "/api/skip-revert", `{"environment": "staging", "apply_id": "apply-skip-revert-write-fails"}`)
+
+	assert.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), apitypes.ControlStatusAlreadyRequested, "the repeat is answered as already requested")
+	again, err := stores.controls.GetByOperation(t.Context(), apply.ID, storage.ControlOperationSkipRevert)
+	require.NoError(t, err)
+	require.NotNil(t, again)
+	assert.Equal(t, storage.ControlRequestCompleted, again.Status, "the accepted skip stays on record as completed")
 }

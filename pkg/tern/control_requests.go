@@ -120,39 +120,41 @@ func mayLackRevertSkipRecord(apply *storage.Apply) bool {
 // the API and the remote drive complete it right after the engine says yes,
 // and neither can send the skip again. So a driver that sees the completed
 // request while the apply still shows no skip writes the missing value, with
-// the time the request completed. It reports whether the apply records the
-// accepted skip when it returns, whether it wrote the value or found it already
-// stored, and does nothing outside the revert window, for other engines, or
-// once the drive's copy of the apply already records the skip.
-func reconcileAcceptedRevertSkip(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply) (bool, error) {
+// the time the request completed. It does nothing outside the revert window,
+// for other engines, or once the drive's copy of the apply already records the
+// skip.
+//
+// acceptedAt is set whenever the engine accepted the skip: the time it was
+// recorded, or the time to record when the write failed. So a non-nil
+// acceptedAt with an error means the skip is accepted and must not be sent
+// again, though its record has still to land. A nil acceptedAt with an error
+// means the drive could not tell whether the skip was accepted.
+func reconcileAcceptedRevertSkip(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply) (acceptedAt *time.Time, err error) {
 	if !mayLackRevertSkipRecord(apply) {
-		return false, nil
+		return nil, nil
 	}
 	controlReq, err := acceptedControlRequest(ctx, store, apply, storage.ControlOperationSkipRevert)
-	if err != nil {
-		return false, err
+	if err != nil || controlReq == nil {
+		return nil, err
 	}
-	if controlReq == nil {
-		return false, nil
+	accepted := time.Now()
+	if controlReq.CompletedAt != nil {
+		accepted = *controlReq.CompletedAt
 	}
 	stored, err := storedRevertSkippedAt(ctx, store, apply)
 	if err != nil {
-		return false, err
+		return &accepted, err
 	}
 	if stored != nil {
 		apply.RevertSkippedAt = stored
-		return true, nil
+		return stored, nil
 	}
-	acceptedAt := time.Now()
-	if controlReq.CompletedAt != nil {
-		acceptedAt = *controlReq.CompletedAt
+	if err := store.Applies().SetRevertSkipped(ctx, apply.ID, accepted); err != nil {
+		return &accepted, fmt.Errorf("record the accepted skip-revert on apply %s: %w", apply.ApplyIdentifier, err)
 	}
-	if err := store.Applies().SetRevertSkipped(ctx, apply.ID, acceptedAt); err != nil {
-		return false, fmt.Errorf("record the accepted skip-revert on apply %s: %w", apply.ApplyIdentifier, err)
-	}
-	apply.RevertSkippedAt = &acceptedAt
+	apply.RevertSkippedAt = &accepted
 	logger.InfoContext(ctx, "recorded the accepted skip-revert on the apply from its completed control request", apply.MutableLogAttrs()...)
-	return true, nil
+	return &accepted, nil
 }
 
 // storedRevertSkippedAt reads the apply row back and returns the

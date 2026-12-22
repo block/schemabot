@@ -1805,7 +1805,9 @@ database underneath. *Enforced:* the revert-phase gate on the control path
 request names and that apply's own live task (`activeTaskForControlApply`,
 `pkg/tern/local_control.go`), the drive loops that act on its answer
 (`pkg/tern/local_apply_grouped.go`, `pkg/tern/local_apply_sequential.go`,
-`pkg/tern/local_control_resume.go`, `pkg/tern/grpc_client.go`), and the resume re-plan, which
+`pkg/tern/local_control_resume.go`, `pkg/tern/grpc_client.go`), the record of a skip-revert the
+engine accepted, which those drive loops rebuild from its completed request until the apply settles
+(`reconcileAcceptedRevertSkip`, `pkg/tern/control_requests.go`), and the resume re-plan, which
 keeps a task whose stored resume state records a deploy request active rather than settling it
 from a schema comparison, so the resume reattaches to that request and a revert window the drive
 never recorded is still reached (`taskReattachesToAcceptedWork`, `pkg/tern/local_control_resume.go`).
