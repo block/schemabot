@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/storage"
@@ -107,24 +109,6 @@ func (s *Service) resolveApplyMembers(ctx context.Context, plan *storage.Plan, e
 	return members, nil
 }
 
-// MemberPlansForReviewRound loads the plans stored for the members of this
-// apply's own review round, keyed by member id.
-//
-// The round is identified by the primary plan's identifier, which every member
-// plan is stamped with at review time. A commit can be planned more than once —
-// a re-plan, or two deliveries racing — and each round writes a plan per member
-// carrying the same database, environment, repository, pull request, route, and
-// head SHA. The stamp is the only thing that separates them, so selecting on it
-// is what keeps an apply from dispatching a member plan the operator never saw.
-//
-// An empty result means the round planned no member on its own, which is how a
-// mirrored round reads: it is the answer, not a lookup that came up short.
-//
-// The listing takes no row cap. Naming the round is what bounds it, and its
-// members are exactly what this lookup must see: a cap could only cut members
-// off the end, and a member the listing dropped is indistinguishable here from
-// one the round never planned, which is reported to the operator as an
-// unplanned target and sends them to re-plan a round that was planned fine.
 // reviewRoundListing selects the plans of one review round. The round's stamp
 // is what scopes it; the repository and pull request only narrow the scan to
 // an index. A pull request number means nothing without its repository, and a
@@ -160,6 +144,51 @@ func (s *Service) ReviewRoundPlans(ctx context.Context, planID, environment stri
 	return plan, members, nil
 }
 
+// PRApplyMemberRefusal returns the first target, in name order, whose own
+// plan in the round behind planID a pull request apply cannot run, and why, or
+// two empty strings when every one can. It asks of each what apply creation
+// asks under the primary plan: an empty one leaves room only for per-member
+// table work (MemberWorkAConvergedPrimaryPlanCannotRun), and one with work
+// holds each member to its shape (MemberWorkThePrimaryPlanCannotRun).
+func (s *Service) PRApplyMemberRefusal(ctx context.Context, planID, environment string, primaryConverged bool) (target, reason string, err error) {
+	primary, members, err := s.ReviewRoundPlans(ctx, planID, environment)
+	if err != nil {
+		return "", "", err
+	}
+	for _, member := range slices.Sorted(maps.Keys(members)) {
+		plan := members[member]
+		if !plan.HasWork() {
+			continue
+		}
+		reason := MemberWorkThePrimaryPlanCannotRun(primary, plan)
+		if primaryConverged {
+			reason = MemberWorkAConvergedPrimaryPlanCannotRun(plan)
+		}
+		if reason != "" {
+			return member, "its plan " + reason, nil
+		}
+	}
+	return "", "", nil
+}
+
+// MemberPlansForReviewRound loads the plans stored for the members of this
+// apply's own review round, keyed by member id.
+//
+// The round is identified by the primary plan's identifier, which every member
+// plan is stamped with at review time. A commit can be planned more than once —
+// a re-plan, or two deliveries racing — and each round writes a plan per member
+// carrying the same database, environment, repository, pull request, route, and
+// head SHA. The stamp is the only thing that separates them, so selecting on it
+// is what keeps an apply from dispatching a member plan the operator never saw.
+//
+// An empty result means the round planned no member on its own, which is how a
+// mirrored round reads: it is the answer, not a lookup that came up short.
+//
+// The listing takes no row cap. Naming the round is what bounds it, and its
+// members are exactly what this lookup must see: a cap could only cut members
+// off the end, and a member the listing dropped is indistinguishable here from
+// one the round never planned, which is reported to the operator as an
+// unplanned target and sends them to re-plan a round that was planned fine.
 func (s *Service) MemberPlansForReviewRound(ctx context.Context, plan *storage.Plan, environment string) (map[string]*storage.Plan, error) {
 	if plan.PlanIdentifier == "" {
 		return nil, fmt.Errorf("apply for %s/%s addresses several targets but its plan has no identifier to match member plans against",
