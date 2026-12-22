@@ -121,7 +121,7 @@ func (s *Service) ApprovePullRequestOverride(ctx context.Context, in PullRequest
 	}
 	if !overrideIDPattern.MatchString(in.ID) {
 		// The word is the commenter's, so the reply does not repeat it.
-		return nil, refusedApproval(ErrInvalidOverrideRequestID, "That is not an override request ID; they look like `ovr-1a2b3c4d5e6f7a8b`.")
+		return nil, refusedApproval(ErrInvalidOverrideRequestID, "That is not an override request ID. They look like `ovr-1a2b3c4d5e6f7a8b`.")
 	}
 	if s.storage == nil || s.storage.FreezeOverrides() == nil {
 		return nil, fmt.Errorf("approve override from a pull request: %w", ErrFreezeOverrideStorageUnavailable)

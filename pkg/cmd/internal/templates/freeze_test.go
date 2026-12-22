@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/apitypes"
+	"github.com/block/schemabot/pkg/ui"
 	webhooktemplates "github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -172,7 +173,7 @@ func TestPlanFreezesText(t *testing.T) {
 		"   freeze-def  deploy freeze  (until lifted)",
 		`Wait for the freezes to end before you apply. If this change can't wait, apply with --override "<reason>": as the server's override policy says, SchemaBot lets it through on your reason, or asks a freeze approver to approve it first.`,
 		"",
-		"❄️ A freeze is scheduled in production. Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a start or cutover the change still needs.",
+		"❄️ Upcoming freeze in production. An apply that starts before the freeze keeps running through it. During the freeze, the apply, start and cutover commands need --override.",
 		"   freeze-ghi  launch week  (starts 2026-11-26T08:00:00Z, until 2026-11-28T08:00:00Z)",
 	}, lines)
 	assertNoTerminalControls(t, strings.Join(lines, "\n"))
@@ -207,11 +208,39 @@ func TestPlanFreezesSurfacesAgree(t *testing.T) {
 
 	for surface, out := range map[string]string{"CLI": cli, "PR comment": comment} {
 		frozenAt := strings.Index(out, "is frozen, so applying this plan would be refused now.")
-		scheduledAt := strings.Index(out, "Apply before it starts, and let the change finish")
+		scheduledAt := strings.Index(out, "An apply that starts before the freeze keeps running")
 		inEffectAt := strings.Index(out, "freeze-aaaaaaaaaaaaaaaa")
 		laterAt := strings.Index(out, "freeze-bbbbbbbbbbbbbbbb")
 		require.True(t, frozenAt >= 0 && scheduledAt >= 0, "%s names both kinds:\n%s", surface, out)
 		assert.True(t, frozenAt < inEffectAt && inEffectAt < scheduledAt, "%s lists the freeze in effect under its heading:\n%s", surface, out)
 		assert.Less(t, scheduledAt, laterAt, "%s lists the scheduled freeze under its heading:\n%s", surface, out)
+	}
+}
+
+// A freeze reason quoted beside a change is cut at the same length in the CLI
+// plan, the CLI refusal and the PR plan comment, however long it was stored:
+// the full reason is on the freeze.
+func TestQuotedFreezeReasonIsCutTheSameOnEverySurface(t *testing.T) {
+	long := strings.Repeat("x", 600)
+	freezes := []apitypes.Freeze{{ID: "freeze-aaaaaaaaaaaaaaaa", Reason: long, InEffect: true}}
+	comment := webhooktemplates.RenderPlanComment(webhooktemplates.PlanCommentData{
+		Environment: "production", DatabaseType: "mysql", IsMySQL: true,
+		Changes: []webhooktemplates.KeyspaceChangeData{{Keyspace: "app", Statements: []string{"ALTER TABLE orders ADD COLUMN state TEXT"}}},
+		Freezes: &webhooktemplates.PlanFreezeNotice{InEffect: []webhooktemplates.RefusingFreeze{{ID: freezes[0].ID, Reason: long}}},
+	})
+	refusal := ChangeGateRefusedText(ChangeGateRefusedData{
+		Environment: "production", Operation: "apply",
+		Blockers: []apitypes.ChangeGateBlocker{{Gate: "freeze", ID: freezes[0].ID, Reason: long}},
+	})
+
+	cut := strings.Repeat("x", ui.MaxQuotedFreezeReason-1) + "…"
+	for surface, out := range map[string]string{
+		"CLI plan":        strings.Join(PlanFreezesText("production", freezes), "\n"),
+		"CLI refusal":     strings.Join(refusal, "\n"),
+		"CLI retry":       FrozenRetrySummary("production", freezes),
+		"PR plan comment": comment,
+	} {
+		assert.Contains(t, out, cut, surface)
+		assert.NotContains(t, out, strings.Repeat("x", ui.MaxQuotedFreezeReason), surface)
 	}
 }

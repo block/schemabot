@@ -90,6 +90,22 @@ func TerminalSafeLine(s string) string {
 	}, s)
 }
 
+// MaxQuotedFreezeReason bounds, in runes, a freeze reason quoted beside a
+// change the freeze holds: in a refusal, a plan, or a stopped apply. The CLI
+// and the pull request comment cut it at the same length. The full reason is
+// on the freeze.
+const MaxQuotedFreezeReason = 150
+
+// ClampLine is TerminalSafeLine cut to at most limit runes, with an ellipsis
+// marking that more follows.
+func ClampLine(s string, limit int) string {
+	s = TerminalSafeLine(s)
+	if runes := []rune(s); len(runes) > limit {
+		return string(runes[:limit-1]) + "…"
+	}
+	return s
+}
+
 // PrintsAsSent reports whether s prints on one line exactly as it was sent:
 // TerminalSafeLine leaves it unchanged, so it holds no control or bidi rune and
 // no invalid UTF-8. A command that names a value that does not print as sent

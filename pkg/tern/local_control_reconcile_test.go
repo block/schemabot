@@ -192,7 +192,7 @@ func TestReconcileEngineTerminalTruth_AdoptsCompletedAndMootsCancel(t *testing.T
 	require.NoError(t, err)
 	assert.Nil(t, controlReq, "the durable cancel request must complete so the operator stops re-claiming the apply")
 	assert.True(t, hasLogMessageContaining(fx.logs.logs,
-		"Schema change reached completed on the engine before the pending stop/cancel was consumed; apply recorded as completed (1 tasks settled, 0 already terminal) (caller: github:alice)"))
+		"Schema change reached completed on the engine before the pending stop/cancel was consumed, so the apply is recorded as completed (1 tasks settled, 0 already terminal) (caller: github:alice)"))
 }
 
 // A pending stop is mooted the same way when the engine's backend reports the

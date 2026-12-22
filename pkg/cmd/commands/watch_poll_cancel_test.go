@@ -150,8 +150,8 @@ func runApplyUntilWatchCancelled(t *testing.T, cmd *ApplyCmd, srv *httptest.Serv
 	return stdout, stderr
 }
 
-const stoppedWatchingNotice = "Stopped watching apply apply-7c2e; stopping the watch does not affect the apply; " +
-	"watch it again with 'schemabot progress apply-7c2e -e staging'\n"
+const stoppedWatchingNotice = "Stopped watching apply apply-7c2e. Stopping the watch does not affect the apply. " +
+	"Watch it again with 'schemabot progress apply-7c2e -e staging'\n"
 
 // An operator presses Ctrl-C while the watch is waiting out a server that
 // asked for 30 seconds before the next poll. The watch ends at once with the
@@ -256,14 +256,15 @@ func TestApplyCmd_LogWatchStopsOnFirstCancel(t *testing.T) {
 
 // An operator runs apply -o json, and presses Ctrl-C once the watch is
 // polling progress. The watch ends the same way as the log watch, and the
-// notice goes to stderr so the JSON stream on stdout stays machine-readable.
+// notices go to stderr so the JSON stream on stdout stays machine-readable.
 func TestApplyCmd_JSONWatchStopsOnFirstCancel(t *testing.T) {
 	srv, inFlight := blockingProgressServer(t, applyAPI(t, func() {}))
 	cmd := watchingApplyCmd(t, OutputFormatJSON)
 
 	stdout, stderr := runApplyUntilWatchCancelled(t, &cmd, srv, inFlight)
 
-	assert.Contains(t, stdout, "Apply started: "+cancelApplyID)
+	assert.Contains(t, stderr, "Apply started: "+cancelApplyID)
+	assert.NotContains(t, stdout, "Apply started")
 	assert.NotContains(t, stdout, "Stopped watching")
 	assert.Contains(t, stderr, stoppedWatchingNotice)
 }
@@ -335,6 +336,6 @@ func TestApplyCmd_CancelBeforeSubmitStartsNothing(t *testing.T) {
 	})
 
 	requireWatchStopped(t, err)
-	assert.Equal(t, "Stopped before the apply was submitted; nothing was started.\n", stderr)
+	assert.Equal(t, "Stopped before the apply was submitted. Nothing was started.\n", stderr)
 	assert.NotContains(t, stdout, "Apply started")
 }

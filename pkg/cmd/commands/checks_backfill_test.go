@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -209,7 +210,7 @@ func TestWriteChecksBackfillReportAllReposDisabled(t *testing.T) {
 	require.NoError(t, writeChecksBackfillReport(&out, report))
 
 	rendered := out.String()
-	assert.Contains(t, rendered, "All 2 repositories have Check Runs disabled (enable_checks: false); nothing to scan: octo/off, octo/quiet.")
+	assert.Contains(t, rendered, "All 2 repositories have Check Runs disabled (enable_checks: false): octo/off, octo/quiet. Nothing to scan.")
 	assert.NotContains(t, rendered, "Scanned")
 }
 
@@ -227,7 +228,7 @@ func TestWriteChecksBackfillReportSingleRepoDisabled(t *testing.T) {
 	require.NoError(t, writeChecksBackfillReport(&out, report))
 
 	rendered := out.String()
-	assert.Contains(t, rendered, "Repository octo/off has Check Runs disabled (enable_checks: false); nothing to scan.")
+	assert.Contains(t, rendered, "Repository octo/off has Check Runs disabled (enable_checks: false). Nothing to scan.")
 	assert.NotContains(t, rendered, "Scanned")
 }
 
@@ -483,7 +484,7 @@ func TestWriteChecksBackfillReportRendersStuckDisposition(t *testing.T) {
 	assert.Contains(t, rendered, "REASON")
 	assert.Contains(t, rendered, apitypes.WaitingOnOperator)
 	assert.Contains(t, rendered, checkstate.ReasonReconciliationOwed)
-	assert.Contains(t, rendered, "sq schemabot checks show <owner/repo> <pr>")
+	assert.Contains(t, rendered, "schemabot checks show <owner/repo> <pr>")
 
 	// A bare substring check would pass on the "in_progress" and "2h0m0s"
 	// cells that already carry a hyphen, so the two cells that matter are
@@ -818,7 +819,7 @@ func TestChecksBackfillCancelWithUnwritableStdoutSaysTheReportWasNotWritten(t *t
 				return server
 			},
 			cmd:      &ChecksBackfillCmd{Repo: "octo/repo", StuckAfter: "1h", JSON: true},
-			wantNote: "Some Check Runs may already be recreated. Run the command again to finish; it recreates only the Check Runs still missing.",
+			wantNote: "Some Check Runs may already be recreated. Run the command again to finish. It recreates only the Check Runs still missing.",
 		},
 	}
 	for _, tt := range tests {
@@ -967,7 +968,7 @@ func TestChecksBackfillCancelWhileRecreatingChecksPrintsPartialReport(t *testing
 // interrupted outcomes the report shows: "not confirmed" for a PR the server
 // may have acted on, "not attempted" for a PR that was never sent.
 func TestChecksBackfillInterruptedRecreateNoteExplainsTheOutcomesShown(t *testing.T) {
-	const finish = " Run the command again to finish; it recreates only the Check Runs still missing."
+	const finish = " Run the command again to finish. It recreates only the Check Runs still missing."
 	tests := []struct {
 		name     string
 		outcomes []string
@@ -1030,7 +1031,7 @@ func TestChecksBackfillCancelWhileRecreatingChecksMarksTheTextReport(t *testing.
 	lines := strings.Split(output, "\n")
 	require.GreaterOrEqual(t, len(lines), 2)
 	assert.Equal(t, "Scanned 11 open PRs in octo/repo for SchemaBot (production).", lines[0])
-	assert.Equal(t, `Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish; it recreates only the Check Runs still missing.`, lines[1])
+	assert.Equal(t, `Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish. It recreates only the Check Runs still missing.`, lines[1])
 	assert.Equal(t, []string{"https://github.com/octo/repo/pull/1", "SchemaBot (production)", "created 1 Check Run"},
 		renderedCells(lineContaining(t, output, "/pull/1 ")))
 	assert.Equal(t, []string{"https://github.com/octo/repo/pull/11", "SchemaBot (production)", checksBackfillUnconfirmedStatus},
@@ -1053,7 +1054,7 @@ func TestChecksBackfillCancelAfterAFailedRecreationPrintsTheTextReport(t *testin
 	assert.Equal(t, ExitInterrupted, ExitCodeFor(runErr))
 	assert.True(t, strings.HasSuffix(stderr, "checks backfill canceled\n"), stderr)
 	assert.NotContains(t, stderr, "could not be written")
-	assert.Equal(t, `Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish; it recreates only the Check Runs still missing.`, strings.Split(output, "\n")[1])
+	assert.Equal(t, `Interrupted while recreating Check Runs: a PR whose outcome is "not confirmed" may or may not have its Check Run yet. Run the command again to finish. It recreates only the Check Runs still missing.`, strings.Split(output, "\n")[1])
 	assert.Equal(t, []string{"https://github.com/octo/repo/pull/1", "SchemaBot (production)", "created 1 Check Run"},
 		renderedCells(lineContaining(t, output, "/pull/1 ")))
 	assert.Equal(t, []string{"https://github.com/octo/repo/pull/2", "SchemaBot (production)", "failed: boom"},
@@ -1260,7 +1261,7 @@ func TestChecksBackfillNamedRepoWithoutTheAppInstalledFails(t *testing.T) {
 	})
 
 	require.Error(t, runErr)
-	assert.EqualError(t, runErr, `GitHub App "staging" is not installed on octo/onboarding, so SchemaBot cannot read or create its Check Runs; install the App on octo/onboarding, or remove octo/onboarding from the server's repos config`)
+	assert.EqualError(t, runErr, `GitHub App "staging" is not installed on octo/onboarding, so SchemaBot cannot read or create its Check Runs. Install the App on octo/onboarding, or remove octo/onboarding from the server's repos config`)
 	assert.Equal(t, []string{"octo/onboarding"}, server.scannedRepos())
 	assert.Empty(t, output)
 }
@@ -1389,9 +1390,9 @@ func TestChecksBackfillScopeValidation(t *testing.T) {
 		want string
 	}{
 		{"skip-repo without all-repos", ChecksBackfillCmd{Repo: "octo/repo", SkipRepo: []string{"octo/big"}}, "--skip-repo only applies with --all-repos"},
-		{"pr with all-repos", ChecksBackfillCmd{AllRepos: true, PR: []int{7}}, "--pr needs a repository argument; PR numbers belong to one repository"},
-		{"pr with last", ChecksBackfillCmd{Repo: "octo/repo", PR: []int{7}, Last: "2h"}, "--pr and --last cannot be used together; --pr already names the PRs to scan"},
-		{"nonpositive pr", ChecksBackfillCmd{Repo: "octo/repo", PR: []int{7, 0}}, "--pr numbers must be positive; got 0"},
+		{"pr with all-repos", ChecksBackfillCmd{AllRepos: true, PR: []int{7}}, "--pr needs a repository argument, because PR numbers belong to one repository"},
+		{"pr with last", ChecksBackfillCmd{Repo: "octo/repo", PR: []int{7}, Last: "2h"}, "--pr and --last cannot be used together, because --pr already names the PRs to scan"},
+		{"nonpositive pr", ChecksBackfillCmd{Repo: "octo/repo", PR: []int{7, 0}}, "--pr numbers must be positive, but got 0"},
 		{"plan without pr", ChecksBackfillCmd{Repo: "octo/repo", Plan: true}, "--plan requires --pr: each plan reads every changed database's schema once per environment, so name the PRs to plan"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1466,6 +1467,9 @@ type backfillServer struct {
 	// failMergeQueueSynthesize, when set, fails every synthesize request
 	// that posts merge queue checks with a 502.
 	failMergeQueueSynthesize bool
+	// failSynthesizeCall, when set, is the 1-based synthesize request that
+	// answers with a 500.
+	failSynthesizeCall int
 }
 
 func (s *backfillServer) scanRequests() []apitypes.ChecksScanRequest {
@@ -1520,10 +1524,16 @@ func newBackfillServer(t *testing.T, missing []int, synthesize func(call int, re
 			server.synthesizes = append(server.synthesizes, req)
 			call := len(server.synthesizes)
 			failMergeQueue := server.failMergeQueueSynthesize
+			failCall := server.failSynthesizeCall
 			server.mu.Unlock()
 			if failMergeQueue && len(req.MergeQueueHeads) > 0 {
 				w.WriteHeader(http.StatusBadGateway)
 				assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ErrorResponse{Error: "upstream unavailable"}))
+				return
+			}
+			if call == failCall {
+				w.WriteHeader(http.StatusInternalServerError)
+				assert.NoError(t, json.NewEncoder(w).Encode(apitypes.ErrorResponse{Error: "storage unavailable"}))
 				return
 			}
 			assert.NoError(t, json.NewEncoder(w).Encode(synthesize(call, req)))
@@ -1621,9 +1631,9 @@ func TestChecksBackfillReportsDeferredSchemaPRs(t *testing.T) {
 	})
 
 	assert.EqualError(t, runErr, "checks backfill left 2 deferred schema PRs needing attention")
-	assert.Equal(t, []string{"https://github.com/octo/repo/pull/7", "SchemaBot (production)", "deferred: changes schema in 1 database (orders); 1 changed file"},
+	assert.Equal(t, []string{"https://github.com/octo/repo/pull/7", "SchemaBot (production)", "deferred: changes schema in 1 database (orders) across 1 changed file"},
 		renderedCells(lineContaining(t, output, "/pull/7 ")))
-	assert.Equal(t, []string{"https://github.com/octo/repo/pull/9", "SchemaBot (production)", "deferred: changes schema in 5 databases (a, b, c and 2 more); 409 changed files"},
+	assert.Equal(t, []string{"https://github.com/octo/repo/pull/9", "SchemaBot (production)", "deferred: changes schema in 5 databases (a, b, c and 2 more) across 409 changed files"},
 		renderedCells(lineContaining(t, output, "/pull/9 ")))
 	assert.Contains(t, output, "2 PRs change managed schema and were not planned, so their Check Runs are still missing and the merge stays blocked.")
 	assert.Contains(t, output, "  schemabot checks backfill octo/repo --plan --pr 7,9\n")
@@ -1852,6 +1862,87 @@ func TestChecksBackfillRecreatesPRChecksWhenAMergeQueueRequestFails(t *testing.T
 		renderedCells(lineContaining(t, output, "/pull/7 ")))
 }
 
+// A sweep of 25 PRs sends them in three batches, and the request for the
+// second batch fails with a 500. The sweep still sends the third batch and
+// prints the full report: the first and third batches are recreated, and the
+// second batch's PRs are failed, since the server may have recreated some of
+// their Check Runs before failing. The progress line counts them as failed so
+// far, and the run then exits nonzero for them.
+func TestChecksBackfillReportsEveryBatchWhenAPRBatchRequestFails(t *testing.T) {
+	missing := make([]int, 25)
+	for i := range missing {
+		missing[i] = i + 1
+	}
+	server := newBackfillServer(t, missing, createdForEach)
+	server.failSynthesizeCall = 2
+	var progress bytes.Buffer
+	withTestLoadingSpinner(t, &progress)
+	loadingSpinnerTerminal = func() bool { return false }
+
+	cmd := &ChecksBackfillCmd{Repo: "octo/repo", StuckAfter: "1h"}
+	var runErr error
+	output := captureStdout(func() {
+		runErr = cmd.Run(t.Context(), &Globals{Endpoint: server.URL})
+	})
+
+	require.EqualError(t, runErr, "checks backfill left 10 failed Check Run recreations needing attention")
+	assert.Contains(t, progress.String(), "synthesizing Check Runs for 25/25 PRs in octo/repo... (10 failed so far)")
+	synthesizes := server.synthesizeRequests()
+	require.Len(t, synthesizes, 3)
+	assert.Equal(t, missing[10:20], synthesizes[1].PRs)
+	assert.Equal(t, missing[20:], synthesizes[2].PRs, "the batch after the failed one is still sent")
+	for _, pr := range []int{1, 10, 21, 25} {
+		assert.Equal(t, []string{"https://github.com/octo/repo/pull/" + strconv.Itoa(pr), "SchemaBot (production)", "created 1 Check Run"},
+			renderedCells(lineContaining(t, output, "/pull/"+strconv.Itoa(pr)+" ")))
+	}
+	for _, pr := range []int{11, 20} {
+		cells := renderedCells(lineContaining(t, output, "/pull/"+strconv.Itoa(pr)+" "))
+		require.Len(t, cells, 3)
+		assert.Contains(t, cells[2], "failed: request failed before the server answered, so the Check Run may or may not have been recreated")
+		assert.Contains(t, cells[2], "storage unavailable")
+	}
+}
+
+// The request for the second of three batches fails with a 500, and the
+// operator presses Ctrl-C while the third batch is waiting on the server. The
+// second batch's PRs keep their failure and are not relabeled as interrupted,
+// since the server answered them with an error. Only the third batch's PRs
+// read "not confirmed".
+func TestChecksBackfillInterruptAfterAFailedBatchKeepsItsFailure(t *testing.T) {
+	missing := make([]int, 25)
+	for i := range missing {
+		missing[i] = i + 1
+	}
+	held := make(chan struct{})
+	release := make(chan struct{})
+	server := newBackfillServer(t, missing, func(call int, req apitypes.ChecksSynthesizeRequest) apitypes.ChecksSynthesizeResponse {
+		if call == 3 {
+			close(held)
+			<-release
+		}
+		return createdForEach(call, req)
+	})
+	server.failSynthesizeCall = 2
+	// Registered after the server's own cleanup, so it runs first and lets the
+	// held handler return before the server waits for it.
+	t.Cleanup(func() { close(release) })
+	cmd := &ChecksBackfillCmd{Repo: "octo/repo", StuckAfter: "1h", JSON: true}
+
+	output, _, runErr := cancelBackfillOnceHeld(t, cmd, server.Server, held)
+
+	assert.Equal(t, ExitInterrupted, ExitCodeFor(runErr))
+	var report checksBackfillReport
+	require.NoError(t, json.Unmarshal([]byte(output), &report))
+	require.Len(t, report.Actions, 25)
+	for _, action := range report.Actions[10:20] {
+		assert.Empty(t, action.Outcome, "PR %d failed before the interrupt", action.PR)
+		assert.Contains(t, action.Error, "storage unavailable", "PR %d failed before the interrupt", action.PR)
+	}
+	for _, action := range report.Actions[20:] {
+		assert.Equal(t, "not confirmed: interrupted before the server answered", action.Outcome, "PR %d was sent but never answered", action.PR)
+	}
+}
+
 // The backfill posts the merge queue checks before it recreates any PR's
 // check, since each blocked group holds every PR behind it. A group the queue
 // no longer holds needs nothing, so only a failed post leaves the run
@@ -1996,7 +2087,7 @@ func TestChecksBackfillReportsAMergeQueueTheServerFailedToRead(t *testing.T) {
 	})
 
 	require.EqualError(t, runErr, "checks backfill left 1 repository with an unchecked merge queue needing attention")
-	assert.Contains(t, output, "Could not read the merge queue of octo/repo, so its queued merge groups were not checked: scan merge queue of octo/repo for missing checks: 502 Bad Gateway. Run the backfill for octo/repo again to check them.\n")
+	assert.Contains(t, output, "Could not read the merge queue of octo/repo (scan merge queue of octo/repo for missing checks: 502 Bad Gateway). Its queued merge groups were not checked. Run the backfill for octo/repo again to check them.\n")
 	assert.Equal(t, []string{"https://github.com/octo/repo/pull/7", "SchemaBot (production)", "created 1 Check Run"},
 		renderedCells(lineContaining(t, output, "/pull/7 ")))
 }

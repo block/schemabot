@@ -2613,7 +2613,7 @@ func TestLocalClient_PendingControlStaysPendingWhileTheEngineHasNotSettled(t *te
 			eng := &unsettledControlEngine{
 				fakeControlEngine: fakeEngine,
 				unsettled:         1,
-				err:               &engine.NotSettledError{Err: fmt.Errorf("%s on database testdb tables [users]: the runner has not returned within the 2m0s settle ceiling; send the %s again once it has", name, name)},
+				err:               &engine.NotSettledError{Err: fmt.Errorf("%s on database testdb tables [users]: the runner has not returned within the 2m0s settle ceiling. Send the %s again once it has", name, name)},
 			}
 			logs := &mockApplyLogStore{}
 			client := &LocalClient{
@@ -2735,10 +2735,10 @@ func TestLocalClient_ProcessPendingCancelSettlesCompletedEngineChange(t *testing
 	require.NotNil(t, settled)
 	assert.Equal(t, storage.ControlRequestFailed, settled.Status,
 		"the change landed, so the cancel did not take effect and must resolve as a rejection the PR comment can surface")
-	assert.Equal(t, "the schema change completed before the cancel could take effect; the change is live on the target",
+	assert.Equal(t, "the schema change completed before the cancel could take effect. The change is live on the target",
 		settled.ErrorMessage)
-	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel arrived after the schema change completed on the engine; apply recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
-	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel did not take effect: the schema change completed before the cancel could take effect; the change is live on the target (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel arrived after the schema change completed on the engine, so the apply is recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Cancel did not take effect: the schema change completed before the cancel could take effect. The change is live on the target (caller: github:alice)"))
 }
 
 // The stop counterpart: a pending stop consumed after the engine's schema
@@ -2801,7 +2801,7 @@ func TestLocalClient_ProcessPendingStopSettlesCompletedEngineChange(t *testing.T
 	controlReq, err := controlRequests.GetPending(t.Context(), apply.ID, storage.ControlOperationStop)
 	require.NoError(t, err)
 	assert.Nil(t, controlReq, "the durable stop request must complete so the operator stops re-running the stop")
-	assert.True(t, hasLogMessageContaining(logs.logs, "Stop arrived after the schema change completed on the engine; apply recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
+	assert.True(t, hasLogMessageContaining(logs.logs, "Stop arrived after the schema change completed on the engine, so the apply is recorded as completed (1 tasks completed, 0 already terminal) (caller: github:alice)"))
 }
 
 // Settling a completed-on-engine control operation is only real once the
@@ -4339,6 +4339,84 @@ func TestLocalClient_AutoTriggerCutoverPausesApplyAfterRepeatedHardRejections(t 
 	}
 }
 
+// The engine answers the drive's cutover without taking it on, with no error:
+// Spirit does this when the running change was not started with
+// defer_cutover. The engine is not cutting over, so each answer counts toward
+// the consecutive-failure bound, and the apply settles failed_retryable with
+// the engine's reason once the bound is reached, instead of the drive
+// re-sending the cutover on every tick forever.
+func TestLocalClient_AutoTriggerCutoverCountsRefusalsTowardTheBound(t *testing.T) {
+	cases := []struct {
+		name        string
+		fake        *fakeControlEngine
+		wantMessage string
+	}{
+		{
+			name:        "refused with a reason",
+			fake:        &fakeControlEngine{cutoverResult: &engine.ControlResult{Accepted: false, Message: "schema change was not started with defer_cutover"}},
+			wantMessage: "cutover not accepted: schema change was not started with defer_cutover",
+		},
+		{
+			name:        "refused without a reason",
+			fake:        &fakeControlEngine{cutoverResult: &engine.ControlResult{Accepted: false}},
+			wantMessage: "cutover not accepted",
+		},
+		{
+			name:        "no answer",
+			fake:        &fakeControlEngine{cutoverNoResult: true},
+			wantMessage: "cutover not accepted: no response from engine",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			apply := &storage.Apply{
+				ID:              135,
+				ApplyIdentifier: "apply-auto-cutover-refused",
+				Database:        "testdb",
+				DatabaseType:    storage.DatabaseTypeMySQL,
+				Environment:     "staging",
+				State:           state.Apply.WaitingForCutover,
+			}
+			task := &storage.Task{
+				ID:             467,
+				ApplyID:        apply.ID,
+				TaskIdentifier: "task-auto-cutover-refused",
+				Database:       "testdb",
+				DatabaseType:   storage.DatabaseTypeMySQL,
+				TableName:      "users",
+				State:          state.Task.WaitingForCutover,
+			}
+			client := &LocalClient{
+				config: LocalConfig{Database: "testdb", Type: storage.DatabaseTypeMySQL},
+				storage: &exactProgressStorage{
+					applies: &exactProgressApplyStore{apply: apply},
+					tasks:   &exactProgressTaskStore{tasks: []*storage.Task{task}},
+					logs:    &mockApplyLogStore{},
+				},
+				spiritEngine: tc.fake,
+				logger:       slog.Default(),
+			}
+			controlReq := &engine.ControlRequest{Database: apply.Database}
+			pollState := &atomicPollState{}
+			now := time.Now()
+
+			for i := 1; i < maxConsecutiveCutoverFailures; i++ {
+				require.False(t, client.autoTriggerCutover(t.Context(), tc.fake, apply, []*storage.Task{task}, controlReq, pollState, now),
+					"the drive keeps trying below the consecutive-failure bound (attempt %d)", i)
+				assert.Equal(t, i, pollState.consecutiveCutoverFailures, "a refusal must count as a failed attempt")
+			}
+
+			require.True(t, client.autoTriggerCutover(t.Context(), tc.fake, apply, []*storage.Task{task}, controlReq, pollState, now),
+				"the drive owner must exit once the bound is reached")
+			assert.Equal(t, maxConsecutiveCutoverFailures, tc.fake.cutoverCount)
+			assert.Equal(t, state.Apply.FailedRetryable, apply.State)
+			assert.Equal(t, state.Task.FailedRetryable, task.State)
+			assert.Contains(t, apply.ErrorMessage, fmt.Sprintf("cutover failed after %d consecutive attempts", maxConsecutiveCutoverFailures))
+			assert.Contains(t, apply.ErrorMessage, tc.wantMessage)
+		})
+	}
+}
+
 // A cutover rejection the engine classifies as permanent (the deploy request
 // no longer exists) can never succeed on retry, so the drive fails the apply
 // on the first rejection instead of burning the consecutive-failure bound.
@@ -5643,7 +5721,7 @@ func revertWindowRefusals(operation string) []struct {
 // autoSkipRevertRefusedEvent is the apply timeline's record of an automatic
 // skip-revert the engine refused for the given reason.
 func autoSkipRevertRefusedEvent(reason string) string {
-	return fmt.Sprintf("The engine refused to close the revert window: %s. SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", reason)
+	return fmt.Sprintf("The engine refused to close the revert window (%s). SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", reason)
 }
 
 // A drive that holds an apply remembers that the engine refused the automatic

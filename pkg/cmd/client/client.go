@@ -3,6 +3,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -343,18 +344,27 @@ func postPlanRequestWithContext(ctx context.Context, endpoint, database, dbType,
 	if err := doPostIntoWithClient(ctx, planHTTPClient, endpoint, "/api/plan", req, &result); err != nil {
 		return nil, err
 	}
+	// A server from before plans named their database and its type leaves
+	// both out. The request's own stand in: the server refuses a type that
+	// differs from its config, so a stated type is the plan's. Without a type
+	// the CLI has no dialect to format the plan's statements in.
+	result.Database = cmp.Or(result.Database, database)
+	result.DatabaseType = cmp.Or(result.DatabaseType, dbType)
 	return &result, nil
 }
 
 // CallRollbackPlanAPI calls the rollback API to generate a plan that reverts
 // the specified apply. The response includes database/environment metadata.
+// It says this client shows the tables the plan restores from quarantine, so
+// the server restores a dropped table whose copy is still there instead of
+// creating it empty.
 func CallRollbackPlanAPI(endpoint, applyID, environment string) (*apitypes.PlanResponse, error) {
 	body := map[string]any{
 		"apply_id":    applyID,
 		"environment": environment,
 	}
 	var result apitypes.PlanResponse
-	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/rollback/plan", body, &result); err != nil {
+	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/rollback/plan?"+apitypes.RollbackPlanShowsRestoresParam+"=true", body, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -397,6 +407,12 @@ func CallApplyAPIWithOverride(endpoint, planID, environment, caller, target stri
 	if lockID != 0 {
 		req.LockID = &lockID
 	}
+	return CallApply(endpoint, req)
+}
+
+// CallApply posts an apply request as the caller built it and returns the
+// typed result.
+func CallApply(endpoint string, req apitypes.ApplyRequest) (*apitypes.ApplyResponse, error) {
 	var result apitypes.ApplyResponse
 	if err := doPostIntoWithClient(context.Background(), planHTTPClient, endpoint, "/api/apply", req, &result); err != nil {
 		return nil, err
@@ -546,7 +562,7 @@ func findActiveSchemaChange(endpoint, database, environment, deployment string, 
 		// first page again, so a page that does not echo the anchor is not the
 		// page after it.
 		if after != "" && result.StartingAfter != after {
-			return nil, fmt.Errorf("the server did not continue after apply %s; it predates paging, so the active schema changes cannot all be listed", after)
+			return nil, fmt.Errorf("the server did not continue after apply %s. It predates paging, so it cannot list every active schema change", after)
 		}
 
 		for _, apply := range result.Applies {
@@ -1302,7 +1318,7 @@ func requireEchoedScope(kind, flag, requested, echoed string) error {
 		return nil
 	}
 	if echoed == "" {
-		return fmt.Errorf("the server does not support reading one %s's logs and returned the whole apply's; upgrade the server or omit %s", kind, flag)
+		return fmt.Errorf("the server does not support reading one %s's logs and returned the whole apply's. Upgrade the server, or omit %s", kind, flag)
 	}
 	return fmt.Errorf("the server answered a read of %s %q with %s %q's logs", kind, requested, kind, echoed)
 }

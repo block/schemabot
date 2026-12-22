@@ -20,7 +20,7 @@ func stageExistingInitSchema(root, stage, database, engine, environment string, 
 		return client.PlanExclusions{}, err
 	}
 	if _, exists := snapshot["schemabot.yaml"]; !exists {
-		return client.PlanExclusions{}, fmt.Errorf("schemabot.yaml not found in %q; choose a schema directory with a valid configuration", root)
+		return client.PlanExclusions{}, fmt.Errorf("schemabot.yaml not found in %q. Choose a schema directory with a valid configuration", root)
 	}
 	for relative, content := range snapshot {
 		path := filepath.Join(stage, relative)

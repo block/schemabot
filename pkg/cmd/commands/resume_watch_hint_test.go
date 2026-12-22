@@ -32,26 +32,26 @@ func recordRoute(t *testing.T, g Globals) {
 func TestResumeWatchHint_CarriesRouting(t *testing.T) {
 	t.Run("default invocation stays short", func(t *testing.T) {
 		recordRoute(t, Globals{})
-		assert.Equal(t, "watch it again with 'schemabot progress apply-7c2e'", resumeWatchHint("apply-7c2e", ""))
+		assert.Equal(t, "Watch it again with 'schemabot progress apply-7c2e'", resumeWatchHint("apply-7c2e", ""))
 	})
 
 	t.Run("production watch names the environment", func(t *testing.T) {
 		recordRoute(t, Globals{})
-		assert.Equal(t, "watch it again with 'schemabot progress apply-7c2e -e production'", resumeWatchHint("apply-7c2e", "production"))
+		assert.Equal(t, "Watch it again with 'schemabot progress apply-7c2e -e production'", resumeWatchHint("apply-7c2e", "production"))
 	})
 
 	t.Run("profile and endpoint are carried", func(t *testing.T) {
 		recordRoute(t, Globals{Profile: "prod", Endpoint: "https://schemabot.example/api"})
 		assert.Equal(t,
-			"watch it again with 'schemabot progress apply-7c2e -e production --profile prod --endpoint https://schemabot.example/api'",
+			"Watch it again with 'schemabot progress apply-7c2e -e production --profile prod --endpoint https://schemabot.example/api'",
 			resumeWatchHint("apply-7c2e", "production"))
 	})
 
 	t.Run("stopped notice carries the same hint", func(t *testing.T) {
 		recordRoute(t, Globals{Profile: "prod"})
 		assert.Equal(t,
-			"Stopped watching apply apply-7c2e; stopping the watch does not affect the apply; "+
-				"watch it again with 'schemabot progress apply-7c2e -e production --profile prod'",
+			"Stopped watching apply apply-7c2e. Stopping the watch does not affect the apply. "+
+				"Watch it again with 'schemabot progress apply-7c2e -e production --profile prod'",
 			progressStoppedMessage("apply-7c2e", "production"))
 	})
 }
@@ -140,7 +140,7 @@ func TestResumeWatchHint_ParsesBackToTheSameRoute(t *testing.T) {
 // so the round-trip test checks the text the operator actually copies.
 func pastedResumeCommand(applyID, environment string) string {
 	hint := resumeWatchHint(applyID, environment)
-	return strings.TrimSuffix(strings.TrimPrefix(hint, "watch it again with '"), "'")
+	return strings.TrimSuffix(strings.TrimPrefix(hint, "Watch it again with '"), "'")
 }
 
 // An operator detaches from the interactive watch of a production apply. The

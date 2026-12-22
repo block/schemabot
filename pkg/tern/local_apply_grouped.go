@@ -901,7 +901,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		logger.Warn("engine was refused the target because another run of a schema change holds it; this driver hands the apply back without recording a failure",
 			append(apply.MutableLogAttrs(), "engine_error", result.ErrorMessage)...)
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
-			"The target is held by another run of a schema change; the apply is handed back to start again once it lets go", "", "")
+			"The target is held by another run of a schema change. The apply is handed back to start again once it lets go", "", "")
 		return true
 	}
 	if engineGotPastTheRefusal(result) {
@@ -1047,7 +1047,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 			logger.Error("task progress could not be persisted; this driver halts the engine and exits, leaving the apply for a later drive",
 				append(apply.MutableLogAttrs(), "consecutive_write_failures", ps.progressWriteFailures, "value_rejected", errors.Is(syncErr, storage.ErrValueRejected), "error", syncErr)...)
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventInfo, storage.LogSourceSchemaBot,
-				"Task progress could not be recorded; the drive stopped the schema change and handed the apply back. See server logs.", "", "")
+				"Task progress could not be recorded. The drive stopped the schema change and handed the apply back. See server logs.", "", "")
 			return true
 		}
 		logger.Warn("failed to persist task progress; the drive retries the write at the next poll",
@@ -1644,12 +1644,15 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 			"Auto-triggering cutover (defer_cutover not set)", "", "")
 		ps.cutoverTriggerLogged = true
 	}
-	_, err := eng.Cutover(ctx, controlReq)
+	result, err := eng.Cutover(ctx, controlReq)
 	// A cancelled drive is why the cutover call returned, so the error says
 	// nothing about the backend's willingness to cut over. The driver that
 	// reclaims the apply reattempts it from the stored state.
 	if err != nil && c.driveCancelled(ctx, apply, "while triggering cutover") {
 		return true
+	}
+	if err == nil {
+		err = cutoverRefusal(result)
 	}
 	switch {
 	case err == nil:
@@ -1674,7 +1677,7 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 		}
 		if !ps.cutoverNotReadyEscalated {
 			c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
-				fmt.Sprintf("Cutover has not been accepted by the engine backend for %s; SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(notReadyFor.Round(time.Second))), "", "")
+				fmt.Sprintf("Cutover has not been accepted by the engine backend for %s. SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(notReadyFor.Round(time.Second))), "", "")
 			ps.cutoverNotReadyEscalated = true
 		}
 		logger.Error("auto-cutover has been rejected as not-ready beyond the staging window; the engine backend is not staging the cutover and the drive keeps retrying",
@@ -1708,6 +1711,28 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 		return true
 	}
 	return false
+}
+
+// cutoverRefusal returns an error for a cutover the engine answered without
+// taking it on, and nil for one it accepted. The engine is not cutting over
+// after a refusal, so the drive counts it as a failed attempt rather than a
+// success. A missing answer reads as a refusal, as it does for an operator's
+// cutover. Neither settles the apply at once, which makes this the exception
+// to the ControlResult contract: the drive sends the cutover again up to the
+// consecutive-failure bound, as it does after a hard rejection, so one bound
+// covers every answer that is not an acceptance. A missing answer says nothing
+// about what the engine did, so it is not settled on a single call either.
+func cutoverRefusal(result *engine.ControlResult) error {
+	if result == nil {
+		return errors.New("cutover not accepted: no response from engine")
+	}
+	if result.Accepted {
+		return nil
+	}
+	if result.Message == "" {
+		return errors.New("cutover not accepted")
+	}
+	return fmt.Errorf("cutover not accepted: %s", result.Message)
 }
 
 // markRevertSkipped records skip-revert on the apply at the given time so
@@ -1877,7 +1902,7 @@ func (c *LocalClient) resolveOrRetryAutoSkipRevert(ctx context.Context, logger *
 	// so the timeline promises no more than that: a drive that claims the
 	// apply later asks the engine again and records its answer.
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
-		fmt.Sprintf("The engine refused to close the revert window: %s. SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", refusal.Error()), "", "")
+		fmt.Sprintf("The engine refused to close the revert window (%s). SchemaBot will not retry the automatic skip unless this apply is picked up again, such as after a restart. Run skip-revert to keep the changes or revert to undo them", refusal.Error()), "", "")
 }
 
 // reportAutoSkipRevertFailure logs a failed automatic skip-revert that the
@@ -1895,7 +1920,7 @@ func (c *LocalClient) reportAutoSkipRevertFailure(ctx context.Context, logger *s
 	}
 	if !ps.autoSkipRevertEscalated {
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
-			fmt.Sprintf("The engine has not accepted the skip-revert for %s; the revert window stays open and SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(failingFor.Round(time.Second))), "", "")
+			fmt.Sprintf("The engine has not accepted the skip-revert for %s. The revert window stays open and SchemaBot keeps retrying every progress tick", ui.FormatHumanDuration(failingFor.Round(time.Second))), "", "")
 		ps.autoSkipRevertEscalated = true
 	}
 	logger.Error("auto-skip revert has been failing beyond the escalation window; the revert window stays open and the drive keeps retrying",
@@ -2245,34 +2270,10 @@ func (c *LocalClient) writeShardProgress(ctx context.Context, logger *slog.Logge
 	}
 	for _, sh := range tp.Shards {
 		c.unrecognizedStatuses.observeShardStatus(ctx, logger, table, sh.Shard, sh.State)
-		// The store assigns the shard row's identifier from its key.
-		shardTask := &storage.Task{
-			ApplyID:           table.ApplyID,
-			ApplyOperationID:  table.ApplyOperationID,
-			PlanID:            table.PlanID,
-			Database:          table.Database,
-			DatabaseType:      table.DatabaseType,
-			Engine:            table.Engine,
-			Repository:        table.Repository,
-			PullRequest:       table.PullRequest,
-			Environment:       table.Environment,
-			Namespace:         table.Namespace,
-			TableName:         table.TableName,
-			Shard:             sh.Shard,
-			DDL:               table.DDL,
-			DDLAction:         table.DDLAction,
-			PlanChangeOrdinal: table.PlanChangeOrdinal,
-			ExecutionMode:     table.ExecutionMode,
-			ModeReason:        table.ModeReason,
-			State:             state.NormalizeShardStatus(sh.State),
-			RowsCopied:        sh.RowsCopied,
-			RowsTotal:         sh.RowsTotal,
-			ProgressPercent:   sh.Progress,
-			ETASeconds:        int(sh.ETASeconds),
-			CutoverAttempts:   sh.CutoverAttempts,
-			CreatedAt:         now,
-			UpdatedAt:         now,
-		}
+		shardTask := table.ShardTask(sh.Shard, now)
+		shardTask.State, shardTask.ProgressPercent = state.NormalizeShardStatus(sh.State), sh.Progress
+		shardTask.RowsCopied, shardTask.RowsTotal = sh.RowsCopied, sh.RowsTotal
+		shardTask.ETASeconds, shardTask.CutoverAttempts = int(sh.ETASeconds), sh.CutoverAttempts
 		err := c.storage.Tasks().UpsertShardProgress(ctx, shardTask)
 		if err == nil {
 			continue

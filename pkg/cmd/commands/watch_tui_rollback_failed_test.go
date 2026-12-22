@@ -38,6 +38,6 @@ func TestWatchModel_FailedRollbackFinishesTheUndo(t *testing.T) {
 
 	apply := render(nil)
 	assert.Contains(t, apply, "✗ Apply failed")
-	assert.Contains(t, apply, "Fix the issue above, then run a new apply.")
+	assert.Contains(t, apply, "Fix the error above, then run a new apply.")
 	assert.NotContains(t, apply, "The rollback did not finish")
 }

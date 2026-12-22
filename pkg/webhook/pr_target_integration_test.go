@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -132,10 +132,8 @@ func TestRetargetedCommandPreservesConfirmationBeforePlanResponses(t *testing.T)
 				}
 			}))
 			t.Cleanup(server.Close)
-			client := gh.NewClient(nil)
+			client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
 			var err error
-			client.BaseURL, err = url.Parse(server.URL + "/")
-			require.NoError(t, err)
 			fixture = setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ddl + ";"}, fmt.Sprintf("database: %s\ntype: mysql\n", database), database)
 			serveUnrequiredTarget(t, mux)
 			var baseReads atomic.Int32

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -110,8 +109,7 @@ func TestE2EMergeGateGitHubRequestsDoNotGrowWithAppliesTimesSiblings(t *testing.
 	server := httptest.NewServer(requests.wrap(mux))
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -249,7 +247,7 @@ func TestE2EMergeGateGitHubRequestsDoNotGrowWithAppliesTimesSiblings(t *testing.
 			}
 			assert.Equal(t, schemaChangedReplanDeferredBlock.message, check.ErrorMessage)
 			assert.Equal(t, checkConclusionActionRequired, check.Conclusion)
-			assert.Contains(t, check.ChangeSummary, "re-run this check to re-plan")
+			assert.Contains(t, check.ChangeSummary, "Re-run this check to re-plan")
 			deferred[pr] = true
 		}
 		return deferred
@@ -340,8 +338,7 @@ func TestE2EMergeGateTriageCarriesDiscoveryAcrossDefaultBranchMoves(t *testing.T
 	server := httptest.NewServer(requests.wrap(mux))
 	t.Cleanup(server.Close)
 
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	client := newFakeGitHubClient(t, server.URL)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{

@@ -97,7 +97,7 @@ func TestParseApplyStatusReadsAShardedStatusComment(t *testing.T) {
 			Tables:   []templates.ShardedTableStatus{{Table: "orders", Status: state.Task.WaitingForCutover}},
 		}},
 	})
-	require.Contains(t, body, " — 0 of 1 change applied", "the rendered status line carries the count")
+	require.Contains(t, body, " · 0 of 1 change applied", "the rendered status line carries the count")
 	got, ok := ParseApplyStatus(body)
 	require.True(t, ok)
 	assert.Equal(t, ApplyStatus{ApplyID: "apply-0123456789abcdef", Status: StatusWaitingForCutover}, got)
@@ -437,10 +437,11 @@ func renderApplyRejections() map[string]string {
 		"lock held by another PR":         templates.RenderApplyBlockedByOtherPR(lock),
 		"apply already in progress":       templates.RenderApplyInProgress(lock),
 		"closed PR":                       templates.RenderApplyBlockedClosedPR("development", "octocat", false),
+		"draft PR":                        templates.RenderApplyBlockedDraftPR("development", "octocat"),
 		"failing checks":                  templates.RenderApplyBlockedByNonPassingChecks("development", failing),
 		"pending checks":                  templates.RenderApplyBlockedByInProgressChecks("development", failing, nil),
 		"check status error":              templates.RenderApplyBlockedByCheckStatusError("development", errors.New("unavailable"), nil),
-		"prior environment":               templates.RenderApplyBlockedByPriorEnv("testdb", "production", "staging", "pending", "apply"),
+		"prior environment":               templates.RenderApplyBlockedByPriorEnv("testdb", "production", "staging", false),
 		"prior environment check error":   templates.RenderApplyBlockedByPriorEnvCheckError("staging", "unavailable"),
 		"prior environment check missing": templates.RenderApplyBlockedByMissingPriorEnvCheck("staging"),
 		"prior environment check stale":   templates.RenderApplyBlockedByStalePriorEnvCheck("staging", "aaaaaaa", "bbbbbbb"),

@@ -8,13 +8,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -60,12 +58,7 @@ func TestE2EApplyRejectedOnBlockedPlan(t *testing.T) {
 	svc.Config().DirectExecution = &api.DirectExecutionConfig{Enabled: false}
 	seedPKSwapTargetTable(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": pkSwapSchema}, schemabotConfig, dbName)
@@ -220,11 +213,7 @@ func runBlockedReverseRollback(t *testing.T, svc *api.Service, dbName string, be
 
 	growUsersPastDirectBound(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": pkNarrowSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	h := newE2EHandler(t, svc, client)

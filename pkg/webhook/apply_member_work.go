@@ -17,42 +17,32 @@ import (
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// rolloutStillPending reports whether a rollout whose primary target is
-// already at the desired schema still has something standing between it and
-// done: a member that needs the change, or a member whose plan could not be
-// confirmed.
-//
-// An empty primary plan speaks only for the primary. A member planned against a
-// schema of its own can still need the change, and a member expected to mirror
-// the primary can have drifted from it, so an apply cannot conclude there is
-// nothing to do until the rollout round has planned every member.
+// rolloutStillPending reports whether the rollout round found something between
+// the rollout and done: a member whose plan could not be confirmed, or a member,
+// the primary included, that needs the change.
 func rolloutStillPending(outcome reviewDriftOutcome) bool {
 	return outcome.blocks() || outcome.work.pending > 0
 }
 
-// rolloutRunsMemberWork reports whether a PR apply runs other targets' own
-// plans alongside the primary plan: the rollout round passed its contract, some
-// target other than the primary has work, and the comment the operator
-// confirms renders every target's plan. Work on another target under any other
-// shape is refused instead, since the apply would otherwise run statements the
-// comment never showed (RV-1).
-func rolloutRunsMemberWork(outcome reviewDriftOutcome, preview *templates.DeploymentDriftData) bool {
-	return !outcome.blocks() && outcome.work.others > 0 && templates.RendersTargetPlans(preview)
+// rolloutDecision says what the rollout lets a PR apply of planResp run, given
+// preview, the rollout as the comment the operator confirms renders it.
+func rolloutDecision(outcome reviewDriftOutcome, preview *templates.DeploymentDriftData, planResp *apitypes.PlanResponse) api.RolloutDecision {
+	return api.DecideRollout(api.RolloutFacts{
+		Blocked:              outcome.blocks(),
+		OtherTargetsHaveWork: outcome.work.others > 0,
+		TargetsPending:       outcome.work.pending > 0,
+		ShowsEveryTargetPlan: templates.RendersTargetPlans(preview),
+		PrimaryConverged:     !planResp.HasChanges(),
+	})
 }
 
-// rolloutDiscardedCopies counts the unfinished copies the apply discards on
-// every target it runs: the primary plan's own, and the other targets' when the
+// rolloutDisclosedCopies names the unfinished copies the apply discards on every
+// target it runs, each with the target it is on, as the comment rendering this
+// plan discloses them: the primary plan's own, and the other targets' when the
 // apply runs their plans too. Each is work already done on a target, so the
 // consent to discard is asked for and recorded over all of them (RV-3), never
-// over the primary target's alone.
-func rolloutDiscardedCopies(planResp *apitypes.PlanResponse, rollout reviewDriftOutcome, runsMemberWork bool) int {
-	return len(rolloutDisclosedCopies(planResp, rollout, runsMemberWork))
-}
-
-// rolloutDisclosedCopies names the copies rolloutDiscardedCopies counts, each
-// with the target it is on, as the comment rendering this plan discloses them.
-// It is what a pending confirmation records as consent, and what the re-plan
-// before an apply is checked against copy by copy.
+// over the primary target's alone. It is what a pending confirmation records as
+// consent, and what the re-plan before an apply is checked against copy by copy.
 func rolloutDisclosedCopies(planResp *apitypes.PlanResponse, rollout reviewDriftOutcome, runsMemberWork bool) []storage.DisclosedCopy {
 	var copies []storage.DisclosedCopy
 	for _, c := range planResp.DiscardedCopies() {
@@ -178,6 +168,23 @@ func (h *Handler) recordPendingRollout(ctx context.Context, client *ghclient.Ins
 	return nil
 }
 
+// recordUpToDateRollout stores the passing check of a rollout that has the change
+// on every target and refreshes the aggregate. A closed PR stores nothing; a failed
+// store is returned and leaves the aggregate as it was, never passing (MG-1).
+func (h *Handler) recordUpToDateRollout(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment string, outcome reviewDriftOutcome) error {
+	headSHA, err := h.storePlanCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, outcome)
+	switch {
+	case errors.Is(err, errPRClosed):
+		h.logger.Info("no-changes check not stored because the PR is closed; the aggregate check is left alone",
+			"repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment)
+	case err != nil:
+		return fmt.Errorf("store the up-to-date rollout's check record for %s#%d environment %s database %s: %w", repo, pr, environment, schemaResult.Database, err)
+	case headSHA != "":
+		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
+	}
+	return nil
+}
+
 // memberWorkRefusal returns why the other targets' work in a rollout cannot run
 // from a PR apply, or "" when it can. planID names the round's primary plan,
 // and primaryTargetConverged says whether that plan is empty.
@@ -204,7 +211,7 @@ func (h *Handler) memberWorkRefusal(ctx context.Context, planID, environment str
 	if rollout.work.copyAtStake.refuses() {
 		return rollout.work.copyAtStake, nil
 	}
-	plan, members, err := h.reviewRoundPlans(ctx, planID, environment)
+	plan, members, err := h.service.ReviewRoundPlans(ctx, planID, environment)
 	if err != nil {
 		return memberRefusal{}, err
 	}
@@ -236,42 +243,6 @@ func (r memberRefusal) String() string {
 	return fmt.Sprintf("target %s: %s", ui.CodeSpan(r.target), r.reason)
 }
 
-// reviewRoundPlans loads the primary target's plan stored as planID and the
-// plans its rollout round stored for the other targets, keyed by target.
-func (h *Handler) reviewRoundPlans(ctx context.Context, planID, environment string) (*storage.Plan, map[string]*storage.Plan, error) {
-	plan, err := h.service.Storage().Plans().Get(ctx, planID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("load primary target's plan %s: %w", planID, err)
-	}
-	if plan == nil {
-		return nil, nil, fmt.Errorf("primary target's plan %s was not stored", planID)
-	}
-	members, err := h.service.MemberPlansForReviewRound(ctx, plan, environment)
-	if err != nil {
-		return nil, nil, fmt.Errorf("load member plans of round %s: %w", planID, err)
-	}
-	return plan, members, nil
-}
-
-// deferCutoverHasNothingToDefer reports whether --defer-cutover has nothing to
-// act on in an apply: every target it runs carries only direct-execution
-// changes, which have no cutover, and at least one carries a change. When the
-// apply runs other targets' own plans, their plans are read too, since the
-// primary plan speaks only for the primary target. When it does not, the
-// primary plan alone decides: runsMemberWork is the same answer that decides
-// whether the apply runs the other targets' plans, so a plan this check skips
-// is one the apply does not run.
-func (h *Handler) deferCutoverHasNothingToDefer(ctx context.Context, planResp *apitypes.PlanResponse, environment string, runsMemberWork bool) (bool, error) {
-	if !runsMemberWork {
-		return planResp.AllChangesDirect(), nil
-	}
-	_, members, err := h.reviewRoundPlans(ctx, planResp.PlanID, environment)
-	if err != nil {
-		return false, err
-	}
-	return rolloutAllChangesDirect(planResp, members), nil
-}
-
 // confirmCommandHasNoCutoverToDefer reports whether the apply-confirm a paused
 // apply's comment suggests leaves out --defer-cutover, because no target the
 // apply runs has a cutover to defer. The primary plan alone cannot say so when
@@ -280,37 +251,13 @@ func (h *Handler) deferCutoverHasNothingToDefer(ctx context.Context, planResp *a
 // defer and keeps the pending confirmation, while a dropped flag would let a
 // cutover run without the pause the operator asked for.
 func (h *Handler) confirmCommandHasNoCutoverToDefer(ctx context.Context, repo string, pr int, planResp *apitypes.PlanResponse, environment string, runsMemberWork bool) bool {
-	nothingToDefer, err := h.deferCutoverHasNothingToDefer(ctx, planResp, environment, runsMemberWork)
+	nothingToDefer, err := h.service.DeferCutoverHasNothingToDefer(ctx, planResp, environment, runsMemberWork)
 	if err != nil {
 		h.logger.Warn("could not read every target's plan for the comment's apply-confirm command; it keeps --defer-cutover, which apply-confirm refuses if no target has a cutover to defer",
 			"repo", repo, "pr", pr, "environment", environment, "plan_id", planResp.PlanID, "error", err)
 		return false
 	}
 	return nothingToDefer
-}
-
-// rolloutAllChangesDirect reports whether every target with work, the
-// primary's included, runs only direct-execution changes, and at least one
-// target has work. A target already at the desired schema runs nothing, so it
-// neither carries a cutover nor counts as direct.
-func rolloutAllChangesDirect(primary *apitypes.PlanResponse, members map[string]*storage.Plan) bool {
-	direct := false
-	if primary.HasChanges() {
-		if !primary.AllChangesDirect() {
-			return false
-		}
-		direct = true
-	}
-	for _, member := range members {
-		if !member.HasWork() {
-			continue
-		}
-		if !member.AllChangesDirect() {
-			return false
-		}
-		direct = true
-	}
-	return direct
 }
 
 // memberWorkPrimaryPlanCannotRun asks of one member's plan what apply creation
@@ -329,7 +276,7 @@ func memberWorkPrimaryPlanCannotRun(primary, member *storage.Plan, primaryTarget
 // offered: the apply asks again before it takes its lock and refuses on the
 // same grounds, so the comment only ever misses a shortcut, never a gate.
 func (h *Handler) annotateMemberApplyRefusal(ctx context.Context, data *templates.PlanCommentData, planResp *apitypes.PlanResponse, environment string, rollout reviewDriftOutcome, repo string, pr int) {
-	if !rolloutRunsMemberWork(rollout, data.DeploymentDrift) {
+	if rolloutDecision(rollout, data.DeploymentDrift, planResp) != api.RolloutRunsEveryTarget {
 		h.logger.Debug("plan comment renders no other targets' plans a PR apply would run; no member-work refusal to disclose",
 			"repo", repo, "pr", pr, "database", planResp.Database, "environment", environment, "plan_id", planResp.PlanID)
 		return
@@ -424,21 +371,18 @@ func (h *Handler) failClosedOnUnstoredRollout(ctx context.Context, client *ghcli
 	h.postFailingAggregates(ctx, client, repo, pr, headSHA, map[string]string{environment: outcome.work.unstoredSummary()})
 }
 
-// pendingRolloutMessage explains a refused apply to the operator, naming the
-// primary target as the comment does. The drift summary names only configured
-// members and is already clamped for markdown, so it is safe to render; the raw
-// causes stay in the server logs.
+// pendingRolloutMessage explains an apply refused as api.RolloutBlocked or
+// api.RolloutPending to the operator, naming the primary target as the comment
+// does. The drift summary names only configured members and is already clamped
+// for markdown, so it is safe to render; the raw causes stay in the server logs.
 func pendingRolloutMessage(outcome reviewDriftOutcome, primaryTargetConverged bool, primary string) string {
-	const rerun = "Run apply again for this environment to review and confirm each target's own plan."
 	switch {
 	case outcome.blocks() && primaryTargetConverged:
 		return fmt.Sprintf("Target %s already has this schema, but SchemaBot could not confirm that the other targets do (%s), so nothing was applied. The schema check stays failing until every target is confirmed.", ui.CodeSpan(primary), outcome.summary)
 	case outcome.blocks():
 		return fmt.Sprintf("SchemaBot could not confirm the plan of every target (%s), so nothing was applied. The schema check stays failing until every target is confirmed.", outcome.summary)
-	case primaryTargetConverged:
-		return fmt.Sprintf("Target %s already has this schema, but %s. The comment this apply acts on did not show those plans, so nothing was applied. %s", ui.CodeSpan(primary), outcome.work.pendingTargets(), rerun)
 	default:
-		return fmt.Sprintf("%s. The comment this apply acts on showed only the plan of target %s, so nothing was applied. %s", ui.CapitalizeFirst(outcome.work.pendingTargets()), ui.CodeSpan(primary), rerun)
+		return fmt.Sprintf("Target %s already has this schema, but %s. The comment this apply acts on did not show those plans, so nothing was applied. Run apply again for this environment to review and confirm each target's own plan.", ui.CodeSpan(primary), outcome.work.pendingTargets())
 	}
 }
 
@@ -779,17 +723,13 @@ const (
 // VSchema change does. A difference in spelling alone refuses too, which only
 // ever sends the operator back to review.
 func memberWorkDifference(a, b *storage.Plan) workDifference {
-	if !slices.EqualFunc(a.FlatDDLChanges(), b.FlatDDLChanges(), sameStatement) || !sameShardChanges(a.Shards, b.Shards, sameStatement) {
-		return workStatements
-	}
-	if !slices.EqualFunc(a.FlatDDLChanges(), b.FlatDDLChanges(), sameObjects) || !sameShardChanges(a.Shards, b.Shards, sameObjects) {
-		return workObjects
-	}
-	if !slices.EqualFunc(a.FlatDDLChanges(), b.FlatDDLChanges(), sameTableChange) || !sameShardChanges(a.Shards, b.Shards, sameTableChange) {
-		return workExecutionMode
-	}
-	if !slices.EqualFunc(a.FlatDDLChanges(), b.FlatDDLChanges(), sameUnsafeVerdict) || !sameShardChanges(a.Shards, b.Shards, sameUnsafeVerdict) {
-		return workUnsafe
+	for _, field := range []struct {
+		same       func(x, y storage.TableChange) bool
+		difference workDifference
+	}{{sameStatement, workStatements}, {sameObjects, workObjects}, {sameTableChange, workExecutionMode}, {sameUnsafeVerdict, workUnsafe}} {
+		if !slices.EqualFunc(a.FlatDDLChanges(), b.FlatDDLChanges(), field.same) || !sameShardChanges(a.Shards, b.Shards, field.same) {
+			return field.difference
+		}
 	}
 	if !slices.Equal(a.FinalizerNamespaces(), b.FinalizerNamespaces()) {
 		return workFinalizer

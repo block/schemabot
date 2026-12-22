@@ -56,7 +56,7 @@ func TestSelectRolloutMember_UnknownTargetListsValidTargets(t *testing.T) {
 	require.ErrorAs(t, err, &selErr)
 	assert.Equal(t, []string{"payments-001", "payments-002", "payments-003"}, selErr.Valid)
 	assert.Empty(t, selErr.Matches)
-	assert.Equal(t, `target "payments-009" is not a rollout member of database "payments" environment "production"; valid targets: payments-001, payments-002, payments-003`, err.Error())
+	assert.Equal(t, `target "payments-009" is not a rollout member of database "payments" environment "production". Valid targets: payments-001, payments-002, payments-003`, err.Error())
 }
 
 func TestSelectRolloutMember_LongTargetListIsCapped(t *testing.T) {
@@ -102,7 +102,7 @@ func TestSelectRolloutMember_SingleTargetEnvironment(t *testing.T) {
 
 	_, err = selectRolloutMember("orders", "production", members, "orders-replica")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "valid targets: orders-main")
+	assert.Contains(t, err.Error(), "Valid targets: orders-main")
 }
 
 // narrowingServerConfig routes payments/production to three targets behind
