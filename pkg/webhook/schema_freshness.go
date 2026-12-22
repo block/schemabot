@@ -112,6 +112,15 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 	paths, peerOfPath := baseFreshnessPaths(schema, sharedSchemaPeers)
 	changed, changedLinkTargets, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, prInfo.HeadSHA, paths)
 	if err != nil && len(changed) == 0 {
+		if run, cancelled := runCancelled(ctx); cancelled {
+			// Every caller retries a gate error, and the durable driver
+			// re-drives a cancelled run, whose answer is the command's. A
+			// rejection posted here would precede that answer.
+			h.logger.Warn("base schema freshness check stopped because the command's run was cancelled; posting no rejection, because the durable driver re-drives the command",
+				"repo", repo, "pr", pr, "environment", environment, "database", schema.Database, "database_type", schema.Type,
+				"action", action, "cause", context.Cause(run), "error", err)
+			return false, fmt.Errorf("base schema freshness gate compare %s against %s tip for %s#%d: run cancelled: %w", schema.SchemaPath, prInfo.BaseRef, repo, pr, err)
+		}
 		h.logger.Error("apply stopped: could not verify base schema freshness",
 			"repo", repo,
 			"pr", pr,
@@ -280,7 +289,7 @@ func (h *Handler) compareBaseSchemas(ctx context.Context, client *ghclient.Insta
 	prInfo, err := client.FetchPullRequest(ctx, repo, pr)
 	if err != nil {
 		for headSHA, envs := range envsByHead {
-			report("plan comment will say the base branch could not be checked for newer schema changes: fetch PR failed; apply checks again before it runs",
+			report("plan comment will say the base branch could not be checked for newer schema changes: fetch PR failed. Apply checks again before it runs",
 				append(baseSchemaLogAttrs(repo, pr, headSHA, envs, schemas), "error", err)...)
 			unverified("", envs)
 		}
@@ -302,7 +311,7 @@ func (h *Handler) compareBaseSchemas(ctx context.Context, client *ghclient.Insta
 		// files to merge are.
 		changed, _, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, headSHA, paths)
 		if err != nil && len(changed) == 0 {
-			report("plan comment will say the base branch could not be checked for newer schema changes; apply checks again before it runs",
+			report("plan comment will say the base branch could not be checked for newer schema changes. Apply checks again before it runs",
 				append(logAttrs, "error", err)...)
 			unverified(prInfo.BaseRef, envs)
 			continue
@@ -317,7 +326,7 @@ func (h *Handler) compareBaseSchemas(ctx context.Context, client *ghclient.Insta
 			if err != nil && len(envChanged) == 0 {
 				// A later path failed to read before this environment's paths
 				// were all checked, so nothing proves it current.
-				report("plan comment will say the base branch could not be checked for newer schema changes: a schema path failed to read; apply checks again before it runs",
+				report("plan comment will say the base branch could not be checked for newer schema changes: a schema path failed to read. Apply checks again before it runs",
 					append(logAttrs, "environment", env, "error", err)...)
 				unverified(prInfo.BaseRef, []string{env})
 				continue
@@ -329,7 +338,7 @@ func (h *Handler) compareBaseSchemas(ctx context.Context, client *ghclient.Insta
 					// failed to read; the branch is stale either way.
 					attrs = append(attrs, "unchecked_paths_error", err)
 				}
-				report("plan is of a branch missing newer schema changes from its base branch; the plan comment says so and apply is blocked until the branch has them", attrs...)
+				report("plan is of a branch missing newer schema changes from its base branch. The plan comment says so and apply is blocked until the branch has them", attrs...)
 			}
 			results[env] = &templates.BaseSchemaData{BaseBranch: prInfo.BaseRef, ChangedPaths: envChanged}
 		}

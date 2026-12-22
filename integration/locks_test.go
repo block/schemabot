@@ -601,7 +601,7 @@ CREATE TABLE users (
 		)
 		assert.Error(t, err, "expected a forced unlock of another owner's lock to be refused without -y")
 		assertContains(t, out, "cli:otheruser@othermachine")
-		assertContains(t, out, "add -y to release it without asking")
+		assertContains(t, out, "Add -y to release it without asking")
 		assert.NotContains(t, out, "Force released lock")
 	})
 

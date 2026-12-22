@@ -6,15 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -44,6 +41,7 @@ func setupFakeGitHubForReviewGate(
 	// PR info
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
+			AuthorAssociation: new("MEMBER"),
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: new("abc123"),
@@ -149,7 +147,7 @@ func setupFakeGitHubForReviewGate(
 	// Blob content
 	mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/", func(w http.ResponseWriter, r *http.Request) {
 		sha := r.URL.Path[len("/repos/octocat/hello-world/git/blobs/"):]
-		c, ok := blobContents[sha] //nolint:staticcheck // c is used via new() generic helper
+		c, ok := blobContents[sha]
 		if !ok {
 			http.NotFound(w, r)
 			return
@@ -158,7 +156,7 @@ func setupFakeGitHubForReviewGate(
 			Encoding: new("base64"),
 		}
 		resp.SHA = new(sha)
-		resp.Content = new(base64.StdEncoding.EncodeToString([]byte(c)))
+		resp.Content = base64.StdEncoding.EncodeToString([]byte(c))
 		resp.Size = new(len(c))
 		_ = json.NewEncoder(w).Encode(resp)
 	})
@@ -246,12 +244,7 @@ func TestE2EApplyBlockedByReviewGate(t *testing.T) {
 	svc := setupE2EService(t, dbName)
 	enableReviewPolicy(t, svc, dbName, []string{"bob"}, nil)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -264,11 +257,7 @@ func TestE2EApplyBlockedByReviewGate(t *testing.T) {
 		nil, // no reviews
 	)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -299,12 +288,7 @@ func TestE2EApplyProceedsWithApproval(t *testing.T) {
 	svc := setupE2EService(t, dbName)
 	enableReviewPolicy(t, svc, dbName, []string{"bob"}, nil)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -323,11 +307,7 @@ func TestE2EApplyProceedsWithApproval(t *testing.T) {
 		},
 	)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -357,12 +337,7 @@ func TestE2EApplyBlockedBySelfApproval(t *testing.T) {
 	svc := setupE2EService(t, dbName)
 	enableReviewPolicy(t, svc, dbName, []string{"testuser", "bob"}, nil)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -381,11 +356,7 @@ func TestE2EApplyBlockedBySelfApproval(t *testing.T) {
 		},
 	)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -412,12 +383,7 @@ func TestE2EApplyNoCodeownersFile_Blocked(t *testing.T) {
 	svc := setupE2EService(t, dbName)
 	enableReviewPolicy(t, svc, dbName, []string{"bob"}, nil)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -430,11 +396,7 @@ func TestE2EApplyNoCodeownersFile_Blocked(t *testing.T) {
 		nil,
 	)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -462,12 +424,7 @@ func TestE2EApplyNoCodeownersFile_Approved(t *testing.T) {
 	svc := setupE2EService(t, dbName)
 	enableReviewPolicy(t, svc, dbName, []string{"bob"}, nil)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -486,11 +443,7 @@ func TestE2EApplyNoCodeownersFile_Approved(t *testing.T) {
 		},
 	)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -518,12 +471,7 @@ func TestE2EApplyTeamSlugApproval(t *testing.T) {
 	svc := setupE2EService(t, dbName)
 	enableReviewPolicy(t, svc, dbName, nil, []string{"octocat/dba-team"})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -548,11 +496,7 @@ func TestE2EApplyTeamSlugApproval(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"state": "active", "role": "member"})
 	})
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -581,12 +525,7 @@ func TestE2EApplyTeamSlugBlocked(t *testing.T) {
 	svc := setupE2EService(t, dbName)
 	enableReviewPolicy(t, svc, dbName, nil, []string{"octocat/dba-team"})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -615,11 +554,7 @@ func TestE2EApplyTeamSlugBlocked(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "slug": "dba-team"})
 	})
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -650,12 +585,7 @@ func TestE2EApplyCodeownersOptIn(t *testing.T) {
 	svc.Config().ReviewPolicy.IncludeDatabaseOperators = new(false)
 	svc.Config().ReviewPolicy.IncludeCodeowners = true
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -673,11 +603,7 @@ func TestE2EApplyCodeownersOptIn(t *testing.T) {
 		},
 	)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -704,12 +630,7 @@ func TestE2EApplyReviewGateDisabled(t *testing.T) {
 	dbName := "webhook_review_gate_off"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -722,11 +643,7 @@ func TestE2EApplyReviewGateDisabled(t *testing.T) {
 		nil,             // no reviews
 	)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",

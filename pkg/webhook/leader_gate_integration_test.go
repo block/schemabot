@@ -19,7 +19,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -27,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -96,10 +95,11 @@ func mockLeaderPRHead(mux *http.ServeMux, headSHA string) {
 func mockLeaderPRHeadWithState(mux *http.ServeMux, headSHA, state string) {
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			State: &state,
-			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: &headSHA},
-			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User:  &gh.User{Login: new("testuser")},
+			AuthorAssociation: new("MEMBER"),
+			State:             &state,
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: &headSHA},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
 		})
 	})
 }
@@ -198,12 +198,7 @@ func collectAggregate(t *testing.T, checkRuns chan checkRunCapture, wantName str
 func TestE2ELeaderPassesOnTrustedSuccessfulParticipant(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -253,12 +248,7 @@ func TestE2ELeaderPassesOnTrustedSuccessfulParticipant(t *testing.T) {
 func TestE2ELeaderBlocksOnMissingParticipantCheck(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -301,12 +291,7 @@ func TestE2ELeaderBlocksOnParticipantFileRenamedOutOfItsPaths(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
-			t.Cleanup(server.Close)
-
-			client := gh.NewClient(nil)
-			client.BaseURL, _ = url.Parse(server.URL + "/")
+			mux, client := newFakeGitHub(t)
 
 			const headSHA = "abc123"
 			mockLeaderPRHead(mux, headSHA)
@@ -372,12 +357,7 @@ func TestE2ELeaderRefoldExpectsNoParticipantForARenameTheDefaultBranchHolds(t *t
 	config.AllowedEnvironments = nil
 	svc := setupE2EServiceWithConfig(t, config)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	previous, current := tenantBSchemaDir+"/users.sql", "archive/users.sql"
@@ -436,12 +416,7 @@ func TestE2ELeaderRefoldSettlesAggregateWhenDefaultBranchAcquiresTheRename(t *te
 			config.AllowedEnvironments = nil
 			svc := setupE2EServiceWithConfig(t, config)
 
-			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
-			t.Cleanup(server.Close)
-
-			client := gh.NewClient(nil)
-			client.BaseURL, _ = url.Parse(server.URL + "/")
+			mux, client := newFakeGitHub(t)
 
 			const repo, headSHA = "octocat/hello-world", "abc123"
 			previous, current := tenantBSchemaDir+"/users.sql", "archive/users.sql"
@@ -534,12 +509,7 @@ func TestE2ELeaderPlanCommandExpectsNoParticipantForADeletionTheDefaultBranchHol
 	config.AllowedEnvironments = nil
 	svc := setupE2EServiceWithConfig(t, config)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -623,11 +593,7 @@ func TestE2ELeaderPlanCommandKeepsFoldingAParticipantRunOnTheHead(t *testing.T) 
 			config := leaderRepoConfig()
 			config.AllowedEnvironments = nil
 			svc := setupE2EServiceWithConfig(t, config)
-			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
-			t.Cleanup(server.Close)
-			client := gh.NewClient(nil)
-			client.BaseURL, _ = url.Parse(server.URL + "/")
+			mux, client := newFakeGitHub(t)
 
 			const headSHA = "abc123"
 			mockLeaderPRHead(mux, headSHA)
@@ -689,11 +655,7 @@ func TestE2EParticipantPlanCommandStaysSilentForADeletionTheDefaultBranchHolds(t
 			"orders": {Type: "mysql", AllowedRepos: []string{"octocat/hello-world"}, AllowedDirs: []string{tenantBSchemaDir}},
 		},
 	})
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -757,11 +719,7 @@ func TestE2ELeaderNoManagedSchemaPathReadsUnscopedParticipantRunOnlyWhenUnscoped
 				wantAggregates = []string{"SchemaBot"}
 			}
 			svc := setupE2EServiceWithConfig(t, config)
-			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
-			t.Cleanup(server.Close)
-			client := gh.NewClient(nil)
-			client.BaseURL, _ = url.Parse(server.URL + "/")
+			mux, client := newFakeGitHub(t)
 
 			const headSHA = "abc123"
 			mockLeaderPRHead(mux, headSHA)
@@ -885,11 +843,7 @@ func TestE2ELeaderPlanCommandFailsWhenTheDefaultBranchComparisonFails(t *testing
 	config.AllowedEnvironments = nil
 	svc := setupE2EServiceWithConfig(t, config)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	comments := mockPlanCommandComparisonFailure(t, mux, "abc123")
 	mockParticipantCheckRuns(mux, nil)
@@ -914,11 +868,7 @@ func TestE2EPlanCommandWithoutAggregateRoleSkipsTheDefaultBranchComparison(t *te
 		Repos: map[string]api.RepoConfig{"octocat/hello-world": {}},
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	comments := mockPlanCommandComparisonFailure(t, mux, "abc123")
 	checkRuns := captureLeaderCheckRuns(mux)
@@ -948,11 +898,7 @@ func TestE2ELeaderBlocksOnConfigRenamedOutWhenDestinationMatchesDefault(t *testi
 	config.AllowedEnvironments = nil
 	svc := setupE2EServiceWithConfig(t, config)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	previous, current := tenantBSchemaDir+"/schemabot.yaml", "archive/schemabot.yaml"
@@ -1055,11 +1001,7 @@ func TestE2ELeaderKeepsFoldingAParticipantRunOnTheHeadAfterTheDefaultBranchAcqui
 			config := leaderRepoConfig()
 			config.AllowedEnvironments = nil
 			svc := setupE2EServiceWithConfig(t, config)
-			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
-			t.Cleanup(server.Close)
-			client := gh.NewClient(nil)
-			client.BaseURL, _ = url.Parse(server.URL + "/")
+			mux, client := newFakeGitHub(t)
 
 			const repo, headSHA = "octocat/hello-world", "abc123"
 			previous, current := tenantBSchemaDir+"/users.sql", "archive/users.sql"
@@ -1243,11 +1185,7 @@ func TestE2EScopedLeaderKeepsFoldingAParticipantRunOnTheHeadAfterTheDefaultBranc
 				cfg.EnvironmentOrder = tt.environmentOrder
 			}
 			svc := setupE2EServiceWithConfig(t, cfg)
-			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
-			t.Cleanup(server.Close)
-			client := gh.NewClient(nil)
-			client.BaseURL, _ = url.Parse(server.URL + "/")
+			mux, client := newFakeGitHub(t)
 
 			const repo, headSHA = "octocat/hello-world", "abc123"
 			previous, current := tenantBSchemaDir+"/users.sql", "archive/users.sql"
@@ -1353,12 +1291,7 @@ func TestE2EScopedLeaderKeepsFoldingAParticipantRunOnTheHeadAfterTheDefaultBranc
 func TestE2ELeaderBlocksOnInProgressParticipant(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -1398,12 +1331,7 @@ func TestE2ELeaderBlocksOnInProgressParticipant(t *testing.T) {
 func TestE2ELeaderBlocksOnUntrustedParticipantApp(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -1450,12 +1378,7 @@ func TestE2ELeaderRefoldSkippedForNonLeaderRepo(t *testing.T) {
 		},
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	// Any check-run POST here is a failure — a non-leader must not fold.
 	checkRuns := captureLeaderCheckRuns(mux)
@@ -1483,12 +1406,7 @@ func TestE2ELeaderRefoldSkippedForNonLeaderRepo(t *testing.T) {
 func TestE2ELeaderRefoldSkippedForOwnAggregateCheck(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	checkRuns := captureLeaderCheckRuns(mux)
 
@@ -1535,12 +1453,7 @@ func mockLeaderRepositoryWithoutConfig(t *testing.T, mux *http.ServeMux, headSHA
 func TestE2ELeaderNonSchemaPRTouchingParticipantPathBlocks(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -1578,12 +1491,7 @@ func TestE2ELeaderNonSchemaPRTouchingParticipantPathBlocks(t *testing.T) {
 func TestE2ELeaderRefoldsWhenParticipantReportsAfterFirstFold(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -1681,12 +1589,7 @@ func TestE2ELeaderRefoldsWhenParticipantReportsAfterFirstFold(t *testing.T) {
 func TestE2ELeaderNonSchemaPROutsideParticipantPathsPasses(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -1735,12 +1638,7 @@ func participantRefoldAttemptCount(h *Handler, repo string, pr int) (int, bool) 
 func TestE2ELeaderBrokenRefoldArmsAnotherAttempt(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	// No PR endpoint is registered, so the re-fold's head fetch fails.
 	checkRuns := captureLeaderCheckRuns(mux)
@@ -1765,12 +1663,7 @@ func TestE2ELeaderBrokenRefoldArmsAnotherAttempt(t *testing.T) {
 func TestE2ELeaderRefoldSkipsClosedPR(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	mockLeaderPRHeadWithState(mux, "abc123", "closed")
 	checkRuns := captureLeaderCheckRuns(mux)
@@ -1804,12 +1697,7 @@ func TestE2ELeaderRefoldSkipsClosedPR(t *testing.T) {
 func TestE2ELeaderParticipantSchemaWithDiscoverableConfigFoldsInsteadOfPlanning(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, leaderRepoConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := gh.NewClient(nil)
-	client.BaseURL, _ = url.Parse(server.URL + "/")
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)

@@ -117,7 +117,7 @@ func TestWatchModel_GivesUpAfterConsecutiveRetryableFailures(t *testing.T) {
 	assert.IsType(t, tea.QuitMsg{}, cmd())
 	assert.Equal(t, maxConsecutiveProgressFailures, model.consecutiveErrors)
 	assert.Equal(t, progressGiveUpMessage(scriptedApplyID, "staging", maxConsecutiveProgressFailures)+": "+failure.errorMsg, model.errorMsg)
-	assert.Contains(t, model.errorMsg, "could not fetch progress for apply "+scriptedApplyID+" after 10 consecutive attempts; this watch does not affect the apply")
+	assert.Contains(t, model.errorMsg, "could not fetch progress for apply "+scriptedApplyID+" after 10 consecutive attempts. This watch does not affect the apply")
 	assert.Equal(t, state.Apply.Running, model.state, "the last known state is kept on screen")
 }
 
@@ -444,7 +444,7 @@ func TestWatchModel_MultiDeploymentCutoverFollowsDeferCutover(t *testing.T) {
 	}
 
 	automatic := render(nil)
-	assert.Contains(t, automatic, "SchemaBot will run the cutover for us-east next — no action needed.")
+	assert.Contains(t, automatic, "SchemaBot will run the cutover for us-east next. No action is needed.")
 	assert.NotContains(t, automatic, "schemabot cutover")
 
 	deferred := render(map[string]string{"defer_cutover": "true"})
@@ -455,8 +455,7 @@ func TestWatchModel_MultiDeploymentCutoverFollowsDeferCutover(t *testing.T) {
 // A failed or stopped multi-target rollout ends the watch view on the one
 // command that recovers it, as the progress output does, with the recovery
 // guidance said once rather than repeated in a banner beneath the command.
-// The retry's label carries the fact that decides whether to retry: a new
-// apply plans again from the live schema and runs only what is not applied yet.
+// The retry's label says what to fix before running it.
 func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
 	setColors(t, true)
 	render := func(applyState, failedOpState string) string {
@@ -478,8 +477,8 @@ func TestWatchModel_MultiTargetRolloutEndsOnItsRecoveryCommand(t *testing.T) {
 	failed := render(state.Apply.Failed, state.ApplyOperation.Failed)
 	assert.True(t, strings.HasSuffix(failed, "schemabot apply -s <schema_dir> -e production"+templates.ANSIReset()+"\n\n"),
 		"the retry command closes the view:\n%s", failed)
-	assert.Contains(t, failed, "To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:\n")
-	assert.Equal(t, 1, strings.Count(failed, "plans again from the live schema and runs only what is not applied yet"), "the retry guidance is said once:\n%s", failed)
+	assert.Contains(t, failed, "After you fix the error above, retry with:\n")
+	assert.Equal(t, 1, strings.Count(failed, "After you fix the error above"), "the retry guidance is said once:\n%s", failed)
 
 	stopped := render(state.Apply.Stopped, state.ApplyOperation.Stopped)
 	assert.True(t, strings.HasSuffix(stopped, "schemabot start apply-rollout-end -e production"+templates.ANSIReset()+"\n\n"),

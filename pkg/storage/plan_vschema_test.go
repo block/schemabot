@@ -120,7 +120,7 @@ func TestPlanUnsafeVSchemaChanges(t *testing.T) {
 		require.Len(t, changes, 1)
 		assert.Equal(t, "payments", changes[0].Namespace)
 		assert.Contains(t, changes[0].Reason, "does not record whether this VSchema change removes or mutates vindexes or routing entries")
-		assert.Contains(t, changes[0].Reason, "re-plan")
+		assert.Contains(t, changes[0].Reason, "Re-plan")
 	})
 
 	t.Run("metadata without vschema document fails closed", func(t *testing.T) {
@@ -138,7 +138,7 @@ func TestPlanUnsafeVSchemaChanges(t *testing.T) {
 		require.Len(t, changes, 1)
 		assert.Equal(t, "payments", changes[0].Namespace)
 		assert.Contains(t, changes[0].Reason, "records VSchema change-metadata for this namespace but no desired VSchema document")
-		assert.Contains(t, changes[0].Reason, "re-plan")
+		assert.Contains(t, changes[0].Reason, "Re-plan")
 	})
 
 	t.Run("undecodable deletions and mutations each fail closed", func(t *testing.T) {
@@ -177,7 +177,7 @@ func TestPlanUnsafeVSchemaChanges(t *testing.T) {
 		require.Len(t, changes, 2)
 		assert.Equal(t, "payments", changes[0].Namespace)
 		assert.Contains(t, changes[0].Reason, "VSchema deletions were recorded on this plan but could not be decoded")
-		assert.Contains(t, changes[0].Reason, "re-plan")
+		assert.Contains(t, changes[0].Reason, "Re-plan")
 		assert.Equal(t, "changing vindex user_idx type re-computes keyspace ids", changes[1].Reason)
 	})
 
@@ -197,7 +197,7 @@ func TestPlanUnsafeVSchemaChanges(t *testing.T) {
 		require.Len(t, changes, 1)
 		assert.Equal(t, "payments", changes[0].Namespace)
 		assert.Contains(t, changes[0].Reason, "VSchema mutations were recorded on this plan but could not be decoded")
-		assert.Contains(t, changes[0].Reason, "re-plan")
+		assert.Contains(t, changes[0].Reason, "Re-plan")
 	})
 
 	t.Run("namespaces without vschema changes are skipped", func(t *testing.T) {

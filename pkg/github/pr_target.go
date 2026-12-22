@@ -5,24 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/block/schemabot/pkg/metrics"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 )
-
-// pullRequestWithStack preserves native stack metadata not yet modeled by go-github.
-// Read it in the same request as the direct base so the two describe one snapshot.
-type pullRequestWithStack struct {
-	gh.PullRequest
-	Stack *struct {
-		Base struct {
-			Ref string `json:"ref"`
-		} `json:"base"`
-	} `json:"stack"`
-}
 
 // EffectiveTarget resolves the ultimate target of a native stack, or the direct
 // base of an ordinary PR. Incomplete metadata is uncertainty, never exclusion.
@@ -169,7 +157,7 @@ func (ic *InstallationClient) fetchRequiredChecks(ctx context.Context, repo, bra
 	for page := 1; page != 0; {
 		var resp *gh.Response
 		rules, err := retryGitHubUnavailableRead(ctx, ic, metrics.GitHubOperationFetchBranchRules, "read active branch rules", []any{"repo", repo, "branch", branch, "page", page}, func(ctx context.Context) (*gh.BranchRules, error) {
-			rules, rulesResp, err := ic.client.Repositories.GetRulesForBranch(ctx, owner, name, url.PathEscape(branch), &gh.ListOptions{Page: page, PerPage: 100})
+			rules, rulesResp, err := ic.client.Repositories.ListRulesForBranch(ctx, owner, name, branch, &gh.ListOptions{Page: page, PerPage: 100})
 			resp = rulesResp
 			return rules, classifyGitHubAPIError(err)
 		})

@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -334,35 +335,68 @@ func TestRenderFailureLogsSanitizesGroupHeadings(t *testing.T) {
 // summary itself. The budget has to cover more than the lines — the headings,
 // the blank line between each pair of groups, and the omission note, all of
 // which grow with the number of groups — so this sweeps the shapes rather
-// than checking one.
+// than checking one. Each fan-out width and budget runs as its own parallel
+// subtest: the sweep is CPU-bound, and every line it renders goes through the
+// redaction patterns, which the race detector slows by an order of magnitude.
 func TestRenderFailureLogsNeverExceedsItsBudget(t *testing.T) {
 	at := time.Date(2026, 7, 12, 16, 32, 1, 0, time.UTC)
 	for _, groupCount := range []int{1, 2, 3, 8, 40, 300} {
-		for _, labelLen := range []int{0, 13, 200} {
-			for _, entries := range []int{1, 7} {
-				for _, messageLen := range []int{0, 40, 300} {
-					for _, available := range []int{MinFailureLogsSectionChars, 600, 4096, GitHubIssueCommentMaxChars} {
-						groups := make([]LogGroupData, groupCount)
-						for i := range groups {
-							lines := make([]LogEntryData, entries)
-							for j := range lines {
-								lines[j] = LogEntryData{CreatedAt: at, Level: "info", Message: strings.Repeat("x", messageLen)}
+		for _, available := range []int{MinFailureLogsSectionChars, 600, 4096, GitHubIssueCommentMaxChars} {
+			t.Run(fmt.Sprintf("groups=%d/available=%d", groupCount, available), func(t *testing.T) {
+				t.Parallel()
+				for _, labelLen := range []int{0, 13, 200} {
+					for _, entries := range []int{1, 7, 200} {
+						for _, messageLen := range []int{0, 40, 300} {
+							groups := make([]LogGroupData, groupCount)
+							for i := range groups {
+								lines := make([]LogEntryData, entries)
+								for j := range lines {
+									lines[j] = LogEntryData{CreatedAt: at, Level: "info", Message: strings.Repeat("x", messageLen)}
+								}
+								groups[i] = LogGroupData{
+									Label:    strings.Repeat("r", labelLen) + string(rune('a'+i%26)),
+									Entries:  lines,
+									HasOlder: i%2 == 0,
+								}
 							}
-							groups[i] = LogGroupData{
-								Label:    strings.Repeat("r", labelLen) + string(rune('a'+i%26)),
-								Entries:  lines,
-								HasOlder: i%2 == 0,
-							}
+							rendered := RenderFailureLogs(groups, available)
+							require.LessOrEqual(t, len(rendered), available,
+								"label=%d entries=%d message=%d", labelLen, entries, messageLen)
 						}
-						rendered := RenderFailureLogs(groups, available)
-						require.LessOrEqual(t, len(rendered), available,
-							"groups=%d label=%d entries=%d message=%d available=%d",
-							groupCount, labelLen, entries, messageLen, available)
 					}
 				}
-			}
+			})
 		}
 	}
+}
+
+// An account's share keeps its newest lines that fit, oldest first, and counts
+// the rest as dropped. When the newest line alone outgrows the share, it is
+// truncated to fit and every older line is dropped.
+func TestRecentLogLinesWithinBudgetKeepsTheNewestThatFit(t *testing.T) {
+	at := time.Date(2026, 7, 12, 16, 0, 0, 0, time.UTC)
+	entries := make([]LogEntryData, 10)
+	for i := range entries {
+		entries[i] = LogEntryData{CreatedAt: at.Add(time.Duration(i) * time.Second), Level: "info", Message: "step"}
+	}
+	lineLen := len(formatLogEntryLine(entries[0]))
+
+	lines, dropped := recentLogLinesWithinBudget(entries, 3*(lineLen+1))
+	assert.Equal(t, []string{
+		formatLogEntryLine(entries[7]),
+		formatLogEntryLine(entries[8]),
+		formatLogEntryLine(entries[9]),
+	}, lines)
+	assert.Equal(t, 7, dropped)
+
+	entries[9].Message = strings.Repeat("x", 500)
+	budget := 200
+	lines, dropped = recentLogLinesWithinBudget(entries, budget)
+	require.Len(t, lines, 1)
+	assert.True(t, strings.HasPrefix(lines[0], "2026-07-12 16:00:09 UTC"), "the newest line is the one kept: %q", lines[0])
+	assert.True(t, strings.HasSuffix(lines[0], "…"), "the kept line is truncated: %q", lines[0])
+	assert.LessOrEqual(t, len(lines[0])+1, budget)
+	assert.Equal(t, 9, dropped)
 }
 
 // FoldGroups is the fold's plan, and RenderFailureLogs renders that plan and

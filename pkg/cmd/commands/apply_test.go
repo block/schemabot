@@ -244,7 +244,7 @@ func TestApplyCmd_ExecutablePrimaryStillPromptsAndApplies(t *testing.T) {
 	out := stripAnsi(captureStdout(func() { runErr = cmd.Run(t.Context(), &Globals{Endpoint: endpoint}) }))
 
 	require.NoError(t, runErr)
-	assertBefore(t, out, "CREATE TABLE users (id BIGINT PRIMARY KEY);", "Do you want to apply these changes?")
+	assertBefore(t, out, "CREATE TABLE `users` (\n           `id` bigint PRIMARY KEY\n       );", "Do you want to apply these changes?")
 	recorded.mu.Lock()
 	defer recorded.mu.Unlock()
 	assert.Equal(t, []string{"/api/plan", "/api/status", "/api/locks/testdb/mysql", "/api/locks/acquire", "/api/apply"}, recorded.paths)
@@ -301,7 +301,7 @@ func TestApplyCmd_BlockedPrimaryRefusalListsEachCause(t *testing.T) {
 				assert.Empty(t, out)
 			} else {
 				assert.EqualError(t, runErr, "nothing was applied, because the engine refuses to execute 1 change (listed above). Make the fix its reason names, then plan again.")
-				assert.Contains(t, out, "ALTER TABLE `users` DROP PRIMARY KEY")
+				assert.Contains(t, out, "ALTER TABLE `users`\n           DROP PRIMARY KEY;")
 				assert.Contains(t, out, "  - users: dropping primary key is not supported. Direct execution only changes tables up to 1,000,000 rows.\n"+
 					"    - the target denies a grant the kill needs: grant it PROCESS, then plan again", "the list the error points at")
 			}

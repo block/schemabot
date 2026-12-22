@@ -6,40 +6,43 @@ import (
 	"strings"
 
 	"github.com/block/schemabot/pkg/api"
-	"github.com/block/schemabot/pkg/checkstate"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// enforceOpenPR rejects apply-family commands on closed PRs, merged or not.
-// An abandoned PR's schema changes can never merge, so applying them would
-// push schema to the target database from code with no path to the base
-// branch; a merged PR's timeline is no longer the driving surface for new
-// applies. In both cases the PR's close-time lock cleanup has already run, so
-// a lock acquired by the apply would be orphaned until a manual unlock. The
-// rejection copy distinguishes the two so the operator gets recovery guidance
-// that is actually possible (a merged PR cannot be reopened). Rollback and
-// unlock stay available on PRs closed without merging: they are the recovery
-// paths for an apply that ran while the PR was open. Rollback is refused on a
-// merged PR (see enforceRollbackPRNotMerged), and unlock stays available there
-// so a lock the merge left behind can still be released.
+// enforcePRReadyToApply refuses an apply-family command when GitHub reports
+// the PR closed, merged or not, or a draft (api.PullRequest.NotReadyToApply).
+// A closed PR's close-time lock cleanup has already run, so a lock the apply
+// took would be orphaned until a manual unlock. The refusal tells a merged PR
+// from an abandoned one, so its recovery guidance is actually possible (a
+// merged PR cannot be reopened); a draft's author marks it ready and runs the
+// command again. Rollback and unlock stay available on PRs closed without
+// merging: they are the recovery paths for an apply that ran while the PR was
+// open. Rollback is refused on a merged PR (see enforceRollbackPRNotMerged),
+// and unlock stays available there so a lock the merge left behind can still
+// be released.
 //
 // A PR fetch failure stops the command (fail closed) and is returned as an
 // error, not a block: the PR state could not be verified, so the outcome is
 // not the command's answer and a durable driver may re-drive it. blocked is
-// true only for a verified closed PR. suppressRetryComments silences the
+// true only for a PR verified closed or draft. suppressRetryComments silences the
 // evaluation-failure comment on durable attempts, where the driver retries
 // and posts the single terminal answer instead; merit blocks always comment
 // because they are the command's answer.
 //
+// It returns the PR it fetched, so a caller with more gates to run, such as
+// enforcePRMayApply's trust check, judges the same fresh read instead of
+// fetching again.
+//
 // This is a safety re-check, so it bypasses the request-scoped PR-info cache:
 // discovery earlier in the same delivery may have cached the PR as open, and a
-// close landing between discovery and this gate must still block the apply.
-func (h *Handler) enforceOpenPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
-	prInfo, err := client.FetchPullRequestNoCache(ctx, repo, pr)
+// close, or a conversion to draft, landing between discovery and this gate
+// must still block the apply.
+func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, requestedBy string, suppressRetryComments bool) (prInfo *ghclient.PullRequestInfo, blocked bool, err error) {
+	prInfo, err = client.FetchPullRequestNoCache(ctx, repo, pr)
 	if err != nil {
-		h.logger.Error("failed to fetch PR state for the closed-PR apply gate; stopping the command",
+		h.logger.Error("failed to fetch PR state for the closed- and draft-PR apply gate; stopping the command",
 			"repo", repo, "pr", pr, "environment", environment, "command", commandName, "error", err)
 		// The raw error can carry internal detail (hosts, headers, newlines)
 		// that must not render in PR markdown; operators triage from the log
@@ -47,14 +50,63 @@ func (h *Handler) enforceOpenPR(ctx context.Context, client *ghclient.Installati
 		if !suppressRetryComments {
 			h.postCommandError(repo, pr, installationID, commandName, environment, requestedBy, "Could not verify the pull request state, so the command was blocked. Retry, and see server logs if it persists.")
 		}
-		return false, fmt.Errorf("closed-PR gate fetch PR %s#%d: %w", repo, pr, err)
+		return nil, false, fmt.Errorf("ready-to-apply gate fetch PR %s#%d: %w", repo, pr, err)
 	}
-	if !prInfo.IsClosed() {
-		return false, nil
+	return prInfo, h.refusePRNotReadyToApply(repo, pr, installationID, prInfo, commandName, environment, requestedBy), nil
+}
+
+// refusePRNotReadyToApply answers an apply from a PR that GitHub reports closed
+// or draft: it logs the refusal, posts the matching comment, and returns true.
+// It reads only the snapshot it is given, so the apply path can hold the final
+// PR read it takes after re-planning to the same rule as the command gate
+// (AZ-15): a PR closed or turned back to a draft while the re-plan ran must
+// not start the apply.
+func (h *Handler) refusePRNotReadyToApply(repo string, pr int, installationID int64, prInfo *ghclient.PullRequestInfo, commandName, environment, requestedBy string) bool {
+	notReady := pullRequestFacts(prInfo).NotReadyToApply()
+	switch notReady {
+	case api.PRReady:
+		return false
+	case api.PRDraft:
+		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedDraftPR(environment, requestedBy))
+	default:
+		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedClosedPR(environment, requestedBy, notReady == api.PRMerged))
 	}
-	h.logger.Info("apply command rejected: PR is closed",
-		"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy, "merged", prInfo.Merged)
-	h.postComment(repo, pr, installationID, templates.RenderApplyBlockedClosedPR(environment, requestedBy, prInfo.Merged))
+	h.logger.Info("apply command rejected: PR is not open and ready for review",
+		"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy, "pr_state", string(notReady))
+	return true
+}
+
+// enforcePRMayApply runs, in order, the gates every apply and apply-confirm
+// command passes before anything is planned: the PR is open and ready for
+// review (AZ-15), the commenter may run the command, and the PR comes from a
+// source the repository trusts (AZ-16). It reads the PR fresh from GitHub
+// once, so a close or a conversion to draft that lands after discovery still
+// blocks the command.
+//
+// A failure to verify any gate stops the command and is returned as an error,
+// not a block, so a durable driver may re-drive it. blocked is true only when
+// a gate refused and answered the command. suppressRetryComments silences the
+// verification-failure comments on durable attempts; refusals always comment
+// because they are the command's answer.
+func (h *Handler) enforcePRMayApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, database, dbType, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
+	prInfo, blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, commandName, environment, requestedBy, suppressRetryComments)
+	if err != nil || blocked {
+		return blocked, err
+	}
+	blocked, err = h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, commandName, suppressRetryComments)
+	if err != nil {
+		return false, fmt.Errorf("actor authorization gate: %w", err)
+	}
+	if blocked || pullRequestFacts(prInfo).FromTrustedSource() {
+		return blocked, nil
+	}
+	// The PR's schema files come from someone who cannot write to the
+	// repository, so SchemaBot runs them against a database only after the
+	// change is pushed to a branch of the repository.
+	h.logger.Warn("apply command refused: the PR comes from a fork whose author is not an owner, member, or collaborator of the repository",
+		"repo", repo, "pr", pr, "environment", environment, "database", database, "command", commandName, "requested_by", requestedBy,
+		"author", prInfo.User, "author_association", prInfo.AuthorAssociation, "head_repo", prInfo.HeadRepo)
+	h.postComment(repo, pr, installationID, templates.RenderApplyBlockedForkPR(environment, requestedBy, forkPRData(prInfo)))
 	return true, nil
 }
 
@@ -75,7 +127,7 @@ func (h *Handler) enforceOpenPR(ctx context.Context, client *ghclient.Installati
 // answer. When this PR still holds the database lock, the refusal also names
 // unlock as the way to release it (see mergedPRRollbackLockHint).
 //
-// Like enforceOpenPR, this is a safety re-check that bypasses the
+// Like enforcePRReadyToApply, this is a safety re-check that bypasses the
 // request-scoped PR-info cache, so a merge landing between discovery and this
 // gate still blocks the rollback.
 func (h *Handler) enforceRollbackPRNotMerged(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, database, dbType, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
@@ -161,36 +213,6 @@ func isAggregateCheckName(name, aggregateBase string) bool {
 	return strings.HasPrefix(name, aggregateBase+" (") && strings.HasSuffix(name, ")")
 }
 
-// filterNonPassingNonSchemaBotChecks returns completed checks that block apply,
-// excluding checks created by trusted SchemaBot GitHub Apps. A completed check
-// is ignored only when its conclusion is "success", "neutral", or "skipped";
-// every other conclusion (such as "failure", "timed_out", "cancelled",
-// "action_required", "stale", or "startup_failure") blocks apply, so
-// unrecognized conclusions fail closed.
-func filterNonPassingNonSchemaBotChecks(statuses []ghclient.PRCheckStatus, config *api.ServerConfig) []templates.BlockingCheck {
-	var notPassing []templates.BlockingCheck
-	filterRequiredChecks := statusesContainRequiredCheck(statuses, config)
-	for _, s := range statuses {
-		if s.IsSchemaBot {
-			continue
-		}
-		if filterRequiredChecks && !config.IsCheckRequired(s.Name) {
-			continue
-		}
-		if !checkHasFinished(s.Status) {
-			continue
-		}
-		if checkstate.ConclusionClearsGate(s.Conclusion) {
-			continue
-		}
-		notPassing = append(notPassing, templates.BlockingCheck{
-			Name:  s.Name,
-			State: s.Conclusion,
-		})
-	}
-	return notPassing
-}
-
 // enforcePassingChecks verifies that all non-SchemaBot PR checks are passing.
 // Returns blocked=true when the checks gate blocks on the merits (caller
 // should return); blocks on both non-passing completed checks and in-progress
@@ -242,42 +264,64 @@ func (h *Handler) enforcePassingChecks(ctx context.Context, client *ghclient.Ins
 		return false, fmt.Errorf("checks gate read PR check statuses %s#%d: %w", repo, pr, err)
 	}
 
-	notPassing := filterNonPassingNonSchemaBotChecks(statuses, config)
-	inProgress := filterInProgressNonSchemaBotChecks(statuses, config)
-	notReported := missingRequiredChecks(statuses, config)
-	h.flagUntrustedAggregateNamedChecks(ctx, statuses, config, repo, pr, headSHA, environment)
+	checks := prChecksOf(statuses)
+	verdict := config.JudgePRChecks(checks)
+	h.flagUntrustedAggregateNamedChecks(ctx, checks, config, verdict.Narrowed, repo, pr, headSHA, environment)
 
-	if len(notPassing) > 0 {
+	if len(verdict.Failing) > 0 {
 		h.logger.Info("apply blocked by non-passing PR checks",
 			"repo", repo, "pr", pr, "environment", environment,
-			"not_passing_count", len(notPassing))
+			"not_passing_count", len(verdict.Failing))
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByNonPassingChecks(environment, notPassing))
+			templates.RenderApplyBlockedByNonPassingChecks(environment, blockingChecks(verdict.Failing, func(c api.PRCheck) string { return c.Conclusion })))
 		return true, nil
 	}
 
-	if len(inProgress) > 0 || len(notReported) > 0 {
+	if len(verdict.Unfinished) > 0 || len(verdict.NotReported) > 0 {
 		h.logger.Info("apply blocked: PR checks have not finished verifying this commit",
 			"repo", repo, "pr", pr, "environment", environment,
-			"in_progress_count", len(inProgress),
-			"missing_required_count", len(notReported),
-			"missing_required_checks", blockingCheckNames(notReported))
+			"in_progress_count", len(verdict.Unfinished),
+			"missing_required_count", len(verdict.NotReported),
+			"missing_required_checks", verdict.NotReported)
 		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByInProgressChecks(environment, inProgress, notReported))
+			templates.RenderApplyBlockedByInProgressChecks(environment,
+				blockingChecks(verdict.Unfinished, func(c api.PRCheck) string { return c.Status }),
+				notReportedChecks(verdict.NotReported)))
 		return true, nil
 	}
 
 	return false, nil
 }
 
-// blockingCheckNames extracts the check names from a slice of blocking checks
-// so triage logs can name the checks rather than only count them.
-func blockingCheckNames(checks []templates.BlockingCheck) []string {
-	names := make([]string, 0, len(checks))
-	for _, c := range checks {
-		names = append(names, c.Name)
+// prChecksOf converts the check statuses GitHub reports into the code
+// host-neutral form the apply gate judges.
+func prChecksOf(statuses []ghclient.PRCheckStatus) []api.PRCheck {
+	checks := make([]api.PRCheck, 0, len(statuses))
+	for _, s := range statuses {
+		checks = append(checks, api.PRCheck{Name: s.Name, Status: s.Status, Conclusion: s.Conclusion, App: s.AppSlug, FromSchemaBot: s.IsSchemaBot})
 	}
-	return names
+	return checks
+}
+
+// blockingChecks renders checks for the refusal comment, showing each one's
+// state as state reads it.
+func blockingChecks(checks []api.PRCheck, state func(api.PRCheck) string) []templates.BlockingCheck {
+	rendered := make([]templates.BlockingCheck, 0, len(checks))
+	for _, c := range checks {
+		rendered = append(rendered, templates.BlockingCheck{Name: c.Name, State: state(c)})
+	}
+	return rendered
+}
+
+// notReportedChecks renders required checks GitHub has not reported on the
+// commit. The comment lists them with the in-progress checks: GitHub knows
+// the check is owed but has not delivered a result, so apply must wait.
+func notReportedChecks(names []string) []templates.BlockingCheck {
+	rendered := make([]templates.BlockingCheck, 0, len(names))
+	for _, name := range names {
+		rendered = append(rendered, templates.BlockingCheck{Name: name, State: "not reported"})
+	}
+	return rendered
 }
 
 func checkStatusReadLooksPermissionDenied(err error) bool {
@@ -307,106 +351,26 @@ func (h *Handler) githubAppDisplayNameForRepo(repo string, client *ghclient.Inst
 // The log states the check's actual gating impact: it is treated as ordinary
 // external CI, but when required_checks narrowing is active a non-required
 // check does not block.
-func (h *Handler) flagUntrustedAggregateNamedChecks(ctx context.Context, statuses []ghclient.PRCheckStatus, config *api.ServerConfig, repo string, pr int, headSHA, environment string) {
+func (h *Handler) flagUntrustedAggregateNamedChecks(ctx context.Context, checks []api.PRCheck, config *api.ServerConfig, narrowed bool, repo string, pr int, headSHA, environment string) {
 	aggregateBase := h.aggregateCheckNameForRepo(repo)
-	filterRequiredChecks := statusesContainRequiredCheck(statuses, config)
-	for _, s := range statuses {
-		if s.IsSchemaBot {
+	for _, s := range checks {
+		if s.FromSchemaBot {
 			continue
 		}
 		if !isAggregateCheckName(s.Name, aggregateBase) {
 			continue
 		}
-		if filterRequiredChecks && !config.IsCheckRequired(s.Name) {
+		if narrowed && !config.IsCheckRequired(s.Name) {
 			h.logger.Warn("aggregate-named check from untrusted GitHub App is present; required_checks narrowing keeps it from gating applies, but it may be impersonating SchemaBot",
 				"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment,
-				"check_name", s.Name, "app_slug", s.AppSlug,
+				"check_name", s.Name, "app_slug", s.App,
 				"check_status", s.Status, "check_conclusion", s.Conclusion)
 		} else {
 			h.logger.Warn("aggregate-named check from untrusted GitHub App is treated as external CI and will block applies unless passing",
 				"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment,
-				"check_name", s.Name, "app_slug", s.AppSlug,
+				"check_name", s.Name, "app_slug", s.App,
 				"check_status", s.Status, "check_conclusion", s.Conclusion)
 		}
-		metrics.RecordUntrustedAggregateNamedCheck(ctx, repo, environment, s.AppSlug, metrics.CheckTrustGatePassingChecks)
+		metrics.RecordUntrustedAggregateNamedCheck(ctx, repo, environment, s.App, metrics.CheckTrustGatePassingChecks)
 	}
-}
-
-// checkHasFinished reports whether a check has reached its final state. Only
-// "completed" counts: every other status ("in_progress", "queued", "pending",
-// "waiting", "requested", or one GitHub adds later) means the check has not
-// concluded, so an unrecognized status blocks apply instead of passing it.
-func checkHasFinished(status string) bool {
-	return status == "completed"
-}
-
-// filterInProgressNonSchemaBotChecks returns checks that have not finished,
-// excluding checks created by trusted SchemaBot GitHub Apps.
-func filterInProgressNonSchemaBotChecks(statuses []ghclient.PRCheckStatus, config *api.ServerConfig) []templates.BlockingCheck {
-	var inProgress []templates.BlockingCheck
-	filterRequiredChecks := statusesContainRequiredCheck(statuses, config)
-	for _, s := range statuses {
-		if s.IsSchemaBot {
-			continue
-		}
-		if filterRequiredChecks && !config.IsCheckRequired(s.Name) {
-			continue
-		}
-		if checkHasFinished(s.Status) {
-			continue
-		}
-		inProgress = append(inProgress, templates.BlockingCheck{
-			Name:  s.Name,
-			State: s.Status,
-		})
-	}
-	return inProgress
-}
-
-// missingRequiredStateNotReported is the State surfaced for a configured
-// required check that GitHub has not yet reported on the PR commit. It mirrors
-// how a legacy commit status in the EXPECTED state maps to in_progress: GitHub
-// knows the check is owed but has not delivered a result, so apply must wait.
-const missingRequiredStateNotReported = "not reported"
-
-// missingRequiredChecks returns the configured required checks that GitHub has
-// not reported on the commit, by name regardless of which app owns the status.
-// An absent required check is treated as a blocking in-progress check so the
-// apply gate fails closed: a required check that has not reported must never
-// let an apply through. Returns nil when no required checks are configured,
-// since the gate then has no named checks to demand.
-func missingRequiredChecks(statuses []ghclient.PRCheckStatus, config *api.ServerConfig) []templates.BlockingCheck {
-	if config == nil || len(config.RequiredChecks) == 0 {
-		return nil
-	}
-	reported := make(map[string]struct{}, len(statuses))
-	for _, s := range statuses {
-		reported[s.Name] = struct{}{}
-	}
-	var missing []templates.BlockingCheck
-	for _, name := range config.RequiredChecks {
-		if _, ok := reported[name]; ok {
-			continue
-		}
-		missing = append(missing, templates.BlockingCheck{
-			Name:  name,
-			State: missingRequiredStateNotReported,
-		})
-	}
-	return missing
-}
-
-func statusesContainRequiredCheck(statuses []ghclient.PRCheckStatus, config *api.ServerConfig) bool {
-	if config == nil || len(config.RequiredChecks) == 0 {
-		return false
-	}
-	for _, s := range statuses {
-		if s.IsSchemaBot {
-			continue
-		}
-		if config.IsCheckRequired(s.Name) {
-			return true
-		}
-	}
-	return false
 }

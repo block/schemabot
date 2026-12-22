@@ -321,7 +321,7 @@ func (w *psClientWrapper) ListKeyspaces(ctx context.Context, req *ps.ListKeyspac
 		noun:          "keyspaces",
 		scope:         fmt.Sprintf("%s/%s branch %s", req.Organization, req.Database, req.Branch),
 		key:           func(k *ps.Keyspace) string { return k.Name },
-		repeatMessage: "keyspace listed on two pages; the branch's keyspaces changed while they were being listed, so a keyspace may have been skipped",
+		repeatMessage: "keyspace listed on two pages. The branch's keyspaces changed while they were being listed, so a keyspace may have been skipped",
 		repeatAttrs:   []any{"organization", req.Organization, "database", req.Database, "branch", req.Branch},
 		repeatKey:     "keyspace",
 	})
@@ -338,7 +338,7 @@ func (w *psClientWrapper) ListBranches(ctx context.Context, req *ps.ListDatabase
 		noun:          "branches",
 		scope:         fmt.Sprintf("%s/%s", req.Organization, req.Database),
 		key:           func(b *ps.DatabaseBranch) string { return b.Name },
-		repeatMessage: "branch listed on two pages; the database's branches changed while they were being listed, so a branch may have been skipped",
+		repeatMessage: "branch listed on two pages. The database's branches changed while they were being listed, so a branch may have been skipped",
 		repeatAttrs:   []any{"organization", req.Organization, "database", req.Database},
 		repeatKey:     "branch",
 	})
