@@ -1930,7 +1930,11 @@ has landed. If a row turned blocking meanwhile, the fold folds once more from
 the stored state. That narrows the window in which a stale pass is the last
 write, and it does not close it: a row that turns blocking after that read can
 still lose to the pass. The re-read sends no GitHub request unless the
-aggregate is folded again.
+aggregate is folded again. If the read fails, the fold reports the failure, so
+SchemaBot folds the aggregate again later instead of treating the pass as
+checked. The read covers the per-database rows only. A guard block stored after
+the fold's own write holds the aggregate, and a held aggregate publishes
+nothing, so folding again would leave the pass in place as well.
 
 Existing bounded retries and event-triggered folds can repair stale output, but
 a stale pass the re-read did not catch does not itself schedule a corrective

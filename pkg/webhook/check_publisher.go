@@ -785,17 +785,16 @@ func (h *Handler) upsertAggregateCheckRunOnce(
 //
 // The re-read narrows that window and does not close it: a row that turns
 // blocking after the re-read can still lose to this fold's pass until the next
-// fold. A pass that still holds costs storage reads and no GitHub request.
+// fold. A pass that still holds costs storage reads and no GitHub request. A
+// re-read that fails returns its error, so the caller arms the bounded re-fold
+// rather than leaving an unchecked pass standing as if it held.
 func (h *Handler) refoldIfPublishedPassStopped(ctx context.Context, client *ghclient.InstallationClient, fold aggregateFoldRef, folded aggregateFold) error {
 	if !folded.publishedPass {
 		return nil
 	}
 	stillPasses, err := h.publishedPassStillHolds(ctx, fold)
 	if err != nil {
-		h.logger.Warn("published passing aggregate check not re-checked against stored check state; the published run stands until the next fold",
-			"repo", fold.repo, "pr", fold.pr, "check_name", fold.checkName,
-			"environment", fold.environment, "head_sha", fold.headSHA, "error", err)
-		return nil
+		return fmt.Errorf("re-check passing aggregate %s on %s#%d: %w", fold.checkName, fold.repo, fold.pr, err)
 	}
 	if stillPasses {
 		return nil
@@ -806,14 +805,18 @@ func (h *Handler) refoldIfPublishedPassStopped(ctx context.Context, client *ghcl
 	return h.refoldAggregateFromCurrentState(ctx, client, fold.repo, fold.pr, fold.headSHA, fold.inputs, fold.checkName, fold.environment)
 }
 
-// publishedPassStillHolds reports whether the aggregate would still pass when
-// folded from the PR's stored check state as it is now.
+// publishedPassStillHolds reports whether the PR's stored per-database rows,
+// as they are now, would still fold into a pass. Only the rows are re-checked.
+// A guard block stored after the fold's own write holds any re-fold, which then
+// publishes nothing over the pass, so reading the block here could not repair
+// the pass either.
 func (h *Handler) publishedPassStillHolds(ctx context.Context, fold aggregateFoldRef) (bool, error) {
 	current, err := h.currentContributions(ctx, fold.repo, fold.pr, fold.headSHA, fold.environment, fold.inputs)
 	if err != nil {
 		return false, fmt.Errorf("re-read stored check state after publishing a pass: %w", err)
 	}
-	return h.aggregateWouldPass(ctx, fold.repo, fold.pr, fold.headSHA, fold.environment, current)
+	_, _, _, conclusion, status := h.aggregateOutcome(ctx, fold.repo, fold.pr, fold.headSHA, current)
+	return isPassingOutcome(status, conclusion), nil
 }
 
 // aggregateFoldRef names the aggregate one fold publishes: the PR and head
