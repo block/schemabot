@@ -1692,7 +1692,9 @@ not replace (CO-3), which is typed apart from a decline for the database type.
 stop and cancel paths (`failPendingRequestForSettledOutcome`, `pkg/tern/local_control.go`) and on
 the revert and skip-revert paths, which carry an engine answer that is not an acceptance as that
 refusal (`resolveOrRetryRevertPhaseRequest` and `resolveOrRetryAutoSkipRevert`,
-`pkg/tern/local_apply_grouped.go`), the
+`pkg/tern/local_apply_grouped.go`), the drive's consecutive-failure bound on its own automatic
+cutover, which counts an engine answer that is not an acceptance as a failed attempt
+(`autoTriggerCutover`, `pkg/tern/local_apply_grouped.go`), the
 terminal resolution of a typed unsupported-operation
 decline (`failPendingRequestForUnsupportedOperation`, `pkg/tern/local_control.go`), reached from
 the stop and cancel paths in that file and from the revert and skip-revert paths in
