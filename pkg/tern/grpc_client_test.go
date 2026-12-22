@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -572,6 +573,9 @@ type capturingTernServer struct {
 	cancelRefusal            string // when set, Cancel answers Accepted=false with this reason
 	omitOperationKey         bool   // emulate a data plane that does not echo the operation key
 	echoOperationKey         string // when set, echoed in place of the derived key, emulating a response for another operation
+	// progressMetadata is the metadata every Progress answer carries, as the
+	// data plane's resume window does for a stopped change.
+	progressMetadata map[string]string
 	// omitProgressScope emulates a data plane that ignores a progress
 	// request's apply_operation_id and answers for the whole apply.
 	omitProgressScope bool
@@ -782,6 +786,7 @@ func (s *capturingTernServer) Progress(_ context.Context, req *ternv1.ProgressRe
 		s.progressTableSets = s.progressTableSets[1:]
 	}
 	errorMessage := s.progressError
+	metadata := maps.Clone(s.progressMetadata)
 	settled := s.progressSettled
 	applyState := s.progressApplyState
 	neverStarts := s.progressNeverStarts
@@ -797,6 +802,7 @@ func (s *capturingTernServer) Progress(_ context.Context, req *ternv1.ProgressRe
 		State:                  ps,
 		Tables:                 tables,
 		ErrorMessage:           errorMessage,
+		Metadata:               metadata,
 		SettledControlRequests: settled,
 		ApplyOperationId:       scopedTo,
 		ApplyState:             applyState,
@@ -1429,23 +1435,145 @@ func TestGRPCClientMirrorsRemoteResumeWindow(t *testing.T) {
 		apitypes.ResumeByMetadataKey:     "2099-06-20T12:00:00Z",
 		"remote_only":                    "kept on the data plane",
 	}}
-	client.mirrorRemoteResumeWindow(t.Context(), apply, scope, stopped, &last)
+	require.NoError(t, client.mirrorRemoteResumeWindow(t.Context(), apply, scope, stopped, &last))
 	assert.Equal(t, map[string]string{
 		"phase":                          "copy",
 		apitypes.ResumeWindowMetadataKey: "open",
 		apitypes.ResumeByMetadataKey:     "2099-06-20T12:00:00Z",
 	}, stored())
 
-	client.mirrorRemoteResumeWindow(t.Context(), apply, scope, stopped, &last)
+	require.NoError(t, client.mirrorRemoteResumeWindow(t.Context(), apply, scope, stopped, &last))
 	assert.Equal(t, 1, ops.progressSaves, "a poll reporting the same window does not write again")
 
 	running := &ternv1.ProgressResponse{State: ternv1.State_STATE_RUNNING, Metadata: map[string]string{
 		apitypes.ResumeWindowMetadataKey: "open",
 		apitypes.ResumeByMetadataKey:     "2099-06-20T12:00:00Z",
 	}}
-	client.mirrorRemoteResumeWindow(t.Context(), apply, scope, running, &last)
+	require.NoError(t, client.mirrorRemoteResumeWindow(t.Context(), apply, scope, running, &last))
 	assert.Equal(t, map[string]string{"phase": "copy"}, stored(), "a running change has no window to resume within")
 	assert.Equal(t, 2, ops.progressSaves)
+}
+
+// metadataAtCompletionStore records the progress metadata its apply_operation
+// held at the moment a pending control request was completed.
+type metadataAtCompletionStore struct {
+	*testControlRequestStore
+	ops              *mockApplyOperationStore
+	operationID      int64
+	metadataAtCommit map[string]string
+}
+
+func (s *metadataAtCompletionStore) CompletePending(ctx context.Context, applyID int64, operation storage.ControlOperation) error {
+	metadata, err := s.ops.ops[s.operationID].ParseProgressMetadata()
+	if err != nil {
+		return fmt.Errorf("read the operation's progress metadata at completion: %w", err)
+	}
+	s.metadataAtCommit = metadata
+	return s.testControlRequestStore.CompletePending(ctx, applyID, operation)
+}
+
+// pendingStopAtClosedWindow is a drive with an operator's stop pending while
+// the data plane's change has reached stopped with a resume window that has
+// closed.
+type pendingStopAtClosedWindow struct {
+	client          *GRPCClient
+	apply           *storage.Apply
+	ops             *mockApplyOperationStore
+	controlRequests *metadataAtCompletionStore
+}
+
+func newPendingStopAtClosedWindow(t *testing.T) *pendingStopAtClosedWindow {
+	t.Helper()
+	server := &capturingTernServer{
+		progressState:    ternv1.State_STATE_STOPPED,
+		progressStateSet: true,
+		progressMetadata: map[string]string{
+			apitypes.ResumeWindowMetadataKey: string(apitypes.ResumeWindowClosed),
+			"remote_only":                    "kept on the data plane",
+		},
+	}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	t.Cleanup(cleanup)
+
+	apply := &storage.Apply{
+		ID:              7,
+		ApplyIdentifier: "apply-grpc-stop-window",
+		ExternalID:      "remote-grpc-stop-window",
+		PlanID:          99,
+		Database:        "testdb",
+		DatabaseType:    storage.DatabaseTypeMySQL,
+		Environment:     "staging",
+		State:           state.Apply.Running,
+	}
+	ops := &mockApplyOperationStore{ops: map[int64]*storage.ApplyOperation{
+		3: {ID: 3, ApplyID: apply.ID, ProgressMetadata: `{"phase":"copy"}`},
+	}}
+	controlRequests := &metadataAtCompletionStore{
+		testControlRequestStore: &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+			ApplyID:     apply.ID,
+			Operation:   storage.ControlOperationStop,
+			Status:      storage.ControlRequestPending,
+			RequestedBy: "cli:alice",
+		}}},
+		ops:         ops,
+		operationID: 3,
+	}
+	storedApply := *apply
+	client.storage = &mockStorage{
+		applies:         &mockApplyStore{apply: &storedApply},
+		tasks:           &mockTaskStore{},
+		logs:            &mockApplyLogStore{},
+		operations:      ops,
+		controlRequests: controlRequests,
+	}
+	return &pendingStopAtClosedWindow{client: client, apply: apply, ops: ops, controlRequests: controlRequests}
+}
+
+func (f *pendingStopAtClosedWindow) stopRequestStatus(t *testing.T) storage.ControlRequestStatus {
+	t.Helper()
+	stopReq, err := f.controlRequests.GetByOperation(t.Context(), f.apply.ID, storage.ControlOperationStop)
+	require.NoError(t, err)
+	require.NotNil(t, stopReq)
+	return stopReq.Status
+}
+
+// An operator's stop is pending when the data plane's change reaches stopped
+// with a resume window that has closed. The drive's next tick answers the
+// pending stop before it reads progress for itself, sees the stopped remote,
+// completes the stop request and stands down, so the poll that normally copies
+// the window onto the control-plane operation never runs. The window must be
+// stored before the stop completes, so a start issued the moment the stop
+// reads as complete is checked against it.
+func TestGRPCClientPendingStopStoresResumeWindowBeforeCompleting(t *testing.T) {
+	f := newPendingStopAtClosedWindow(t)
+
+	standDown, err := f.client.processPendingControlRequestsAtPoll(t.Context(), f.apply, wholeApplyTaskScope(), nil)
+	require.NoError(t, err)
+	assert.True(t, standDown, "a stopped remote settles the apply, so the drive stands down")
+	assert.Equal(t, storage.ControlRequestCompleted, f.stopRequestStatus(t))
+
+	want := map[string]string{
+		"phase":                          "copy",
+		apitypes.ResumeWindowMetadataKey: string(apitypes.ResumeWindowClosed),
+	}
+	assert.Equal(t, want, f.controlRequests.metadataAtCommit, "the window is stored before the stop request completes")
+	stored, err := f.ops.ops[3].ParseProgressMetadata()
+	require.NoError(t, err)
+	assert.Equal(t, want, stored)
+}
+
+// When storing the resume window fails, no later poll of this drive would
+// write it, because the drive stands down once the stop completes. The stop
+// request therefore stays pending and the drive exits on the error, so the next
+// drive stores the window before it tells the operator the stop landed.
+func TestGRPCClientPendingStopStaysPendingWhenResumeWindowCannotBeStored(t *testing.T) {
+	f := newPendingStopAtClosedWindow(t)
+	f.ops.saveErr = errors.New("storage unavailable")
+
+	_, err := f.client.processPendingControlRequestsAtPoll(t.Context(), f.apply, wholeApplyTaskScope(), nil)
+	require.ErrorIs(t, err, f.ops.saveErr, "the drive exits on the error and the next drive retries the stop")
+	assert.Equal(t, storage.ControlRequestPending, f.stopRequestStatus(t))
+	assert.Nil(t, f.controlRequests.metadataAtCommit, "the stop request is never completed")
 }
 
 func (m *mockStorage) Applies() storage.ApplyStore {
