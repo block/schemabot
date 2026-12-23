@@ -89,7 +89,7 @@ func (cmd *CancelCmd) Run(g *Globals) error {
 		// the decline check, so the flag is never asked for a cancel the step
 		// would decline.
 		if cmd.JSON {
-			return fmt.Errorf("cancel --json cannot ask for confirmation; pass --auto-approve to cancel apply %s permanently", cmd.ApplyID)
+			return fmt.Errorf("cancel --json cannot ask for confirmation. Pass --auto-approve to cancel apply %s permanently", cmd.ApplyID)
 		}
 		fmt.Printf("About to permanently cancel the schema change for %s (state: %s).\n",
 			formatControlTarget(cmd.ApplyID, cmd.Database, cmd.Environment), ui.TerminalSafeLine(curState))

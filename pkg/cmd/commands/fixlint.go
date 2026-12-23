@@ -128,7 +128,7 @@ func readSchemaFiles(dir string) (map[string]string, error) {
 			return nil, err
 		}
 		if schema.DialectForDatabaseType(cfg.Type) != schema.DialectMySQL {
-			return nil, fmt.Errorf("fix-lint supports MySQL-family schema directories only; %s declares type %q", dir, cfg.Type)
+			return nil, fmt.Errorf("%s declares type %q, and fix-lint supports MySQL-family schema directories only", dir, cfg.Type)
 		}
 		ignoreNamespaces = cfg.IgnoreNamespaces
 	}

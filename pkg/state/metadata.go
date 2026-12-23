@@ -60,6 +60,22 @@ const (
 	holdUntilApplyFinishes  = "it releases the database when it finishes, unless it parks for cutover first"
 )
 
+// DegradedQualifier follows the base word of a rollout that is still running
+// while one of its deployments has failed. Every surface names a running apply
+// in its own words ("Running", "In Progress", "running") and adds this
+// qualifier, so an operator reads the same fact on each of them (UX-5).
+const DegradedQualifier = "(degraded)"
+
+// WithDegradedQualifier returns label unchanged for every apply state except a
+// degraded rollout, where it appends DegradedQualifier. Each surface passes the
+// base word it uses for that state, so only the qualifier is shared.
+func WithDegradedQualifier(applyState, label string) string {
+	if NormalizeState(applyState) == Apply.RunningDegraded {
+		return label + " " + DegradedQualifier
+	}
+	return label
+}
+
 // applyMetadata is the registry of metadata for every canonical Apply state.
 // Every value of Apply.* must appear here. The metadata_test invariant
 // enforces this so a newly added state cannot silently miss a label or
@@ -74,7 +90,7 @@ var applyMetadata = map[string]ApplyStateInfo{
 		Hold:  holdUntilApplyFinishes,
 	},
 	Apply.RunningDegraded: {
-		Label: "Running (degraded)",
+		Label: "Running " + DegradedQualifier,
 		Hold:  holdUntilApplyFinishes,
 	},
 	Apply.CatchingUp: {

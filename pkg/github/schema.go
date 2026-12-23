@@ -11,7 +11,7 @@ import (
 
 	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/schema"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 )
 
 // SchemaRequestResult contains everything needed to execute a plan from a PR.
@@ -142,7 +142,7 @@ func (ic *InstallationClient) CreateSchemaRequestForConfig(ctx context.Context, 
 		// say so: the operator needs to know the removal has not taken effect
 		// and what completes it.
 		if len(vacated) > 0 {
-			return nil, &noSchemaFilesError{message: fmt.Sprintf("no schema files found under %s for environment %q: this pull request removes the last schema files under it, so the tables those files declared stay live and the removal does not take effect; drop them through a reviewed schema change before deleting the files", schemaRoot, environment)}
+			return nil, &noSchemaFilesError{message: fmt.Sprintf("no schema files found under %s for environment %q: this pull request removes the last schema files under it, so the tables those files declared stay live and the removal does not take effect. Drop them through a reviewed schema change before deleting the files", schemaRoot, environment)}
 		}
 		if len(ignoredNamespaces) > 0 {
 			return nil, &noSchemaFilesError{message: fmt.Sprintf("no schema files found under %s for environment %q after excluding ignored namespaces %v", schemaRoot, environment, ignoredNamespaces)}

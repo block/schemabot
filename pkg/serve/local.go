@@ -24,7 +24,7 @@ func ValidateLocalConfig(cfg *api.ServerConfig) error {
 		return fmt.Errorf("local runtime storage cannot enable destructive schema changes")
 	}
 	if cfg.Auth.Type != "" && cfg.Auth.Type != "none" {
-		return fmt.Errorf("local runtime uses its private credential; service authentication must not be configured")
+		return fmt.Errorf("local runtime uses its private credential, so service authentication must not be configured")
 	}
 	if cfg.GitHub.PrivateKey != "" || len(cfg.Apps) > 0 {
 		return fmt.Errorf("local runtime must not configure GitHub Apps")

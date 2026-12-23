@@ -6,11 +6,11 @@ import (
 	"context"
 	"database/sql"
 	"log/slog"
-	"net/url"
 	"os"
 	"testing"
 
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -62,9 +62,7 @@ func TestRefreshChecksForTerminalApply_CompletedRollbackIsActionRequired(t *test
 	// Check Run after writing stored state. Point it at an unrouted test server:
 	// the stored update (the behavior under test) lands first, and the GitHub
 	// refresh fails gracefully without a real installation.
-	ghClient := gh.NewClient(nil)
-	ghClient.BaseURL, err = url.Parse("http://127.0.0.1:0/")
-	require.NoError(t, err)
+	ghClient := newGitHubClient(t, gh.WithURLs(new("http://127.0.0.1:0/"), nil))
 	factory := &fakeClientFactory{client: ghclient.NewInstallationClient(ghClient, logger)}
 	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
 

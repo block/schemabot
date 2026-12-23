@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/block/schemabot/pkg/metrics"
-	gh "github.com/google/go-github/v86/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/hmarr/codeowners"
 
 	"github.com/block/schemabot/pkg/panicsafe"
@@ -161,7 +161,7 @@ type UnmatchableCodeownersRuleError struct {
 }
 
 func (e *UnmatchableCodeownersRuleError) Error() string {
-	return fmt.Sprintf("match CODEOWNERS path %s: the CODEOWNERS file holds a rule that cannot be matched; fix the rule on the base branch", e.Path)
+	return fmt.Sprintf("match CODEOWNERS path %s: the CODEOWNERS file holds a rule that cannot be matched. Fix the rule on the base branch", e.Path)
 }
 
 func (e *UnmatchableCodeownersRuleError) Unwrap() error {

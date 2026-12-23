@@ -22,7 +22,7 @@ func ResolveLocalConnection(ctx context.Context, endpoint, profileFlag, token, v
 		return nil, nil
 	}
 	if profile.Endpoint != "" || profile.Token != "" || profile.RefreshToken != "" || profile.OIDC != nil || token != "" || os.Getenv("SCHEMABOT_TOKEN") != "" {
-		return nil, fmt.Errorf("local runtime profile cannot be combined with endpoint or authentication overrides; select a remote endpoint explicitly instead")
+		return nil, fmt.Errorf("local runtime profile cannot be combined with endpoint or authentication overrides. Select a remote endpoint explicitly instead")
 	}
 	dir, err := localruntime.Directory(profile.LocalRuntime)
 	if err != nil {

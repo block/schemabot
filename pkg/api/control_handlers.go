@@ -655,7 +655,7 @@ func controlInternalFailureMessage(opName string, apply *storage.Apply) string {
 		effect = "No rollback was started."
 	}
 	return subject + ": SchemaBot hit an internal error. " + effect +
-		" Whoever runs SchemaBot can find the cause in the server log."
+		" The cause is in the SchemaBot server log."
 }
 
 // controlNotAttemptedMessage is what a control request answers when SchemaBot
@@ -664,7 +664,7 @@ func controlInternalFailureMessage(opName string, apply *storage.Apply) string {
 // the request again.
 func controlNotAttemptedMessage(operation, applyIdentifier string) string {
 	return fmt.Sprintf("The %s was not attempted for apply %q because of an internal SchemaBot error, so nothing was changed. "+
-		"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log.",
+		"Retry in a moment. If it keeps failing, the cause is in the SchemaBot server log.",
 		strings.ReplaceAll(operation, "_", "-"), applyIdentifier)
 }
 
@@ -673,7 +673,7 @@ func controlNotAttemptedMessage(operation, applyIdentifier string) string {
 // sending it again meets the same record, so it does not suggest a retry.
 func controlMissingDeploymentMessage(operation, applyIdentifier string) string {
 	return fmt.Sprintf("The %s was not attempted for apply %q because SchemaBot has no deployment recorded for it, so nothing was changed. "+
-		"Sending it again will fail the same way. Whoever runs SchemaBot can find the apply in the server log.",
+		"Sending it again will fail the same way. The apply is in the SchemaBot server log.",
 		strings.ReplaceAll(operation, "_", "-"), applyIdentifier)
 }
 
@@ -746,7 +746,7 @@ func (s *Service) rejectControlIfStopPending(ctx context.Context, opName string,
 		}
 		s.logControlOperationForApply(ctx, apply, controlReq.RequestedBy, logEvent,
 			fmt.Sprintf("Pending %s request blocked %s", controlOp, opName))
-		return controlConflictf("schema change has a pending %s request; %s is blocked until %s is processed", controlOp, opName, controlOp)
+		return controlConflictf("schema change has a pending %s request, so %s is blocked until %s is processed", controlOp, opName, controlOp)
 	}
 	return nil
 }
@@ -796,14 +796,25 @@ func (s *Service) rejectStartSentBeforeLatestStop(ctx context.Context, apply *st
 	return errStartSupersededByStop()
 }
 
-// decodeControlRequest decodes a control request (stop/start/cutover),
-// loads the apply record, authorizes the caller against the apply's database,
-// and returns a Tern client using the deployment stored on that apply. Control
-// operations are scoped by apply_id + environment; the database is derived
-// from storage so callers cannot target a different database than the one
-// originally planned — which is also why per-database authorization happens
-// here, after the target resolves, and not in the middleware. operation is the
-// control operation name, used for authorization decisions and metrics.
+// authorizeControlRequest runs the per-database authorization for a control
+// request against the apply it names. Requests in the control tier also
+// admit the database's control groups; any other request needs a write grant.
+func (s *Service) authorizeControlRequest(w http.ResponseWriter, r *http.Request, operation string, apply *storage.Apply) bool {
+	if auth.TierForRequest(r.Method, r.URL.Path) == auth.TierControl {
+		return s.authorizeDirectControl(w, r, operation, apply.Database, apply.Environment)
+	}
+	return s.authorizeDirectWrite(w, r, operation, apply.Database, apply.Environment)
+}
+
+// decodeControlRequest decodes a control request (stop, start, cutover,
+// cancel, release, revert, skip-revert), loads the apply record, authorizes
+// the caller against the apply's database, and returns a Tern client using the
+// deployment stored on that apply. Control operations are scoped by apply_id +
+// environment; the database is derived from storage so callers cannot target a
+// different database than the one originally planned — which is also why
+// per-database authorization happens here, after the target resolves, and not
+// in the middleware. operation is the control operation name, used for
+// authorization decisions and metrics.
 func (s *Service) decodeControlRequest(w http.ResponseWriter, r *http.Request, operation string, dest any,
 	applyID, environment *string) (tern.Client, *storage.Apply, string, bool) {
 
@@ -849,7 +860,7 @@ func (s *Service) decodeControlRequest(w http.ResponseWriter, r *http.Request, o
 			fmt.Sprintf("apply %q belongs to environment %q, not %q", applyIdentifier, apply.Environment, *environment))
 		return nil, nil, "", false
 	}
-	if !s.authorizeDirectWrite(w, r, operation, apply.Database, apply.Environment) {
+	if !s.authorizeControlRequest(w, r, operation, apply) {
 		return nil, nil, "", false
 	}
 	deployment, err := storedDeploymentForApply(apply)
@@ -930,7 +941,7 @@ func (s *Service) controlTarget(ctx context.Context, operation, applyIdentifier,
 // requester. It is used only for a failure that a later attempt can clear,
 // such as a secrets backend call that failed.
 const controlEngineUnavailableMessage = "SchemaBot could not connect to the schema change engine for this deployment. " +
-	"Retry in a moment. If it keeps failing, whoever runs SchemaBot can find the cause in the server log."
+	"Retry in a moment. If it keeps failing, the cause is in the SchemaBot server log."
 
 // controlTernClientFailure maps a failure to obtain the Tern client for an
 // apply's deployment to the error a control request answers with.
@@ -959,7 +970,7 @@ func controlTernClientFailure(apply *storage.Apply, deployment string, err error
 	}
 	if errors.Is(err, errTernClientConfig) {
 		return terminalControlf("the server configuration for database %q (deployment=%q, environment=%q) cannot produce a client for the schema change engine, so retrying will not help. "+
-			"Whoever runs SchemaBot can find the cause in the server log and fix the configuration",
+			"The cause is in the SchemaBot server log. Fix it in the server config",
 			apply.Database, deployment, apply.Environment)
 	}
 	return controlHTTPCodeErrorf(http.StatusServiceUnavailable, apitypes.ErrCodeEngineUnavailable,
@@ -1804,7 +1815,7 @@ func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, a
 		s.logger.Warn("operator: refused a stop sent under the caller SchemaBot reserves for its own stop",
 			append(apply.LogAttrs(), "caller", caller)...)
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for SchemaBot's own stop; send the stop under your own name", caller)
+		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for SchemaBot's own stop. Send the stop under your own name", caller)
 	}
 	// Status reads a stop sent under a freeze's caller as that freeze's stop,
 	// so only the freeze may send one.
@@ -1812,7 +1823,7 @@ func (s *Service) executeStopForApply(ctx context.Context, client tern.Client, a
 		s.logger.Warn("refused a stop sent under the caller SchemaBot reserves for a freeze's stop",
 			append(apply.LogAttrs(), "caller", caller)...)
 		metrics.RecordControlOperation(ctx, "stop", apply.Database, apply.Deployment, apply.Environment, "rejected")
-		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for the stop a freeze issues; send the stop under your own name", caller)
+		return nil, 0, controlHTTPErrorf(http.StatusBadRequest, "the caller %q is reserved for the stop a freeze issues. Send the stop under your own name", caller)
 	}
 	return s.stopApply(ctx, client, apply, ternApplyID, caller, sentAt)
 }
@@ -2955,6 +2966,12 @@ func (s *Service) executeStartForApply(ctx context.Context, client tern.Client, 
 		var foundPendingStart bool
 		resp, responseStatus, foundPendingStart, err = s.pendingStartResponseIfPresent(ctx, apply, commandID)
 		queuedForOperator = err == nil && foundPendingStart && resp.Accepted
+		// An expired checkpoint is refused before the change gates: the
+		// start cannot resume the change, so there is nothing for a gate to
+		// admit.
+		if err == nil && !foundPendingStart {
+			err = s.refuseStartAfterCheckpointExpired(ctx, apply, caller)
+		}
 		if err == nil && !foundPendingStart {
 			err = resumeGate()
 		}
@@ -3938,8 +3955,10 @@ type revertWindowControl struct {
 	// when the data plane answered without a response.
 	callEngine func(ctx context.Context, client tern.Client, ternApplyID, environment string) (*revertWindowEngineResult, error)
 	// recordAccepted runs after the data plane accepts the control and before the
-	// durable request is completed. It is nil when there is nothing to record.
-	recordAccepted func(ctx context.Context, s *Service, apply *storage.Apply)
+	// durable request is completed. It is nil when there is nothing to record. A
+	// failure does not stop the request from completing, because the data plane
+	// has accepted the control and cannot be asked again.
+	recordAccepted func(ctx context.Context, s *Service, apply *storage.Apply) error
 }
 
 // revertWindowEngineResult is the part of a data plane response that revert and
@@ -3997,14 +4016,14 @@ var skipRevertControl = revertWindowControl{
 		}
 		return &revertWindowEngineResult{accepted: resp.Accepted, errorMessage: resp.ErrorMessage}, nil
 	},
-	recordAccepted: func(ctx context.Context, s *Service, apply *storage.Apply) {
-		if apply.Engine == storage.EnginePlanetScale {
-			if err := s.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
-				s.logger.Error("failed to record skip-revert on apply",
-					append(apply.LogAttrs(),
-						"error", err)...)
-			}
+	recordAccepted: func(ctx context.Context, s *Service, apply *storage.Apply) error {
+		if apply.Engine != storage.EnginePlanetScale {
+			return nil
 		}
+		if err := s.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
+			return fmt.Errorf("record skip-revert on apply %s: %w", apply.ApplyIdentifier, err)
+		}
+		return nil
 	},
 }
 
@@ -4038,22 +4057,8 @@ func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Cl
 		recordMetric("error")
 		return nil, 0, fmt.Errorf("control request store is not available")
 	}
-	if commandID != "" {
-		resp, httpStatus, err := s.repeatedRevertWindowCommandResponse(ctx, controlStore, apply, caller, commandID, control)
-		if err != nil {
-			recordMetric("error")
-			return nil, 0, err
-		}
-		if resp != nil {
-			return resp, httpStatus, nil
-		}
-	}
-	// Both controls are only meaningful while the apply is in its revert window;
-	// gating here keeps a non-revert-window apply from accumulating a
-	// permanently-pending request.
-	if !state.IsState(apply.State, state.Apply.RevertWindow) {
-		recordMetric("rejected")
-		return nil, 0, controlConflictf("schema change is not in its revert window (current state: %s)", apply.State)
+	if resp, httpStatus, err := s.revertWindowControlAlreadyAnswered(ctx, controlStore, apply, caller, commandID, control); err != nil || resp != nil {
+		return resp, httpStatus, err
 	}
 
 	// Revert and skip-revert are mutually exclusive intents: one undoes the
@@ -4122,7 +4127,10 @@ func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Cl
 
 	if result.accepted {
 		if control.recordAccepted != nil {
-			control.recordAccepted(ctx, s, apply)
+			if err := control.recordAccepted(ctx, s, apply); err != nil {
+				s.logger.Error("the data plane accepted "+control.name+" but recording it on the apply failed; the apply owner's drive records it from the completed request",
+					append(apply.LogAttrs(), "error", err)...)
+			}
 		}
 		// The engine accepted the control; the durable request's work is done.
 		if err := controlStore.CompletePending(ctx, apply.ID, control.operation); err != nil {
@@ -4140,6 +4148,54 @@ func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Cl
 	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 
 	return &apitypes.ControlResponse{Accepted: result.accepted, ErrorMessage: apply.OperatorFacingMessage(result.errorMessage)}, http.StatusOK, nil
+}
+
+// revertWindowControlAlreadyAnswered answers a revert-window control that needs
+// no new request, or returns a nil response when the control should be
+// recorded and sent. It records the control's metric for every answer it gives.
+//
+// A re-send of commandID is answered first, before the revert window check,
+// since the apply having left its window can be the command's own effect.
+// Outside the window the control is refused. Inside it, a control the engine
+// already accepted is answered as already requested: progress can lag the
+// acceptance, and re-arming the completed request would replace the record of
+// the acceptance with the answer to a repeat the engine may refuse.
+func (s *Service) revertWindowControlAlreadyAnswered(ctx context.Context, controlStore storage.ControlRequestStore, apply *storage.Apply, caller, commandID string, control revertWindowControl) (*apitypes.ControlResponse, int, error) {
+	recordMetric := func(status string) {
+		metrics.RecordControlOperation(ctx, control.metricOperation, apply.Database, apply.Deployment, apply.Environment, status)
+	}
+	if commandID != "" {
+		resp, httpStatus, err := s.repeatedRevertWindowCommandResponse(ctx, controlStore, apply, caller, commandID, control)
+		if err != nil {
+			recordMetric("error")
+			return nil, 0, err
+		}
+		if resp != nil {
+			return resp, httpStatus, nil
+		}
+	}
+	// Both controls are only meaningful while the apply is in its revert window;
+	// gating here keeps a non-revert-window apply from accumulating a
+	// permanently-pending request.
+	if !state.IsState(apply.State, state.Apply.RevertWindow) {
+		recordMetric("rejected")
+		return nil, 0, controlConflictf("schema change is not in its revert window (current state: %s)", apply.State)
+	}
+	existing, err := controlStore.GetByOperation(ctx, apply.ID, control.operation)
+	if err != nil {
+		recordMetric("error")
+		return nil, 0, fmt.Errorf("load %s control request for apply %s: %w", control.name, apply.ApplyIdentifier, err)
+	}
+	if existing == nil || existing.Status != storage.ControlRequestCompleted {
+		return nil, 0, nil
+	}
+	recordMetric("success")
+	s.logger.Info(control.name+" requested again after the engine accepted it; answering as already requested",
+		append(apply.LogAttrs(), "requested_by", caller, "original_requested_by", existing.RequestedBy)...)
+	// The apply owner's drive records an accepted skip the API could not, so
+	// wake it rather than wait for its next poll.
+	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
+	return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
 }
 
 // repeatedRevertWindowCommandResponse answers a re-send of the revert-window

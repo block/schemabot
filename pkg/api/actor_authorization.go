@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"log/slog"
 	"maps"
 	"regexp"
 	"slices"
@@ -25,9 +26,12 @@ const (
 	ActorAuthReasonMissingServerConfig   = "missing_server_config"
 	ActorAuthReasonMissingDatabaseConfig = "missing_database_config"
 	ActorAuthReasonNoConfiguredPrincipal = "no_configured_principal"
-	ActorAuthReasonNotAuthorized         = "not_authorized"
-	ActorAuthReasonGitHubError           = "github_error"
-	ActorAuthReasonUnknown               = "unknown"
+	// ActorAuthReasonNoTeamInRepoOrg denies a PR whose only configured
+	// principals are teams of other organizations, which can never act on it.
+	ActorAuthReasonNoTeamInRepoOrg = "no_team_in_repo_org"
+	ActorAuthReasonNotAuthorized   = "not_authorized"
+	ActorAuthReasonGitHubError     = "github_error"
+	ActorAuthReasonUnknown         = "unknown"
 )
 
 // ActorAuthorizationResult describes the decision for a GitHub user running an
@@ -101,6 +105,50 @@ func ParseGitHubTeamPrincipal(value string) (org, slug string, err error) {
 		return "", "", fmt.Errorf("value must be in org/team-slug form")
 	}
 	return parts[0], parts[1], nil
+}
+
+// GitHubTeamsInRepoOrg returns the teams that belong to the organization
+// owning repo, as "owner/name", and leaves out the rest. SchemaBot reads team
+// membership with the installation token of the PR's repository, and GitHub
+// answers that only for teams of the installation's own organization, so a
+// team of another organization can never authorize anyone on the PR. One
+// server can then list teams of several organizations, and each PR checks and
+// shows only its own organization's. A team that does not parse is kept, so
+// the membership check still rejects it, and a repo with no owner keeps every
+// team.
+func GitHubTeamsInRepoOrg(repo string, teams []string) []string {
+	owner := RepoOwner(repo)
+	if owner == "" {
+		return teams
+	}
+	var kept []string
+	for _, team := range teams {
+		if teamInOrg(team, owner) {
+			kept = append(kept, team)
+			continue
+		}
+		slog.Debug("leaving out a GitHub team of another organization; it cannot authorize anyone on this repository's PRs",
+			"repo", repo, "team", team)
+	}
+	return kept
+}
+
+// RepoOwner returns the owner of repo, as "owner/name", or "" when repo has
+// none.
+func RepoOwner(repo string) string {
+	owner, _, _ := strings.Cut(repo, "/")
+	if owner == repo {
+		return ""
+	}
+	return owner
+}
+
+// teamInOrg reports whether team belongs to org, ignoring case and a leading
+// "@". A team that does not parse counts as belonging, so the membership
+// check still rejects it rather than a filter dropping it unseen.
+func teamInOrg(team, org string) bool {
+	teamOrg, _, err := ParseGitHubTeamPrincipal(team)
+	return err != nil || strings.EqualFold(strings.TrimPrefix(teamOrg, "@"), org)
 }
 
 func validatePRCommandAuthorization(config PRCommandAuthorizationConfig) error {
@@ -258,6 +306,15 @@ func validateRepoActorAuthorization(repo string, repoConfig RepoConfig) error {
 	if err := validateGitHubTeamPrincipals("repos."+repo+".admin_teams", repoConfig.AdminTeams); err != nil {
 		return err
 	}
+	// A repository's admin team decides only that repository's PRs, so a team
+	// of another organization could never match (GitHubTeamsInRepoOrg).
+	if owner := RepoOwner(repo); owner != "" {
+		for _, team := range repoConfig.AdminTeams {
+			if !teamInOrg(team, owner) {
+				return fmt.Errorf("repos.%s.admin_teams contains team %q of another organization, which can never act on that repository's PRs: list a team of %q instead", repo, team, owner)
+			}
+		}
+	}
 	if err := validateGitHubUsers("repos."+repo+".admin_users", repoConfig.AdminUsers); err != nil {
 		return err
 	}
@@ -305,9 +362,10 @@ func validateGitHubUsers(field string, users []string) error {
 // "org/team", plain user logins) allowed to run mutating PR commands for
 // database via repo, split into the database's own operator teams/users and
 // the broader principals (deployment-wide admins, then the repository's
-// admins). Rejection comments surface the two groups so a blocked user pings
-// the database's operators first; a principal configured in both groups is
-// listed only as an operator.
+// admins). Teams of an organization other than repo's are left out, as
+// GitHubTeamsInRepoOrg describes. Rejection comments surface the two groups
+// so a blocked user pings the database's operators first; a principal
+// configured in both groups is listed only as an operator.
 func (c *ServerConfig) PRCommandAuthorizedPrincipals(repo, database string) (operators, others []string) {
 	if c == nil {
 		return nil, nil
@@ -328,13 +386,13 @@ func (c *ServerConfig) PRCommandAuthorizedPrincipals(repo, database string) (ope
 		return dst
 	}
 	if db, ok := c.DatabaseConfigs()[database]; ok {
-		operators = add(operators, db.OperatorTeams)
+		operators = add(operators, GitHubTeamsInRepoOrg(repo, db.OperatorTeams))
 		operators = add(operators, db.OperatorUsers)
 	}
-	others = add(others, c.PRCommandAuthorization.AdminTeams)
+	others = add(others, GitHubTeamsInRepoOrg(repo, c.PRCommandAuthorization.AdminTeams))
 	others = add(others, c.PRCommandAuthorization.AdminUsers)
 	repoAdminTeams, repoAdminUsers := c.RepoAdmins(repo)
-	others = add(others, repoAdminTeams)
+	others = add(others, GitHubTeamsInRepoOrg(repo, repoAdminTeams))
 	others = add(others, repoAdminUsers)
 	return operators, others
 }

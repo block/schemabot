@@ -74,18 +74,102 @@ func (p pendingControlOperations) has(operations ...storage.ControlOperation) bo
 // out, whether the API's immediate attempt or a drive, so this is the answer a
 // drive that never saw the acceptance itself must read.
 func controlRequestAccepted(ctx context.Context, store storage.Storage, apply *storage.Apply, operation storage.ControlOperation) (bool, error) {
+	controlReq, err := acceptedControlRequest(ctx, store, apply, operation)
+	if err != nil {
+		return false, err
+	}
+	return controlReq != nil, nil
+}
+
+// acceptedControlRequest returns the apply's completed control request of the
+// given operation, or nil when there is none.
+func acceptedControlRequest(ctx context.Context, store storage.Storage, apply *storage.Apply, operation storage.ControlOperation) (*storage.ApplyControlRequest, error) {
 	if store == nil {
-		return false, fmt.Errorf("storage is not available")
+		return nil, fmt.Errorf("storage is not available")
 	}
 	controlStore := store.ControlRequests()
 	if controlStore == nil {
-		return false, fmt.Errorf("control request store is not available")
+		return nil, fmt.Errorf("control request store is not available")
 	}
 	controlReq, err := controlStore.GetByOperation(ctx, apply.ID, operation)
 	if err != nil {
-		return false, fmt.Errorf("load %s control request for apply %s: %w", operation, apply.ApplyIdentifier, err)
+		return nil, fmt.Errorf("load %s control request for apply %s: %w", operation, apply.ApplyIdentifier, err)
 	}
-	return controlReq != nil && controlReq.Status == storage.ControlRequestCompleted, nil
+	if controlReq == nil || controlReq.Status != storage.ControlRequestCompleted {
+		return nil, nil
+	}
+	return controlReq, nil
+}
+
+// mayLackRevertSkipRecord reports whether the apply is one whose accepted
+// skip-revert could be missing from its record: a PlanetScale apply in the
+// revert phase that shows no skip.
+func mayLackRevertSkipRecord(apply *storage.Apply) bool {
+	if apply.Engine != storage.EnginePlanetScale {
+		return false
+	}
+	if apply.RevertSkippedAt != nil {
+		return false
+	}
+	return state.IsState(apply.State, state.Apply.RevertWindow, state.Apply.SkippingRevert)
+}
+
+// reconcileAcceptedRevertSkip records revert_skipped_at for an apply whose
+// skip-revert the engine accepted but whose write did not land. The completed
+// skip-revert request is the durable record that the engine accepted the skip:
+// the API and the remote drive complete it right after the engine says yes,
+// and neither can send the skip again. So a driver that sees the completed
+// request while the apply still shows no skip writes the missing value, with
+// the time the request completed. It does nothing outside the revert window,
+// for other engines, or once the drive's copy of the apply already records the
+// skip.
+//
+// acceptedAt is set whenever the engine accepted the skip: the time it was
+// recorded, or the time to record when the write failed. So a non-nil
+// acceptedAt with an error means the skip is accepted and must not be sent
+// again, though its record has still to land. A nil acceptedAt with an error
+// means the drive could not tell whether the skip was accepted.
+func reconcileAcceptedRevertSkip(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply) (acceptedAt *time.Time, err error) {
+	if !mayLackRevertSkipRecord(apply) {
+		return nil, nil
+	}
+	controlReq, err := acceptedControlRequest(ctx, store, apply, storage.ControlOperationSkipRevert)
+	if err != nil || controlReq == nil {
+		return nil, err
+	}
+	accepted := time.Now()
+	if controlReq.CompletedAt != nil {
+		accepted = *controlReq.CompletedAt
+	}
+	stored, err := storedRevertSkippedAt(ctx, store, apply)
+	if err != nil {
+		return &accepted, err
+	}
+	if stored != nil {
+		apply.RevertSkippedAt = stored
+		return stored, nil
+	}
+	if err := store.Applies().SetRevertSkipped(ctx, apply.ID, accepted); err != nil {
+		return &accepted, fmt.Errorf("record the accepted skip-revert on apply %s: %w", apply.ApplyIdentifier, err)
+	}
+	apply.RevertSkippedAt = &accepted
+	logger.InfoContext(ctx, "recorded the accepted skip-revert on the apply from its completed control request", apply.MutableLogAttrs()...)
+	return &accepted, nil
+}
+
+// storedRevertSkippedAt reads the apply row back and returns the
+// revert_skipped_at it holds, or nil when it holds none. A drive's copy of the
+// apply does not follow writes made elsewhere, so this is how the API's own
+// successful write is found rather than repeated.
+func storedRevertSkippedAt(ctx context.Context, store storage.Storage, apply *storage.Apply) (*time.Time, error) {
+	fresh, err := store.Applies().Get(ctx, apply.ID)
+	if err != nil {
+		return nil, fmt.Errorf("reload apply %s before recording the accepted skip-revert: %w", apply.ApplyIdentifier, err)
+	}
+	if fresh == nil {
+		return nil, fmt.Errorf("apply %s row is missing, so the accepted skip-revert cannot be recorded", apply.ApplyIdentifier)
+	}
+	return fresh.RevertSkippedAt, nil
 }
 
 // completePendingControlRequests marks the pending control request of the given
@@ -321,7 +405,7 @@ func revertPhaseRequestTookEffect(op storage.ControlOperation, applyState string
 func revertPhaseOutrunReason(op storage.ControlOperation, applyState string) string {
 	command := op.Command()
 	if state.IsState(applyState, state.Apply.Completed) {
-		return fmt.Sprintf("the schema change completed before the %s could take effect; the change is live on the target", command)
+		return fmt.Sprintf("the schema change completed before the %s could take effect. The change is live on the target", command)
 	}
 	info, known := state.LookupApply(state.NormalizeState(applyState))
 	if !known {
@@ -332,7 +416,7 @@ func revertPhaseOutrunReason(op storage.ControlOperation, applyState string) str
 
 // cutoverSupersededByStopMessage answers a cutover that was still pending when
 // a stop took effect.
-const cutoverSupersededByStopMessage = "cutover request was superseded by stop; start the schema change and run cutover again once it is waiting for cutover"
+const cutoverSupersededByStopMessage = "cutover request was superseded by stop. Start the schema change and run cutover again once it is waiting for cutover"
 
 // SettlePendingCutoverAfterStop answers the apply's pending cutover once a stop
 // has taken effect. A stop halts the copy the cutover was queued against, and a
@@ -642,15 +726,7 @@ func workRowsForMemberOutcomes(ops []*storage.ApplyOperation) []presentation.Ope
 		if op == nil || op.OperationKind == storage.ApplyOperationKindGroupFinalizer {
 			continue
 		}
-		rows = append(rows, presentation.Operation{
-			Deployment:   op.Deployment,
-			Target:       op.Target,
-			State:        op.State,
-			OperationKey: op.OperationKey,
-			Work:         op.OperationKind == storage.ApplyOperationKindWork,
-			NeverStarted: op.StartedAt == nil,
-			RolloutStep:  op.RolloutStep,
-		})
+		rows = append(rows, presentation.StoredOperation(op, false))
 	}
 	return rows
 }
@@ -700,7 +776,7 @@ func cancelOutrunReason(applyState string) string {
 		// still has one to deliver.
 		return ""
 	case state.IsState(applyState, state.Apply.Completed):
-		return "the schema change completed before the cancel could take effect; the change is live on the target"
+		return "the schema change completed before the cancel could take effect. The change is live on the target"
 	default:
 		// The operator's own name for the state, not SchemaBot's stored token:
 		// most states store as a snake_case identifier that reads as internal
@@ -802,10 +878,9 @@ func failPendingControlRequests(ctx context.Context, store storage.Storage, appl
 // only while its row still carries the revision the caller evaluated, so a
 // drive that decided on one command never settles a later command re-armed on
 // the same row. A row that has moved on is left to the drive evaluating the
-// command it now carries. remoteIDs are the remote applies a failure message
-// may name, kept out of the operator-facing text.
-func settlePendingControlRequestRevision(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string, remoteIDs ...string) error {
-	_, err := settleControlRequestRevisionIfCurrent(ctx, store, logger, apply, controlReq, status, errorMessage, remoteIDs...)
+// command it now carries.
+func settlePendingControlRequestRevision(ctx context.Context, store storage.Storage, logger *slog.Logger, apply *storage.Apply, controlReq *storage.ApplyControlRequest, status storage.ControlRequestStatus, errorMessage string) error {
+	_, err := settleControlRequestRevisionIfCurrent(ctx, store, logger, apply, controlReq, status, errorMessage)
 	return err
 }
 
@@ -980,7 +1055,7 @@ const cutoverOutcomeUnknownWindow = 5 * time.Minute
 // cutoverOutcomeUnconfirmedMessage answers a cutover request whose outcome was
 // still unknown when the window closed. It does not claim the cutover failed:
 // the restored apply state is outranked by any cutover state progress reports.
-var cutoverOutcomeUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the cutover: the database had not confirmed it %d minutes after it was sent. The schema change's progress shows whether it ran; if it is still waiting for cutover, run cutover again.", int(cutoverOutcomeUnknownWindow.Minutes()))
+var cutoverOutcomeUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the cutover: the database had not confirmed it %d minutes after it was sent. The schema change's progress shows whether it ran. If it is still waiting for cutover, run cutover again.", int(cutoverOutcomeUnknownWindow.Minutes()))
 
 // cutoverOutcomeStillUnknown reports whether a send of a cutover request left
 // its outcome unknown. The engine says so for the send that lost its answer
@@ -992,33 +1067,53 @@ func cutoverOutcomeStillUnknown(err error, since time.Time) bool {
 	return engine.IsOutcomeUnknown(err) || (engine.IsNotReady(err) && !since.IsZero())
 }
 
-// holdCutoverRequestWithUnknownOutcome keeps a cutover request pending after
-// a send whose outcome is unknown, and reports when the request has been
+// holdControlRequestWithUnknownOutcome keeps a cutover or start request pending
+// after a send whose outcome is unknown, and reports when the request has been
 // unknown for longer than cutoverOutcomeUnknownWindow so the caller settles
 // it. operationID names the operation the send was for, 0 for a request not
 // bound to one. since is when that operation's send first lost its answer,
 // zero for the send that just did: that send stamps the request row, so the
 // window survives a lease handover and an error from a later resend is never
-// read as the outcome of the send that may have started the cutover.
-func holdCutoverRequestWithUnknownOutcome(ctx context.Context, store storage.Storage, apply *storage.Apply, controlReq *storage.ApplyControlRequest, operationID int64, since, now time.Time, sendErr error, logger *slog.Logger, attrs ...any) (settle bool, err error) {
-	attrs = append(append(apply.MutableLogAttrs(), attrs...), "requested_by", controlRequestCaller(controlReq), "error", sendErr)
+// read as the outcome of the send that may have taken effect.
+func holdControlRequestWithUnknownOutcome(ctx context.Context, store storage.Storage, apply *storage.Apply, controlReq *storage.ApplyControlRequest, operationID int64, since, now time.Time, sendErr error, logger *slog.Logger, attrs ...any) (settle bool, err error) {
+	attrs = append(append(apply.MutableLogAttrs(), attrs...), "operation", controlReq.Operation, "requested_by", controlRequestCaller(controlReq),
+		"sent_again", unknownOutcomeResend(controlReq.Operation), "error", sendErr)
 	if since.IsZero() {
-		if err := stampOutcomeUnknown(ctx, store, apply, controlReq, operationID, now, logger); err != nil {
+		stampCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outcomeStampTimeout)
+		err := stampOutcomeUnknown(stampCtx, store, apply, controlReq, operationID, now, logger)
+		cancel()
+		if err != nil {
 			return false, err
 		}
-		logger.Warn("pending cutover request has an unknown outcome; the request stays pending and is sent again at the next progress tick", attrs...)
+		logger.Warn("pending control request has an unknown outcome; the request stays pending and is sent again", attrs...)
 		return false, nil
 	}
 	unknownFor := now.Sub(since)
 	if unknownFor < cutoverOutcomeUnknownWindow {
-		logger.Warn("pending cutover request still has an unknown outcome; the request stays pending and is sent again at the next progress tick",
+		logger.Warn("pending control request still has an unknown outcome; the request stays pending and is sent again",
 			append(attrs, "unknown_for", unknownFor)...)
 		return false, nil
 	}
-	logger.Error("pending cutover request outcome could not be confirmed within the window; the request is settled as unconfirmed",
+	logger.Error("pending control request outcome could not be confirmed within the window; the request is settled as unconfirmed",
 		append(attrs, "unknown_for", unknownFor, "window", cutoverOutcomeUnknownWindow)...)
 	return true, nil
 }
+
+// unknownOutcomeResend says when a held request is sent again. A cutover's
+// apply is running, so the drive polls it and resends at the next progress
+// tick. A held start leaves its apply parked, so it waits for the next claim.
+func unknownOutcomeResend(operation storage.ControlOperation) string {
+	if operation == storage.ControlOperationStart {
+		return "by the next drive that claims the apply"
+	}
+	return "at the next progress tick"
+}
+
+// outcomeStampTimeout bounds the write that stamps a lost answer. The write
+// does not inherit the drive's cancellation, since a send most often loses its
+// answer because the drive's context ended, and the next drive relies on the
+// stamp to keep the window instead of reading a later error as the outcome.
+const outcomeStampTimeout = 10 * time.Second
 
 // stampOutcomeUnknown records on controlReq's row when its send for
 // operationID (0 for a request not bound to an operation) lost its answer. A
