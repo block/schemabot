@@ -647,9 +647,11 @@ func (h *Handler) warnIfTerminalCheckRefreshTimedOut(ctx context.Context, a *sto
 // identifier and side effect from the apply it is handed so logs and check
 // updates never mix fields from two apply instances. logCtx names the caller
 // (e.g. "recovered apply") so operators can tell which path refreshed the check.
-func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.Apply, logCtx string) {
+// It reports whether the refresh's own deadline ended it.
+func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.Apply, logCtx string) (reachedDeadline bool) {
 	ctx, cancel := context.WithTimeoutCause(ctx, h.terminalCheckRefreshDeadline(), errTerminalCheckRefreshTimedOut)
 	defer cancel()
+	defer func() { reachedDeadline = errors.Is(context.Cause(ctx), errTerminalCheckRefreshTimedOut) }()
 	fields := applyCheckLogFields(a, logCtx)
 	updated, err := h.updateCheckRecordForApplyResult(ctx, a.Repository, a.PullRequest, a)
 	if err != nil {
@@ -675,6 +677,7 @@ func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.
 		return
 	}
 	h.publishTerminalApplyOutcome(ctx, a, logCtx, fields)
+	return
 }
 
 // refreshRestoreOnlyRollbackCheck refreshes the PR check of a rollback whose
@@ -1256,14 +1259,74 @@ func (h *Handler) clientForRepo(repo string, installationID int64) (*github.Inst
 // reconciliation pass refreshes; the rest wait for the next pass.
 const terminalCheckReconcileBatch = 100
 
-// unpublishedOutcomeDeadlineStreakLimit is how many consecutive stored outcomes
-// of one installation an unpublished-outcome pass publishes that each end at
-// the refresh deadline before it skips that installation's remaining rows. A
-// run of them means requests for that installation are not being answered,
+// terminalCheckDeadlineStreakLimit is how many consecutive rows of one
+// installation a terminal check reconciliation stage refreshes that each end
+// at the refresh deadline before it skips that installation's remaining rows.
+// A run of them means requests for that installation are not being answered,
 // and every further row would wait out its own deadline while the inbox sweeps
-// behind the pass wait too. Rows left out keep their outcome publish token and
-// are published by the next pass.
-const unpublishedOutcomeDeadlineStreakLimit = 3
+// behind the pass wait too. Rows left out stay owed and a later pass retries
+// them.
+const terminalCheckDeadlineStreakLimit = 3
+
+// installationDeadlineStreaks is one reconciliation stage's count, per
+// installation, of consecutive rows whose refresh ended at its deadline, and
+// of the rows the stage then left out.
+type installationDeadlineStreaks struct {
+	streaks map[int64]int
+	skipped map[int64]*skippedInstallationRows
+	// order lists installations in the order their first row was skipped.
+	order []int64
+}
+
+// skippedInstallationRows is the first row a stage left out for an
+// installation and how many it left out.
+type skippedInstallationRows struct {
+	first *storage.Apply
+	count int
+}
+
+func newInstallationDeadlineStreaks() *installationDeadlineStreaks {
+	return &installationDeadlineStreaks{streaks: map[int64]int{}, skipped: map[int64]*skippedInstallationRows{}}
+}
+
+// skip reports whether apply's installation has reached the streak limit, and
+// if it has, counts apply as left out.
+func (s *installationDeadlineStreaks) skip(apply *storage.Apply) bool {
+	if s.streaks[apply.InstallationID] < terminalCheckDeadlineStreakLimit {
+		return false
+	}
+	rows := s.skipped[apply.InstallationID]
+	if rows == nil {
+		rows = &skippedInstallationRows{first: apply}
+		s.skipped[apply.InstallationID] = rows
+		s.order = append(s.order, apply.InstallationID)
+	}
+	rows.count++
+	return true
+}
+
+// record counts a row the stage refreshed. A row that reached the deadline
+// extends its installation's streak, and any other row ends it.
+func (s *installationDeadlineStreaks) record(apply *storage.Apply, reachedDeadline bool) {
+	if !reachedDeadline {
+		s.streaks[apply.InstallationID] = 0
+		return
+	}
+	s.streaks[apply.InstallationID]++
+}
+
+// warnSkipped logs msg once for each installation the stage left rows out of,
+// naming the first row left out and how many there were.
+func (s *installationDeadlineStreaks) warnSkipped(logger *slog.Logger, msg string, deadline time.Duration) {
+	for _, installationID := range s.order {
+		rows := s.skipped[installationID]
+		logger.Warn(msg, append(rows.first.LogAttrs(),
+			"installation_id", installationID,
+			"consecutive_deadlines", terminalCheckDeadlineStreakLimit,
+			"deadline", deadline,
+			"skipped", rows.count)...)
+	}
+}
 
 // summaryReconcileBatch bounds how many missing summaries one reconciliation
 // pass posts. Each repair is a GitHub post that can wait out a request timeout,
@@ -1365,46 +1428,22 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 		return
 	}
 	h.logger.Info("found terminal applies whose stored check outcome no Check Run shows", "count", len(applies))
-	deadlineStreaks := map[int64]int{}
-	// skipped holds, per installation in the order its first row was skipped,
-	// that row and how many rows this pass left out.
-	type skippedRows struct {
-		first *storage.Apply
-		count int
-	}
-	var skippedOrder []int64
-	skipped := map[int64]*skippedRows{}
+	streaks := newInstallationDeadlineStreaks()
 	firstSkipped := -1
 	for i, apply := range applies {
-		if deadlineStreaks[apply.InstallationID] >= unpublishedOutcomeDeadlineStreakLimit {
+		if streaks.skip(apply) {
 			h.logger.Debug("skipping stored check outcome this pass: its installation's last publishes each reached the refresh deadline; it stays owed a publish",
 				append(apply.LogAttrs(), "installation_id", apply.InstallationID)...)
 			if firstSkipped < 0 {
 				firstSkipped = i
 			}
-			if skipped[apply.InstallationID] == nil {
-				skipped[apply.InstallationID] = &skippedRows{first: apply}
-				skippedOrder = append(skippedOrder, apply.InstallationID)
-			}
-			skipped[apply.InstallationID].count++
 			continue
 		}
 		h.logger.Info("publishing stored check outcome for terminal apply", apply.LogAttrs()...)
-		if !h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation") {
-			deadlineStreaks[apply.InstallationID] = 0
-			continue
-		}
-		deadlineStreaks[apply.InstallationID]++
+		streaks.record(apply, h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation"))
 	}
-	for _, installationID := range skippedOrder {
-		rows := skipped[installationID]
-		h.logger.Warn("unpublished terminal check reconciliation left out an installation's remaining stored check outcomes this pass after consecutive refresh deadlines; they stay owed a publish and the next pass starts at the first one left out",
-			append(rows.first.LogAttrs(),
-				"installation_id", installationID,
-				"consecutive_deadlines", unpublishedOutcomeDeadlineStreakLimit,
-				"deadline", h.terminalCheckRefreshDeadline(),
-				"skipped", rows.count)...)
-	}
+	streaks.warnSkipped(h.logger, "unpublished terminal check reconciliation left out an installation's remaining stored check outcomes this pass after consecutive refresh deadlines. They stay owed a publish, and the next pass starts at the first one left out",
+		h.terminalCheckRefreshDeadline())
 	if firstSkipped > 0 {
 		// The next pass reads the rows after the cursor, so it starts at the
 		// first row this pass left out. Rows after it that were published are
@@ -1414,7 +1453,16 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 }
 
 // reconcileTerminalApplyChecksInProgress refreshes the checks of terminal
-// applies whose stored check state is still in progress.
+// applies whose stored check state is still in progress. It keeps the same
+// per-installation deadline streak as the unpublished-outcome stage: once an
+// installation's consecutive refreshes each end at the refresh deadline, the
+// stage leaves out the publish of that installation's remaining rows and goes
+// on with the others. It still completes their stored check state, which needs
+// no GitHub request, so they leave this stage's batch for the
+// unpublished-outcome stage to publish under its own streak. That keeps the
+// batch moving with no cursor: rows behind it are read on the next pass, and a
+// row whose stored write fails on every pass does not hold back the rows after
+// it (MG-10).
 func (h *Handler) reconcileTerminalApplyChecksInProgress(ctx context.Context) {
 	applies, err := h.service.Storage().Applies().FindTerminalWithInProgressCheck(ctx, terminalCheckReconcileBatch)
 	if err != nil {
@@ -1427,9 +1475,31 @@ func (h *Handler) reconcileTerminalApplyChecksInProgress(ctx context.Context) {
 		return
 	}
 	h.logger.Info("found terminal applies with in-progress stored check state", "count", len(applies))
+	streaks := newInstallationDeadlineStreaks()
 	for _, apply := range applies {
+		if streaks.skip(apply) {
+			h.completeStoredCheckWithoutPublish(ctx, apply)
+			continue
+		}
 		h.logger.Info("completing stored check state for terminal apply", apply.LogAttrs()...)
-		h.refreshChecksForTerminalApply(ctx, apply, "terminal check reconciliation")
+		streaks.record(apply, h.refreshChecksForTerminalApply(ctx, apply, "terminal check reconciliation"))
+	}
+	streaks.warnSkipped(h.logger, "terminal check reconciliation left out an installation's remaining Check Run publishes this pass after consecutive refresh deadlines. It still completed their stored check state, and the unpublished-outcome stage publishes them",
+		h.terminalCheckRefreshDeadline())
+}
+
+// completeStoredCheckWithoutPublish is the in-progress stage's work on a row
+// whose installation stopped answering: it writes the stored check state, under
+// the refresh deadline, and leaves out the GitHub publish. A row whose write
+// lands leaves the in-progress batch, so the rows behind it are reached.
+func (h *Handler) completeStoredCheckWithoutPublish(ctx context.Context, apply *storage.Apply) {
+	h.logger.Debug("completing stored check state without its Check Run publish this pass: its installation's last refreshes each reached the refresh deadline. The unpublished-outcome stage publishes it",
+		append(apply.LogAttrs(), "installation_id", apply.InstallationID)...)
+	writeCtx, cancel := context.WithTimeout(ctx, h.terminalCheckRefreshDeadline())
+	defer cancel()
+	if _, err := h.updateCheckRecordForApplyResult(writeCtx, apply.Repository, apply.PullRequest, apply); err != nil {
+		h.logger.Error("terminal check reconciliation failed to complete stored check state for a terminal apply whose publish it left out. The row stays in progress, blocks merge, and the next pass reads it again",
+			append(apply.LogAttrs(), "error", err)...)
 	}
 }
 
