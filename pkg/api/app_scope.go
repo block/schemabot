@@ -76,7 +76,7 @@ func (c *ServerConfig) DatabaseForApp(app string) (string, error) {
 		return "", err
 	}
 	if len(databases) > 1 {
-		return "", fmt.Errorf("app %q is declared by %d databases (%s); name the database directly", app, len(databases), strings.Join(databases, ", "))
+		return "", fmt.Errorf("app %q is declared by %d databases (%s). Name the database directly", app, len(databases), strings.Join(databases, ", "))
 	}
 	return databases[0], nil
 }

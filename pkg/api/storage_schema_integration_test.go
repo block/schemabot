@@ -745,7 +745,7 @@ func TestApplyStorageSchemaMySQL_StopsWhenItsCallerStops(t *testing.T) {
 	select {
 	case err := <-done:
 		require.Error(t, err, "a stopped convergence is not a successful one")
-		assert.Contains(t, err.Error(), "this run changed nothing")
+		assert.Contains(t, err.Error(), "This run changed nothing")
 		assert.NotContains(t, err.Error(), "timed out",
 			"an operator stopping a run must not be told a budget expired")
 	case <-time.After(storageConvergenceStopDeadline):
@@ -852,7 +852,7 @@ func TestApplyStorageSchemaPostgres_StopsWhenItsCallerStops(t *testing.T) {
 	select {
 	case err := <-done:
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "this run changed nothing")
+		assert.Contains(t, err.Error(), "This run changed nothing")
 		assert.NotContains(t, err.Error(), "timed out")
 	case <-time.After(storageConvergenceStopDeadline):
 		t.Fatal("a stopped convergence must return rather than wait out its budget")

@@ -36,10 +36,10 @@ func (cmd *InitCmd) prepareSample(ctx context.Context, g *Globals) error {
 		return nil
 	}
 	if cmd.setsOwnSetup() {
-		return fmt.Errorf("--sample creates its own database and connections; do not combine it with database, connection, storage, or namespace flags")
+		return fmt.Errorf("--sample creates its own database and connections. Do not combine it with database, connection, storage, or namespace flags")
 	}
 	if g.Endpoint != "" || g.Token != "" || os.Getenv("SCHEMABOT_ENDPOINT") != "" || os.Getenv("SCHEMABOT_TOKEN") != "" {
-		return fmt.Errorf("sample setup uses a local runtime; remove endpoint and authentication overrides")
+		return fmt.Errorf("sample setup uses a local runtime. Remove endpoint and authentication overrides")
 	}
 	if cmd.Type == "" {
 		cmd.Type = "mysql"

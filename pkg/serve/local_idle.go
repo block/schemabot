@@ -18,7 +18,7 @@ const localIdleCheckInterval = time.Minute
 // localIdleStoppedMessage answers a request that reaches a local runtime after
 // it began stopping for being idle. The CLI starts a new runtime on the next
 // command, so running the command again is all it takes.
-const localIdleStoppedMessage = "the local runtime stopped after being idle; run the command again to start it"
+const localIdleStoppedMessage = "the local runtime stopped after being idle. Run the command again to start it"
 
 // idleGate tracks the requests a local runtime serves, so the runtime can
 // stop once nothing uses it. Once closed it refuses every new request, so no

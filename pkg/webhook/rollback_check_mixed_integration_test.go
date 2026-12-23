@@ -36,10 +36,7 @@ func newMixedRollbackFixture(t *testing.T, name string) *mixedRollbackFixture {
 	f := &mixedRollbackFixture{databaseA: name + "_a", databaseB: name + "_b"}
 	f.svc = setupE2EService(t, f.databaseB)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersSchema}, "database: "+f.databaseB+"\ntype: mysql\n", f.databaseB)
 	f.comments = result.comments
 	f.handler = newE2EHandler(t, f.svc, client)

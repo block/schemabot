@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/block/spirit/pkg/dbconn/sqlescape"
@@ -430,43 +429,4 @@ const erBadDB = 1049
 // database that holds it, does not exist.
 func isMissingTable(err error) bool {
 	return mysqlerr.Is(err, erBadDB, mysqlerr.NoSuchTable)
-}
-
-// prunableLogRecords returns the recorded copies whose log records may be
-// deleted: copies past retention that are no longer among remaining, either
-// because a pass dropped them or because their RENAME never landed. A record
-// of a copy that still exists stays until the copy is dropped.
-//
-// Retention is measured from the timestamp in the copy's name, which the
-// RENAME and its record share, so a record is pruned only once a RENAME still
-// waiting to land would produce a copy that is itself past retention and
-// dropped by the next pass. Such a copy is not recoverable through the record
-// either way, so nothing a record could still explain is pruned ahead of it.
-//
-// Names are matched case-insensitively, as Destinations chooses them: a server
-// with lower_case_table_names set lists a copy under a folded name while its
-// record keeps the casing the quarantine chose, and an exact match would read
-// that live copy as gone and delete the only record of which apply moved it.
-// PostgreSQL compares names exactly, so folding there can only keep a record
-// longer, never prune one early.
-//
-// quarantinedAt reads the time from a recorded name: ParseTimestamp for a
-// MySQL copy, ParseQuarantineSchemaTimestamp for a PostgreSQL schema.
-func prunableLogRecords(recorded, remaining []string, cutoff time.Time, quarantinedAt func(string) (time.Time, bool)) []string {
-	existing := make(map[string]struct{}, len(remaining))
-	for _, name := range remaining {
-		existing[strings.ToLower(name)] = struct{}{}
-	}
-	var prunable []string
-	for _, name := range recorded {
-		if _, ok := existing[strings.ToLower(name)]; ok {
-			continue
-		}
-		at, ok := quarantinedAt(name)
-		if !ok || !at.Before(cutoff) {
-			continue
-		}
-		prunable = append(prunable, name)
-	}
-	return prunable
 }

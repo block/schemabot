@@ -24,6 +24,30 @@ the work is being abandoned or someone else is taking it over.**
   It lists the locks held on the server you point it at. See
   [Check locks](schema-intelligence.md#check-locks) for the API.
 
+## Lock through the interface that owns the change
+
+A lock records who owns the next change to a database, so take and release it
+through the same interface the change comes from.
+
+- **When pull requests are your source of truth,** the PR owns the lock. It
+  takes the lock when it applies, holds it until it merges or closes, and
+  releases it with `schemabot unlock` on the PR. A lock taken or released from
+  the CLI on the side doesn't know about the PR, so it can hand the database to
+  a change the PR still expects to hold, or leave the PR holding a plan nobody
+  is guarding. Keep CLI applies and `schemabot unlock` from the terminal for
+  break glass: a GitHub outage, or a holder who can no longer finish.
+- **When the CLI is how you work,** for one person or a small team running
+  changes from a terminal, the CLI owns the lock: a CLI apply takes it, and
+  `schemabot unlock` releases it. Nothing else expects to hold it.
+
+The more people and databases share a server, the more it matters to keep to
+one interface. Access settings can enforce it: the PR command check decides
+who may run `unlock` on a PR, and releasing a lock from the CLI needs write
+access, with forcing a release reserved for administrators (see
+[access rules](auth.md#what-read-and-write-access-include)). Locks are not part
+of the [control commands](auth.md#control-commands), so a team allowed to stop
+and start its changes from the CLI cannot release locks there.
+
 ## Finish by merging
 
 The normal way to end a lock is to finish the change: apply it to every
@@ -84,7 +108,8 @@ gone, or the work has moved to someone else.
 - **On a PR, it does not release a lock an apply still needs.** While an apply
   for the database is running or stopped, the `unlock` comment and closing the
   PR both keep the lock, and the comment names the apply. Wait for it or cancel
-  it if it is running; resume or cancel it if it is stopped. The CLI's
+  it if it is running; resume or cancel it if it is stopped. A PR closed while
+  its apply runs releases its locks when the apply finishes. The CLI's
   `unlock` makes no such check, so run `schemabot status` and settle any apply
   before you release a lock from the terminal.
 - **It does not pass the check.** If the PR still has unapplied schema changes,

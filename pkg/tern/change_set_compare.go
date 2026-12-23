@@ -195,7 +195,7 @@ func changeSetMultiset(parser ddl.StatementParser, cs ChangeSet) (driftChangeMul
 			// risk a false match. Checked before the shard skip so a sharded
 			// namespace cannot smuggle one through.
 			if tc.ChangeType == ternv1.ChangeType_CHANGE_TYPE_VSCHEMA {
-				return nil, nil, fmt.Errorf("namespace %q table change %q carries a vschema change; vschema must be represented via metadata, not table DDL", ns, tc.TableName)
+				return nil, nil, fmt.Errorf("namespace %q table change %q carries a vschema change. Vschema must be represented via metadata, not table DDL", ns, tc.TableName)
 			}
 			hasTableChanges = true
 			// A namespace carried by shard rows is counted authoritatively there;
@@ -293,7 +293,7 @@ func driftKeyForTableChange(parser ddl.StatementParser, namespace, shard string,
 		return driftChangeKey{}, fmt.Errorf("table change has an empty table name")
 	}
 	if tc.ChangeType == ternv1.ChangeType_CHANGE_TYPE_VSCHEMA {
-		return driftChangeKey{}, fmt.Errorf("table %q carries a vschema change; vschema is namespace-level, not table DDL", tc.TableName)
+		return driftChangeKey{}, fmt.Errorf("table %q carries a vschema change. Vschema is namespace-level, not table DDL", tc.TableName)
 	}
 	// A schema file the engine refused as written carries no statement to
 	// classify or canonicalize, so it is keyed by its reason: two targets that

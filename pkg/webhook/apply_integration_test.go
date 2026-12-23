@@ -9,10 +9,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,6 +26,7 @@ import (
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 // An apply command starts an automatic apply. The apply comment says who
@@ -38,11 +37,7 @@ func TestE2EApplyWithChanges(t *testing.T) {
 	dbName := "webhook_apply_changes"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -51,11 +46,7 @@ func TestE2EApplyWithChanges(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	postedAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -108,11 +99,7 @@ func TestE2EApplyRejectedOnClosedPR(t *testing.T) {
 	dbName := "webhook_apply_closed_pr"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -123,11 +110,7 @@ func TestE2EApplyRejectedOnClosedPR(t *testing.T) {
 	closedState := "closed"
 	result.PRState.Store(&closedState)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -153,7 +136,7 @@ func TestE2EApplyRejectedOnClosedPR(t *testing.T) {
 	assert.Nil(t, lock)
 }
 
-// TestE2EApplyConfirmRejectedOnClosedPR verifies the closed-PR gate also
+// TestE2EApplyConfirmRejectedOnClosedPR verifies the ready-to-apply gate also
 // covers the manual confirmation path: apply-confirm on a closed PR is
 // rejected before any lock or freshness handling, so a confirmation comment
 // cannot execute a pending apply after the PR closes.
@@ -161,11 +144,7 @@ func TestE2EApplyConfirmRejectedOnClosedPR(t *testing.T) {
 	dbName := "webhook_applyconfirm_closed_pr"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -176,11 +155,7 @@ func TestE2EApplyConfirmRejectedOnClosedPR(t *testing.T) {
 	closedState := "closed"
 	result.PRState.Store(&closedState)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply-confirm -e staging",
@@ -204,7 +179,161 @@ func TestE2EApplyConfirmRejectedOnClosedPR(t *testing.T) {
 	assert.Nil(t, lock)
 }
 
-// TestE2EApplyRejectedOnMergedPR verifies the closed-PR gate's merged flavor:
+// TestE2EApplyRejectedOnDraftPR verifies the draft-PR apply gate: an apply or
+// apply-confirm comment on an open draft PR is refused before any plan, lock,
+// or execution work, and the comment tells the operator to mark the PR ready
+// for review. A draft is still being written, so applying from it would change
+// the database ahead of the review the PR is waiting for.
+func TestE2EApplyRejectedOnDraftPR(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command string
+		dbName  string
+	}{
+		{name: "apply", command: "schemabot apply -e staging", dbName: "webhook_apply_draft_pr"},
+		{name: "apply-confirm", command: "schemabot apply-confirm -e staging", dbName: "webhook_applyconfirm_draft_pr"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := setupE2EService(t, tc.dbName)
+
+			mux, client := newFakeGitHub(t)
+
+			schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", tc.dbName)
+			schemaFiles := map[string]string{
+				"users.sql": "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+			}
+
+			result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, tc.dbName)
+			result.PRDraft.Store(true)
+
+			h := newSluglessE2EHandler(t, svc, client)
+
+			req := buildWebhookRequest(t, webhookPayloadOpts{
+				comment: tc.command,
+				isPR:    true,
+			}, nil)
+
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			require.Equal(t, http.StatusOK, rr.Code)
+
+			select {
+			case body := <-result.comments:
+				assert.Contains(t, body, "Apply Blocked: PR Is a Draft")
+				assert.Contains(t, body, "Mark this PR ready for review, then run the command again.")
+				assert.NotContains(t, body, "Applying now")
+			case <-time.After(30 * time.Second):
+				require.FailNow(t, "timed out waiting for draft-PR rejection comment")
+			}
+
+			lock, err := svc.Storage().Locks().Get(t.Context(), tc.dbName, "mysql")
+			require.NoError(t, err)
+			assert.Nil(t, lock)
+		})
+	}
+}
+
+// TestApplyRefusedWhenPRLeavesReadyDuringReplan covers a PR that was open and
+// ready when the apply command passed its gate, then turned back to a draft or
+// was closed while the apply re-planned. The final PR read before the apply
+// starts sees the change, so nothing runs against the database, the comment
+// says why, and the lock stays pinned to the plan the operator confirmed
+// (AZ-15).
+func TestApplyRefusedWhenPRLeavesReadyDuringReplan(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		leave   func(*planFlowResult)
+		refusal string
+	}{
+		{name: "draft", leave: func(f *planFlowResult) { f.PRDraft.Store(true) }, refusal: "Apply Blocked: PR Is a Draft"},
+		{name: "closed", leave: func(f *planFlowResult) { f.PRState.Store(new("closed")) }, refusal: "Apply Blocked: PR Is Closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := "webhook_replan_leaves_ready_" + tc.name
+			svc := setupE2EService(t, database)
+			ddl := "CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+			seedTargetTable(t, database, ddl)
+			planID := "plan-pending-" + database
+			seedPendingConfirmation(t, svc, database, planID, "staging")
+
+			mux, client := newFakeGitHub(t)
+			fixture := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ddl + ";"}, fmt.Sprintf("database: %s\ntype: mysql\n", database), database)
+			ic := ghclient.NewInstallationClient(client, testLogger())
+			h := NewHandler(svc, &fakeClientFactory{client: ic}, nil, testLogger(), WithInsecureSkipSignatureVerification())
+
+			schema, err := h.createManagedSchemaRequestFromPR(t.Context(), ic, "octocat/hello-world", 1, "staging", database, action.ApplyConfirm)
+			require.NoError(t, err)
+			require.NoError(t, h.attachServerEnvironments(schema, "staging"))
+			disclosed, err := svc.Storage().Plans().Get(t.Context(), planID)
+			require.NoError(t, err)
+			// The confirm command hands the apply the lock it found, as
+			// applyConfirmCommandCore does.
+			pinned, err := svc.Storage().Locks().Get(t.Context(), database, "mysql")
+			require.NoError(t, err)
+			require.NotNil(t, pinned)
+			tc.leave(fixture)
+			h.executeApply(t.Context(), ic, "octocat/hello-world", 1, schema, nil, "staging", 12345, "alice", CommandResult{LockFound: pinned}, nil, disclosed, planID, nil, nil)
+
+			body := requireComment(t, fixture.comments, tc.name+" PR refusal")
+			assert.Contains(t, body, tc.refusal)
+			assert.NotContains(t, body, "Applying now")
+			lock, err := svc.Storage().Locks().Get(t.Context(), database, "mysql")
+			require.NoError(t, err)
+			require.NotNil(t, lock)
+			assert.Equal(t, planID, lock.PendingPlanID)
+			applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
+			require.NoError(t, err)
+			assert.Empty(t, applies)
+		})
+	}
+}
+
+// TestApplyStoppedWhenPRClosedDuringPlanningAnswersItsCurrentState covers a PR
+// that closed while an apply was being planned and was reopened before the
+// answer was read. Nothing ran, so the lock the plan pinned is released either
+// way. A PR reopened as a draft gets the draft refusal, which is the command's
+// answer. A PR reopened ready for review gets a retry message, and the command
+// stays retryable.
+func TestApplyStoppedWhenPRClosedDuringPlanningAnswersItsCurrentState(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		draft     bool
+		comment   string
+		retryable bool
+	}{
+		{name: "reopened as draft", draft: true, comment: "Apply Blocked: PR Is a Draft"},
+		{name: "reopened ready", comment: "closed and reopened while this apply was being planned", retryable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := "webhook_closed_planning_" + strings.ReplaceAll(tc.name, " ", "_")
+			svc := setupE2EService(t, database)
+			planID := "plan-pinned-" + database
+			seedPendingConfirmation(t, svc, database, planID, "staging")
+
+			mux, client := newFakeGitHub(t)
+			fixture := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": "CREATE TABLE `users` (`id` bigint unsigned NOT NULL PRIMARY KEY) ENGINE=InnoDB;"}, fmt.Sprintf("database: %s\ntype: mysql\n", database), database)
+			fixture.PRDraft.Store(tc.draft)
+			ic := ghclient.NewInstallationClient(client, testLogger())
+			h := NewHandler(svc, &fakeClientFactory{client: ic}, nil, testLogger(), WithInsecureSkipSignatureVerification())
+
+			retry, err := h.stopApplyOnClosedPR(t.Context(), ic, "octocat/hello-world", 1, 12345, database, "mysql", "staging", planID, "alice", false)
+			assert.Equal(t, tc.retryable, retry)
+			if tc.retryable {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			body := requireComment(t, fixture.comments, tc.name+" answer")
+			assert.Contains(t, body, tc.comment)
+			lock, err := svc.Storage().Locks().Get(t.Context(), database, "mysql")
+			require.NoError(t, err)
+			assert.Nil(t, lock, "nothing ran, so the plan's lock is released")
+		})
+	}
+}
+
+// TestE2EApplyRejectedOnMergedPR verifies the ready-to-apply gate's merged flavor:
 // GitHub reports a merged PR as closed, so the gate still blocks the apply,
 // but the rejection copy must not tell the operator to reopen the PR (a
 // merged PR cannot be reopened) or claim its changes can never merge (they
@@ -213,11 +342,7 @@ func TestE2EApplyRejectedOnMergedPR(t *testing.T) {
 	dbName := "webhook_apply_merged_pr"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -229,11 +354,7 @@ func TestE2EApplyRejectedOnMergedPR(t *testing.T) {
 	result.PRState.Store(&closedState)
 	result.PRMerged.Store(true)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -267,11 +388,7 @@ func TestE2EApplyNoChanges(t *testing.T) {
 	seedTargetTable(t, dbName,
 		"CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -280,11 +397,7 @@ func TestE2EApplyNoChanges(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -366,11 +479,7 @@ func TestE2EApplyNoOpPreservesApplyOwnedInProgressCheck(t *testing.T) {
 		Status:       checkStatusInProgress,
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -489,11 +598,7 @@ func TestE2EApplyLockConflictDifferentPR(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
-			t.Cleanup(server.Close)
-
-			client := newFakeGitHubClient(t, server.URL)
+			mux, client := newFakeGitHub(t)
 
 			schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 			schemaFiles := map[string]string{
@@ -502,11 +607,7 @@ func TestE2EApplyLockConflictDifferentPR(t *testing.T) {
 
 			result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-			logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-			installClient := ghclient.NewInstallationClient(client, logger)
-			factory := &fakeClientFactory{client: installClient}
-
-			h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+			h := newSluglessE2EHandler(t, svc, client)
 
 			req := buildWebhookRequest(t, webhookPayloadOpts{
 				comment: "schemabot apply -e staging",
@@ -537,11 +638,7 @@ func TestE2EApplyConfirmNoLock(t *testing.T) {
 	dbName := "webhook_confirm_nolock"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -550,11 +647,7 @@ func TestE2EApplyConfirmNoLock(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	// apply-confirm without a prior apply (no lock)
 	req := buildWebhookRequest(t, webhookPayloadOpts{
@@ -618,11 +711,7 @@ func TestE2EUnlock(t *testing.T) {
 		Owner:        "octocat/hello-world#1",
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	comments := make(chan string, 10)
 	reactions := make(chan string, 10)
@@ -646,11 +735,7 @@ func TestE2EUnlock(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
 	})
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot unlock",
@@ -691,14 +776,11 @@ func TestE2EUnlockForceInfersDatabaseForCLILock(t *testing.T) {
 		Owner:        "cli:testuser@example.local",
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
+			AuthorAssociation: new("MEMBER"),
 			Head: &gh.PullRequestBranch{
 				Ref: new("feature-branch"),
 				SHA: new("abc123"),
@@ -741,10 +823,7 @@ func TestE2EUnlockForceInfersDatabaseForCLILock(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
 	})
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot unlock --force",
@@ -815,11 +894,7 @@ func TestE2EUnlockDoesNotPassAggregateWithPendingChanges(t *testing.T) {
 		Conclusion:   checkConclusionActionRequired,
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	comments := make(chan string, 10)
 	checkRuns := make(chan checkRunCapture, 10)
@@ -845,10 +920,7 @@ func TestE2EUnlockDoesNotPassAggregateWithPendingChanges(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
 	})
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot unlock",
@@ -904,11 +976,7 @@ func TestE2EApplyConfirmExecutesApply(t *testing.T) {
 	// identifiers are unique across the shared test storage.
 	seedPendingConfirmation(t, svc, dbName, "plan-pending-"+dbName, "staging")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -917,11 +985,7 @@ func TestE2EApplyConfirmExecutesApply(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply-confirm -e staging",
@@ -994,11 +1058,7 @@ func TestE2EUnlockNoLocks(t *testing.T) {
 	dbName := "webhook_unlock_none"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	comments := make(chan string, 10)
 	reactions := make(chan string, 10)
@@ -1022,11 +1082,7 @@ func TestE2EUnlockNoLocks(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
 	})
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot unlock",
@@ -1136,11 +1192,7 @@ func commentApplyWhileThisPRApplies(t *testing.T, dbName, planHeadSHA string, sh
 	_, err = svc.Storage().Applies().Create(t.Context(), apply)
 	require.NoError(t, err)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1149,11 +1201,7 @@ func commentApplyWhileThisPRApplies(t *testing.T, dbName, planHeadSHA string, sh
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging --allow-unsafe",
@@ -1190,11 +1238,7 @@ func TestE2EApplyConfirmLockConflict(t *testing.T) {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1203,11 +1247,7 @@ func TestE2EApplyConfirmLockConflict(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply-confirm -e staging",
@@ -1241,11 +1281,7 @@ func TestE2EApplyConfirmNoChanges(t *testing.T) {
 	// identifiers are unique across the shared test storage.
 	seedPendingConfirmation(t, svc, dbName, "plan-pending-"+dbName, "staging")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1254,11 +1290,7 @@ func TestE2EApplyConfirmNoChanges(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply-confirm -e staging",
@@ -1279,12 +1311,9 @@ func TestE2EApplyConfirmNoChanges(t *testing.T) {
 		require.FailNow(t, "timed out waiting for no-changes comment")
 	}
 
-	// Lock release happens asynchronously after the comment is posted —
-	// poll until the goroutine completes the ForceRelease call.
-	require.Eventually(t, func() bool {
-		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-		return err == nil && lock == nil
-	}, 5*time.Second, 100*time.Millisecond, "expected lock to be released after no-changes confirm")
+	// The refusal applies nothing, so the PR keeps its lock and the pending
+	// confirmation it carried (OW-13).
+	requirePendingConfirmationKept(t, svc, dbName)
 
 	// A no-changes apply must set the schema check to passing here — the operator
 	// should not have to re-run plan just to clear it.
@@ -1336,11 +1365,7 @@ func TestE2EUnlockBlockedByActiveApply(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	comments := make(chan string, 10)
 	reactions := make(chan string, 10)
@@ -1364,11 +1389,7 @@ func TestE2EUnlockBlockedByActiveApply(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
 	})
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot unlock",
@@ -1412,11 +1433,7 @@ func TestE2EApplyStaleLockReacquire(t *testing.T) {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1425,11 +1442,7 @@ func TestE2EApplyStaleLockReacquire(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",
@@ -1462,11 +1475,7 @@ func TestE2EApplyProductionBlockedByStagingFirst(t *testing.T) {
 	// Seed a staging check that is NOT success (action_required — unapplied changes)
 	seedCheck(t, svc, dbName, "staging", "action_required")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	// Server config owns both environment availability and promotion order.
 	// Production must be gated by staging.
@@ -1511,11 +1520,7 @@ func TestE2EApplyUsesCustomServerEnvironmentOrder(t *testing.T) {
 
 	seedCheck(t, svc, dbName, "production", "action_required")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1555,11 +1560,7 @@ func TestE2EApplyProductionAllowedWhenStagingSuccess(t *testing.T) {
 	// Seed a staging check that IS success
 	seedCheck(t, svc, dbName, "staging", "success")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1622,11 +1623,7 @@ func TestE2EApplyProductionBlockedWhenStagingSuccessIsForEarlierCommit(t *testin
 		Conclusion:   "success",
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1679,11 +1676,7 @@ func TestE2EApplyNoOpUnblocksPriorEnvironmentGate(t *testing.T) {
 		"CREATE TABLE `users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
 	seedCheck(t, svc, dbName, "staging", "action_required")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1762,11 +1755,7 @@ func TestE2EApplyExecutesAutomatically(t *testing.T) {
 	// Seed a check record with the correct HEAD SHA so the SHA verification passes
 	seedCheck(t, svc, dbName, "staging", checkConclusionActionRequired)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1807,7 +1796,7 @@ func TestE2EApplyExecutesAutomatically(t *testing.T) {
 }
 
 // TestE2EApplyAutoConfirmRejectsWhenHEADAdvanced verifies that `apply`
-// rejects (does NOT apply, releases the lock) when the PR HEAD advances
+// rejects (does NOT apply, keeps the PR's lock) when the PR HEAD advances
 // between discovery (cached FetchPullRequest) and the fresh
 // FetchPullRequestNoCache fetch inside the auto-confirm branch. The user
 // must re-run the command so discovery picks up the new HEAD.
@@ -1815,11 +1804,7 @@ func TestE2EApplyAutoConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 	dbName := "webhook_auto_confirm_stale"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1864,7 +1849,7 @@ func TestE2EApplyAutoConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 	assert.Contains(t, rejection, "newsha456", "rejection must show current SHA")
 	assert.Contains(t, rejection, "schemabot apply -e staging", "retry hint must reference the env")
 
-	// Lock acquired earlier in handleApplyCommand must be released so the user
+	// Lock acquired earlier in applyCommandCore must be released so the user
 	// can re-run `schemabot apply` cleanly. The release runs in the handler
 	// goroutine after postComment returns, so poll briefly.
 	require.Eventually(t, func() bool {
@@ -1890,11 +1875,7 @@ func TestE2EApplyAutoConfirmRejectsStaleBaseSchema(t *testing.T) {
 	dbName := "webhook_auto_confirm_stale_base"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -1944,10 +1925,7 @@ func TestE2EApplyRejectionNamesTheChangedSymlinkTarget(t *testing.T) {
 	dbName := "webhook_stale_base_link_target"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
@@ -2024,10 +2002,7 @@ func TestE2EApplyStaleBaseSchemaOutranksUnsafePrompt(t *testing.T) {
 		"CREATE TABLE `"+dbName+"`.`users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `email` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
 	require.NoError(t, err)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	// The stale PR snapshot omits the email column the base branch added.
@@ -2118,10 +2093,7 @@ func TestE2EApplyConfirmStaleBaseSchemaAtFinalGateOutranksUnsafePrompt(t *testin
 		"CREATE TABLE `"+dbName+"`.`users` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `email` varchar(255) NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
 	require.NoError(t, err)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
@@ -2179,10 +2151,9 @@ func TestE2EApplyConfirmStaleBaseSchemaAtFinalGateOutranksUnsafePrompt(t *testin
 		require.FailNow(t, "timed out waiting for final-gate base-schema rejection")
 	}
 
-	require.Eventually(t, func() bool {
-		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-		return err == nil && lock == nil
-	}, 5*time.Second, 50*time.Millisecond, "lock must be released after final-gate base-schema rejection")
+	// The refusal applies nothing, so the PR keeps its lock and the pending
+	// confirmation it carried (OW-13).
+	requirePendingConfirmationKept(t, svc, dbName)
 
 	applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
 	require.NoError(t, err)
@@ -2205,10 +2176,7 @@ func TestE2EApplyConfirmRejectsStaleBaseSchema(t *testing.T) {
 		PendingPlanID: "plan-pending-confirmation",
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
@@ -2233,10 +2201,9 @@ func TestE2EApplyConfirmRejectsStaleBaseSchema(t *testing.T) {
 		require.FailNow(t, "timed out waiting for apply-confirm base-schema rejection")
 	}
 
-	require.Eventually(t, func() bool {
-		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-		return err == nil && lock == nil
-	}, 5*time.Second, 50*time.Millisecond, "apply-confirm lock must be released after base-schema rejection")
+	// The refusal applies nothing, so the PR keeps its lock and the pending
+	// confirmation it carried (OW-13).
+	requirePendingConfirmationKept(t, svc, dbName)
 
 	applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
 	require.NoError(t, err)
@@ -2259,10 +2226,7 @@ func TestE2EApplyConfirmPreservesRollbackLock(t *testing.T) {
 		PendingPlanID: rollbackPendingPlanPrefix + "apply-original",
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
@@ -2306,10 +2270,7 @@ func TestE2EApplyConfirmFreshnessRacePreservesReplacementRollbackLock(t *testing
 		PendingPlanID: "plan-pending-confirmation",
 	}))
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
@@ -2385,7 +2346,7 @@ func registerStaleBaseSchemaComparisonWithHook(t *testing.T, mux *http.ServeMux,
 }
 
 // TestE2EApplyConfirmRejectsWhenHEADAdvanced verifies that `apply-confirm`
-// rejects (does NOT apply, releases the lock) when the PR HEAD advances
+// rejects (does NOT apply, keeps the PR's lock) when the PR HEAD advances
 // between discovery (cached FetchPullRequest) and the fresh
 // FetchPullRequestNoCache fetch used by the checks gate.
 func TestE2EApplyConfirmRejectsWhenHEADAdvanced(t *testing.T) {
@@ -2404,11 +2365,7 @@ func TestE2EApplyConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -2442,13 +2399,11 @@ func TestE2EApplyConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 		require.FailNow(t, "timed out waiting for rejection comment")
 	}
 
-	// Lock must be released after rejection so the user can re-run `apply`.
-	// The release runs in the handler goroutine after postComment returns,
-	// so poll briefly.
-	require.Eventually(t, func() bool {
-		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-		return err == nil && lock == nil
-	}, 5*time.Second, 50*time.Millisecond, "lock must be released after stale-schema rejection")
+	// The refusal applies nothing, so the PR keeps the lock it held (OW-13).
+	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
+	require.NoError(t, err)
+	require.NotNil(t, lock, "a refused apply-confirm keeps the PR's lock")
+	assert.Equal(t, "octocat/hello-world#1", lock.Owner)
 
 	applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
 	require.NoError(t, err)
@@ -2464,11 +2419,7 @@ func TestE2EApplyDefaultAutoConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 	dbName := "webhook_manual_apply_stale"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -2509,7 +2460,7 @@ func TestE2EApplyDefaultAutoConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 	assert.Contains(t, rejection, "newsha456", "rejection must show current SHA")
 	assert.Contains(t, rejection, "schemabot apply -e staging", "retry hint must reference the env")
 
-	// Lock acquired earlier in handleApplyCommand must be released so the
+	// Lock acquired earlier in applyCommandCore must be released so the
 	// user can re-run cleanly. Release runs after postComment; poll briefly.
 	require.Eventually(t, func() bool {
 		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
@@ -2539,11 +2490,7 @@ func TestE2EApplyConfirmStaleSchemaPreservesOtherPRLock(t *testing.T) {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -2593,11 +2540,7 @@ func TestE2EPlanRejectsWhenHEADAdvanced(t *testing.T) {
 	dbName := "webhook_plan_stale"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -2695,11 +2638,7 @@ func TestE2EApplyConfirmRejectsWhenPlanSHAStale(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, planID)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -2739,11 +2678,9 @@ func TestE2EApplyConfirmRejectsWhenPlanSHAStale(t *testing.T) {
 		require.FailNow(t, "timed out waiting for rejection comment")
 	}
 
-	// Lock owned by this PR must be released so the user can re-issue `apply`.
-	require.Eventually(t, func() bool {
-		lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
-		return err == nil && lock == nil
-	}, 5*time.Second, 50*time.Millisecond, "lock must be released after stale-plan rejection")
+	// The refusal applies nothing, so the PR keeps its lock and the pending
+	// confirmation it carried (OW-13).
+	requirePendingConfirmationKept(t, svc, dbName)
 
 	// No apply record must have been created — executeApply must not have run.
 	applies, err := svc.Storage().Applies().GetByPR(t.Context(), "octocat/hello-world", 1)
@@ -2769,11 +2706,7 @@ func TestE2EApplyConfirmRejectsRollbackLock(t *testing.T) {
 		_ = svc.Storage().Locks().ForceRelease(context.WithoutCancel(t.Context()), dbName, "mysql")
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
@@ -2852,11 +2785,7 @@ func TestE2EApplyConfirmStalePlanPreservesOtherPRLock(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -2964,11 +2893,7 @@ func TestE2EApplyConfirmRejectsWhenPlainPlanSupersedesApplyPlan(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -3021,11 +2946,7 @@ func TestE2EApplyAutoConfirmReGatesAgainstFreshHEADBeforeApply(t *testing.T) {
 	dbName := "webhook_auto_confirm_regate"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -3116,11 +3037,7 @@ func TestE2EApplyAutoConfirmFreshHEADBlockPreservesOtherPRLock(t *testing.T) {
 	dbName := "webhook_auto_confirm_regate_otherlock"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -3213,11 +3130,7 @@ func TestE2EApplyThreeEnvEnforcement(t *testing.T) {
 	svc := setupE2EService(t, dbName)
 	svc.Config().EnvironmentOrder = []string{"sandbox", "staging", "production"}
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	// Capture comments
 	comments := make(chan string, 10)
@@ -3294,11 +3207,7 @@ func TestE2EApplyStoresServerSideTarget(t *testing.T) {
 	dbName := "webhook_apply_target"
 	svc := setupE2EService(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	schemaFiles := map[string]string{
@@ -3307,11 +3216,7 @@ func TestE2EApplyStoresServerSideTarget(t *testing.T) {
 
 	result := setupFakeGitHubForPlan(t, mux, schemaFiles, schemabotConfig, dbName)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
-	factory := &fakeClientFactory{client: installClient}
-
-	h := NewHandler(svc, factory, nil, logger, WithInsecureSkipSignatureVerification())
+	h := newSluglessE2EHandler(t, svc, client)
 
 	req := buildWebhookRequest(t, webhookPayloadOpts{
 		comment: "schemabot apply -e staging",

@@ -113,11 +113,7 @@ func TestE2EPlanFlagsDropOfTableAnOpenPullRequestOwns(t *testing.T) {
 		"reconcile_state.sql": ownershipReconcileSchema,
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersSchema}, schemabotConfig, dbName)
@@ -159,11 +155,7 @@ func TestE2EPlanFlagsDroppedColumnOnTableAnOpenPullRequestOwns(t *testing.T) {
 		"users.sql": ownershipUsersWithEmailSchema,
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersSchema}, schemabotConfig, dbName)
@@ -206,11 +198,7 @@ func TestE2EPlanDoesNotAttributeAChangeToObjectsTheOtherPullRequestNeverTouched(
 	applyDeclaredSchemaForPullRequest(t, svc, dbName, 1, map[string]string{"users.sql": ownershipUsersWithPayloadSchema})
 	applyDeclaredSchemaForPullRequest(t, svc, dbName, 2, map[string]string{"users.sql": ownershipUsersWithPayloadAndNameIndexSchema})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersRenamedWithNameIndexSchema}, schemabotConfig, dbName)
@@ -254,11 +242,7 @@ func TestE2EPlanAttributesADroppedColumnToThePullRequestThatAddedIt(t *testing.T
 	applyDeclaredSchemaForPullRequest(t, svc, dbName, 2, map[string]string{"users.sql": ownershipUsersWithEmailSchema})
 	applyDeclaredSchemaForPullRequest(t, svc, dbName, 3, map[string]string{"users.sql": ownershipUsersWithEmailAndNameIndexSchema})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersWithNameIndexSchema}, schemabotConfig, dbName)
@@ -302,11 +286,7 @@ func TestE2EPlanNamesEachDroppedColumnsOwnPullRequest(t *testing.T) {
 	applyDeclaredSchemaForPullRequest(t, svc, dbName, 2, map[string]string{"users.sql": ownershipUsersWithEmailSchema})
 	applyDeclaredSchemaForPullRequest(t, svc, dbName, 3, map[string]string{"users.sql": ownershipUsersWithEmailAndNicknameSchema})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersSchema}, schemabotConfig, dbName)
@@ -372,11 +352,7 @@ func TestE2EPlanDoesNotAttributeATableItCreates(t *testing.T) {
 	_, err = target.ExecContext(t.Context(), "DROP TABLE `stations`")
 	require.NoError(t, err, "drop the table outside SchemaBot")
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
@@ -432,11 +408,7 @@ func TestE2EPlanOffersDropWhenTheOwningPullRequestIsClosed(t *testing.T) {
 		"reconcile_state.sql": ownershipReconcileSchema,
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersSchema}, schemabotConfig, dbName)
@@ -474,11 +446,7 @@ func TestE2EPlanFlagsDropAsUnresolvedWhenOwnershipLookupFails(t *testing.T) {
 	})
 	seedOwnershipReconcileTable(t, dbName)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersSchema}, schemabotConfig, dbName)
@@ -520,11 +488,7 @@ func TestE2EPlanOffersDropOfATableThisPullRequestApplied(t *testing.T) {
 		"reconcile_state.sql": ownershipReconcileSchema,
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersSchema}, schemabotConfig, dbName)
@@ -569,11 +533,7 @@ func TestE2EPlanFlagsDropAsUnresolvedWhenTheOwningPullRequestCannotBeRead(t *tes
 		"reconcile_state.sql": ownershipReconcileSchema,
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersSchema}, schemabotConfig, dbName)
@@ -616,11 +576,7 @@ func TestE2EUnsafeBlockedApplyDisclosesAttributedChange(t *testing.T) {
 		"reconcile_state.sql": ownershipReconcileSchema,
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersSchema}, schemabotConfig, dbName)
@@ -667,11 +623,7 @@ func TestE2ELockedAutoApplyCommentOmitsAttributedChange(t *testing.T) {
 		"reconcile_state.sql": ownershipReconcileSchema,
 	})
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	schemabotConfig := fmt.Sprintf("database: %s\ntype: mysql\n", dbName)
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{"users.sql": ownershipUsersSchema}, schemabotConfig, dbName)
@@ -791,11 +743,12 @@ func registerUnreadablePullRequest(mux *http.ServeMux, pr int) {
 func registerPullRequestState(mux *http.ServeMux, pr int, prState string, merged bool) {
 	mux.HandleFunc(fmt.Sprintf("GET /repos/octocat/hello-world/pulls/%d", pr), func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			State:  &prState,
-			Merged: &merged,
-			Head:   &gh.PullRequestBranch{Ref: new("other-branch"), SHA: new("otherhead")},
-			Base:   &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User:   &gh.User{Login: new("otheruser")},
+			AuthorAssociation: new("MEMBER"),
+			State:             &prState,
+			Merged:            &merged,
+			Head:              &gh.PullRequestBranch{Ref: new("other-branch"), SHA: new("otherhead")},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("otheruser")},
 		})
 	})
 }

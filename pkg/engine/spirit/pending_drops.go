@@ -167,10 +167,10 @@ func (e *Engine) quarantineDroppedTables(ctx context.Context, host, username, pa
 // recorded one, since that is what a restore takes.
 func quarantinedLogLine(table pendingdrops.QuarantinedTable) string {
 	if table.DropID == "" {
-		return fmt.Sprintf("table `%s`.`%s` quarantined as `%s`.`%s`; recoverable until the pending drops retention period expires",
+		return fmt.Sprintf("table `%s`.`%s` quarantined as `%s`.`%s`. It is recoverable until the pending drops retention period expires",
 			table.SchemaName, table.TableName, table.QuarantineSchema, table.QuarantineTable)
 	}
-	return fmt.Sprintf("table `%s`.`%s` quarantined as `%s`.`%s` (%s); recoverable until the pending drops retention period expires",
+	return fmt.Sprintf("table `%s`.`%s` quarantined as `%s`.`%s` (%s). It is recoverable until the pending drops retention period expires",
 		table.SchemaName, table.TableName, table.QuarantineSchema, table.QuarantineTable, table.DropID)
 }
 
@@ -198,7 +198,7 @@ func (e *Engine) resolveOvertakenQuarantine(ctx context.Context, db *sql.DB, mov
 		target := dropTarget{schema: table.SchemaName, table: table.TableName}
 		stillOnTarget, err := tableExistsInSchema(ctx, db, target.schema, target.table)
 		if err != nil {
-			return fmt.Errorf("quarantine DROP TABLE targets: %w; checking whether an earlier attempt already moved them failed: %w", renameErr, err)
+			return fmt.Errorf("quarantine DROP TABLE targets: %w (checking whether an earlier attempt already moved them also failed: %w)", renameErr, err)
 		}
 		if stillOnTarget {
 			e.changeLogger().Warn("quarantine RENAME found a DROP TABLE target missing, and this target is still in place and was not quarantined; failing the statement",
@@ -207,14 +207,14 @@ func (e *Engine) resolveOvertakenQuarantine(ctx context.Context, db *sql.DB, mov
 		}
 		recorded, err := e.recordedQuarantines(ctx, db, target)
 		if err != nil {
-			return fmt.Errorf("quarantine DROP TABLE targets: %w; checking whether an earlier attempt already moved them failed: %w", renameErr, err)
+			return fmt.Errorf("quarantine DROP TABLE targets: %w (checking whether an earlier attempt already moved them also failed: %w)", renameErr, err)
 		}
 		candidates := slices.DeleteFunc(slices.Clone(recorded), func(prior pendingdrops.QuarantinedTable) bool {
 			return containsCopy(copiesBeforeRename, prior)
 		})
 		prior, found, err := findRecordedCopy(ctx, db, candidates)
 		if err != nil {
-			return fmt.Errorf("quarantine DROP TABLE targets: %w; checking whether an earlier attempt already moved them failed: %w", renameErr, err)
+			return fmt.Errorf("quarantine DROP TABLE targets: %w (checking whether an earlier attempt already moved them also failed: %w)", renameErr, err)
 		}
 		if !found {
 			e.changeLogger().Warn("quarantine RENAME found a DROP TABLE target missing and no copy this schema change recorded that appeared after the table was checked holds it; failing the statement",
@@ -233,7 +233,7 @@ func (e *Engine) resolveOvertakenQuarantine(ctx context.Context, db *sql.DB, mov
 			"quarantine_table", prior.QuarantineTable,
 		)
 		e.emitTableLog(prior.TableName,
-			fmt.Sprintf("table `%s`.`%s` already quarantined as `%s`.`%s` earlier in this schema change; recoverable until the pending drops retention period expires",
+			fmt.Sprintf("table `%s`.`%s` already quarantined as `%s`.`%s` earlier in this schema change. It is recoverable until the pending drops retention period expires",
 				prior.SchemaName, prior.TableName, prior.QuarantineSchema, prior.QuarantineTable))
 		e.recordMovedCopy(prior)
 	}
@@ -275,7 +275,7 @@ func (e *Engine) resolveMissingDropTarget(ctx context.Context, db *sql.DB, targe
 			return engine.OperatorErrorf(nil,
 				"DROP TABLE target `%s` does not exist and %s: "+
 					"either the pending drops retention period has removed it or the quarantine never completed. "+
-					"The drop is final and its data is not recoverable through SchemaBot; plan the schema change again against the live schema before resuming it, so a table that is already gone is not dropped again",
+					"The drop is final and its data is not recoverable through SchemaBot. Plan the schema change again against the live schema before resuming it, so a table that is already gone is not dropped again",
 				target.table, describeMissingCopies(recorded))
 		}
 		logger.Info("DROP TABLE target was already quarantined by this attempt, skipping quarantine",
@@ -285,7 +285,7 @@ func (e *Engine) resolveMissingDropTarget(ctx context.Context, db *sql.DB, targe
 			"quarantine_table", prior.QuarantineTable,
 		)
 		e.emitTableLog(target.table,
-			fmt.Sprintf("table already quarantined as `%s`.`%s` earlier in this schema change; nothing left to quarantine",
+			fmt.Sprintf("table already quarantined as `%s`.`%s` earlier in this schema change, so nothing is left to quarantine",
 				prior.QuarantineSchema, prior.QuarantineTable))
 		e.recordMovedCopy(prior)
 		return nil

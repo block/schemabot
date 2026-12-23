@@ -105,8 +105,8 @@ func (f *fakeWebhookEventStore) SupersedeIfCovered(context.Context, *storage.Web
 	return false, errors.New("unused")
 }
 
-func (f *fakeWebhookEventStore) TerminateStuckProcessing(context.Context, string) (int64, error) {
-	return 0, errors.New("unused")
+func (f *fakeWebhookEventStore) TerminateStuckProcessing(context.Context, string) ([]*storage.WebhookEvent, error) {
+	return nil, errors.New("unused")
 }
 
 func (f *fakeWebhookEventStore) DeleteTerminalOlderThan(_ context.Context, _ time.Duration, _ int, after storage.WebhookEventPurgeCursor) (int64, storage.WebhookEventPurgeCursor, error) {

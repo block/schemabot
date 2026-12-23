@@ -192,9 +192,9 @@ func checkEndpointsCompatible(awsCfg aws.Config, endpoints map[string]string) er
 	modes := secretsmanager.NewFromConfig(awsCfg).Options().EndpointOptions
 	switch {
 	case modes.UseFIPSEndpoint == aws.FIPSEndpointStateEnabled:
-		return fmt.Errorf("secrets manager endpoints cannot be combined with FIPS endpoints, which the AWS config enables; Secrets Manager rejects a custom endpoint in FIPS mode")
+		return fmt.Errorf("secrets manager endpoints cannot be combined with FIPS endpoints, which the AWS config enables, because Secrets Manager rejects a custom endpoint in FIPS mode")
 	case modes.UseDualStackEndpoint == aws.DualStackEndpointStateEnabled:
-		return fmt.Errorf("secrets manager endpoints cannot be combined with dual-stack endpoints, which the AWS config enables; Secrets Manager rejects a custom endpoint in dual-stack mode")
+		return fmt.Errorf("secrets manager endpoints cannot be combined with dual-stack endpoints, which the AWS config enables, because Secrets Manager rejects a custom endpoint in dual-stack mode")
 	}
 	return nil
 }
@@ -298,9 +298,9 @@ func reachableRegions(home string, listed []string) (map[string]bool, error) {
 		case !isRegionName(region):
 			return nil, fmt.Errorf("reachable region %q at index %d is not an AWS region name", region, i)
 		case partitionOf(region) != homePartition:
-			return nil, fmt.Errorf("reachable region %q at index %d is in partition %s, not the home region %s's partition %s; credentials from one partition cannot read secrets in another", region, i, partitionOf(region), home, homePartition)
+			return nil, fmt.Errorf("reachable region %q at index %d is in partition %s, not the home region %s's partition %s. Credentials from one partition cannot read secrets in another", region, i, partitionOf(region), home, homePartition)
 		case region == home:
-			return nil, fmt.Errorf("reachable region %q at index %d is the home region; list only the other regions this data plane can call", region, i)
+			return nil, fmt.Errorf("reachable region %q at index %d is the home region. List only the other regions this data plane can call", region, i)
 		case reachable[region]:
 			return nil, fmt.Errorf("reachable region %q at index %d is listed more than once", region, i)
 		}
@@ -418,7 +418,7 @@ func (r *Resolver) ResolveCredentials(ctx context.Context, req inventory.Request
 	raw, err := r.fetch.FetchSecret(ctx, accountID, region, secretName)
 	if err != nil {
 		if missingReplica(err, clusterRegion, region) {
-			return nil, fmt.Errorf("fetch secret %q for %s: %w; %s", secretName, where, err, missingReplicaFix(clusterRegion, region))
+			return nil, fmt.Errorf("fetch secret %q for %s (%w). %s", secretName, where, err, missingReplicaFix(clusterRegion, region))
 		}
 		return nil, fmt.Errorf("fetch secret %q for %s: %w", secretName, where, err)
 	}
@@ -525,10 +525,10 @@ func missingReplica(err error, clusterRegion, readRegion string) bool {
 func missingReplicaFix(clusterRegion, homeRegion string) string {
 	clusterPartition := partitionOf(clusterRegion)
 	if clusterPartition != partitionOf(homeRegion) {
-		return fmt.Sprintf("the target's cluster is in %s, in partition %s, whose secrets this data plane's credentials cannot read: serve the target from a data plane in partition %s",
+		return fmt.Sprintf("The target's cluster is in %s, in partition %s, whose secrets this data plane's credentials cannot read: serve the target from a data plane in partition %s",
 			clusterRegion, clusterPartition, clusterPartition)
 	}
-	return fmt.Sprintf("the target's cluster is in %s, which is not a reachable region, so its secret is read in %s: replicate the secret to %s, or list %s as a reachable region if this data plane can call Secrets Manager there",
+	return fmt.Sprintf("The target's cluster is in %s, which is not a reachable region, so its secret is read in %s: replicate the secret to %s, or list %s as a reachable region if this data plane can call Secrets Manager there",
 		clusterRegion, homeRegion, homeRegion, clusterRegion)
 }
 

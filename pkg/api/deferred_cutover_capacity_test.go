@@ -134,12 +134,12 @@ func TestDeferredCutoverCapacityErrorMessages(t *testing.T) {
 		{
 			name:    "wider than the fleet",
 			refused: DeferredCutoverCapacityError{Database: "commerce", Environment: "production", Operations: 128, Drivers: 84, LiveServers: 12},
-			want:    "commerce/production can't defer its cutover because it would keep 128 drivers waiting for the cutover, and SchemaBot's servers have 84 drivers that can wait. To defer it, give the servers 44 more by raising drivers or running more servers; otherwise apply without --defer-cutover",
+			want:    "commerce/production can't defer its cutover because it would keep 128 drivers waiting for the cutover, and SchemaBot's servers have 84 drivers that can wait. To defer it, give the servers 44 more by raising drivers or running more servers. Otherwise apply without --defer-cutover",
 		},
 		{
 			name:    "wider than max_drivers_per_apply",
 			refused: DeferredCutoverCapacityError{Database: "commerce", Environment: "production", Operations: 128, PerApplyCap: 2},
-			want:    "commerce/production can't defer its cutover because it would keep 128 drivers waiting for the cutover, and one apply can use at most 2 (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to 128; otherwise apply without --defer-cutover",
+			want:    "commerce/production can't defer its cutover because it would keep 128 drivers waiting for the cutover, and one apply can use at most 2 (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to 128. Otherwise apply without --defer-cutover",
 		},
 		{
 			name:    "no live server",
@@ -169,9 +169,9 @@ func TestDeferredCutoverRefusalStatusAndCode(t *testing.T) {
 		{name: "no live server", perApplyCap: 3, status: http.StatusConflict,
 			message: "testdb/staging can't defer its cutover because no SchemaBot server running drivers has checked in during the last minute. Apply again once SchemaBot's drivers are running, or apply without --defer-cutover."},
 		{name: "wider than the fleet", perApplyCap: 3, servers: []int{2, 2}, status: http.StatusUnprocessableEntity,
-			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover, and SchemaBot's servers have 2 drivers that can wait. To defer it, give the servers 1 more by raising drivers or running more servers; otherwise apply without --defer-cutover."},
+			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover, and SchemaBot's servers have 2 drivers that can wait. To defer it, give the servers 1 more by raising drivers or running more servers. Otherwise apply without --defer-cutover."},
 		{name: "wider than max_drivers_per_apply", servers: []int{8}, status: http.StatusUnprocessableEntity,
-			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover, and one apply can use at most 2 (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to 3; otherwise apply without --defer-cutover."},
+			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover, and one apply can use at most 2 (max_drivers_per_apply). To defer it, raise max_drivers_per_apply to 3. Otherwise apply without --defer-cutover."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			applies := &capturingApplyStore{}
@@ -193,69 +193,71 @@ func TestDeferredCutoverRefusalStatusAndCode(t *testing.T) {
 	}
 }
 
-// The check a caller runs before asking a person to confirm the apply gives
-// the same answer apply creation would, without storing anything: a refusal
-// for an apply wider than the fleet, and nothing once the fleet fits it or
-// when the apply does not defer its cutover.
-func TestDeferredCutoverCapacityRefusalAheadOfApplyCreation(t *testing.T) {
+// plannedOrdersChange is a plan of one change to orders, run directly when
+// mode is "direct" and by the schema change engine otherwise.
+func plannedOrdersChange(mode string) *apitypes.PlanResponse {
+	return &apitypes.PlanResponse{PlanID: "plan-1", Changes: []*apitypes.SchemaChangeResponse{{
+		Namespace: "commerce", TableChanges: []*apitypes.TableChangeResponse{{TableName: "orders", ExecutionMode: mode}},
+	}}}
+}
+
+// The decision before a person confirms a deferred apply matches apply
+// creation without storing anything: nothing to defer for direct changes, a
+// refusal for an apply wider than the fleet, and nothing once the fleet fits
+// it or when the apply does not defer its cutover.
+func TestRefuseDeferredCutoverAheadOfApplyCreation(t *testing.T) {
 	applies := &capturingApplyStore{}
 	svc, _ := newQueueApplyTestService(threeShardQueueApplyTestPlan(), ampleDataPlane(), applies)
 	svc.config.MaxDriversPerApply = 3
 	seedLiveServers(t, svc, 2, 2)
+	engine := plannedOrdersChange("")
 
-	refused, err := svc.DeferredCutoverCapacityRefusal(t.Context(), deferredApplyRequest)
-	require.NoError(t, err)
-	require.NotNil(t, refused)
-	assert.Equal(t, DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Operations: 3, Drivers: 2, LiveServers: 2}, *refused)
-
-	refused, err = svc.DeferredCutoverCapacityRefusal(t.Context(), ApplyRequest{PlanID: "plan-1", Environment: "staging"})
-	require.NoError(t, err)
-	assert.Nil(t, refused, "an apply that does not defer is never checked")
+	assert.Equal(t, ErrNothingToDefer, svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange("direct"), false))
+	assert.Equal(t, &DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Operations: 3, Drivers: 2, LiveServers: 2},
+		svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, engine, false))
+	assert.NoError(t, svc.RefuseDeferredCutover(t.Context(), ApplyRequest{PlanID: "plan-1", Environment: "staging"}, plannedOrdersChange("direct"), false),
+		"an apply that does not defer is never checked")
 
 	seedLiveServers(t, svc, 2, 2, 2)
-	refused, err = svc.DeferredCutoverCapacityRefusal(t.Context(), deferredApplyRequest)
-	require.NoError(t, err)
-	assert.Nil(t, refused)
+	assert.NoError(t, svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, engine, false))
 	assert.Nil(t, applies.apply, "the check stores nothing")
 }
 
 // A plan narrowed to two of its three shards keeps two drivers waiting at its
 // deferred cutover, not three, so the check ahead of apply creation counts
 // only the named shards' operations, as apply creation does.
-func TestDeferredCutoverCapacityRefusalCountsOnlyTheNarrowedShards(t *testing.T) {
+func TestRefuseDeferredCutoverCountsOnlyTheNarrowedShards(t *testing.T) {
 	plan := threeShardQueueApplyTestPlan()
 	plan.NarrowedToShards = []string{"-40", "40-80"}
 	svc, _ := newQueueApplyTestService(plan, ampleDataPlane(), &capturingApplyStore{})
 	svc.config.MaxDriversPerApply = 3
 	seedLiveServers(t, svc, 1)
 
-	refused, err := svc.DeferredCutoverCapacityRefusal(t.Context(), deferredApplyRequest)
-	require.NoError(t, err)
-	require.NotNil(t, refused)
-	assert.Equal(t, DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Operations: 2, Drivers: 1, LiveServers: 1}, *refused)
+	assert.Equal(t, &DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Operations: 2, Drivers: 1, LiveServers: 1},
+		svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange(""), false))
 
 	seedLiveServers(t, svc, 2, 2)
-	refused, err = svc.DeferredCutoverCapacityRefusal(t.Context(), deferredApplyRequest)
-	require.NoError(t, err)
-	assert.Nil(t, refused, "two drivers that can wait fit the two named shards")
+	assert.NoError(t, svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange(""), false),
+		"two drivers that can wait fit the two named shards")
 }
 
-// The check ahead of apply creation returns an error only when it cannot read
-// what it needs. A failed read of the driver pools is that error; a plan that is
-// not stored is left to apply creation, which says so in its own words.
-func TestDeferredCutoverCapacityRefusalAheadOfApplyCreationErrors(t *testing.T) {
+// The decision fails only when it cannot read the other targets' plans or the
+// driver pools, and marks the latter. A plan that is not stored is otherwise
+// left to apply creation, which says so in its own words.
+func TestRefuseDeferredCutoverAheadOfApplyCreationErrors(t *testing.T) {
 	svc, _ := newQueueApplyTestService(threeShardQueueApplyTestPlan(), ampleDataPlane(), &capturingApplyStore{})
 	svc.config.MaxDriversPerApply = 3
 	svc.storage.(*mockStorageWithApplyStores).driverPools.listErr = errors.New("driver pools unavailable")
 
-	refused, err := svc.DeferredCutoverCapacityRefusal(t.Context(), deferredApplyRequest)
+	err := svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange(""), false)
+	require.ErrorIs(t, err, ErrDeferredCutoverCapacityUnverified)
 	require.ErrorContains(t, err, "driver pools unavailable")
-	assert.Nil(t, refused)
 
+	// No plan is stored, so only an apply that runs other targets' plans reads one.
 	missing, _ := newQueueApplyTestService(nil, ampleDataPlane(), &capturingApplyStore{})
-	refused, err = missing.DeferredCutoverCapacityRefusal(t.Context(), deferredApplyRequest)
-	require.NoError(t, err)
-	assert.Nil(t, refused)
+	require.Equal(t, ErrNothingToDefer, missing.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange("direct"), false))
+	require.NoError(t, missing.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange(""), false))
+	require.ErrorContains(t, missing.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange(""), true), "was not stored")
 }
 
 // A running operator records its drivers in driver_pools before any driver
@@ -287,6 +289,105 @@ func TestOperatorRegistersItsDriversWhileRunning(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, live, 1)
 	assert.NotEqual(t, first, live[0].ServerID)
+}
+
+// During a rollout the old server stops claiming at its shutdown signal and
+// then drains its in-flight drives. Its drivers stop counting toward deferred
+// cutover admission when it stops claiming, so the old server and its
+// replacement are not counted together for the length of the drain. The row
+// stays, with no drivers, until the operator stops.
+func TestOperatorStopsCountingItsDriversWhenItStopsClaiming(t *testing.T) {
+	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})
+	svc.config.Drivers = 4
+	require.NoError(t, svc.SetOperatorPollInterval(time.Hour))
+	pools := &svc.storage.(*mockStorageWithApplyStores).driverPools
+
+	svc.operatorHeartbeatEvery = 10 * time.Millisecond
+
+	svc.StartOperator(t.Context())
+	t.Cleanup(svc.StopOperator)
+	live, err := pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	serverID := live[0].ServerID
+
+	svc.StopClaiming()
+	require.Eventually(t, func() bool {
+		live, err := pools.ListLive(t.Context())
+		return err == nil && len(live) == 1 && live[0].Drivers == 0
+	}, drivePassesDeadline, 5*time.Millisecond, "a server that stopped claiming still counts its drivers")
+	pools.mu.Lock()
+	beatsAtZero := pools.beats
+	pools.mu.Unlock()
+	require.Eventually(t, func() bool {
+		pools.mu.Lock()
+		defer pools.mu.Unlock()
+		return pools.beats >= beatsAtZero+3
+	}, drivePassesDeadline, 5*time.Millisecond, "the row stops being heartbeated during the drain, so it leaves the live window before the drives finish")
+	live, err = pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, serverID, live[0].ServerID)
+	assert.True(t, live[0].MovesHonorPendingDropFence, "the row still says the draining drives honor the pending drops fence")
+
+	svc.StopOperator()
+	live, err = pools.ListLive(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, live)
+}
+
+// The operator can stop without StopClaiming first, so the heartbeat loop can
+// see its context cancelled and the claim gate closed at the same time. It
+// stops counting the server's drivers whichever signal it takes.
+func TestHeartbeatLoopStopsCountingDriversOnEitherSignal(t *testing.T) {
+	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})
+	pools := &svc.storage.(*mockStorageWithApplyStores).driverPools
+	server := &storage.DriverPool{ServerID: "host-a/1/operator", Drivers: 4, MovesHonorPendingDropFence: true}
+	svc.heartbeatDriverPool(t.Context(), server)
+
+	stop := make(chan struct{})
+	close(stop)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	svc.operatorHeartbeatLoop(ctx, stop, time.Hour, server)
+
+	live, err := pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, 0, live[0].Drivers)
+	assert.True(t, live[0].MovesHonorPendingDropFence)
+}
+
+// Storage stops answering just as the server stops claiming, so the write
+// that stops counting its drivers times out. The server keeps counting until
+// storage answers again, and the next heartbeat then records it with no
+// drivers.
+func TestStoppingCountingDriversIsRetriedByTheNextHeartbeat(t *testing.T) {
+	svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), &mockTernClient{}, &capturingApplyStore{})
+	svc.operatorHeartbeatDeadline = 10 * time.Millisecond
+	pools := &svc.storage.(*mockStorageWithApplyStores).driverPools
+	server := &storage.DriverPool{ServerID: "host-a/1/operator", Drivers: 4, MovesHonorPendingDropFence: true}
+	svc.heartbeatDriverPool(t.Context(), server)
+
+	pools.mu.Lock()
+	pools.hang = true
+	pools.mu.Unlock()
+	draining := svc.stopCountingDrivers(t.Context(), server)
+	assert.Equal(t, 0, draining.Drivers)
+	live, err := pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, 4, live[0].Drivers, "a write that timed out leaves the old count")
+
+	pools.mu.Lock()
+	pools.hang = false
+	pools.mu.Unlock()
+	svc.heartbeatDriverPool(t.Context(), draining)
+	live, err = pools.ListLive(t.Context())
+	require.NoError(t, err)
+	require.Len(t, live, 1)
+	assert.Equal(t, 0, live[0].Drivers)
+	assert.True(t, live[0].MovesHonorPendingDropFence)
 }
 
 // The heartbeat keeps the row fresh on its own cadence while the operator runs.
@@ -408,7 +509,7 @@ func TestDeferredCutoverIsRefusedByTheDataPlane(t *testing.T) {
 			},
 			refused: DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Deployment: "default", Operations: 3, PerApplyCap: 2},
 			status:  http.StatusUnprocessableEntity,
-			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover on the default deployment, and one apply can use at most 2 there (max_drivers_per_apply). To defer it, raise max_drivers_per_apply on that deployment to 3; otherwise apply without --defer-cutover.",
+			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover on the default deployment, and one apply can use at most 2 there (max_drivers_per_apply). To defer it, raise max_drivers_per_apply on that deployment to 3. Otherwise apply without --defer-cutover.",
 		},
 		{
 			name: "wider than the data plane's drivers",
@@ -418,7 +519,7 @@ func TestDeferredCutoverIsRefusedByTheDataPlane(t *testing.T) {
 			},
 			refused: DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Deployment: "default", Operations: 3, Drivers: 2, LiveServers: 2},
 			status:  http.StatusUnprocessableEntity,
-			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover on the default deployment, and its servers have 2 drivers that can wait. To defer it, give that deployment's servers 1 more by raising drivers or running more servers; otherwise apply without --defer-cutover.",
+			message: "testdb/staging can't defer its cutover because it would keep 3 drivers waiting for the cutover on the default deployment, and its servers have 2 drivers that can wait. To defer it, give that deployment's servers 1 more by raising drivers or running more servers. Otherwise apply without --defer-cutover.",
 		},
 		{
 			name: "no live server on the data plane",
@@ -435,7 +536,7 @@ func TestDeferredCutoverIsRefusedByTheDataPlane(t *testing.T) {
 			client:  &mockTernClient{isRemote: true},
 			refused: DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Deployment: "default", Unreported: true, Operations: 3},
 			status:  http.StatusUnprocessableEntity,
-			message: "testdb/staging can't defer its cutover because the default deployment doesn't report its drivers. To defer it, upgrade SchemaBot there; otherwise apply without --defer-cutover.",
+			message: "testdb/staging can't defer its cutover because the default deployment doesn't report its drivers. To defer it, upgrade SchemaBot there. Otherwise apply without --defer-cutover.",
 		},
 		{
 			name: "deployment reports its drivers without its max_drivers_per_apply",
@@ -445,7 +546,7 @@ func TestDeferredCutoverIsRefusedByTheDataPlane(t *testing.T) {
 			},
 			refused: DeferredCutoverCapacityError{Database: "testdb", Environment: "staging", Deployment: "default", Unreported: true, Operations: 3},
 			status:  http.StatusUnprocessableEntity,
-			message: "testdb/staging can't defer its cutover because the default deployment doesn't report its drivers. To defer it, upgrade SchemaBot there; otherwise apply without --defer-cutover.",
+			message: "testdb/staging can't defer its cutover because the default deployment doesn't report its drivers. To defer it, upgrade SchemaBot there. Otherwise apply without --defer-cutover.",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -460,10 +561,8 @@ func TestDeferredCutoverIsRefusedByTheDataPlane(t *testing.T) {
 			assert.Equal(t, tc.refused, *refused)
 			assert.Nil(t, applies.apply, "a refused apply stores nothing")
 
-			ahead, err := svc.DeferredCutoverCapacityRefusal(t.Context(), deferredApplyRequest)
-			require.NoError(t, err)
-			require.NotNil(t, ahead, "the check before confirmation refuses it too")
-			assert.Equal(t, tc.refused, *ahead)
+			assert.Equal(t, &tc.refused, svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, plannedOrdersChange(""), false),
+				"the check before confirmation refuses it too")
 
 			status, resp := postApplyForRefusal(t, svc, `{"plan_id":"plan-1","environment":"staging","options":{"defer_cutover":"true"}}`)
 			assert.Equal(t, tc.status, status)
@@ -507,4 +606,44 @@ func TestDeferredCutoverIsRefusedWhenTheDataPlaneCannotBeRead(t *testing.T) {
 	_, isRefusal := errors.AsType[*DeferredCutoverCapacityError](err)
 	assert.False(t, isRefusal, "an unread plane is an error, never a refusal")
 	assert.Nil(t, applies.apply, "nothing is stored")
+}
+
+// An apply that runs the other targets' plans defers nothing only when every
+// target with work, the primary's included, runs only direct changes. A round
+// whose member plans cannot be matched is an error, never a refusal.
+func TestRefuseDeferredCutoverReadsTheOtherTargetsPlans(t *testing.T) {
+	direct, engine, converged := plannedOrdersChange("direct"), plannedOrdersChange(""), &apitypes.PlanResponse{PlanID: "plan-1"}
+	member := func(target, mode string) *storage.Plan {
+		return &storage.Plan{Target: target, PrimaryPlanIdentifier: "plan-1", Namespaces: map[string]*storage.NamespacePlanData{
+			"orders": {Tables: []storage.TableChange{{Table: "orders", Operation: "alter", ExecutionMode: mode}}}}}
+	}
+	idle := &storage.Plan{Target: "eu", PrimaryPlanIdentifier: "plan-1"}
+	tests := []struct {
+		name    string
+		primary *apitypes.PlanResponse
+		members []*storage.Plan
+		want    bool
+	}{
+		{"the primary target alone runs direct changes", direct, nil, true},
+		{"the primary target is converged and another target runs only direct changes", converged, []*storage.Plan{member("us", "direct"), idle}, true},
+		{"the primary target runs direct changes and another target runs an engine change", direct, []*storage.Plan{member("us", "")}, false},
+		{"another target runs direct changes and the primary target runs an engine change", engine, []*storage.Plan{member("us", "direct")}, false},
+		{"every target runs only direct changes", direct, []*storage.Plan{member("us", "direct")}, true},
+		{"no target has work", converged, []*storage.Plan{idle}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, _ := newQueueApplyTestService(trustedQueueApplyTestPlan(), ampleDataPlane(), &capturingApplyStore{})
+			svc.storage.(*mockStorageWithApplyStores).plans.(*staticPlanStore).memberPlans = tt.members
+			err := svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, tt.primary, true)
+			assert.Equal(t, tt.want, errors.Is(err, ErrNothingToDefer), "error: %v", err)
+		})
+	}
+
+	unmatched := trustedQueueApplyTestPlan()
+	unmatched.PlanIdentifier = ""
+	svc, _ := newQueueApplyTestService(unmatched, ampleDataPlane(), &capturingApplyStore{})
+	err := svc.RefuseDeferredCutover(t.Context(), deferredApplyRequest, converged, true)
+	require.ErrorContains(t, err, "load member plans of round plan-1")
+	assert.NotErrorIs(t, err, ErrDeferredCutoverCapacityUnverified)
 }

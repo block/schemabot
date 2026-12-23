@@ -86,25 +86,16 @@ func (c *GRPCClient) startStoppedDeploymentApplyBeforeAttach(ctx context.Context
 			return false, c.returnUndispatchedOperationToStopped(ctx, apply, op, claimedFromPending, remoteID, stillStoppedCause(startRequested, lastStartErr))
 		}
 		if !startRequested {
-			startReq, err := pendingStartControlRequest(ctx, c.storage, apply)
+			sent, err := c.requestPendingStartBeforeAttach(ctx, apply, op, remoteID)
 			if err != nil {
-				return false, fmt.Errorf("load pending start of apply %s before starting deployment %s's data-plane apply %s: %w", apply.ApplyIdentifier, op.Deployment, remoteID, err)
+				return false, err
 			}
-			if startReq == nil {
-				logger.DebugContext(ctx, "deployment's data-plane apply still reads stopped and no start is pending; waiting without starting it",
-					append(apply.MutableLogAttrs(),
-						"apply_operation_id", op.ID, "operation_deployment", op.Deployment, "remote_apply_id", remoteID)...)
-			} else if _, err := c.client.Start(ctx, &ternv1.StartRequest{ApplyId: remoteID, Environment: apply.Environment, Caller: startReq.RequestedBy}); err != nil {
-				lastStartErr = err
-				logger.WarnContext(ctx, "start of the deployment's stopped data-plane apply failed; retrying until it leaves stopped or the grace period ends",
-					append(apply.MutableLogAttrs(),
-						"apply_operation_id", op.ID, "operation_deployment", op.Deployment,
-						"remote_apply_id", remoteID, "error", err)...)
-			} else {
-				startRequested = true
-				logger.InfoContext(ctx, "deployment's data-plane apply still reads stopped; requested its start before attaching the operation a stop caught before its first dispatch",
-					append(apply.MutableLogAttrs(),
-						"apply_operation_id", op.ID, "operation_deployment", op.Deployment, "remote_apply_id", remoteID)...)
+			if sent.refusal != nil {
+				return false, c.returnUndispatchedOperationToStopped(ctx, apply, op, claimedFromPending, remoteID, sent.refusal.Error())
+			}
+			startRequested = sent.requested
+			if sent.sendErr != nil {
+				lastStartErr = sent.sendErr
 			}
 		}
 		select {
@@ -113,6 +104,50 @@ func (c *GRPCClient) startStoppedDeploymentApplyBeforeAttach(ctx context.Context
 		case <-time.After(grpcProgressPollInterval):
 		}
 	}
+}
+
+// pendingStartSend is what one attempt to send the operator's pending start
+// found: whether the data plane took it, refused it, or the call failed and is
+// worth retrying. None is set when no start is pending.
+type pendingStartSend struct {
+	requested bool
+	refusal   error
+	sendErr   error
+}
+
+// requestPendingStartBeforeAttach sends the operator's pending start, if one is
+// pending, to the deployment's stopped data-plane apply, and reports what the
+// send found. An error is a failure to read the pending start, not to send it.
+func (c *GRPCClient) requestPendingStartBeforeAttach(ctx context.Context, apply *storage.Apply, op *storage.ApplyOperation, remoteID string) (pendingStartSend, error) {
+	logger := c.applyLogger(apply)
+	attrs := append(apply.MutableLogAttrs(), "apply_operation_id", op.ID, "operation_deployment", op.Deployment, "remote_apply_id", remoteID)
+	startReq, err := pendingStartControlRequest(ctx, c.storage, apply)
+	if err != nil {
+		return pendingStartSend{}, fmt.Errorf("load pending start of apply %s before starting deployment %s's data-plane apply %s: %w", apply.ApplyIdentifier, op.Deployment, remoteID, err)
+	}
+	if startReq == nil {
+		logger.DebugContext(ctx, "deployment's data-plane apply still reads stopped and no start is pending; waiting without starting it", attrs...)
+		return pendingStartSend{}, nil
+	}
+	// The start goes under its command id, so a re-send after a lost answer
+	// never retries a start the data plane already failed. A refusal is
+	// definitive; a failed call is retried.
+	resp, err := c.client.Start(ctx, &ternv1.StartRequest{
+		ApplyId:     remoteID,
+		Environment: apply.Environment,
+		Caller:      startReq.RequestedBy,
+		CommandId:   remoteStartCommandID(startReq),
+	})
+	if err != nil {
+		logger.WarnContext(ctx, "start of the deployment's stopped data-plane apply failed; retrying until it leaves stopped or the grace period ends",
+			append(attrs, "error", err)...)
+		return pendingStartSend{sendErr: err}, nil
+	}
+	if refusal := remoteStartAnswer(resp, nil); refusal != nil {
+		return pendingStartSend{refusal: refusal}, nil
+	}
+	logger.InfoContext(ctx, "deployment's data-plane apply still reads stopped; requested its start before attaching the operation a stop caught before its first dispatch", attrs...)
+	return pendingStartSend{requested: true}, nil
 }
 
 // dispatchFollowsAStart reports whether an operation's first dispatch comes
@@ -154,7 +189,7 @@ func stillStoppedCause(startRequested bool, lastStartErr error) string {
 // requeues it rather than resuming work that never ran.
 func (c *GRPCClient) returnUndispatchedOperationToStopped(ctx context.Context, apply *storage.Apply, op *storage.ApplyOperation, claimedFromPending bool, remoteID, cause string) error {
 	message := fmt.Sprintf("Deployment %s did not resume, so operation %s stays stopped and the start can be re-issued", op.Deployment, op.OperationKey)
-	c.applyLogger(apply).WarnContext(ctx, "deployment's data-plane apply did not leave stopped within the grace period; returning the undispatched operation to stopped and failing the pending start",
+	c.applyLogger(apply).WarnContext(ctx, "deployment's data-plane apply refused its start or did not leave stopped within the grace period; returning the undispatched operation to stopped and failing the pending start",
 		append(apply.MutableLogAttrs(),
 			"apply_operation_id", op.ID, "operation_deployment", op.Deployment,
 			"remote_apply_id", remoteID, "cause", cause)...)
@@ -166,7 +201,7 @@ func (c *GRPCClient) returnUndispatchedOperationToStopped(ctx context.Context, a
 	if err := failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationStart, message, remoteID); err != nil {
 		return fmt.Errorf("fail pending start of apply %s after deployment %s's data-plane apply %s did not resume: %w", apply.ApplyIdentifier, op.Deployment, remoteID, err)
 	}
-	return fmt.Errorf("deployment %s's data-plane apply %s did not resume (%s); operation %s of apply %s is stopped again", op.Deployment, remoteID, cause, op.OperationKey, apply.ApplyIdentifier)
+	return fmt.Errorf("deployment %s's data-plane apply %s did not resume (%s). Operation %s of apply %s is stopped again", op.Deployment, remoteID, cause, op.OperationKey, apply.ApplyIdentifier)
 }
 
 // returnOperationToStopped writes the undispatched operation back to stopped,

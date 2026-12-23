@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -116,6 +117,173 @@ func TestAggregateRefoldsWhenAnApplyStopsOrStartsWhilePublishing(t *testing.T) {
 	}
 }
 
+// A fold reads every row passing and publishes a pass. While it publishes, a
+// plan command marks the database's row pending, so the row now blocks merge.
+// The fold reads the stored check state again after its pass lands and folds
+// once more, so the Check Run and the stored aggregate row end blocking rather
+// than on the pass the fold read from the older rows.
+func TestAggregateRefoldsWhenARowBlocksWhileAPassPublishes(t *testing.T) {
+	ctx := t.Context()
+	f := newStoppedApplyCheckFixture(t, "octocat/passing-fold-refold", 40, "headsha1", "headsha1")
+	f.setStoredState(t, state.Apply.Completed)
+	require.NoError(t, f.store.Checks().Upsert(ctx, &storage.Check{
+		Repository:   f.apply.Repository,
+		PullRequest:  f.apply.PullRequest,
+		HeadSHA:      f.headSHA,
+		Environment:  f.apply.Environment,
+		DatabaseType: f.apply.DatabaseType,
+		DatabaseName: f.apply.Database,
+		Status:       checkStatusCompleted,
+		Conclusion:   checkConclusionSuccess,
+	}))
+	f.onPublish = func(n int) {
+		if n == 1 {
+			require.NoError(t, f.store.Checks().MarkPlanPending(context.WithoutCancel(ctx), &storage.Check{
+				Repository:   f.apply.Repository,
+				PullRequest:  f.apply.PullRequest,
+				HeadSHA:      f.headSHA,
+				Environment:  f.apply.Environment,
+				DatabaseType: f.apply.DatabaseType,
+				DatabaseName: f.apply.Database,
+			}))
+		}
+	}
+	client, err := f.handler.clientForRepo(f.apply.Repository, f.apply.InstallationID)
+	require.NoError(t, err)
+
+	f.handler.updateAggregateCheck(ctx, client, f.apply.Repository, f.apply.PullRequest, f.headSHA)
+
+	first := f.requirePublished(t, "the fold that read every row passing")
+	assert.Equal(t, checkStatusCompleted, first.Status)
+	assert.Equal(t, checkConclusionSuccess, first.Conclusion)
+	got := f.requirePublished(t, "the re-fold over the row that turned blocking")
+	assert.Equal(t, checkStatusCompleted, got.Status)
+	assert.Equal(t, checkConclusionActionRequired, got.Conclusion, "a pending plan blocks merge")
+	assert.Empty(t, f.published, "the fold re-folds once")
+
+	stored, err := f.store.Checks().Get(ctx, f.apply.Repository, f.apply.PullRequest, aggregateSentinel, aggregateSentinel, aggregateSentinel)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, checkConclusionActionRequired, stored.Conclusion, "the stored aggregate row ends blocking")
+}
+
+// A fold publishes a pass, a plan marks the row pending meanwhile, and the
+// storage read that re-checks the pass fails. The fold returns the failure and
+// asks for a re-fold, so the unchecked pass does not stand as a clean fold.
+func TestAggregateReportsAFailedRecheckOfAPublishedPass(t *testing.T) {
+	ctx := t.Context()
+	f := newStoppedApplyCheckFixture(t, "octocat/passing-fold-reread-fails", 41, "headsha1", "headsha1")
+	f.setStoredState(t, state.Apply.Completed)
+	row := f.passingRow(t, f.apply.Environment)
+	var failReads atomic.Bool
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	f.handler.service = api.New(failingCheckReadsStorage{Storage: f.store, fail: &failReads}, &api.ServerConfig{}, nil, logger)
+	f.onPublish = func(n int) {
+		if n == 1 {
+			require.NoError(t, f.store.Checks().MarkPlanPending(context.WithoutCancel(ctx), row))
+			failReads.Store(true)
+		}
+	}
+	client, err := f.handler.clientForRepo(f.apply.Repository, f.apply.InstallationID)
+	require.NoError(t, err)
+
+	followUp, err := f.handler.updateAggregateCheckOnce(ctx, client, f.apply.Repository, f.apply.PullRequest, f.headSHA)
+
+	assert.Equal(t, checkConclusionSuccess, f.requirePublished(t, "the pass").Conclusion)
+	require.Error(t, err, "a pass that could not be re-checked is reported")
+	assert.Equal(t, aggregateFoldScheduleParticipantRefold, followUp, "the fold asks for a re-fold")
+}
+
+// An environment's aggregate folds a pass that includes a participant tenant's
+// outcome. While it publishes, a row turns blocking. Only a row in the same
+// environment re-folds that aggregate, and the re-fold keeps the participant.
+func TestEnvironmentAggregateRechecksOnlyItsOwnRowsAfterAPass(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		blockingEnv string
+		wantRefold  bool
+	}{
+		{name: "a row in another environment", blockingEnv: "production"},
+		{name: "a row in the same environment", blockingEnv: "staging", wantRefold: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newStoppedApplyCheckFixture(t, "octocat/env-passing-fold-refold", 42, "headsha1", "headsha1")
+			f.service.Config().AllowedEnvironments = []string{"staging", "production"}
+			f.service.Config().EnvironmentOrder = []string{"staging", "production"}
+			f.service.Config().Databases = map[string]api.DatabaseConfig{f.apply.Database: {Type: f.apply.DatabaseType, Environments: map[string]api.EnvironmentConfig{"staging": {}, "production": {}}}}
+			f.setStoredState(t, state.Apply.Completed)
+			rows := map[string]*storage.Check{"staging": f.passingRow(t, "staging"), "production": f.passingRow(t, "production")}
+			participant := &storage.Check{
+				Repository: f.apply.Repository, PullRequest: f.apply.PullRequest, HeadSHA: f.headSHA,
+				Environment: "staging", DatabaseType: aggregateSentinel, DatabaseName: "tenant-b",
+				Status: checkStatusCompleted, Conclusion: checkConclusionSuccess,
+			}
+			f.onPublish = func(n int) {
+				if n == 1 {
+					require.NoError(t, f.store.Checks().MarkPlanPending(context.WithoutCancel(ctx), rows[tc.blockingEnv]))
+				}
+			}
+			client, err := f.handler.clientForRepo(f.apply.Repository, f.apply.InstallationID)
+			require.NoError(t, err)
+			checkName := aggregateCheckNameForEnv(f.handler.aggregateCheckNameForRepo(f.apply.Repository), "staging")
+
+			require.NoError(t, f.handler.upsertAggregateCheckRunOnce(ctx, client, f.apply.Repository, f.apply.PullRequest, f.headSHA,
+				[]*storage.Check{rows["staging"], participant}, checkName, "staging"))
+
+			assert.Equal(t, checkConclusionSuccess, f.requirePublished(t, "the staging pass").Conclusion)
+			if !tc.wantRefold {
+				assert.Empty(t, f.published, "a row in another environment leaves the staging pass alone")
+				return
+			}
+			got := f.requirePublished(t, "the re-fold over the staging row that turned blocking")
+			assert.Equal(t, checkConclusionActionRequired, got.Conclusion, "a pending plan blocks merge")
+			assert.Contains(t, got.Output.Summary+got.Output.Text, "`tenant-b`", "the re-fold keeps the participant's outcome")
+		})
+	}
+}
+
+// passingRow stores a passing row for the fixture's database in environment
+// and returns it.
+func (f *stoppedApplyCheckFixture) passingRow(t *testing.T, environment string) *storage.Check {
+	t.Helper()
+	row := &storage.Check{
+		Repository:   f.apply.Repository,
+		PullRequest:  f.apply.PullRequest,
+		HeadSHA:      f.headSHA,
+		Environment:  environment,
+		DatabaseType: f.apply.DatabaseType,
+		DatabaseName: f.apply.Database,
+		Status:       checkStatusCompleted,
+		Conclusion:   checkConclusionSuccess,
+	}
+	require.NoError(t, f.store.Checks().Upsert(t.Context(), row))
+	return row
+}
+
+// failingCheckReadsStorage fails every read of a PR's stored checks while fail
+// is set, standing in for a storage outage.
+type failingCheckReadsStorage struct {
+	storage.Storage
+	fail *atomic.Bool
+}
+
+func (s failingCheckReadsStorage) Checks() storage.CheckStore {
+	return failingCheckReads{CheckStore: s.Storage.Checks(), fail: s.fail}
+}
+
+type failingCheckReads struct {
+	storage.CheckStore
+	fail *atomic.Bool
+}
+
+func (c failingCheckReads) GetByPR(ctx context.Context, repo string, pr int) ([]*storage.Check, error) {
+	if c.fail.Load() {
+		return nil, errors.New("storage read failed")
+	}
+	return c.CheckStore.GetByPR(ctx, repo, pr)
+}
+
 // An apply started on one commit is stopped after the PR moves to another. The
 // Check Run on the commit the PR is gated on still says the apply is stopped
 // and concludes action_required, rather than waiting on results for the new
@@ -204,11 +372,12 @@ func newStoppedApplyCheckFixture(t *testing.T, repo string, pr int, applySHA, he
 			state = "closed"
 		}
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			Head:   &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
-			Base:   &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User:   &gh.User{Login: new("testuser")},
-			State:  &state,
-			Merged: &merged,
+			AuthorAssociation: new("MEMBER"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new(headSHA)},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("base456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("testuser")},
+			State:             &state,
+			Merged:            &merged,
 		})
 	})
 	// A fold about to pass first lists the PR's files to confirm no expected

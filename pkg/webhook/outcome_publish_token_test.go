@@ -82,7 +82,7 @@ func newOutcomeTokenFixture(t *testing.T, cfg *api.ServerConfig, environment str
 
 func (h *Handler) publishOutcomeForTest(t *testing.T, a *storage.Apply) {
 	t.Helper()
-	_, _, published := h.publishApplyAggregate(t.Context(), a, applyCheckLogFields(a, "test outcome publish token"), false)
+	_, _, published, _ := h.publishApplyAggregate(t.Context(), a, applyCheckLogFields(a, "test outcome publish token"), false)
 	require.True(t, published, "the fold ran")
 }
 
@@ -134,9 +134,10 @@ func TestApplyOutcomePublishTokenClearsOnlyWhenTheCheckRunShowsIt(t *testing.T) 
 				head = "newsha"
 			}
 			require.NoError(t, json.NewEncoder(w).Encode(gh.PullRequest{
-				Head:  &gh.PullRequestBranch{SHA: new(head)},
-				Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-				State: new("open"),
+				AuthorAssociation: new("MEMBER"),
+				Head:              &gh.PullRequestBranch{SHA: new(head)},
+				Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+				State:             new("open"),
 			}))
 		})
 		serveAggregateScopeInputs(t, mux, []string{"README.md"}, "")

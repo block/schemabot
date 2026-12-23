@@ -103,10 +103,7 @@ func (c *RoutingClient) PullSchema(ctx context.Context, req *ternv1.PullSchemaRe
 	if err != nil {
 		return nil, fmt.Errorf("get client for deployment %q environment %q: %w", target.Deployment, req.Environment, err)
 	}
-	routedReq := proto.Clone(req).(*ternv1.PullSchemaRequest)
-	routedReq.Type = target.DatabaseType
-	routedReq.Target = target.Target
-	return client.PullSchema(ctx, routedReq)
+	return client.PullSchema(ctx, addressedTo(req, target.DatabaseType, target.Target))
 }
 
 // Plan generates a schema change plan on the resolved execution target.
@@ -114,18 +111,7 @@ func (c *RoutingClient) Plan(ctx context.Context, req *ternv1.PlanRequest) (*ter
 	if req == nil {
 		return nil, fmt.Errorf("plan request is required")
 	}
-	target, err := c.resolveSingleExecutionTarget(ctx, req.Database, req.Environment)
-	if err != nil {
-		return nil, err
-	}
-	client, err := c.clientForDeployment(ctx, target.Deployment, req.Environment)
-	if err != nil {
-		return nil, fmt.Errorf("get client for deployment %q environment %q: %w", target.Deployment, req.Environment, err)
-	}
-	routedReq := proto.Clone(req).(*ternv1.PlanRequest)
-	routedReq.Type = target.DatabaseType
-	routedReq.Target = target.Target
-	return client.Plan(ctx, routedReq)
+	return routeSingleTargetRead(ctx, c, req, Client.Plan)
 }
 
 // PlanDiff routes a non-persisting desired-vs-live diff to the request's single
@@ -134,18 +120,7 @@ func (c *RoutingClient) PlanDiff(ctx context.Context, req *ternv1.PlanRequest) (
 	if req == nil {
 		return nil, fmt.Errorf("plan diff request is required")
 	}
-	target, err := c.resolveSingleExecutionTarget(ctx, req.Database, req.Environment)
-	if err != nil {
-		return nil, err
-	}
-	client, err := c.clientForDeployment(ctx, target.Deployment, req.Environment)
-	if err != nil {
-		return nil, fmt.Errorf("get client for deployment %q environment %q: %w", target.Deployment, req.Environment, err)
-	}
-	routedReq := proto.Clone(req).(*ternv1.PlanRequest)
-	routedReq.Type = target.DatabaseType
-	routedReq.Target = target.Target
-	return client.PlanDiff(ctx, routedReq)
+	return routeSingleTargetRead(ctx, c, req, Client.PlanDiff)
 }
 
 // CompareSchemaFileChange routes a schema file comparison to the request's
@@ -154,18 +129,7 @@ func (c *RoutingClient) CompareSchemaFileChange(ctx context.Context, req *ternv1
 	if req == nil {
 		return nil, fmt.Errorf("schema file comparison request is required")
 	}
-	target, err := c.resolveSingleExecutionTarget(ctx, req.Database, req.Environment)
-	if err != nil {
-		return nil, err
-	}
-	client, err := c.clientForDeployment(ctx, target.Deployment, req.Environment)
-	if err != nil {
-		return nil, fmt.Errorf("get client for deployment %q environment %q: %w", target.Deployment, req.Environment, err)
-	}
-	routedReq := proto.Clone(req).(*ternv1.CompareSchemaFileChangeRequest)
-	routedReq.Type = target.DatabaseType
-	routedReq.Target = target.Target
-	return client.CompareSchemaFileChange(ctx, routedReq)
+	return routeSingleTargetRead(ctx, c, req, Client.CompareSchemaFileChange)
 }
 
 // ResolveNamespaces routes a namespace resolution to the deployment that
@@ -191,7 +155,7 @@ func (c *RoutingClient) ResolveNamespaces(ctx context.Context, req *ternv1.Resol
 		return nil, fmt.Errorf("database %q has no target %q in environment %q", req.Database, req.Target, req.Environment)
 	case 1:
 	default:
-		return nil, fmt.Errorf("database %q addresses target %q through %d deployments in environment %q; resolve it through the deployment's client", req.Database, req.Target, len(matches), req.Environment)
+		return nil, fmt.Errorf("database %q addresses target %q through %d deployments in environment %q. Resolve it through the deployment's client", req.Database, req.Target, len(matches), req.Environment)
 	}
 	target := matches[0]
 	client, err := c.clientForDeployment(ctx, target.Deployment, req.Environment)
@@ -252,6 +216,21 @@ func (c *RoutingClient) Apply(ctx context.Context, req *ternv1.ApplyRequest) (*t
 	var resp *ternv1.ApplyResponse
 	resp, err = client.Apply(ctx, routedReq)
 	return resp, err
+}
+
+// routeSingleTargetRead dispatches a read to the database's single execution
+// target, addressed to that target.
+func routeSingleTargetRead[PT targetedRead, Resp any](ctx context.Context, c *RoutingClient, req PT, dispatch readCall[PT, Resp]) (Resp, error) {
+	var none Resp
+	target, err := c.resolveSingleExecutionTarget(ctx, req.GetDatabase(), req.GetEnvironment())
+	if err != nil {
+		return none, err
+	}
+	client, err := c.clientForDeployment(ctx, target.Deployment, req.GetEnvironment())
+	if err != nil {
+		return none, fmt.Errorf("get client for deployment %q environment %q: %w", target.Deployment, req.GetEnvironment(), err)
+	}
+	return dispatch(client, ctx, addressedTo(req, target.DatabaseType, target.Target))
 }
 
 // routeApply resolves the deployment client for an apply-scoped request, then
@@ -447,7 +426,7 @@ func (c *RoutingClient) resolveSingleExecutionTarget(ctx context.Context, databa
 		return routing.ExecutionTarget{}, fmt.Errorf("database %q environment %q resolved to no execution targets", database, environment)
 	}
 	if len(targets) > 1 {
-		return routing.ExecutionTarget{}, fmt.Errorf("database %q environment %q resolved to %d execution targets; routing client only supports single-target requests", database, environment, len(targets))
+		return routing.ExecutionTarget{}, fmt.Errorf("database %q environment %q resolved to %d execution targets, but the routing client only supports single-target requests", database, environment, len(targets))
 	}
 	if targets[0].DatabaseType == "" {
 		return routing.ExecutionTarget{}, fmt.Errorf("database %q environment %q resolved target is missing database type", database, environment)
@@ -523,7 +502,7 @@ func validateStoredApplyEnvironment(operation string, apply *storage.Apply, requ
 	if requestEnvironment == "" || requestEnvironment == apply.Environment {
 		return nil
 	}
-	return fmt.Errorf("apply %q is stored for environment %q, not %q; cannot route %s", apply.ApplyIdentifier, apply.Environment, requestEnvironment, operation)
+	return fmt.Errorf("apply %q is stored for environment %q, not %q, so %s cannot be routed", apply.ApplyIdentifier, apply.Environment, requestEnvironment, operation)
 }
 
 // ternApplyIdentifierForClient resolves the remote apply id for an apply-scoped
@@ -539,7 +518,7 @@ func (c *RoutingClient) ternApplyIdentifierForClient(ctx context.Context, apply 
 			return "", err
 		}
 		if operationCount > 1 {
-			return "", fmt.Errorf("apply %q spans %d operations; apply-scoped control cannot choose a remote apply id without an operation context", apply.ApplyIdentifier, operationCount)
+			return "", fmt.Errorf("apply %q spans %d operations. Apply-scoped control cannot choose a remote apply id without an operation context", apply.ApplyIdentifier, operationCount)
 		}
 	}
 	if apply.ExternalID != "" {

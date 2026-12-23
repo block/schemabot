@@ -415,6 +415,13 @@ type ReleaseArtifactsRequest struct {
 	// unchanged, and reports one that differs as preexisting: it was replaced
 	// under the name since, so it is not the one the apply added.
 	LeftDefinitions map[string]map[string]string
+	// StartedStatements names, per table, the statements of the apply's tasks
+	// that began to run and did not finish, in plan order. A statement that
+	// stops part-way can leave debris on the table, and an engine removes the
+	// debris of a statement that is in this list and only of one. Nil means
+	// the caller did not state them, as a retry of an earlier release does
+	// not, and the release removes nothing on their account.
+	StartedStatements map[string][]string
 }
 
 // ReleaseArtifactsResult reports what a release reclaimed and what it left
@@ -450,6 +457,24 @@ type ReleaseArtifactsResult struct {
 	// the statement that drops it by hand. It still checks the application's
 	// writes.
 	PreexistingConstraints []EngineConstraint
+	// RemovedIndexes names each index the release dropped, as schema.index:
+	// the unfinished index a started statement left on a live table.
+	RemovedIndexes []string
+	// RemainingIndexes names each such index the release tried to drop and
+	// did not, with why. One that is still there goes on checking the
+	// application's writes.
+	RemainingIndexes []EngineIndex
+}
+
+// EngineIndex is an index a stopped schema change may have left on a live
+// table, which the release did not drop.
+type EngineIndex struct {
+	// Name is the index's name, as schema.index.
+	Name string
+	// Reason says, in full sentences, why the release did not drop it and
+	// what to check before removing it by hand. It names no statement to
+	// run, since the release could not prove the index safe to drop.
+	Reason string
 }
 
 // EngineConstraint is a constraint an engine added to a live table as a step
@@ -1461,6 +1486,14 @@ type ApplyRequest struct {
 	OnEvent func(event ApplyEvent)
 }
 
+// ApplyOptionReattachOnly is the ApplyRequest option a resume sets, to "true",
+// when the engine may only reattach to work that has already started. The
+// resume sets it when its re-plan found the target drifted from the reviewed
+// plan but kept a task because its stored resume state names engine work
+// (RV-1). An engine whose resume would otherwise start recorded work that never
+// began refuses it permanently instead.
+const ApplyOptionReattachOnly = "reattach_only"
+
 // ApplyEvent represents a structured lifecycle event emitted by an engine during Apply.
 // Mirrors the OldState/NewState convention from storage.ApplyLog.
 type ApplyEvent struct {
@@ -1691,7 +1724,10 @@ type ControlResumeValidator interface {
 type ControlResult struct {
 	// Accepted reports whether the engine took the operation on. False is a
 	// terminal refusal of this request, with Message as the reason: callers
-	// resolve the request as refused and do not send it again. An engine that
+	// resolve the request as refused and do not send it again. The one
+	// exception is the drive's own automatic cutover, which no operator
+	// request waits on: it counts a refusal as a failed attempt and sends the
+	// cutover again up to its consecutive-failure bound. An engine that
 	// cannot act yet but expects to once its backend catches up must return a
 	// NotReadyError instead, which callers send again on a later tick.
 	Accepted bool
@@ -1699,6 +1735,12 @@ type ControlResult struct {
 	// false it is the reason shown to the operator.
 	Message     string
 	ResumeState *ResumeState
+	// Metadata carries display fields the operation produced, in the same
+	// form as ProgressResult.Metadata. A stop that took effect reports here
+	// how long the stopped change can wait and still resume (see
+	// apitypes.ParseResumeWindow); the caller persists it on the apply
+	// operation, since the engine is no longer polled once the change stops.
+	Metadata map[string]string
 }
 
 // EncodeResumeState serializes a ResumeState to JSON for storage in Task.EngineMigrationID.
