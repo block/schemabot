@@ -94,6 +94,22 @@ func vschemaDiffsFromChanges(changes []engine.SchemaChange) []vschemaKeyspaceDif
 	return diffs
 }
 
+// warnWhenProgressIsDegraded surfaces once per apply that its progress will be
+// limited. Per-shard and row-copy progress come from SHOW VITESS_MIGRATIONS,
+// which the engine reads over a vtgate MySQL connection. With API credentials
+// but no vtgate DSN the apply still runs (DDL goes through the PlanetScale
+// API), but progress degrades to the deploy-request state only: no rows, no
+// per-shard breakdown. Saying so explains a blank progress bar rather than
+// leaving a silent skip. A nil Credentials fails hard in getClient, so it is not
+// the degraded-progress case and is not warned here.
+func (e *Engine) warnWhenProgressIsDegraded(req *engine.ApplyRequest) {
+	if req.Credentials == nil || req.Credentials.DSN != "" {
+		return
+	}
+	e.logger.Warn("vitess apply has no vtgate DSN: per-shard and row-copy progress will be unavailable (deploy-request state only); check the target resolver's vtgate endpoint and credentials",
+		"database", req.Database, "plan_id", req.PlanID)
+}
+
 // Apply starts executing a schema change plan.
 // Creates a PlanetScale branch, applies DDL via MySQL connection to the branch,
 // then creates and starts a deploy request.
@@ -107,17 +123,7 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 		"database", req.Database,
 	)
 
-	// Per-shard and row-copy progress come from SHOW VITESS_MIGRATIONS, which the
-	// engine reads over a vtgate MySQL connection. With API credentials but no
-	// vtgate DSN the apply still runs (DDL goes through the PlanetScale API), but
-	// progress degrades to the deploy-request state only — no rows, no per-shard
-	// breakdown. Surface it once per apply so a blank progress bar is explained
-	// rather than a silent skip. (A nil Credentials fails hard in getClient below,
-	// so it is not the degraded-progress case and is not warned here.)
-	if req.Credentials != nil && req.Credentials.DSN == "" {
-		e.logger.Warn("vitess apply has no vtgate DSN: per-shard and row-copy progress will be unavailable (deploy-request state only); check the target resolver's vtgate endpoint and credentials",
-			"database", req.Database, "plan_id", req.PlanID)
-	}
+	e.warnWhenProgressIsDegraded(req)
 
 	client, err := e.getClient(req.Credentials)
 	if err != nil {
@@ -289,20 +295,10 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 			return
 		}
 		if ctx.Err() != nil {
-			// A deploy request no landed save names is still found by a resume
-			// from the branch the stored state names, which adopts the open
-			// deploy request it finds there; nothing else can find it.
-			switch {
-			case recordedDeployRequest == createdDeployRequest:
-				e.applyLogger(req).Info("drive ended after the deploy request was created; leaving the deploy request to the driver or control operation that takes over the apply",
-					"organization", org, "planetscale_database", req.Database, "deploy_request", createdDeployRequest, "branch", branchName, "apply_error", retErr)
-			case recordedBranch == branchName && !engine.CancelledByOperator(ctx):
-				e.applyLogger(req).Info("drive ended after the deploy request was created, but no save naming it landed; the driver that resumes the apply finds it open on the branch and adopts it",
-					"organization", org, "planetscale_database", req.Database, "deploy_request", createdDeployRequest, "branch", branchName, "apply_error", retErr)
-			default:
-				e.applyLogger(req).Warn("drive ended after the deploy request was created, but no save naming it landed and no driver resumes the apply from its branch; close it by hand",
-					"organization", org, "planetscale_database", req.Database, "deploy_request", createdDeployRequest, "branch", branchName, "apply_error", retErr)
-			}
+			e.logDeployRequestLeftToSuccessor(ctx, req, handedBackDeployRequest{
+				org: org, branch: branchName, deployRequest: createdDeployRequest, deployRequestBranch: deployRequestBranch,
+				recordedDeployRequest: recordedDeployRequest, recordedBranch: recordedBranch,
+			}, retErr)
 			return
 		}
 		if engine.IsOutcomeUnknown(retErr) {
@@ -367,9 +363,12 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 			NewState: state.Apply.PreparingBranch,
 		})
 
-		_, err = e.createBranch(ctx, client, org, req.Database, branchName, main)
+		resumed, err := e.createBranchOrResumeReused(ctx, client, req, branchName)
 		if err != nil {
-			return nil, fmt.Errorf("create branch: %w", err)
+			return nil, err
+		}
+		if resumed != nil {
+			return resumed, nil
 		}
 		ownedBranch = branchName
 
@@ -621,6 +620,110 @@ func (e *Engine) Apply(ctx context.Context, req *engine.ApplyRequest) (result *e
 			Metadata:         meta,
 		},
 	}, nil
+}
+
+// handedBackDeployRequest describes a deploy request a drive created and then
+// handed back unretired because its context ended: the branch it is on, the
+// branch it took over from the drive (empty for an operator-supplied one), and
+// what the drive's last landed save names.
+type handedBackDeployRequest struct {
+	org                   string
+	branch                string
+	deployRequest         uint64
+	deployRequestBranch   string
+	recordedDeployRequest uint64
+	recordedBranch        string
+}
+
+// logDeployRequestLeftToSuccessor logs how the driver that takes over the
+// apply finds a deploy request this drive created and left in place. A deploy
+// request no landed save names is still found by a resume from the branch the
+// stored state names, which adopts the open deploy request it finds there, or
+// by a drive that starts the apply again on a branch SchemaBot generated. The
+// branch name is a function of the database and the plan, so that drive finds
+// the name taken and lists the branch's open deploy requests before it does
+// anything else (createBranchOrResumeReused). Nothing else can find it, so
+// otherwise the log says to close it by hand.
+func (e *Engine) logDeployRequestLeftToSuccessor(ctx context.Context, req *engine.ApplyRequest, h handedBackDeployRequest, retErr error) {
+	attrs := []any{"organization", h.org, "planetscale_database", req.Database, "deploy_request", h.deployRequest, "branch", h.branch, "apply_error", retErr}
+	cancelled := engine.CancelledByOperator(ctx)
+	switch {
+	case h.recordedDeployRequest == h.deployRequest:
+		e.applyLogger(req).Info("drive ended after the deploy request was created; leaving the deploy request to the driver or control operation that takes over the apply", attrs...)
+	case h.recordedBranch == h.branch && !cancelled:
+		e.applyLogger(req).Info("drive ended after the deploy request was created, but no save naming it landed; the driver that resumes the apply finds it open on the branch and adopts it", attrs...)
+	case h.deployRequestBranch != "" && !cancelled:
+		e.applyLogger(req).Info("drive ended after the deploy request was created, but no save naming it landed; the driver that starts the apply again finds the branch name taken, finds the deploy request open on the branch, and adopts it", attrs...)
+	default:
+		e.applyLogger(req).Warn("drive ended after the deploy request was created, but no save naming it landed and no driver resumes the apply from its branch; close it by hand", attrs...)
+	}
+}
+
+// createBranchOrResumeReused creates the generated branch for a fresh apply, or
+// resumes the apply when the branch name is already taken and the branch carries
+// a deploy request. A non-nil result is the outcome of that resume, and the
+// caller returns it as the apply's. A nil result and a nil error mean the branch
+// is the apply's own, new or reused with no open deploy request, and the drive
+// carries on preparing it.
+//
+// An earlier drive of this apply made a reused branch, and if its saves were
+// lost it may also have opened a deploy request on it. Creating another one
+// beside it, or failing and deleting a branch that still carries it, would
+// leave the first deploy request with nothing tracking it (RC-1).
+func (e *Engine) createBranchOrResumeReused(ctx context.Context, client psclient.PSClient, req *engine.ApplyRequest, branchName string) (*engine.ApplyResult, error) {
+	org := credOrg(req.Credentials)
+	main := mainBranch(req.Credentials)
+	_, reused, err := e.createBranch(ctx, client, org, req.Database, branchName, main)
+	if err != nil {
+		return nil, fmt.Errorf("create branch: %w", err)
+	}
+	if !reused {
+		return nil, nil
+	}
+
+	// The branch's open deploy requests are listed before anything else touches
+	// it, the same check a resume makes. A listing that fails pauses the apply
+	// without claiming the branch, so a failure never deletes a branch whose
+	// deploy request could not be read.
+	open, err := e.openDeployRequests(ctx, client, org, req.Database, branchName, main)
+	if err != nil {
+		e.applyLogger(req).Warn("could not list the open deploy requests of a reused branch; pausing the apply and keeping the branch, since a deploy request on it may be deploying",
+			"organization", org, "planetscale_database", req.Database, "branch", branchName, "error", err)
+		return nil, engine.NewOutcomeUnknownError("check reused branch %s for an open deploy request: %w", branchName, err)
+	}
+	if len(open) == 0 {
+		e.applyLogger(req).Info("the reused branch has no open deploy request; carrying on as its owner",
+			"organization", org, "planetscale_database", req.Database, "branch", branchName)
+		return nil, nil
+	}
+
+	// With an open deploy request the apply is a resume from this branch:
+	// resumeApply adopts a single deploy request, refuses several, and does the
+	// cleanup of its own failures.
+	encoded, err := encodePSMetadata(&psMetadata{BranchName: branchName})
+	if err != nil {
+		return nil, fmt.Errorf("encode metadata for reused branch %s: %w", branchName, err)
+	}
+	e.applyLogger(req).Info("the reused branch already has an open deploy request; resuming from the branch instead of creating another",
+		"organization", org, "planetscale_database", req.Database, "branch", branchName, "open_deploy_requests", len(open))
+	migrationContext := ""
+	if req.ResumeState != nil {
+		migrationContext = req.ResumeState.MigrationContext
+	}
+	req.ResumeState = &engine.ResumeState{MigrationContext: migrationContext, Metadata: encoded}
+	resumed, err := e.resumeApply(ctx, client, org, req)
+	if errors.Is(err, engine.ErrReattachFailed) {
+		// A transient failure to reattach leaves the deploy request deploying.
+		// The resume callers pause on it, but this is a first dispatch, whose
+		// caller pauses only on an unknown outcome and fails the apply on any
+		// other error (AV-4). Reported as an unknown outcome, the apply pauses,
+		// and its recovery adopts the same deploy request again.
+		return nil, engine.NewOutcomeUnknownError("reattach to the open deploy request on reused branch %s: %w", branchName, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return resumed, nil
 }
 
 // applyChangesToBranch applies VSchema and DDL changes to all keyspaces.
@@ -1541,21 +1644,9 @@ func (e *Engine) resumeExistingDeployRequest(ctx context.Context, client psclien
 		return nil, fmt.Errorf("get deploy request #%d on resume: %w", meta.DeployRequestID, err)
 	}
 
-	// The deploy request ID is persisted before PlanetScale finishes computing
-	// the schema diff, so a driver that stopped inside that window recovers a
-	// request still in "pending". Wait it out exactly as the fresh path does:
-	// every decision below is taken against the settled state, and a request
-	// left in "pending" is never deployed by anyone.
-	if dr.DeploymentState == deployState.Pending {
-		e.logger.Info("recovered deploy request is still computing its schema diff, waiting before resuming",
-			"database", req.Database, "deploy_request", dr.Number)
-		dr, err = e.waitForDeployRequestPending(ctx, client, org, req.Database, dr, e.eventEmitter(req))
-		if err != nil {
-			if isDeployRequestNotFound(err) {
-				return nil, e.failRecoveredDeployRequestNotFound(req, meta, err)
-			}
-			return nil, fmt.Errorf("wait for recovered deploy request #%d on resume: %w", meta.DeployRequestID, err)
-		}
+	dr, err = e.waitOutRecoveredPendingDeployRequest(ctx, client, org, req, meta, dr)
+	if err != nil {
+		return nil, err
 	}
 
 	// A recovered deploy request that failed is this apply's failure, reported
@@ -1613,6 +1704,12 @@ func (e *Engine) resumeExistingDeployRequest(ctx context.Context, client psclien
 				Metadata:         updatedMeta,
 			},
 		}, nil
+	}
+
+	// A resume told to only reattach never starts a request that has not
+	// started yet, deferred or not.
+	if err := e.refuseNeverDeployedOnReattachOnly(ctx, client, org, req, meta, dr); err != nil {
+		return nil, err
 	}
 
 	// A non-deferred deploy request that crashed after creation but before being
@@ -1744,6 +1841,47 @@ func (e *Engine) resumeExistingDeployRequest(ctx context.Context, client psclien
 			Metadata:         updatedMeta,
 		},
 	}, nil
+}
+
+// waitOutRecoveredPendingDeployRequest returns the recovered deploy request
+// once PlanetScale has finished computing its schema diff. The deploy request
+// ID is persisted before that diff settles, so a driver that stopped inside
+// that window recovers a request still in "pending". The resume waits it out
+// exactly as the fresh path does: every later decision is taken against the
+// settled state, and a request left in "pending" is never deployed by anyone.
+func (e *Engine) waitOutRecoveredPendingDeployRequest(ctx context.Context, client psclient.PSClient, org string, req *engine.ApplyRequest, meta *psMetadata, dr *ps.DeployRequest) (*ps.DeployRequest, error) {
+	if dr.DeploymentState != deployState.Pending {
+		return dr, nil
+	}
+	e.logger.Info("recovered deploy request is still computing its schema diff, waiting before resuming",
+		"database", req.Database, "deploy_request", dr.Number)
+	settled, err := e.waitForDeployRequestPending(ctx, client, org, req.Database, dr, e.eventEmitter(req))
+	if err == nil {
+		return settled, nil
+	}
+	if isDeployRequestNotFound(err) {
+		return nil, e.failRecoveredDeployRequestNotFound(req, meta, err)
+	}
+	return nil, fmt.Errorf("wait for recovered deploy request #%d on resume: %w", meta.DeployRequestID, err)
+}
+
+// refuseNeverDeployedOnReattachOnly fails the apply when the resume may only
+// reattach (engine.ApplyOptionReattachOnly) and the recovered deploy request
+// was never deployed: it is ready, deferred or not, and has no deploy
+// timestamp. The resume asks for this when its re-plan found the target
+// drifted from the reviewed plan, and RV-1 refuses to start a change on a
+// drifted target. A deploy request that has started is reattached to as usual,
+// because it runs whatever SchemaBot decides. The refused request is closed,
+// and its branch deleted when SchemaBot owns it, as for a request PlanetScale
+// refused, so nobody deploys it later by mistake.
+func (e *Engine) refuseNeverDeployedOnReattachOnly(ctx context.Context, client psclient.PSClient, org string, req *engine.ApplyRequest, meta *psMetadata, dr *ps.DeployRequest) error {
+	if req.Options[engine.ApplyOptionReattachOnly] != "true" || dr.DeploymentState != deployState.Ready || dr.DeployedAt != nil {
+		return nil
+	}
+	failure := e.failRecoveredDeployRequest(req, meta, dr, fmt.Sprintf(
+		"Deploy request #%d was never deployed, and the live schema no longer matches the reviewed plan, so SchemaBot will not deploy it. Plan and apply again.", dr.Number))
+	e.retireRecoveredRefusedDeployRequest(ctx, client, org, req, meta, dr, failure)
+	return failure
 }
 
 // failRecoveredDeployRequest reports a recovered deploy request's failure as

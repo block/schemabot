@@ -2812,7 +2812,7 @@ schemabot apply -e production
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-⚠️ **Deployment drift detected** — some deployments no longer match this plan, so the plan check is failing closed:
+⚠️ **Deployment drift detected.** Some deployments no longer match this plan, so the plan check is failing closed:
 
 - `eu` ✅ matches this plan
 - `au` ⚠️ diverged — 1 unexpected, 2 missing change(s) vs this plan
@@ -2869,7 +2869,7 @@ schemabot apply -e production
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-⚠️ **Could not verify deployment drift** — the plan check is failing closed until it can be confirmed.
+⚠️ **Could not verify deployment drift.** The plan check is failing closed until it can be confirmed.
 
 ```sql
 CREATE TABLE `users` (
@@ -3225,12 +3225,6 @@ schemabot apply -e staging --override "<why it can't wait>"
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-❄️ **A freeze is scheduled in `staging`.** Apply before it starts, and let the change finish: while it holds, the apply is refused, and so is a `start` or `cutover` the change still needs.
-
-| Freeze | Scope | Starts | Holds | Reason |
-| :-- | :-- | :-- | :-- | :-- |
-| `freeze-8c41d2e9a7f03b56` | Whole environment | 2026-12-19T00:00:00Z | until 2026-12-26T00:00:00Z | Holiday code freeze |
-
 ```sql
 CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
@@ -3266,6 +3260,13 @@ ALTER TABLE `products`
    *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
 
 📋 **Plan**: **2** tables to create, **1** table to alter
+
+
+❄️ **Upcoming freeze in `staging`.** An apply that starts before the freeze keeps running through it. During the freeze, the `apply`, `start` and `cutover` commands need `--override`.
+
+| Freeze | Scope | Starts | Holds | Reason |
+| :-- | :-- | :-- | :-- | :-- |
+| `freeze-8c41d2e9a7f03b56` | Whole environment | 2026-12-19T00:00:00Z | until 2026-12-26T00:00:00Z | Holiday code freeze |
 
 
 ---
@@ -4454,7 +4455,7 @@ schemabot apply -e production
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-⚠️ **Some targets could not be planned** — every target must have a plan before an apply can run, so the plan check is failing closed:
+⚠️ **Some targets could not be planned.** Every target must have a plan before an apply can run, so the plan check is failing closed:
 
 - `us/testapp_1` ✅ planned against its own schema
 - `us/testapp_2` ✅ planned against its own schema
@@ -4696,7 +4697,7 @@ ALTER TABLE `orders`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+`orders` is already changed. A retry changes only `users` and `products`. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -4958,7 +4959,7 @@ Add this repository to the database's `allowed_repos` in the server config if it
 
 *Requested by @jackjackbits at 2026-01-15 14:30:00 UTC*
 
-GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server, and it has none it can search exhaustively for `payments`: the database is not configured on this instance, or its `allowed_dirs` leave the location of its config open.
+GitHub returned a truncated repository tree, so SchemaBot could not search this repository for `schemabot.yaml` configurations. On a repository this large, SchemaBot searches only the schema directories configured on the SchemaBot server. For `payments`, those directories don't pin down where its config lives, either because the database is not configured on this instance or because its `allowed_dirs` leave the location open.
 
 Give the database an `allowed_dirs` entry naming its schema directory in the server config, or check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves.
 <!-- schemabot:offer-support-channel -->
@@ -7286,7 +7287,7 @@ SchemaBot only verifies `staging` through check runs created by trusted SchemaBo
 
 ### Next steps
 - If the App above is the SchemaBot deployment that owns `staging`, an operator must add its slug to `github.trusted-check-app-slugs` in this deployment's server config.
-- If you do not recognize the App, do not trust it — the check may be impersonating SchemaBot.
+- If you do not recognize the App, do not trust it. The check may be impersonating SchemaBot.
 
 Re-running `schemabot plan -e staging` will not resolve this.
 <!-- schemabot:offer-support-channel -->
@@ -7530,7 +7531,7 @@ Cannot apply while PR checks are not passing:
 | `CI / unit-tests` | failure |
 | `CI / lint` | timed_out |
 
-Get the checks passing — fix failures and re-run cancelled or stale checks — then retry:
+Fix the failing checks and re-run any cancelled or stale ones, then retry:
 ```
 schemabot apply -e staging
 ```
@@ -7588,7 +7589,7 @@ schemabot apply -e staging
 
 @mona is not authorized to run `schemabot apply` for this database.
 
-**Operators of `orders`** — members of these teams, or these users, can run it:
+**Operators of `orders`** can run it:
 - @acme/orders-operators
 
 **Other authorized teams and users**:
@@ -7712,7 +7713,7 @@ ALTER TABLE `users`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -8770,7 +8771,7 @@ ALTER TABLE `products`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -8820,7 +8821,7 @@ ALTER TABLE `orders`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+`orders` is already changed. A retry changes only `users` and `products`. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -8870,7 +8871,7 @@ ALTER TABLE `products`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -9263,7 +9264,7 @@ ALTER TABLE `products`
 
 ---
 
-SchemaBot triggers cutover automatically — no action needed.
+SchemaBot runs the cutover automatically. No action is needed.
 
 _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
 
@@ -9460,7 +9461,7 @@ ALTER TABLE `products`
 
 ---
 
-Skip-revert was requested — closing the revert window and making this schema change permanent. This can no longer be reverted.
+Skip-revert was requested. SchemaBot is closing the revert window and making this schema change permanent. This can no longer be reverted.
 
 _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
 
@@ -9574,7 +9575,7 @@ Cutover is already in progress. SchemaBot will keep reporting progress from the 
 <summary><a name="resumed-superseded-progress-comment"></a><strong>Resumed: Superseded Progress Comment</strong></summary>
 
 
-Progress before the stop — the schema change resumed in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
+Progress before the stop. The schema change resumed in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
 
 <details>
 <summary>Progress before the stop</summary>
@@ -9612,7 +9613,7 @@ schemabot start apply-a1b2c3d4e5f6 -e staging
 <summary><a name="revert-superseded-progress-comment"></a><strong>Revert: Superseded Progress Comment</strong></summary>
 
 
-Progress before the revert — the revert is tracked in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
+Progress before the revert. The revert is tracked in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
 
 <details>
 <summary>Progress before the revert</summary>
@@ -9656,7 +9657,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 <summary><a name="skip-revert-superseded-progress-comment"></a><strong>Skip Revert: Superseded Progress Comment</strong></summary>
 
 
-Progress before the revert was skipped — the schema change is finalizing in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
+Progress before the revert was skipped. The schema change is finalizing in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
 
 <details>
 <summary>Progress before the revert was skipped</summary>
@@ -9700,7 +9701,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 <summary><a name="cutover-started-superseded-progress-comment"></a><strong>Cutover Started: Superseded Progress Comment</strong></summary>
 
 
-Progress before the cutover — the cutover is tracked in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
+Progress before the cutover. The cutover is tracked in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
 
 <details>
 <summary>Progress before the cutover</summary>
@@ -9741,7 +9742,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 <summary><a name="cutover-complete-superseded-cutover-prompt"></a><strong>Cutover Complete: Superseded Cutover Prompt</strong></summary>
 
 
-Cutover prompt — the cutover completed, and progress continues in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
+Cutover prompt. The cutover completed, and progress continues in [a new progress comment](https://github.com/acme/testapp/pull/42#issuecomment-2222222222).
 
 <details>
 <summary>Cutover prompt</summary>
@@ -9897,7 +9898,7 @@ ALTER TABLE `products`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+`orders` is already changed. A retry changes only `users` and `products`. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -9947,7 +9948,7 @@ ALTER TABLE `orders`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+`orders` is already changed. A retry changes only `users`. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10076,7 +10077,7 @@ ALTER TABLE sessions
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+1 statement already ran. A retry runs only the other 2 statements. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10132,7 +10133,7 @@ ALTER TABLE sessions
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+1 statement already ran. A retry runs only the other 4 statements. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10373,7 +10374,7 @@ ALTER TABLE `notifications`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+4 tables are already changed. A retry changes only the other 4 tables. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10449,7 +10450,7 @@ ALTER TABLE `events`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+`commerce.orders`, `commerce.payments` and `customers.users` are already changed. A retry changes only `customers.addresses` and `analytics.events`. After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -10888,7 +10889,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 **Database**: `testapp`
 
 
-> Rolled back successfully — the schema change has been reverted.
+> Rolled back successfully. The schema change has been reverted.
 
 <details><summary>Apply details (1 table)</summary>
 
@@ -11121,8 +11122,7 @@ Single table progress (default):
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply plans again from the live schema and runs only what is not applied yet.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -11595,8 +11595,7 @@ Sequential mode: First table failed (others cancelled)
            ADD COLUMN `weight_grams` int DEFAULT 0;
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply plans again from the live schema and runs only what is not applied yet.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -11631,8 +11630,8 @@ Sequential mode: Middle table failed
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply plans again from the live schema and runs only what is not applied yet.
+'users' is already changed. A retry changes only 'orders' and 'products'.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -11910,8 +11909,7 @@ To resume from where it stopped:
            ADD COLUMN `phone` varchar(20) DEFAULT NULL;
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply plans again from the live schema and runs only what is not applied yet.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -12940,7 +12938,7 @@ _No details available yet._
 
 ---
 
-SchemaBot will run the cutover for `eu` next — no action needed.
+SchemaBot will run the cutover for `eu` next. No action is needed.
 
 To stop this schema change:
 ```
@@ -13467,7 +13465,7 @@ _No details available yet._
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -13844,7 +13842,7 @@ _No details available yet._
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14205,7 +14203,7 @@ ALTER TABLE `mutes`
 
 *Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
-**Status**: In Progress — 0 of 1 change applied
+**Status**: In Progress · 0 of 1 change applied
 
 **Shards**: 1 running table copy, 3 queued (1 at a time)
 
@@ -14245,7 +14243,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 *Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
-**Status**: Failed — 0 of 1 change applied
+**Status**: Failed · 0 of 1 change applied
 
 **Shards**: 1 failed, 3 halted
 
@@ -14269,7 +14267,7 @@ ALTER TABLE `mutes`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14286,7 +14284,7 @@ schemabot apply -e production
 
 *Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
-**Status**: Failed — 0 of 1 change applied
+**Status**: Failed · 0 of 1 change applied
 
 **Shards**: 6 failed, 10 halted
 
@@ -14329,7 +14327,7 @@ ALTER TABLE `mutes`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14346,7 +14344,7 @@ schemabot apply -e production
 
 *Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
-**Status**: In Progress — 0 of 1 change applied
+**Status**: In Progress (degraded) · 0 of 1 change applied
 
 **Shards**: 3 failed, 4 running table copy, 9 halted
 
@@ -14398,7 +14396,7 @@ To stop this schema change:
 schemabot stop apply-a1b2c3d4e5f6 -e production
 ```
 
-A new apply can retry the failure once this one finishes or is stopped. It plans again from the live schema and runs only what is not applied yet.
+A new apply can retry the failure once this one finishes or is stopped. It changes only what still differs from the schema files.
 
 _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:00 UTC</relative-time> (2026-03-15 14:30:00 UTC)_
 
@@ -14414,7 +14412,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 *Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
-**Status**: Running · 2 shards waiting to retry — 0 of 1 change applied
+**Status**: Running · 2 shards waiting to retry · 0 of 1 change applied
 
 **Shards**: 2 retrying, 4 running table copy, 10 queued
 
@@ -14484,7 +14482,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 *Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
-**Status**: In Progress — 0 of 1 change applied
+**Status**: In Progress · 0 of 1 change applied
 
 **Shards**: 1 running table copy, 2 queued
 
@@ -14545,7 +14543,7 @@ _Last updated: <relative-time datetime="2026-03-15T14:30:00Z">2026-03-15 14:30:0
 
 *Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
-**Status**: In Progress — 1 of 4 changes applied (done on 1 of 6 shards)
+**Status**: In Progress · 1 of 4 changes applied (done on 1 of 6 shards)
 
 **Shards**: 1 completed, 1 running table copy, 4 queued
 
@@ -14673,7 +14671,7 @@ ALTER TABLE `mutes`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14706,7 +14704,7 @@ ALTER TABLE `mutes`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14748,7 +14746,7 @@ ALTER TABLE `mutes`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
 ```
 schemabot apply -e production
 ```
@@ -14791,7 +14789,7 @@ ALTER TABLE `products`
 
 ---
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
 ```
 schemabot apply -e staging
 ```
@@ -14871,7 +14869,7 @@ This schema change was cancelled and cannot be resumed. Open a new schema change
            ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
-SchemaBot will run the cutover for us-east next — no action needed.
+SchemaBot will run the cutover for us-east next. No action is needed.
 To stop this schema change:
   schemabot stop apply-multi-a1b2c3d4 -e production
 
@@ -14918,7 +14916,7 @@ To stop this schema change:
            ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
-To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:
+After you fix the error above, retry with:
   schemabot apply -s <schema_dir> -e production
 
 ```
@@ -14967,7 +14965,7 @@ To retry once the failure above is resolved — a new apply plans again from the
 
 To stop this schema change:
   schemabot stop apply-multi-a1b2c3d4 -e production
-A new apply can retry the failure once this one finishes or is stopped. It plans again from the live schema and runs only what is not applied yet.
+A new apply can retry the failure once this one finishes or is stopped. It changes only what still differs from the schema files.
 
 ```
 </details>
@@ -15311,8 +15309,7 @@ To stop this schema change:
           }
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply plans again from the live schema and runs only what is not applied yet.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -15359,8 +15356,7 @@ The new apply plans again from the live schema and runs only what is not applied
           }
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply plans again from the live schema and runs only what is not applied yet.
+To recover: Fix the error above, then run a new apply.
 ```
 </details>
 
@@ -15543,8 +15539,7 @@ Sequential mode: First table failed (others cancelled)
            ADD COLUMN `weight_grams` int DEFAULT 0;
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply plans again from the live schema and runs only what is not applied yet.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -15579,8 +15574,8 @@ Sequential mode: Middle table failed
            ADD INDEX `idx_email_created` (`email`, `created_at`);
 
 
-To recover: Fix the issue above, then run a new apply.
-The new apply plans again from the live schema and runs only what is not applied yet.
+'users' is already changed. A retry changes only 'orders' and 'products'.
+To recover: Fix the error above, then run a new apply.
 
 ```
 </details>
@@ -16167,7 +16162,7 @@ ESC detach • s stop
            ADD COLUMN `source` varchar(32) DEFAULT NULL;
 
 
-SchemaBot will run the cutover for us-east next — no action needed.
+SchemaBot will run the cutover for us-east next. No action is needed.
 
 ESC detach • s stop
 ```

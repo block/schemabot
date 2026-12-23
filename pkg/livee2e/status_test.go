@@ -30,6 +30,7 @@ func TestParseApplyStatusReadsTheRenderedTemplate(t *testing.T) {
 	cases := map[string]string{
 		state.Apply.Pending:           StatusQueued,
 		state.Apply.Running:           StatusInProgress,
+		state.Apply.RunningDegraded:   StatusInProgressDegraded,
 		state.Apply.Resuming:          StatusResuming,
 		state.Apply.WaitingForCutover: StatusWaitingForCutover,
 		state.Apply.CuttingOver:       StatusCuttingOver,
@@ -97,7 +98,7 @@ func TestParseApplyStatusReadsAShardedStatusComment(t *testing.T) {
 			Tables:   []templates.ShardedTableStatus{{Table: "orders", Status: state.Task.WaitingForCutover}},
 		}},
 	})
-	require.Contains(t, body, " — 0 of 1 change applied", "the rendered status line carries the count")
+	require.Contains(t, body, " · 0 of 1 change applied", "the rendered status line carries the count")
 	got, ok := ParseApplyStatus(body)
 	require.True(t, ok)
 	assert.Equal(t, ApplyStatus{ApplyID: "apply-0123456789abcdef", Status: StatusWaitingForCutover}, got)
