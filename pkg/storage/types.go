@@ -4484,6 +4484,11 @@ type WebhookEvent struct {
 	// plan it pinned and the comment that discloses it. Nil means no plan was
 	// recorded for this delivery.
 	CommandProgress *WebhookCommandProgress
+	// CommandAnswer is the terminal answer the PR comment command this
+	// delivery carries recorded through RecordCommandAnswer before posting
+	// it. A later attempt posts it as it is instead of running the command
+	// again. Empty means no answer was recorded for this delivery.
+	CommandAnswer string
 }
 
 // WebhookCommandPlan identifies the plan a PR comment command pinned on a

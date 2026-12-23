@@ -21,7 +21,7 @@ const webhookEventColumns = `id, provider, delivery_id, event, action, repositor
 	received_at, started_at, completed_at, created_at, updated_at, quota_wait_noted_at, reopens,
 	command_plan_id, command_lock_owner, command_plan_received_at,
 	command_comment_posting_at, command_comment_posted_at, command_comment_id,
-	command_comment_kind, command_handed_over_at`
+	command_comment_kind, command_handed_over_at, command_answer, command_answer_received_at`
 
 type webhookEventStore struct {
 	db         *rebindDB
@@ -172,8 +172,9 @@ func (s *webhookEventStore) Create(ctx context.Context, event *storage.WebhookEv
 // retry_after: Redeliver is an operator recovery lever, so the reopened row is
 // claimable immediately rather than re-deferred. It also clears
 // quota_wait_noted_at, so a reopened delivery that waits for the GitHub quota
-// tells the pull request again, and the command progress, so the reopened
-// delivery plans afresh rather than resuming the earlier attempt's plan. It
+// tells the pull request again, and the command progress and answer, so the
+// reopened delivery plans afresh rather than resuming the earlier attempt's
+// plan or repeating its answer. It
 // counts the reopen in reopens, the one record of how many attempt budgets the
 // delivery has spent, which the driver reads to bound the recoveries of a head
 // whose plan keeps failing.
@@ -183,7 +184,7 @@ func (s *webhookEventStore) reopenTerminalWebhookEvent(ctx context.Context, prov
 		SET state = ?, attempts = 0, reopens = reopens + 1, payload = ?, received_at = ?,
 			lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
 			retry_after = NULL, completed_at = NULL, started_at = NULL, quota_wait_noted_at = NULL,
-			`+clearWebhookCommandProgress+`, updated_at = NOW()
+			`+clearWebhookCommandProgress+`, command_answer = NULL, command_answer_received_at = NULL, updated_at = NOW()
 		WHERE provider = ? AND delivery_id = ?
 			AND (state IN (`+placeholders(len(storage.WebhookEventStatesTerminal))+`) OR (state = ? AND lease_expires_at <= `+s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond)+`))
 	`, append(append([]any{storage.WebhookEventPending, payload, receivedAt, provider, deliveryID},
@@ -749,6 +750,27 @@ func (s *webhookEventStore) ClearCommandPlan(ctx context.Context, id int64, leas
 	return s.checkWebhookEventLeaseResult(ctx, result, id, leaseToken)
 }
 
+// RecordCommandAnswer writes the command's answer, stamped with the
+// delivery's received_at like RecordCommandPlan, so an answer recorded before
+// a reopen stops matching even when the reopen ran on a binary that does not
+// know the column. The write is guarded by the lease token, and a repeat that
+// changes no value is told apart from a lost lease by
+// checkWebhookEventLeaseResult.
+func (s *webhookEventStore) RecordCommandAnswer(ctx context.Context, id int64, leaseToken string, answer string) error {
+	if answer == "" {
+		return fmt.Errorf("record command answer for webhook event %d: answer is required", id)
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE webhook_events
+		SET command_answer = ?, command_answer_received_at = received_at, updated_at = NOW()
+		WHERE id = ? AND lease_token = ?
+	`, answer, id, leaseToken)
+	if err != nil {
+		return fmt.Errorf("record command answer for webhook event %d: %w", id, err)
+	}
+	return s.checkWebhookEventLeaseResult(ctx, result, id, leaseToken)
+}
+
 // MarkCommandCommentPosting sets command_comment_posting_at and
 // command_comment_kind while the lease token still matches and the delivery
 // has a current plan recorded. Each attempt overwrites both, so they date and
@@ -1254,8 +1276,8 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 	var event storage.WebhookEvent
 	var leaseOwner, leaseToken, lastError sql.NullString
 	var leaseExpiresAt, retryAfter, startedAt, completedAt, quotaWaitNotedAt sql.NullTime
-	var commandPlanID, commandLockOwner, commandCommentKind sql.NullString
-	var commandPlanReceivedAt, commandCommentPostingAt, commandCommentPostedAt, commandHandedOverAt sql.NullTime
+	var commandPlanID, commandLockOwner, commandCommentKind, commandAnswer sql.NullString
+	var commandPlanReceivedAt, commandCommentPostingAt, commandCommentPostedAt, commandHandedOverAt, commandAnswerReceivedAt sql.NullTime
 	var commandCommentID sql.NullInt64
 	err := row.Scan(
 		&event.ID, &event.Provider, &event.DeliveryID, &event.Event, &event.Action, &event.Repository, &event.PullRequest,
@@ -1264,7 +1286,7 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 		&event.ReceivedAt, &startedAt, &completedAt, &event.CreatedAt, &event.UpdatedAt, &quotaWaitNotedAt, &event.Reopens,
 		&commandPlanID, &commandLockOwner, &commandPlanReceivedAt,
 		&commandCommentPostingAt, &commandCommentPostedAt, &commandCommentID,
-		&commandCommentKind, &commandHandedOverAt,
+		&commandCommentKind, &commandHandedOverAt, &commandAnswer, &commandAnswerReceivedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -1310,7 +1332,19 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 		}
 		event.CommandProgress = progress
 	}
+	event.CommandAnswer = currentCommandAnswer(commandAnswer, commandAnswerReceivedAt, event.ReceivedAt)
 	return &event, nil
+}
+
+// currentCommandAnswer returns the recorded command answer when it belongs to
+// the delivery's current receipt. An answer recorded before the delivery was
+// last received is left behind by a reopen that did not clear it, as a plan
+// is, so it is not returned.
+func currentCommandAnswer(answer sql.NullString, answerReceivedAt sql.NullTime, receivedAt time.Time) string {
+	if answer.Valid && answerReceivedAt.Valid && answerReceivedAt.Time.Equal(receivedAt) {
+		return answer.String
+	}
+	return ""
 }
 
 // InboxStats returns a read-only snapshot of the inbox for observability. It
