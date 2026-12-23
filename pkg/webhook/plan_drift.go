@@ -645,7 +645,7 @@ func memberUnsafeTableChanges(cs tern.ChangeSet) []templates.UnsafeChangeData {
 				// Shards whose reasons name the same findings in any order share
 				// an entry, which keeps the first shard's reason text.
 				at := slices.IndexFunc(out, func(c templates.UnsafeChangeData) bool {
-					return c.Namespace == sp.GetNamespace() && c.Table == uc.Table && sameUnsafeReason(c.Reason, uc.Reason)
+					return c.Namespace == sp.GetNamespace() && c.Table == uc.Table && api.SameUnsafeReason(c.Reason, uc.Reason)
 				})
 				if at < 0 {
 					out = append(out, templates.UnsafeChangeData{Namespace: sp.GetNamespace(), Table: uc.Table, Reason: uc.Reason, DDL: uc.DDL, ChangeType: uc.ChangeType})
@@ -694,7 +694,7 @@ func addUnsafeTarget(list *[]templates.UnsafeChangeData, change templates.Unsafe
 // change: on the same table, for the same findings, on the same shards and in
 // the same namespaces.
 func sameUnsafeChange(a, b templates.UnsafeChangeData) bool {
-	if a.Table != b.Table || !sameUnsafeReason(a.Reason, b.Reason) {
+	if a.Table != b.Table || !api.SameUnsafeReason(a.Reason, b.Reason) {
 		return false
 	}
 	return slices.Equal(a.Shards, b.Shards) && slices.Equal(a.Namespaces, b.Namespaces)

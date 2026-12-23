@@ -1111,7 +1111,7 @@ Output excerpt:
 
 To recover: The rollback did not finish, so part of the change it was undoing is still in place.
 Fix the issue above, then make the schema files describe the schema you want and apply them.
-That apply plans again from the live schema and runs only what is not applied yet.
+That apply changes only what still differs from the schema files.
 ```
 
 <details>

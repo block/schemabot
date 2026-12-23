@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/presentation"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/ui"
 )
 
 // multiDeploymentProgressSections renders the rollout as its body (the header
@@ -271,6 +272,22 @@ func rolloutMemberNoun(groups []presentation.Group) presentation.Noun {
 	return presentation.DeploymentNoun
 }
 
+// cutoverKeyLine tells the operator that Enter runs the next deployment's
+// cutover, where this watcher may send it, and is empty everywhere else. An
+// apply that runs its own cutovers says so in the rollout footer, so the line
+// is left out there too.
+func (m WatchModel) cutoverKeyLine() string {
+	if !m.allowControlActions || !m.deferCutover || !state.IsState(m.state, state.Apply.WaitingForCutover) {
+		return ""
+	}
+	if m.lastProgress != nil {
+		if next := ui.TerminalSafeLine(nextCutoverMember(m.lastProgress)); next != "" {
+			return "Press Enter to run the cutover for " + next + "\n"
+		}
+	}
+	return "Press Enter to run the next cutover\n"
+}
+
 // writeMultiDeploymentFooter closes the view with the keys the operator can
 // press. A finished rollout has none: its outcome and the rollout footer's
 // command already close it.
@@ -283,9 +300,11 @@ func (m WatchModel) writeMultiDeploymentFooter(b *strings.Builder, model present
 		b.WriteString(lipgloss.NewStyle().Faint(true).Render(cutoverInProgressFooter))
 		b.WriteString("\n")
 	case stopByKey:
+		b.WriteString(m.cutoverKeyLine())
 		b.WriteString(m.formatFooter())
 		b.WriteString("\n")
 	default:
+		b.WriteString(m.cutoverKeyLine())
 		dimStyle := lipgloss.NewStyle().Faint(true)
 		b.WriteString(dimStyle.Render("ESC to detach"))
 		b.WriteString("\n")

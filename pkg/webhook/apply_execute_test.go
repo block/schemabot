@@ -1001,7 +1001,7 @@ func TestNarrowedReplanIsHeldToThePostedPlansNamedShards(t *testing.T) {
 	unchanged := plan([]string{"-80"}, []storage.TableChange{addIndex}, []storage.TableChange{addIndex, dropLegacy})
 	assert.True(t, replanMatchesPostedStatements(narrowedResponse(addIndex), posted, unchanged),
 		"the other shard's statements are not drift in an apply of -80")
-	assert.Empty(t, objectsChangedSinceReview(narrowedApplyWork(posted, unchanged)))
+	assert.Empty(t, api.ObjectsChangedSinceReview(narrowedApplyWork(posted, unchanged)))
 
 	namedShardChanged := plan([]string{"-80"}, []storage.TableChange{addIndex, dropLegacy}, []storage.TableChange{addIndex, dropLegacy})
 	assert.False(t, replanMatchesPostedStatements(narrowedResponse(addIndex, dropLegacy), posted, namedShardChanged),

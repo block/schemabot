@@ -93,6 +93,47 @@ func TestRenderPlanCommentShowsAScheduledFreezeWithNoOverride(t *testing.T) {
 	assert.NotContains(t, out, "--override")
 }
 
+// An upcoming freeze refuses nothing yet, so the plan leads and the notice
+// follows its summary, just above the apply command.
+func TestRenderPlanCommentPutsAnUpcomingFreezeBelowThePlan(t *testing.T) {
+	out := RenderPlanComment(frozenPlan("production", &PlanFreezeNotice{
+		Scheduled: []ScheduledFreeze{{
+			ID: "freeze-8c41d2e9a7f03b56", Reason: "Launch week code freeze",
+			StartsAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), EndsAt: &planFreezeEnd,
+		}},
+		OverrideOnReason: true,
+	}))
+
+	notice := strings.Index(out, "❄️ **Upcoming freeze in `production`.**")
+	require.NotEqual(t, -1, notice, out)
+	assert.Less(t, strings.Index(out, "CREATE TABLE"), notice, "the DDL leads the notice")
+	assert.Less(t, strings.Index(out, "📋 **Plan**"), notice, "the plan summary leads the notice")
+	assert.Less(t, notice, strings.Index(out, "▶️ **To apply**"), "the notice sits above the apply command")
+	assert.Contains(t, out, "`--override`.\n\n| Freeze | Scope | Starts | Holds | Reason |", "the table follows the notice, not collapsed")
+}
+
+// An environment whose primary target is already converged still offers the
+// apply that runs its other targets' plans, so its section warns of the
+// upcoming freeze just above that command.
+func TestRenderMultiEnvPlanCommentWarnsOfAnUpcomingFreezeWhenOnlyOtherTargetsHaveWork(t *testing.T) {
+	staging := &PlanCommentData{Environment: "staging", IsMySQL: true}
+	production := convergedPrimaryPlanData()
+	production.Freezes = &PlanFreezeNotice{
+		Scheduled:        []ScheduledFreeze{{ID: "freeze-8c41d2e9a7f03b56", StartsAt: planFreezeEnd}},
+		OverrideOnReason: true,
+	}
+
+	out := RenderMultiEnvPlanComment(MultiEnvPlanCommentData{
+		Database: "testapp", DatabaseType: "mysql", IsMySQL: true,
+		Environments: []string{"staging", "production"},
+		Plans:        map[string]*PlanCommentData{"staging": staging, "production": &production},
+	})
+
+	notice := strings.Index(out, "❄️ **Upcoming freeze in `production`.**")
+	require.NotEqual(t, -1, notice, out)
+	assert.Less(t, notice, strings.Index(out, "schemabot apply -e production"), "the notice sits above the apply command")
+}
+
 // Freezes in effect and scheduled are both shown, each counted beyond the
 // listed ones.
 func TestRenderPlanCommentShowsInEffectAndScheduledFreezes(t *testing.T) {
