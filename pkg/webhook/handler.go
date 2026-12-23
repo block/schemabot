@@ -1442,7 +1442,7 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 		h.logger.Info("publishing stored check outcome for terminal apply", apply.LogAttrs()...)
 		streaks.record(apply, h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation"))
 	}
-	streaks.warnSkipped(h.logger, "unpublished terminal check reconciliation left out an installation's remaining stored check outcomes this pass after consecutive refresh deadlines; they stay owed a publish and the next pass starts at the first one left out",
+	streaks.warnSkipped(h.logger, "unpublished terminal check reconciliation left out an installation's remaining stored check outcomes this pass after consecutive refresh deadlines. They stay owed a publish, and the next pass starts at the first one left out",
 		h.terminalCheckRefreshDeadline())
 	if firstSkipped > 0 {
 		// The next pass reads the rows after the cursor, so it starts at the
@@ -1456,10 +1456,13 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 // applies whose stored check state is still in progress. It keeps the same
 // per-installation deadline streak as the unpublished-outcome stage: once an
 // installation's consecutive refreshes each end at the refresh deadline, the
-// stage skips that installation's remaining rows and goes on with the others.
-// It needs no cursor. A refresh completes the stored check before it publishes
-// to GitHub, so a row whose publish hangs leaves this stage's rows for the
-// unpublished-outcome stage, and a row left out is read again by the next pass.
+// stage leaves out the publish of that installation's remaining rows and goes
+// on with the others. It still completes their stored check state, which needs
+// no GitHub request, so they leave this stage's batch for the
+// unpublished-outcome stage to publish under its own streak. That keeps the
+// batch moving with no cursor: rows behind it are read on the next pass, and a
+// row whose stored write fails on every pass does not hold back the rows after
+// it (MG-10).
 func (h *Handler) reconcileTerminalApplyChecksInProgress(ctx context.Context) {
 	applies, err := h.service.Storage().Applies().FindTerminalWithInProgressCheck(ctx, terminalCheckReconcileBatch)
 	if err != nil {
@@ -1475,15 +1478,29 @@ func (h *Handler) reconcileTerminalApplyChecksInProgress(ctx context.Context) {
 	streaks := newInstallationDeadlineStreaks()
 	for _, apply := range applies {
 		if streaks.skip(apply) {
-			h.logger.Debug("skipping in-progress stored check state this pass: its installation's last refreshes each reached the refresh deadline; it stays unrepaired until a later pass",
-				append(apply.LogAttrs(), "installation_id", apply.InstallationID)...)
+			h.completeStoredCheckWithoutPublish(ctx, apply)
 			continue
 		}
 		h.logger.Info("completing stored check state for terminal apply", apply.LogAttrs()...)
 		streaks.record(apply, h.refreshChecksForTerminalApply(ctx, apply, "terminal check reconciliation"))
 	}
-	streaks.warnSkipped(h.logger, "terminal check reconciliation left out an installation's remaining terminal applies with in-progress stored check state this pass after consecutive refresh deadlines; they stay unrepaired and the next pass reads them again",
+	streaks.warnSkipped(h.logger, "terminal check reconciliation left out an installation's remaining Check Run publishes this pass after consecutive refresh deadlines. It still completed their stored check state, and the unpublished-outcome stage publishes them",
 		h.terminalCheckRefreshDeadline())
+}
+
+// completeStoredCheckWithoutPublish is the in-progress stage's work on a row
+// whose installation stopped answering: it writes the stored check state, under
+// the refresh deadline, and leaves out the GitHub publish. A row whose write
+// lands leaves the in-progress batch, so the rows behind it are reached.
+func (h *Handler) completeStoredCheckWithoutPublish(ctx context.Context, apply *storage.Apply) {
+	h.logger.Debug("completing stored check state without its Check Run publish this pass: its installation's last refreshes each reached the refresh deadline. The unpublished-outcome stage publishes it",
+		append(apply.LogAttrs(), "installation_id", apply.InstallationID)...)
+	writeCtx, cancel := context.WithTimeout(ctx, h.terminalCheckRefreshDeadline())
+	defer cancel()
+	if _, err := h.updateCheckRecordForApplyResult(writeCtx, apply.Repository, apply.PullRequest, apply); err != nil {
+		h.logger.Error("terminal check reconciliation failed to complete stored check state for a terminal apply whose publish it left out. The row stays in progress, blocks merge, and the next pass reads it again",
+			append(apply.LogAttrs(), "error", err)...)
+	}
 }
 
 // ReconcileMissingSummaryComments repairs the apply_comments outbox. It finds
