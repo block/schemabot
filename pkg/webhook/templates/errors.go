@@ -395,7 +395,7 @@ const unmanagedSchemaConfigsNoticeTemplate = "## " + glyph.Attention + ` Schema 
 This PR changes schema under the following path(s), which SchemaBot is not configured to manage in any environment:
 
 {{range .Configs}}- {{.SchemaPath}} — declares database {{.Database}}
-{{end}}
+{{end}}{{.OmittedLine}}
 These schema changes will **not** be planned or applied in any environment, and the SchemaBot checks on this PR do not cover them.
 
 If SchemaBot should manage them, add the directory to the database's ` + "`allowed_dirs`" + ` in the server config. Otherwise, remove these schema changes from this PR.`
@@ -563,8 +563,11 @@ type UnmanagedSchemaConfigNoticeData struct {
 // and environments names them in promotion order; the header is omitted when
 // none are known. The database names and paths come from the PR's own
 // schemabot.yaml files — untrusted input — so each is normalized into a safe
-// inline code span before rendering.
+// inline code span before rendering. A PR can declare any number of configs,
+// with names of any length, so the notice names those boundUnmanagedConfigs
+// fits and counts the rest.
 func RenderUnmanagedSchemaConfigsNotice(environments []string, configs []UnmanagedSchemaConfigNoticeData) string {
+	configs, omitted := boundUnmanagedConfigs(configs, maxUnmanagedConfigsListBytes)
 	normalized := make([]UnmanagedSchemaConfigNoticeData, len(configs))
 	for i, cfg := range configs {
 		normalized[i] = UnmanagedSchemaConfigNoticeData{
@@ -576,28 +579,59 @@ func RenderUnmanagedSchemaConfigsNotice(environments []string, configs []Unmanag
 	data := struct {
 		Environments string
 		Configs      []UnmanagedSchemaConfigNoticeData
-	}{Environments: strings.Join(inlineCodeList(environments), ", "), Configs: normalized}
+		OmittedLine  string
+	}{Environments: strings.Join(inlineCodeList(environments), ", "), Configs: normalized, OmittedLine: unmanagedConfigsOmitted(omitted)}
 	if err := tmplUnmanagedNotice.Execute(&sb, data); err != nil {
 		return fmt.Sprintf("Error rendering template: %v", err)
 	}
 	return offerSupportChannel(sb.String())
 }
 
-// maxUnmanagedConfigsListed is how many unmanaged schema configs the passing
-// check summary names. The summary is informational, so a reader needs a
-// sample and a count, not every config.
+// maxUnmanagedConfigsListed is how many unmanaged schema configs the notice,
+// the plan note and the passing check summary each name. They are
+// informational, so a reader needs a sample and a count, not every config.
 const maxUnmanagedConfigsListed = 20
 
-// maxUnmanagedConfigsSummaryBytes bounds the length of the passing check
-// summary, well under the Check Run text limit GitHub rejects a post over. The
+// maxUnmanagedConfigsListBytes bounds the length of each of those lists, well
+// under the comment and Check Run text limits GitHub rejects a post over. The
 // database names and paths come from the PR and have no length limit, so a
 // config whose line would pass the bound is counted rather than named.
-const maxUnmanagedConfigsSummaryBytes = 16 << 10
+const maxUnmanagedConfigsListBytes = 16 << 10
 
-// unmanagedConfigsOmittedLine counts the configs the passing summary leaves
-// out and tells the reader where to find them, since on a deployment scoped to
-// one environment no other comment on the PR names them.
+// unmanagedConfigsOmittedLine counts the configs a list leaves out and tells
+// the reader how to find them, since no other comment on the PR names them.
 const unmanagedConfigsOmittedLine = "- and %d more. Each is a directory with a `schemabot.yaml` file and a schema file this PR changes.\n"
+
+// unmanagedConfigLine is the line a list gives one config. The notice words
+// its line slightly differently, a few bytes longer, which the margin under
+// GitHub's limits absorbs.
+func unmanagedConfigLine(cfg UnmanagedSchemaConfigNoticeData) string {
+	return fmt.Sprintf("- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
+}
+
+// boundUnmanagedConfigs returns the configs a list names and how many it
+// leaves out. It names at most maxUnmanagedConfigsListed, and stops before the
+// first config whose line would take the list past budget bytes.
+func boundUnmanagedConfigs(configs []UnmanagedSchemaConfigNoticeData, budget int) (listed []UnmanagedSchemaConfigNoticeData, omitted int) {
+	n := 0
+	for _, cfg := range configs[:min(len(configs), maxUnmanagedConfigsListed)] {
+		budget -= len(unmanagedConfigLine(cfg))
+		if budget < 0 {
+			break
+		}
+		n++
+	}
+	return configs[:n], len(configs) - n
+}
+
+// unmanagedConfigsOmitted renders the omitted line, or nothing when a list
+// names every config.
+func unmanagedConfigsOmitted(omitted int) string {
+	if omitted == 0 {
+		return ""
+	}
+	return fmt.Sprintf(unmanagedConfigsOmittedLine, omitted)
+}
 
 // RenderUnmanagedSchemaPassingCheck renders the title and summary of the
 // passing aggregate Check Run for a PR whose schema changes all sit under
@@ -607,10 +641,9 @@ const unmanagedConfigsOmittedLine = "- and %d more. Each is a directory with a `
 // deployment serving every environment. The database names and paths come
 // from the PR's own schemabot.yaml files, so each renders as a code span it
 // cannot break out of. A PR can declare any number of configs, with names of
-// any length, so the summary names at most the first maxUnmanagedConfigsListed,
-// stops naming them once a line would take it past
-// maxUnmanagedConfigsSummaryBytes, and counts the rest. That keeps it inside
-// the Check Run text limit GitHub rejects a post over.
+// any length, so the summary names those boundUnmanagedConfigs fits within
+// maxUnmanagedConfigsListBytes, counting its header, and counts the rest. That
+// keeps it inside the Check Run text limit GitHub rejects a post over.
 func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSchemaConfigNoticeData) (title, summary string) {
 	scope := "in any environment"
 	title = "No schema changes managed by SchemaBot"
@@ -620,18 +653,11 @@ func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSc
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "This PR changes schema only under paths SchemaBot does not manage %s, so there is nothing to plan or apply %s:\n\n", scope, scope)
-	listed := 0
-	for _, cfg := range configs[:min(len(configs), maxUnmanagedConfigsListed)] {
-		line := fmt.Sprintf("- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
-		if sb.Len()+len(line) > maxUnmanagedConfigsSummaryBytes {
-			break
-		}
-		sb.WriteString(line)
-		listed++
+	listed, omitted := boundUnmanagedConfigs(configs, maxUnmanagedConfigsListBytes-sb.Len())
+	for _, cfg := range listed {
+		sb.WriteString(unmanagedConfigLine(cfg))
 	}
-	if omitted := len(configs) - listed; omitted > 0 {
-		fmt.Fprintf(&sb, unmanagedConfigsOmittedLine, omitted)
-	}
+	sb.WriteString(unmanagedConfigsOmitted(omitted))
 	return title, sb.String()
 }
 
@@ -643,17 +669,21 @@ func RenderUnmanagedSchemaPassingCheck(environment string, configs []UnmanagedSc
 // names the environments this deployment serves, and the note makes no claim
 // about any other. It renders nothing when configs is empty. The database
 // names and paths come from the PR's own schemabot.yaml files, so each renders
-// as a code span it cannot break out of.
+// as a code span it cannot break out of. The note is sized into the plan
+// comment's reserve, so it names those boundUnmanagedConfigs fits and counts
+// the rest, which keeps it from using up the room the plan's DDL needs.
 func RenderUnmanagedSchemaPlanNote(environments []string, configs []UnmanagedSchemaConfigNoticeData) string {
 	if len(configs) == 0 {
 		return ""
 	}
+	listed, omitted := boundUnmanagedConfigs(configs, maxUnmanagedConfigsListBytes)
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s This PR also changes schema under paths SchemaBot does not manage in %s, so this plan does not cover them:\n\n",
 		glyph.Info, ui.JoinWithAnd(inlineCodeList(environments)))
-	for _, cfg := range configs {
-		fmt.Fprintf(&sb, "- %s declares database %s\n", ui.CodeSpan(cfg.SchemaPath), ui.CodeSpan(cfg.Database))
+	for _, cfg := range listed {
+		sb.WriteString(unmanagedConfigLine(cfg))
 	}
+	sb.WriteString(unmanagedConfigsOmitted(omitted))
 	return sb.String()
 }
 
