@@ -51,7 +51,6 @@ import (
 	_ "github.com/block/mysql"
 	"github.com/block/schemabot/e2e/testutil"
 	"github.com/block/schemabot/pkg/state"
-	"github.com/block/spirit/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -113,8 +112,8 @@ func TestMain(m *testing.M) {
 // =============================================================================
 
 func TestGRPC_SchemaBot_Health(t *testing.T) {
-	resp := grpcGet(t, "/health") //nolint:bodyclose // closed via utils.CloseAndLog
-	defer utils.CloseAndLog(resp.Body)
+	resp := grpcGet(t, "/health")
+	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	var result map[string]string
 	grpcDecodeJSON(t, resp, &result)
@@ -122,8 +121,8 @@ func TestGRPC_SchemaBot_Health(t *testing.T) {
 }
 
 func TestGRPC_SchemaBot_TernHealth_Staging(t *testing.T) {
-	resp := grpcGet(t, "/tern-health/default/staging") //nolint:bodyclose // closed via utils.CloseAndLog
-	defer utils.CloseAndLog(resp.Body)
+	resp := grpcGet(t, "/tern-health/default/staging")
+	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	var result map[string]string
 	grpcDecodeJSON(t, resp, &result)
@@ -133,8 +132,8 @@ func TestGRPC_SchemaBot_TernHealth_Staging(t *testing.T) {
 }
 
 func TestGRPC_SchemaBot_TernHealth_Production(t *testing.T) {
-	resp := grpcGet(t, "/tern-health/default/production") //nolint:bodyclose // closed via utils.CloseAndLog
-	defer utils.CloseAndLog(resp.Body)
+	resp := grpcGet(t, "/tern-health/default/production")
+	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	var result map[string]string
 	grpcDecodeJSON(t, resp, &result)
@@ -144,22 +143,22 @@ func TestGRPC_SchemaBot_TernHealth_Production(t *testing.T) {
 }
 
 func TestGRPC_SchemaBot_TernHealth_UnknownDeployment(t *testing.T) {
-	resp := grpcGet(t, "/tern-health/unknown/staging") //nolint:bodyclose // closed via utils.CloseAndLog
-	defer utils.CloseAndLog(resp.Body)
+	resp := grpcGet(t, "/tern-health/unknown/staging")
+	defer resp.Body.Close()
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
 
 func TestGRPC_SchemaBot_TernHealth_UnknownEnvironment(t *testing.T) {
-	resp := grpcGet(t, "/tern-health/default/unknown") //nolint:bodyclose // closed via utils.CloseAndLog
-	defer utils.CloseAndLog(resp.Body)
+	resp := grpcGet(t, "/tern-health/default/unknown")
+	defer resp.Body.Close()
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 }
 
 func TestGRPC_CrossService_HealthFlow(t *testing.T) {
 	for _, env := range []string{"staging", "production"} {
 		t.Run(env, func(t *testing.T) {
-			resp := grpcGet(t, fmt.Sprintf("/tern-health/default/%s", env)) //nolint:bodyclose // closed via utils.CloseAndLog
-			defer utils.CloseAndLog(resp.Body)
+			resp := grpcGet(t, fmt.Sprintf("/tern-health/default/%s", env))
+			defer resp.Body.Close()
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 			var result map[string]string
 			grpcDecodeJSON(t, resp, &result)
@@ -246,11 +245,11 @@ func TestGRPC_StopStart(t *testing.T) {
 	prog := grpcProgressByApplyID(t, apply.ApplyID)
 	if !state.IsState(prog.State, state.Apply.Completed) {
 		// Stop
-		stopResp := grpcPost(t, "/api/stop", map[string]string{ //nolint:bodyclose // closed via utils.CloseAndLog
+		stopResp := grpcPost(t, "/api/stop", map[string]string{
 			"environment": "staging",
 			"apply_id":    apply.ApplyID,
 		})
-		defer utils.CloseAndLog(stopResp.Body)
+		defer stopResp.Body.Close()
 		var stopResult grpcSimpleResponse
 		grpcDecodeJSON(t, stopResp, &stopResult)
 		require.True(t, stopResult.Accepted, "stop not accepted: %s", stopResult.ErrorMessage)
@@ -259,11 +258,11 @@ func TestGRPC_StopStart(t *testing.T) {
 		grpcWaitForApplyState(t, apply.ApplyID, state.Apply.Stopped, 30*time.Second)
 
 		// Start
-		startResp := grpcPost(t, "/api/start", map[string]string{ //nolint:bodyclose // closed via utils.CloseAndLog
+		startResp := grpcPost(t, "/api/start", map[string]string{
 			"environment": "staging",
 			"apply_id":    apply.ApplyID,
 		})
-		defer utils.CloseAndLog(startResp.Body)
+		defer startResp.Body.Close()
 		var startResult grpcSimpleResponse
 		grpcDecodeJSON(t, startResp, &startResult)
 		require.True(t, startResult.Accepted, "start not accepted: %s", startResult.ErrorMessage)
@@ -388,11 +387,11 @@ func TestGRPC_DeferCutover(t *testing.T) {
 
 	if state.IsState(finalState, state.Apply.WaitingForCutover) {
 		// Trigger cutover
-		resp := grpcPost(t, "/api/cutover", map[string]string{ //nolint:bodyclose // closed via utils.CloseAndLog
+		resp := grpcPost(t, "/api/cutover", map[string]string{
 			"environment": "staging",
 			"apply_id":    apply.ApplyID,
 		})
-		defer utils.CloseAndLog(resp.Body)
+		defer resp.Body.Close()
 		var cutoverResp grpcSimpleResponse
 		grpcDecodeJSON(t, resp, &cutoverResp)
 		require.True(t, cutoverResp.Accepted, "cutover not accepted: %s", cutoverResp.ErrorMessage)

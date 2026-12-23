@@ -850,7 +850,7 @@ func watchAfterCutover(poller *progressPoller, before *apitypes.ProgressResponse
 		// A cutover the apply refused puts it back to waiting for cutover
 		// with the request marked failed, so the watch ends with the reason.
 		if req := watch.refusal(result); req != nil && state.IsState(curState, state.Apply.WaitingForCutover) {
-			return cutoverDidNotRun(req.ErrorMessage, controlCommandFor("cutover", poller, result))
+			return failedCutoverRequest(req.ErrorMessage, controlCommandFor("cutover", poller, result))
 		}
 
 		// Under an ordered cutover policy each cutover runs one deployment's,
@@ -880,14 +880,23 @@ func watchAfterCutover(poller *progressPoller, before *apitypes.ProgressResponse
 	}
 }
 
-// cutoverDidNotRun is the error of a cutover the apply refused. The reason is
-// the server's own wording of why, so its control runes are removed.
-func cutoverDidNotRun(reason, retryCommand string) error {
-	text := "cutover did not run"
-	if reason = strings.TrimRight(ui.TerminalSafeLine(reason), ". "); reason != "" {
-		text += ": " + reason
-	}
+// failedCutoverRequest is the error of a cutover request the apply failed. The
+// reason is the server's own wording of why, so its control runes are removed.
+func failedCutoverRequest(reason, retryCommand string) error {
+	text := cutoverRequestFailed("cutover request failed", ui.TerminalSafeLine(reason))
 	return authored(fmt.Sprintf("%s. To try again, run '%s'", text, retryCommand), errors.New(text))
+}
+
+// cutoverRequestFailed joins a lead-in to the reason a cutover request failed.
+// The lead-in claims only that the request failed, because a refusal is not
+// the only reason: a cutover whose outcome SchemaBot could not confirm also
+// fails its request, and that cutover may have run. A refusal's reason already
+// says the cutover did not run.
+func cutoverRequestFailed(leadIn, reason string) string {
+	if reason = strings.TrimRight(reason, ". "); reason != "" {
+		return leadIn + ": " + reason
+	}
+	return leadIn
 }
 
 // finishAfterCutover renders the outcome of an apply that reached a terminal

@@ -531,3 +531,23 @@ func TestMatchTargetRemedyNamesTheNonceEditForAComparison(t *testing.T) {
 		"With no SchemaBot files left in the pull request, the plan only refreshes this check and compares nothing. "+
 		"To compare, add or toggle a `# nonce` comment line in that database's `schemabot.yaml` and plan again. An empty plan means the two match.", got)
 }
+
+// A database's row is pending only when its plan found changes, nothing else
+// blocks it, and it is not the rollup.
+func TestIsPendingDatabase(t *testing.T) {
+	pending := func() *storage.Check {
+		return &storage.Check{Status: StatusCompleted, Conclusion: ConclusionActionRequired, HasChanges: true, DatabaseType: "mysql"}
+	}
+	assert.True(t, IsPendingDatabase(pending()))
+	for name, edit := range map[string]func(*storage.Check){
+		"no changes":      func(c *storage.Check) { c.HasChanges = false },
+		"blocking reason": func(c *storage.Check) { c.BlockingReason = "reconciliation_required" },
+		"aggregate row":   func(c *storage.Check) { c.DatabaseType = AggregateSentinel },
+		"still running":   func(c *storage.Check) { c.Status = StatusInProgress },
+		"failed":          func(c *storage.Check) { c.Conclusion = ConclusionFailure },
+	} {
+		c := pending()
+		edit(c)
+		assert.False(t, IsPendingDatabase(c), name)
+	}
+}

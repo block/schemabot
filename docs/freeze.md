@@ -169,16 +169,16 @@ comment says the change was not applied. The comment lists up to ten freezes
 and counts the rest. The API answers `409`; see
 [read a refusal](#read-a-refusal).
 
-A pull request warns you sooner. When a freeze covers the change, the plan
-comment names it above the DDL, before anyone comments an apply, and its apply
-command already carries `--override "<why it can't wait>"`. Replace the
-placeholder with your reason: SchemaBot refuses a reason still in angle
-brackets, so a command pasted unedited never overrides a freeze. A freeze that
-is scheduled but has not started is named with when it starts, so you can
-apply, and let the change finish, before it does. The notice only informs: the
-apply checks the freezes again, and that check decides. If an apply is refused
-for an unsafe change first, the retry command it offers carries `--override`
-too.
+A pull request warns you sooner. When a freeze in effect covers the change,
+the plan comment names it above the DDL, before anyone comments an apply, and
+its apply command already carries `--override "<why it can't wait>"`. Replace
+the placeholder with your reason: SchemaBot refuses a reason still in angle
+brackets, so a command pasted unedited never overrides a freeze. An upcoming
+freeze is named below the plan, just above the apply command, with the time
+it starts. An apply that starts before the freeze keeps running through it.
+The notice only informs: the apply checks the freezes again, and that check
+decides. If an apply is refused for an unsafe change first, the retry command
+it offers carries `--override` too.
 
 `schemabot plan` warns you the same way. Under the plan, it names the freezes
 in effect and those scheduled, and says to apply with `--override "<reason>"`
@@ -644,8 +644,10 @@ freeze:
 `freeze.github_teams` names the GitHub teams, as `org/team-slug`, whose
 members approve overrides asked for on a pull request. SchemaBot reads team
 membership through the repository's installation, which needs the GitHub
-App's **Members: Read** permission. With no team listed, nobody can approve
-from a pull request, and the refusal says so.
+App's **Members: Read** permission. Only the teams of the pull request's own
+organization can approve on it, and only they are named in its comments. With
+no team of that organization listed, nobody can approve from that pull
+request, and the refusal says so.
 
 See [freeze groups](configuration.md#freeze-groups-forward-auth) for every
 rule, and [GitHub App setup](github-app-setup.md) for the permission.

@@ -41,6 +41,13 @@ func (b *syncBuffer) lines() []string {
 // which is the part under test.
 func buildAndCaptureLogs(t *testing.T, withLogger func(*slog.Logger) *slog.Logger, opts ...Option) []string {
 	t.Helper()
+	return buildConfigAndCaptureLogs(t, &api.ServerConfig{}, withLogger, opts...)
+}
+
+// buildConfigAndCaptureLogs is buildAndCaptureLogs for a given config, which
+// must also name no storage.
+func buildConfigAndCaptureLogs(t *testing.T, cfg *api.ServerConfig, withLogger func(*slog.Logger) *slog.Logger, opts ...Option) []string {
+	t.Helper()
 	// Force storage resolution to fail regardless of the developer's
 	// environment, so Build never reaches a real database.
 	t.Setenv("STORAGE_DSN", "")
@@ -52,7 +59,7 @@ func buildAndCaptureLogs(t *testing.T, withLogger func(*slog.Logger) *slog.Logge
 		logger = withLogger(logger)
 	}
 
-	_, err := Build(t.Context(), &api.ServerConfig{}, append([]Option{WithLogger(logger)}, opts...)...)
+	_, err := Build(t.Context(), cfg, append([]Option{WithLogger(logger)}, opts...)...)
 	require.Error(t, err, "Build must fail without a storage DSN rather than opening a connection")
 
 	lines := out.lines()

@@ -502,7 +502,9 @@ Targets that fan out wider — multiple deployments, or sharded keyspaces where
 each shard's work is its own operation — create parallel operation rows under
 the same apply. Each is claimed by whichever driver gets there first (on the
 same pod or different ones) and drives independently; the apply's state is
-derived from all of them. See [Apply Lifecycle](apply-lifecycle.md) for the
+derived from all of them. When several applies have operations waiting to
+start, a free driver takes one from the apply that holds the fewest drivers
+(see [Per-apply driver cap](configuration.md#per-apply-driver-cap)). See [Apply Lifecycle](apply-lifecycle.md) for the
 full record tree and how it behaves during recovery.
 
 ### Progress Flow And Observers

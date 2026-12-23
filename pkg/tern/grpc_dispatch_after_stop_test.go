@@ -66,6 +66,18 @@ func (f *stoppedBeforeDispatch) wait(t *testing.T) (bool, error) {
 	return f.client.startStoppedDeploymentApplyBeforeAttach(t.Context(), f.apply, f.scope)
 }
 
+// waitReturnsToStopped waits and requires the wait to end with the
+// undispatched operation stopped again and an error saying why, which it
+// returns for the caller to check.
+func (f *stoppedBeforeDispatch) waitReturnsToStopped(t *testing.T) error {
+	t.Helper()
+	standDown, err := f.wait(t)
+	require.Error(t, err)
+	assert.False(t, standDown)
+	assert.Equal(t, state.Apply.Stopped, f.undispatched.State, "the operation is stopped again")
+	return err
+}
+
 func (f *stoppedBeforeDispatch) controlRequest(t *testing.T, operation storage.ControlOperation) *storage.ApplyControlRequest {
 	t.Helper()
 	for _, req := range f.controls.requests {
@@ -203,8 +215,11 @@ func TestGRPCClient_DispatchAfterStopStandsDownForAStopLandingMidWait(t *testing
 	assert.Equal(t, state.Apply.Stopped, f.undispatched.State, "the stop records the undispatched operation stopped")
 }
 
-// The data plane refuses the first start. The dispatch sends it again on the
-// next poll, and once the shared apply resumes the attach goes ahead.
+// The first send of the start fails on the way back. The dispatch sends it
+// again on the next poll, and once the shared apply resumes the attach goes
+// ahead. Both sends carry the start's command id, so a data plane that
+// recorded and then failed the first one answers the second with that failure
+// rather than retrying a start nobody asked to retry (CO-2).
 func TestGRPCClient_DispatchAfterStopRetriesAFailedStart(t *testing.T) {
 	server := &capturingTernServer{progressStates: []ternv1.State{
 		ternv1.State_STATE_STOPPED,
@@ -218,11 +233,14 @@ func TestGRPCClient_DispatchAfterStopRetriesAFailedStart(t *testing.T) {
 		return nil
 	}
 	f := stoppedBeforeDispatchFixture(t, server, "remote-shared")
+	f.controls.requests[0].ID = 7
+	f.controls.requests[0].Revision = 1
 
 	standDown, err := f.wait(t)
 	require.NoError(t, err)
 	assert.False(t, standDown)
 	assert.Equal(t, 2, server.startCalls, "the failed start is sent again")
+	assert.Equal(t, []string{"7.1", "7.1"}, server.startCommandIDs, "every send of the pending start carries its command id")
 	assert.Equal(t, storage.ControlRequestPending, f.controlRequest(t, storage.ControlOperationStart).Status, "the start stays pending for the drives that apply it")
 }
 
@@ -235,15 +253,12 @@ func TestGRPCClient_DispatchAfterStopReturnsTheOperationToStoppedWhenTheApplySta
 	server := &capturingTernServer{progressStates: stoppedProgress()}
 	f := stoppedBeforeDispatchFixture(t, server, "remote-shared")
 
-	standDown, err := f.wait(t)
-	require.Error(t, err)
-	assert.False(t, standDown)
+	err := f.waitReturnsToStopped(t)
 	assert.Contains(t, err.Error(), "still reads stopped")
 	assert.Contains(t, err.Error(), "after this drive asked for its start")
 	assert.NotContains(t, err.Error(), "%!", "the error renders no missing format operand")
 	assert.Equal(t, 1, server.startCalls)
 	assert.Nil(t, server.applyReq, "nothing is attached to a stopped apply")
-	assert.Equal(t, state.Apply.Stopped, f.undispatched.State, "the operation is stopped again")
 	start := f.controlRequest(t, storage.ControlOperationStart)
 	assert.Equal(t, storage.ControlRequestFailed, start.Status, "the operator's start fails")
 	assert.Equal(t, "Deployment data-plane did not resume, so operation shard-002/step-1 stays stopped and the start can be re-issued", start.ErrorMessage)
@@ -259,10 +274,21 @@ func TestGRPCClient_DispatchAfterStopSendsNoStartWithoutAPendingStart(t *testing
 	f := stoppedBeforeDispatchFixture(t, server, "remote-shared")
 	f.controls.requests[0].Status = storage.ControlRequestFailed
 
-	standDown, err := f.wait(t)
-	require.Error(t, err)
-	assert.False(t, standDown)
+	err := f.waitReturnsToStopped(t)
 	assert.Contains(t, err.Error(), "no start was pending")
 	assert.False(t, server.startWasCalled(), "no start goes out without the operator's pending start")
-	assert.Equal(t, state.Apply.Stopped, f.undispatched.State, "the operation is stopped again")
+}
+
+// The data plane refuses the operator's start, as it answers a re-send of a
+// start it already failed. The refusal is definitive: the drive sends no
+// second start, returns the operation to stopped at once with the data plane's
+// reason, and fails the operator's start.
+func TestGRPCClient_DispatchAfterStopEndsOnARefusedStart(t *testing.T) {
+	server := &capturingTernServer{progressStates: stoppedProgress(), startRefusal: startCommandRefusal}
+	f := stoppedBeforeDispatchFixture(t, server, "remote-shared")
+
+	err := f.waitReturnsToStopped(t)
+	assert.Contains(t, err.Error(), startCommandRefusal)
+	assert.Equal(t, 1, server.startCalls, "a refused start is not sent again")
+	assert.Equal(t, storage.ControlRequestFailed, f.controlRequest(t, storage.ControlOperationStart).Status, "the operator's start fails")
 }

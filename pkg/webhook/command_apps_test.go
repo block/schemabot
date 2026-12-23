@@ -410,7 +410,7 @@ func TestPlanForResolvedDatabaseGatesCommandAppWithAuthorizationDisabled(t *test
 			cfg := actorAuthTestConfig(false, withCommandApps(testCommandApp), withPaymentsDatabase())
 			h := actorAuthTestHandler(cfg, installClient)
 
-			blocked := h.planForResolvedDatabaseBlocked(t.Context(), "octocat/hello-world", 1, 12345, testCommandAppLogin, tt.database, tt.environment)
+			blocked := h.planForResolvedDatabaseBlocked(t.Context(), nil, "octocat/hello-world", 1, 12345, testCommandAppLogin, trustedCommenter, tt.database, tt.environment)
 
 			assert.Equal(t, tt.wantBlocked, blocked)
 			if !tt.wantBlocked {
