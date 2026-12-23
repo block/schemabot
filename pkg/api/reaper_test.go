@@ -18,6 +18,7 @@ import (
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // reaperMetricReader points the global meter provider at a manual reader for the
@@ -620,6 +621,39 @@ func TestRunRetryableExpiryPassPublishesTheTerminalSummary(t *testing.T) {
 	require.Len(t, published[0].tasks, 1)
 	assert.Equal(t, "task-1", published[0].tasks[0].TaskIdentifier)
 	assert.True(t, tasks.called, "the summary reloads every task of the apply")
+}
+
+// A failed drive releases what its apply left on the target before it stores
+// the outcome, and a retryable failure keeps it for the resume. Expiry settles
+// the apply failed with no drive, so the pass asks the client that executes
+// against the target to release it, before it publishes the summary that
+// reads the result. A client that does not execute against the target is not
+// asked.
+func TestRunRetryableExpiryPassReleasesTheExpiredApplysArtifacts(t *testing.T) {
+	releasing := &releasingTernClient{}
+	svc := New(&mockStorageWithApplyStores{applies: &expiringApplyStore{expirations: budgetExpiration()}, tasks: &terminalSummaryTaskStore{}, applyLogs: &capturingApplyLogStore{}},
+		&ServerConfig{}, map[string]tern.Client{"region-a/staging": releasing}, slog.New(slog.DiscardHandler))
+	svc.OnApplyTerminalSummary = func(context.Context, *storage.Apply, []*storage.Task) error {
+		assert.Len(t, releasing.released, 1, "the release runs before the summary is published")
+		return nil
+	}
+
+	svc.runRetryableExpiryPass(t.Context())
+
+	require.Len(t, releasing.released, 1)
+	assert.Equal(t, "apply-42", releasing.released[0].ApplyIdentifier)
+}
+
+// releasingTernClient is a client that executes against its target and
+// records each expired apply it was asked to release.
+type releasingTernClient struct {
+	mockTernClient
+	released []*storage.Apply
+}
+
+func (c *releasingTernClient) ReleaseExpiredApplyArtifacts(_ context.Context, apply *storage.Apply) error {
+	c.released = append(c.released, apply)
+	return nil
 }
 
 // A retryable-apply expiry is a control-plane lifecycle transition an operator

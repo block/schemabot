@@ -341,6 +341,10 @@ func (s *Service) runRetryableExpiryPass(ctx context.Context) {
 				"reason", expiration.Reason)...)
 		metrics.RecordOperatorResumeFailure(ctx, apply.Database, apply.Deployment, apply.Environment, string(expiration.Reason))
 		s.logApplyExpiration(ctx, apply, expiration.Reason)
+		// No drive holds an expired apply, so no drive runs the release a
+		// failed drive runs. It runs before the summary so the summary reads
+		// what the release did.
+		s.releaseExpiredApplyArtifacts(ctx, apply)
 		// Expiry is the transition that makes the apply terminal and no driver
 		// holds it, so this pass is the one that publishes the outcome to the
 		// PR and completes its Check Run. The log entry is appended first so
@@ -351,6 +355,30 @@ func (s *Service) runRetryableExpiryPass(ctx context.Context) {
 	s.recordSweepOutcome(ctx, retryableExpirySweep, len(expired), err)
 
 	s.expireDegradedRetries(ctx)
+}
+
+// releaseExpiredApplyArtifacts reclaims what an expired apply left on its
+// target, such as a helper constraint a retryable failure kept for the resume
+// that never came. Only a client that executes against the target can: with a
+// remote data plane, that plane settles its own apply and releases there. A
+// failure is logged and leaves the apply's expiry as it was.
+func (s *Service) releaseExpiredApplyArtifacts(ctx context.Context, apply *storage.Apply) {
+	client, err := s.TernClient(apply.Deployment, apply.Environment)
+	if err != nil {
+		s.logger.Warn("operator: cannot resolve the client to release an expired apply's artifacts; whatever the apply left on the target stays there",
+			append(apply.LogAttrs(), "error", err)...)
+		return
+	}
+	releaser, ok := client.(tern.ExpiredApplyReleaser)
+	if !ok {
+		s.logger.Debug("operator: the expired apply's client does not execute against the target; its plane releases the artifacts",
+			apply.LogAttrs()...)
+		return
+	}
+	if err := releaser.ReleaseExpiredApplyArtifacts(ctx, apply); err != nil {
+		s.logger.Error("operator: cannot release an expired apply's artifacts; whatever the apply left on the target stays there",
+			append(apply.LogAttrs(), "error", err)...)
+	}
 }
 
 // expireDegradedRetries settles the paused retry under a running_degraded

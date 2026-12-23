@@ -243,6 +243,86 @@ func TestLocalClientPostgresRetriesTheHelperDropAFailedApplyLeft(t *testing.T) {
 		"the apply log names the constraint the retry removed")
 }
 
+// An apply making users.name NOT NULL failed retryably at the helper's
+// validation, and a retryable failure keeps the helper for the resume. The
+// retry budget then ran out, and the operator settled the apply failed in
+// storage without a drive: the validation is failed, the two steps after it
+// are cancelled. The release the operator runs afterward drops the helper, so
+// NULL writes land again, as they would after a drive failed the apply.
+func TestLocalClientPostgresReleasesTheHelperOfAnExpiredApply(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	rig := expireSetNotNullAtTheHelperValidation(t, "expired_release")
+
+	require.NoError(t, rig.client.ReleaseExpiredApplyArtifacts(t.Context(), rig.apply))
+
+	assert.Zero(t, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the release drops the helper the expired apply left")
+	_, err := rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
+	require.NoError(t, err, "a NULL write lands again, as it did before the apply")
+	logs, err := rig.stor.ApplyLogs().GetByApply(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
+		`Removed constraint users_name_not_null_check from public.users. The failed schema change added it`),
+		"the apply log names the constraint the release removed")
+}
+
+// The same expired apply, but another apply was created on the target after
+// the settlement freed it. That apply was planned against the table with the
+// helper on it, so the release leaves the helper and the apply log says why.
+func TestLocalClientPostgresLeavesTheHelperOfAnExpiredApplyALaterApplyWasPlannedAgainst(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	rig := expireSetNotNullAtTheHelperValidation(t, "expired_release_later")
+	plan, err := rig.client.Plan(t.Context(), &ternv1.PlanRequest{Database: rig.database, Type: storage.DatabaseTypePostgres,
+		SchemaFiles: map[string]*ternv1.SchemaFiles{"logical": {Files: map[string]string{
+			"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, name text NOT NULL);",
+			"audit.sql": "CREATE TABLE audit (id bigint PRIMARY KEY);",
+		}}}})
+	require.NoError(t, err)
+	require.NotEmpty(t, plan.Changes)
+	later, err := rig.client.Apply(t.Context(), &ternv1.ApplyRequest{PlanId: plan.PlanId, Environment: localClientTestEnvironment,
+		DdlChanges: plan.Changes[0].TableChanges})
+	require.NoError(t, err)
+	require.True(t, later.Accepted, later.ErrorMessage)
+
+	require.NoError(t, rig.client.ReleaseExpiredApplyArtifacts(t.Context(), rig.apply))
+
+	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the release leaves what the later apply may expect")
+	logs, err := rig.stor.ApplyLogs().GetByApply(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countLogMessagesContaining(logs, `What the failed schema change left on the target was not reclaimed because`),
+		"the apply log says the release left the helper")
+}
+
+// expireSetNotNullAtTheHelperValidation puts a completed SET NOT NULL apply's
+// target and tasks as an expiry leaves them after a retryable failure at the
+// helper's validation: the helper is on the table, the first step is
+// completed, the validation is failed and the last two steps are cancelled.
+// The apply row keeps the state the drive stored, which the release does not
+// read.
+func expireSetNotNullAtTheHelperValidation(t *testing.T, database string) *releaseRetryRig {
+	t.Helper()
+	rig, steps := completeSetNotNull(t, database)
+	for _, ddl := range []string{`ALTER TABLE public.users ALTER COLUMN name DROP NOT NULL`, steps[0].Ddl} {
+		_, err := rig.targetDB.ExecContext(t.Context(), ddl)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper))
+
+	tasks, err := rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	require.Len(t, tasks, 4)
+	for i, settled := range []string{state.Task.Completed, state.Task.Failed, state.Task.Cancelled, state.Task.Cancelled} {
+		tasks[i].State = settled
+		require.NoError(t, rig.stor.Tasks().Update(t.Context(), tasks[i]))
+	}
+	return rig
+}
+
 // releaseRetryRig is a cancelled SET NOT NULL whose release left the helper
 // behind an open reader.
 type releaseRetryRig struct {
