@@ -56,7 +56,7 @@ func TestRenderUnmanagedSchemaPassingCheckBoundsTheList(t *testing.T) {
 		_, summary := RenderUnmanagedSchemaPassingCheck("production", configs)
 
 		named := strings.Count(summary, "declares database")
-		assert.LessOrEqual(t, len(summary), maxUnmanagedConfigsSummaryBytes+len(fmt.Sprintf(unmanagedConfigsOmittedLine, maxUnmanagedConfigsListed)))
+		assert.LessOrEqual(t, len(summary), maxUnmanagedConfigsListBytes+len(fmt.Sprintf(unmanagedConfigsOmittedLine, maxUnmanagedConfigsListed)))
 		assert.Equal(t, 4, named, "four 3.3 KB lines fit in 16 KiB, a fifth does not")
 		assert.True(t, strings.HasSuffix(summary, fmt.Sprintf(unmanagedConfigsOmittedLine, maxUnmanagedConfigsListed-named)), summary[len(summary)-40:])
 
@@ -71,13 +71,13 @@ func TestRenderUnmanagedSchemaPassingCheckBoundsTheList(t *testing.T) {
 		_, header := RenderUnmanagedSchemaPassingCheck("production", nil)
 		lineWithoutName := len("- `a` declares database ``\n")
 		onTheBound := []UnmanagedSchemaConfigNoticeData{{
-			Database:   strings.Repeat("d", maxUnmanagedConfigsSummaryBytes-len(header)-lineWithoutName),
+			Database:   strings.Repeat("d", maxUnmanagedConfigsListBytes-len(header)-lineWithoutName),
 			SchemaPath: "a",
 		}}
 
 		_, summary := RenderUnmanagedSchemaPassingCheck("production", onTheBound)
 
-		assert.Len(t, summary, maxUnmanagedConfigsSummaryBytes)
+		assert.Len(t, summary, maxUnmanagedConfigsListBytes)
 		assert.Equal(t, 1, strings.Count(summary, "declares database"))
 		assert.NotContains(t, summary, "- and ")
 

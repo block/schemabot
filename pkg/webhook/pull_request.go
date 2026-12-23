@@ -1041,6 +1041,11 @@ func (h *Handler) notifyUnmanagedDiscoveredConfigs(repo string, pr int, installa
 	if ok {
 		environments = config.OrderedEnvironments(config.KnownEnvironments())
 	}
+	// The notice names a sample of the configs and counts the rest, so this
+	// line is where an operator finds every directory it left out.
+	h.logger.Info("posting notice for schema configs in PR that no deployment manages",
+		"repo", repo, "pr", pr, "head_sha", headSHA, "source", source,
+		"databases", unmanagedSchemaDatabases(notice), "schema_paths", unmanagedSchemaPaths(notice))
 	h.postComment(repo, pr, installationID, templates.RenderUnmanagedSchemaConfigsNotice(environments, notice))
 	return nil
 }

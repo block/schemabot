@@ -27,30 +27,49 @@ func unmanagedConfigs(n int) []UnmanagedSchemaConfigNoticeData {
 func TestRenderUnmanagedSchemaConfigsNoticeBoundsTheList(t *testing.T) {
 	t.Run("names a fixed number of configs and counts the rest", func(t *testing.T) {
 		const extra = 3
-		many := unmanagedConfigs(maxUnmanagedConfigsInNotes + extra)
+		many := unmanagedConfigs(maxUnmanagedConfigsListed + extra)
 
 		body := RenderUnmanagedSchemaConfigsNotice([]string{"staging", "production"}, many)
 
-		assert.Equal(t, maxUnmanagedConfigsInNotes, strings.Count(body, "declares database"))
-		assert.Contains(t, body, "declares database `database_0019`\n- and 3 more\n\nThese schema changes will **not** be planned")
-		for _, cfg := range many[maxUnmanagedConfigsInNotes:] {
+		assert.Equal(t, maxUnmanagedConfigsListed, strings.Count(body, "declares database"))
+		assert.Contains(t, body, "declares database `database_0019`\n"+fmt.Sprintf(unmanagedConfigsOmittedLine, 3)+"\nThese schema changes will **not** be planned")
+		for _, cfg := range many[maxUnmanagedConfigsListed:] {
 			assert.NotContains(t, body, cfg.SchemaPath)
 		}
 	})
 
 	t.Run("names every config when there are exactly as many as the bound", func(t *testing.T) {
-		body := RenderUnmanagedSchemaConfigsNotice(nil, unmanagedConfigs(maxUnmanagedConfigsInNotes))
+		body := RenderUnmanagedSchemaConfigsNotice(nil, unmanagedConfigs(maxUnmanagedConfigsListed))
 
-		assert.Equal(t, maxUnmanagedConfigsInNotes, strings.Count(body, "declares database"))
-		assert.NotContains(t, body, " more\n")
+		assert.Equal(t, maxUnmanagedConfigsListed, strings.Count(body, "declares database"))
+		assert.NotContains(t, body, "- and ")
 	})
 
 	t.Run("a PR declaring thousands of configs stays under the comment limit", func(t *testing.T) {
 		body := RenderUnmanagedSchemaConfigsNotice([]string{"staging", "production"}, unmanagedConfigs(2000))
 
 		assert.LessOrEqual(t, len(body), commentBodyLimit)
-		assert.Contains(t, body, "- and 1980 more\n")
+		assert.Contains(t, body, fmt.Sprintf(unmanagedConfigsOmittedLine, 1980))
 	})
+
+	t.Run("long database names are counted once the list passes its byte bound", func(t *testing.T) {
+		body := RenderUnmanagedSchemaConfigsNotice([]string{"staging"}, longNamedUnmanagedConfigs(maxUnmanagedConfigsListed))
+
+		assert.LessOrEqual(t, len(body), commentBodyLimit)
+		assert.Equal(t, 4, strings.Count(body, "declares database"))
+		assert.Contains(t, body, fmt.Sprintf(unmanagedConfigsOmittedLine, maxUnmanagedConfigsListed-4)+"\nThese schema changes will **not** be planned")
+	})
+}
+
+// longNamedUnmanagedConfigs returns n configs whose database names are 4,000
+// characters long, so the byte bound, not the count, decides how many a list
+// names: four lines fit in maxUnmanagedConfigsListBytes and a fifth does not.
+func longNamedUnmanagedConfigs(n int) []UnmanagedSchemaConfigNoticeData {
+	out := unmanagedConfigs(n)
+	for i := range out {
+		out[i].Database = strings.Repeat("d", 4000)
+	}
+	return out
 }
 
 // The plan note is appended after the plan is fitted, and the fit reserves its
@@ -60,22 +79,22 @@ func TestRenderUnmanagedSchemaConfigsNoticeBoundsTheList(t *testing.T) {
 func TestRenderUnmanagedSchemaPlanNoteBoundsTheList(t *testing.T) {
 	t.Run("names a fixed number of configs and counts the rest", func(t *testing.T) {
 		const extra = 3
-		many := unmanagedConfigs(maxUnmanagedConfigsInNotes + extra)
+		many := unmanagedConfigs(maxUnmanagedConfigsListed + extra)
 
 		note := RenderUnmanagedSchemaPlanNote([]string{"staging"}, many)
 
-		assert.Equal(t, maxUnmanagedConfigsInNotes, strings.Count(note, "declares database"))
-		assert.True(t, strings.HasSuffix(note, "declares database `database_0019`\n- and 3 more\n"), note)
-		for _, cfg := range many[maxUnmanagedConfigsInNotes:] {
+		assert.Equal(t, maxUnmanagedConfigsListed, strings.Count(note, "declares database"))
+		assert.True(t, strings.HasSuffix(note, "declares database `database_0019`\n"+fmt.Sprintf(unmanagedConfigsOmittedLine, 3)), note)
+		for _, cfg := range many[maxUnmanagedConfigsListed:] {
 			assert.NotContains(t, note, cfg.SchemaPath)
 		}
 	})
 
 	t.Run("names every config when there are exactly as many as the bound", func(t *testing.T) {
-		note := RenderUnmanagedSchemaPlanNote([]string{"staging"}, unmanagedConfigs(maxUnmanagedConfigsInNotes))
+		note := RenderUnmanagedSchemaPlanNote([]string{"staging"}, unmanagedConfigs(maxUnmanagedConfigsListed))
 
-		assert.Equal(t, maxUnmanagedConfigsInNotes, strings.Count(note, "declares database"))
-		assert.NotContains(t, note, " more\n")
+		assert.Equal(t, maxUnmanagedConfigsListed, strings.Count(note, "declares database"))
+		assert.NotContains(t, note, "- and ")
 	})
 
 	t.Run("a plan beside thousands of unmanaged configs keeps its DDL under the comment limit", func(t *testing.T) {
@@ -88,7 +107,21 @@ func TestRenderUnmanagedSchemaPlanNoteBoundsTheList(t *testing.T) {
 
 		assert.LessOrEqual(t, len(rendered), commentBodyLimit)
 		assert.Contains(t, rendered, "ADD COLUMN `email`")
-		assert.Contains(t, rendered, "- and 1980 more\n")
+		assert.Contains(t, rendered, fmt.Sprintf(unmanagedConfigsOmittedLine, 1980))
 		assert.True(t, strings.HasSuffix(rendered, "\n\n"+testAgentHintFooter))
+	})
+
+	t.Run("a plan beside configs with long database names keeps its DDL under the comment limit", func(t *testing.T) {
+		plan := planData()
+		data := multiEnvPlanData(map[string]*PlanCommentData{"staging": &plan})
+		data.UnmanagedSchema = longNamedUnmanagedConfigs(maxUnmanagedConfigsListed)
+		data.UnmanagedEnvironments = []string{"staging"}
+
+		rendered := RenderMultiEnvPlanComment(data)
+
+		assert.LessOrEqual(t, len(rendered), commentBodyLimit)
+		assert.Contains(t, rendered, "ADD COLUMN `email`")
+		assert.Equal(t, 4, strings.Count(rendered, "declares database `ddd"))
+		assert.Contains(t, rendered, fmt.Sprintf(unmanagedConfigsOmittedLine, maxUnmanagedConfigsListed-4))
 	})
 }
