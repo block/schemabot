@@ -722,3 +722,145 @@ func TestE2ERollbackFailedRecordAfterRollbackConfirmKeepsThePin(t *testing.T) {
 		})
 	}
 }
+
+// The lock changes while the first attempt plans, so it cannot pin its plan,
+// and GitHub then fails to take its answer. The re-drive answers from the
+// plan the first attempt recorded: it posts the answer, plans nothing, and
+// leaves the lock as the change left it instead of pinning over it.
+func TestE2ERollbackRedriveOfAFailedUnpinnedAnswerLeavesTheLock(t *testing.T) {
+	const otherOwner = "octocat/hello-world#2"
+	tests := []struct {
+		name string
+		// lockedBefore has the PR hold the lock before the command runs, so
+		// the command plans against a lock it did not take.
+		lockedBefore bool
+		// change alters the lock after the first attempt read it.
+		change func(t *testing.T, f *rollbackRedriveFixture, ctx context.Context)
+		// failedAnswer is a phrase from the first attempt's answer.
+		failedAnswer string
+		// beforeRedrive runs after the first attempt and before the re-drive.
+		beforeRedrive func(t *testing.T, f *rollbackRedriveFixture)
+		// wantPin is the lock's pending plan ID after the re-drive, or "" for
+		// no lock.
+		wantPin func(newerPin string) string
+	}{
+		{
+			name: "newer rollback pin",
+			change: func(t *testing.T, f *rollbackRedriveFixture, ctx context.Context) {
+				f.pinNewerRollback(t, ctx)
+			},
+			failedAnswer:  "no longer the pending rollback",
+			beforeRedrive: func(*testing.T, *rollbackRedriveFixture) {},
+			wantPin:       func(newerPin string) string { return newerPin },
+		},
+		{
+			name: "newer apply pin",
+			change: func(t *testing.T, f *rollbackRedriveFixture, ctx context.Context) {
+				require.NoError(t, f.svc.Storage().Locks().Acquire(ctx, &storage.Lock{
+					DatabaseName: f.dbName, DatabaseType: "mysql", Owner: rollbackRedriveOwner,
+					Repository: "octocat/hello-world", PullRequest: 1, PendingPlanID: "plan-newer-apply",
+				}))
+			},
+			failedAnswer:  "no longer the pending rollback",
+			beforeRedrive: func(*testing.T, *rollbackRedriveFixture) {},
+			wantPin:       func(newerPin string) string { return newerPin },
+		},
+		{
+			name:         "operator unlock",
+			lockedBefore: true,
+			change: func(t *testing.T, f *rollbackRedriveFixture, ctx context.Context) {
+				require.NoError(t, f.svc.Storage().Locks().Release(ctx, f.dbName, "mysql", rollbackRedriveOwner))
+			},
+			failedAnswer:  "no longer the pending rollback",
+			beforeRedrive: func(*testing.T, *rollbackRedriveFixture) {},
+			wantPin:       func(string) string { return "" },
+		},
+		{
+			name: "lock held by another PR, released before the re-drive",
+			change: func(t *testing.T, f *rollbackRedriveFixture, ctx context.Context) {
+				require.NoError(t, f.svc.Storage().Locks().Release(ctx, f.dbName, "mysql", rollbackRedriveOwner))
+				require.NoError(t, f.svc.Storage().Locks().Acquire(ctx, &storage.Lock{
+					DatabaseName: f.dbName, DatabaseType: "mysql", Owner: otherOwner,
+					Repository: "octocat/hello-world", PullRequest: 2,
+				}))
+			},
+			failedAnswer: "Someone else took the lock",
+			beforeRedrive: func(t *testing.T, f *rollbackRedriveFixture) {
+				require.NoError(t, f.svc.Storage().Locks().Release(t.Context(), f.dbName, "mysql", otherOwner))
+			},
+			wantPin: func(string) string { return "" },
+		},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newRollbackRedriveFixture(t, fmt.Sprintf("webhook_rb_unpinned_redrive_%d", i))
+			if tt.lockedBefore {
+				require.NoError(t, f.svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
+					DatabaseName: f.dbName, DatabaseType: "mysql", Owner: rollbackRedriveOwner,
+					Repository: "octocat/hello-world", PullRequest: 1,
+				}))
+			}
+			var newerPin string
+			f.locks.beforePin = func(ctx context.Context) {
+				tt.change(t, f, ctx)
+				if lock, err := f.svc.Storage().Locks().Get(ctx, f.dbName, "mysql"); err == nil && lock != nil {
+					newerPin = lock.PendingPlanID
+				}
+			}
+			failedAnswer := tt.failedAnswer
+			f.result.FailCommentPostContaining.Store(&failedAnswer)
+			first := f.claim(t)
+
+			retry, err := f.rollback(t, first)
+			require.ErrorIs(t, err, errAnswerNotPosted)
+			assert.True(t, retry, "an answer GitHub failed to take is re-driven")
+			plans := f.storedPlans(t)
+
+			f.result.FailCommentPostContaining.Store(nil)
+			tt.beforeRedrive(t, f)
+			retry, err = f.rollback(t, f.redrive(t, first))
+			require.NoError(t, err)
+			assert.False(t, retry)
+
+			awaitCommentContaining(t, f.result, "no longer the pending rollback")
+			assert.Equal(t, plans, f.storedPlans(t), "the re-drive plans nothing")
+			assert.Zero(t, f.postedPlanComments(), "no plan is posted")
+			if want := tt.wantPin(newerPin); want == "" {
+				assert.Nil(t, f.lock(t), "the re-drive does not take the lock")
+			} else {
+				lock := f.lock(t)
+				require.NotNil(t, lock)
+				assert.Equal(t, want, lock.PendingPlanID, "the re-drive leaves the newer pin")
+			}
+		})
+	}
+}
+
+// Another rollback command replaces this attempt's pin after it marked its
+// post, and GitHub fails to take the out-of-date answer. The answer is
+// retried rather than lost: the re-drive posts it once and leaves the newer
+// pin.
+func TestE2ERollbackFailedOutOfDateAnswerAfterThePinWasReplacedIsRetried(t *testing.T) {
+	f := newRollbackRedriveFixture(t, "webhook_rb_replaced_answer_retried")
+	var newerPin string
+	f.events.afterPostingMark = func(ctx context.Context) { newerPin = f.pinNewerRollback(t, ctx) }
+	answer := "no longer the pending rollback"
+	f.result.FailCommentPostContaining.Store(&answer)
+	first := f.claim(t)
+
+	retry, err := f.rollback(t, first)
+	require.ErrorIs(t, err, errAnswerNotPosted)
+	assert.True(t, retry)
+
+	f.result.FailCommentPostContaining.Store(nil)
+	retry, err = f.rollback(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	awaitCommentContaining(t, f.result, answer)
+	assert.Equal(t, 1, f.postedCommentsContaining(answer))
+	assert.Zero(t, f.postedPlanComments())
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, newerPin, lock.PendingPlanID)
+}
