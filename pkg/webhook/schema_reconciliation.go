@@ -46,7 +46,8 @@ func (h *Handler) handleNoManagedSchemaChangesForCommand(ctx context.Context, cl
 		recordScopeEnv = ""
 	}
 
-	records, err := h.schemaChangeReconciliationRecords(ctx, repo, pr, recordScopeEnv, databaseName)
+	records, err := h.reconciliationRecordsForCommand(ctx, installationID, commandName,
+		reconciliationScope{repo: repo, pr: pr, environment: recordScopeEnv, databaseName: databaseName})
 	if err != nil {
 		return true, err
 	}
@@ -83,6 +84,48 @@ func (h *Handler) handleNoManagedSchemaChangesForCommand(ctx context.Context, cl
 		"repo", repo, "pr", pr, "environment", environment,
 		"database", databaseName, "action", commandName)
 	return false, nil
+}
+
+// reconciliationScope names the pull request, and the environment and database
+// a command is scoped to (empty for all).
+type reconciliationScope struct {
+	repo                      string
+	pr                        int
+	environment, databaseName string
+}
+
+// reconciliationRecordsForCommand loads the apply-owned records a command must
+// reconcile. For a plan command it first runs the plan SchemaBot runs on its
+// own for a row blocked because the PR removed a schema change whose apply
+// completed. A row whose plan finds the target matching the PR settles, so the
+// command answers as it would for a PR with nothing to reconcile. Every other
+// record stays, and the command reports the reconciliation it still owes.
+func (h *Handler) reconciliationRecordsForCommand(ctx context.Context, installationID int64, commandName string, scope reconciliationScope) ([]schemaChangeReconciliationRecord, error) {
+	records, err := h.schemaChangeReconciliationRecords(ctx, scope.repo, scope.pr, scope.environment, scope.databaseName)
+	if err != nil {
+		return nil, err
+	}
+	if commandName != action.Plan {
+		return records, nil
+	}
+	var rows []removedSchemaRow
+	for _, record := range records {
+		rows = append(rows, removedSchemaRowsAmong(scope.repo, scope.pr, record.check.HeadSHA, []*storage.Check{record.check})...)
+	}
+	if len(rows) == 0 {
+		return records, nil
+	}
+	if !h.settleRemovedSchemaRows(installationID, rows) {
+		h.logger.Info("plan command found no removed-schema check whose target matches the pull request, so the reconciliation stands",
+			"repo", scope.repo, "pr", scope.pr, "environment", scope.environment, "database", scope.databaseName, "row_count", len(rows))
+		return records, nil
+	}
+	h.foldAggregatesForRemovedSchemaRows(ctx, installationID, rows)
+	remaining, err := h.schemaChangeReconciliationRecords(ctx, scope.repo, scope.pr, scope.environment, scope.databaseName)
+	if err != nil {
+		return nil, fmt.Errorf("reload reconciliation records after planning removed-schema checks: %w", err)
+	}
+	return remaining, nil
 }
 
 // convergeAggregatesForNoManagedSchemaChanges recreates the aggregate check

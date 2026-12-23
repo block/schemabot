@@ -105,7 +105,7 @@ func (p *Plan) UnsafeVSchemaChanges() []VSchemaUnsafeChange {
 		if !nsData.ChangesVSchema() {
 			result = append(result, VSchemaUnsafeChange{
 				Namespace: namespace,
-				Reason:    "the stored plan records VSchema change-metadata for this namespace but no desired VSchema document, so it is treated as unsafe; re-plan to record both",
+				Reason:    "the stored plan records VSchema change-metadata for this namespace but no desired VSchema document, so it is treated as unsafe. Re-plan to record both",
 			})
 			continue
 		}
@@ -113,14 +113,14 @@ func (p *Plan) UnsafeVSchemaChanges() []VSchemaUnsafeChange {
 		if meta[PlanMetadataVSchemaChanged] != "true" {
 			result = append(result, VSchemaUnsafeChange{
 				Namespace: namespace,
-				Reason:    "the stored plan does not record whether this VSchema change removes or mutates vindexes or routing entries, so it is treated as unsafe; re-plan to record it",
+				Reason:    "the stored plan does not record whether this VSchema change removes or mutates vindexes or routing entries, so it is treated as unsafe. Re-plan to record it",
 			})
 			continue
 		}
 		result = append(result, unsafeVSchemaRecords(namespace, meta, PlanMetadataVSchemaDeletions,
-			"VSchema deletions were recorded on this plan but could not be decoded, so the VSchema change is treated as unsafe; re-plan to record them")...)
+			"VSchema deletions were recorded on this plan but could not be decoded, so the VSchema change is treated as unsafe. Re-plan to record them")...)
 		result = append(result, unsafeVSchemaRecords(namespace, meta, PlanMetadataVSchemaMutations,
-			"VSchema mutations were recorded on this plan but could not be decoded, so the VSchema change is treated as unsafe; re-plan to record them")...)
+			"VSchema mutations were recorded on this plan but could not be decoded, so the VSchema change is treated as unsafe. Re-plan to record them")...)
 	}
 	return result
 }

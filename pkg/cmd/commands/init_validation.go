@@ -41,7 +41,7 @@ func initSchemaReuse(path string) (bool, error) {
 		return false, nil
 	}
 	if err := validateInitSchemaDestination(path); err != nil {
-		return false, fmt.Errorf("choose an empty folder or remove placeholder files yourself before retrying; your existing files are preserved: %w", err)
+		return false, fmt.Errorf("%w. Your existing files are preserved. Choose an empty folder or remove placeholder files yourself before retrying", err)
 	}
 	return true, nil
 }

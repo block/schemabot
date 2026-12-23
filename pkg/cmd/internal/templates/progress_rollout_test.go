@@ -269,7 +269,7 @@ func TestWriteProgress_TargetRollupCountsSettledTargetsApart(t *testing.T) {
 	finished.State = state.Apply.Completed
 	out := renderRollout(t, finished)
 	assert.Contains(t, out, "Targets:      2 completed · 1 already had it")
-	assert.Contains(t, out, "1 of 3 targets already had this schema; nothing ran there.")
+	assert.Contains(t, out, "1 of 3 targets already had this schema, so nothing ran there.")
 	assert.NotContains(t, out, "have not reported progress yet", "a finished target is not waiting to report:\n%s", out)
 
 	reaped := rolloutTarget{opState: state.ApplyOperation.Completed}
@@ -551,7 +551,7 @@ func TestFormatRolloutFooter_CutoverNotDeferredNeedsNoAction(t *testing.T) {
 	}
 
 	out := renderRollout(t, data)
-	assertLess(t, out, "SchemaBot will run the cutover for prod/payments-001 next — no action needed.",
+	assertLess(t, out, "SchemaBot will run the cutover for prod/payments-001 next. No action is needed.",
 		"To stop this schema change:\n  schemabot stop apply-7f3c -e production")
 	assert.NotContains(t, out, "schemabot cutover", "%s", out)
 }
@@ -730,9 +730,8 @@ func TestFormatRolloutFooter_FailureOnActiveRolloutOffersStopFirst(t *testing.T)
 	}
 }
 
-// Once a failed rollout is terminal its footer is the retry, and the label
-// says that the new apply plans again from the live schema and runs only
-// what is not applied yet.
+// Once a failed rollout is terminal its footer is the retry, led by the step
+// that comes before it: fixing the error above.
 func TestFormatRolloutFooter_TerminalFailureOffersRetryThatResumes(t *testing.T) {
 	data := targetRolloutData([]rolloutTarget{
 		completedTarget(),
@@ -740,7 +739,7 @@ func TestFormatRolloutFooter_TerminalFailureOffersRetryThatResumes(t *testing.T)
 	})
 
 	out := renderRollout(t, data)
-	assert.True(t, strings.HasSuffix(out, "To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:\n  schemabot apply -s <schema_dir> -e production\n"),
+	assert.True(t, strings.HasSuffix(out, "After you fix the error above, retry with:\n  schemabot apply -s <schema_dir> -e production\n"),
 		"the retry closes the footer:\n%s", out)
 	assert.NotContains(t, out, "schemabot stop")
 	assert.NotContains(t, out, presentation.RetryOnceSettledNote)
@@ -1137,7 +1136,7 @@ func TestWriteProgress_TableByTableRolloutLeavesOutConvergedTargets(t *testing.T
 	out := renderRollout(t, data)
 
 	assert.Contains(t, out, "🔄 1 of 2 tables done on 2 targets\n", "%s", out)
-	assert.Contains(t, out, "1 of 3 targets already had this schema; nothing ran there.")
+	assert.Contains(t, out, "1 of 3 targets already had this schema, so nothing ran there.")
 }
 
 // tableStepRow is one target's row for one table of a rollout run table by

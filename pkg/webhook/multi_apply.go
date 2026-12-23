@@ -41,13 +41,14 @@ func releasedForApply(ctx context.Context, stor storage.Storage, apply *storage.
 // deployments, regrouped per operation for the multi-deployment layout.
 // view is what the stored plan says about the apply's finalizers and table
 // sizes (see resolveShardedPlanView), consumed only by sharded applies.
-// stoppedByFreeze names the freeze that stopped the apply (see
-// api.StoppedByFreeze), nil when none did. operationsAtOnce is how many of the
+// freezes is what the freezes say about the apply (see applyFreezeFacts), nil
+// when nothing was read. operationsAtOnce is how many of the
 // apply's operations the server's drivers run at once, stated beside a
 // sharded or multi-deployment apply's counts; zero leaves it unstated.
 // updateCadence is how soon a change reaches the comment, rendered beside
 // the "Last updated" footer; zero renders no note.
-func formatApplyStatusComment(apply *storage.Apply, ops []*storage.ApplyOperation, released bool, tasks []*storage.Task, displayByOp map[int64]operationDisplay, shardsByTable map[string][]*storage.Task, view *shardedPlanView, tenant, cliName string, stoppedByFreeze *apitypes.FreezeStopRef, operationsAtOnce int, updateCadence time.Duration) string {
+func formatApplyStatusComment(apply *storage.Apply, ops []*storage.ApplyOperation, released bool, tasks []*storage.Task, displayByOp map[int64]operationDisplay, shardsByTable map[string][]*storage.Task, view *shardedPlanView, tenant, cliName string, freezes *applyFreezeFacts, operationsAtOnce int, updateCadence time.Duration) string {
+	stoppedByFreeze, cutoverFreeze := freezes.stoppedBy(), freezes.cutover()
 	// A sharded apply fans out across the shards of one or more keyspaces within
 	// a single deployment, so it gets the shard-unit layout rather than the
 	// deployment-unit one — its operations differ by shard, not deployment. One
@@ -57,6 +58,7 @@ func formatApplyStatusComment(apply *storage.Apply, ops []*storage.ApplyOperatio
 		if rendersAsSingleShard(apply, ops, view) {
 			data := buildSingleShardApplyCommentData(apply, ops, tasks, displayByOp, view, tenant)
 			data.StoppedByFreeze = stoppedByFreeze
+			data.CutoverFreeze = cutoverFreeze
 			data.UpdateCadence = updateCadence
 			return templates.RenderApplyStatusComment(data)
 		}
@@ -69,14 +71,39 @@ func formatApplyStatusComment(apply *storage.Apply, ops []*storage.ApplyOperatio
 	if len(ops) <= 1 {
 		data := buildApplyCommentData(apply, tasks, singleOpDisplay(ops, displayByOp), shardsByTable, tenant)
 		data.StoppedByFreeze = stoppedByFreeze
+		data.CutoverFreeze = cutoverFreeze
 		data.UpdateCadence = updateCadence
 		return templates.RenderApplyStatusComment(data)
 	}
 	data := buildMultiApplyData(apply, ops, released, tasks, displayByOp, shardsByTable, tenant, cliName)
 	data.StoppedByFreeze = stoppedByFreeze
+	data.CutoverFreeze = cutoverFreeze
 	data.Model.OperationsAtOnce = operationsAtOnce
 	data.UpdateCadence = updateCadence
 	return templates.RenderMultiDeploymentApplyComment(data)
+}
+
+// applyFreezeFacts is what the freezes say about an apply's progress comment.
+type applyFreezeFacts struct {
+	// StoppedBy names the freeze that stopped the apply (see
+	// api.StoppedByFreeze), nil when none did.
+	StoppedBy *apitypes.FreezeStopRef
+	// Cutover says whether a freeze holds the cutover the footer offers.
+	Cutover templates.CutoverFreeze
+}
+
+func (f *applyFreezeFacts) stoppedBy() *apitypes.FreezeStopRef {
+	if f == nil {
+		return nil
+	}
+	return f.StoppedBy
+}
+
+func (f *applyFreezeFacts) cutover() templates.CutoverFreeze {
+	if f == nil {
+		return templates.CutoverFreeze{}
+	}
+	return f.Cutover
 }
 
 // formatApplySummaryComment renders the terminal summary PR comment for an apply,
@@ -181,7 +208,7 @@ func deriveApplyPresentation(applyState string, ops []*storage.ApplyOperation, t
 	inputs := make([]presentation.Operation, 0, len(ops))
 	endedBy := endedByRefs(ops)
 	for _, op := range ops {
-		input := applyOperationToPresentation(op, released)
+		input := presentation.StoredOperation(op, released)
 		input.Error = op.FailureMessage(tasksByOp[op.ID])
 		input.Retrying = storage.TasksRetrying(tasksByOp[op.ID])
 		input.EndedBy = endedBy[op.ID]
@@ -217,39 +244,6 @@ func endedByRefs(ops []*storage.ApplyOperation) map[int64]*presentation.Operatio
 	return refs
 }
 
-// applyOperationToPresentation maps one storage operation row to the neutral
-// presentation input, resolving the rollout-policy values at the boundary:
-// cutover_policy "barrier" becomes the Barrier flag and "parallel" becomes the
-// Parallel flag (the two are mutually exclusive), and on_failure becomes the
-// ContinueOnFailure flag — true only when on_failure is exactly "continue" — and
-// the PauseOnFailure flag — true only when it is exactly "pause". Any other value
-// leaves both false (halt), the safe default the claim predicate and the
-// aggregate projection also assume. released is the apply-level release latch: a
-// released pause behaves like continue, so the held siblings run degraded
-// instead of paused.
-func applyOperationToPresentation(op *storage.ApplyOperation, released bool) presentation.Operation {
-	// The row's key, kind and start come through the same mapping the stored
-	// derivation reads, so the header settles exactly as applies.state does.
-	rollout := op.RolloutOperation(released)
-	return presentation.Operation{
-		Deployment:        op.Deployment,
-		Target:            op.Target,
-		State:             op.State,
-		OperationKey:      rollout.OperationKey,
-		Work:              rollout.Work,
-		Finalizer:         rollout.Finalizer,
-		NeverStarted:      rollout.NeverStarted,
-		AlreadyConverged:  op.AlreadyConverged,
-		RolloutStep:       op.RolloutStep,
-		Barrier:           op.CutoverPolicy == storage.CutoverPolicyBarrier,
-		Parallel:          op.CutoverPolicy == storage.CutoverPolicyParallel,
-		ContinueOnFailure: op.OnFailure == storage.OnFailureContinue,
-		PauseOnFailure:    op.OnFailure == storage.OnFailurePause,
-		Released:          released,
-		Error:             op.ErrorMessage,
-	}
-}
-
 // buildDeploymentDetail builds the single-deployment comment data for one
 // deployment's <details> body: its operation state and error, the parent apply's
 // identity and timing, and the deployment's own tasks. The deployment's database
@@ -274,6 +268,7 @@ func buildDeploymentDetail(apply *storage.Apply, op *storage.ApplyOperation, tas
 		StepsTotal:       display.Step.StepsTotal,
 		Statement:        display.Step.Statement,
 		BuildWork:        display.BuildWork,
+		ResumeWindow:     display.ResumeWindow,
 		Tenant:           tenant,
 		Rollback:         apply.IsRollback(),
 		DeferCutover:     apply.GetOptions().DeferCutover,

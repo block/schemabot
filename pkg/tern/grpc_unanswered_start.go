@@ -37,12 +37,6 @@ const startOutcomeUnknownWindow = cutoverOutcomeUnknownWindow
 // still unknown when the window closed. It does not claim the start failed.
 var startOutcomeUnconfirmedMessage = fmt.Sprintf("SchemaBot could not confirm the start: the data plane had not confirmed it %d minutes after it was sent. The schema change's progress shows whether it resumed. If it is still stopped, run start again.", int(startOutcomeUnknownWindow.Minutes()))
 
-// startOutcomeStampTimeout bounds the write that stamps a lost start answer.
-// The write does not inherit the drive's cancellation, since a send most often
-// loses its answer because the drive's context ended, and the next claim
-// relies on the stamp to read progress before it sends again.
-const startOutcomeStampTimeout = 10 * time.Second
-
 // unansweredRemoteStart is a start send that ended without a verdict.
 type unansweredRemoteStart struct {
 	apply   *storage.Apply
@@ -94,15 +88,15 @@ func (c *GRPCClient) holdUnansweredRemoteStart(ctx context.Context, send unanswe
 	logger := c.applyLogger(apply)
 	since, err := send.request.CutoverOutcomeUnknownSince(send.operationID)
 	if err != nil {
-		return fmt.Errorf("start gRPC apply %s remote %s: %w; %w", apply.ApplyIdentifier, send.remoteID, sendErr, err)
+		return fmt.Errorf("start gRPC apply %s remote %s: %w (and %w)", apply.ApplyIdentifier, send.remoteID, sendErr, err)
 	}
 	if since.IsZero() {
 		since = time.Now()
-		stampCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startOutcomeStampTimeout)
+		stampCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outcomeStampTimeout)
 		err := stampOutcomeUnknown(stampCtx, c.storage, apply, send.request, send.operationID, since, logger)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("start gRPC apply %s remote %s: %w; %w", apply.ApplyIdentifier, send.remoteID, sendErr, err)
+			return fmt.Errorf("start gRPC apply %s remote %s: %w (and %w)", apply.ApplyIdentifier, send.remoteID, sendErr, err)
 		}
 	}
 	attrs := append(apply.MutableLogAttrs(), "requested_by", controlRequestCaller(send.request), "remote_apply_id", send.remoteID, "error", sendErr)
@@ -139,7 +133,7 @@ func (c *GRPCClient) startRemoteDeferredDeploy(ctx context.Context, scope applyT
 	if taken {
 		return nil
 	}
-	if _, err := c.client.Start(ctx, &ternv1.StartRequest{ApplyId: remoteID, Environment: apply.Environment}); err != nil {
+	if err := remoteStartAnswer(c.client.Start(ctx, &ternv1.StartRequest{ApplyId: remoteID, Environment: apply.Environment, CommandId: remoteStartCommandID(send.request)})); err != nil {
 		if isStartOutcomeUnknownError(err) {
 			return c.holdUnansweredRemoteStart(ctx, send, err)
 		}

@@ -53,11 +53,7 @@ func buildParticipantBotCommentRequest(t *testing.T, login string) *http.Request
 func TestE2EParticipantCommentNudgeRefoldsAggregate(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, nudgeLeaderConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -105,11 +101,7 @@ func TestE2EParticipantCommentNudgeRefoldsAggregate(t *testing.T) {
 func TestE2EParticipantCommentNudgeIgnoresUntrustedBot(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, nudgeLeaderConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	checkRuns := captureLeaderCheckRuns(mux)
 
 	h := newLeaderHandler(t, svc, client)
@@ -139,11 +131,7 @@ func TestE2EParticipantCommentNudgeLeaderOnly(t *testing.T) {
 	cfg.Repos["octocat/hello-world"] = repoCfg
 	svc := setupE2EServiceWithConfig(t, cfg)
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 	checkRuns := captureLeaderCheckRuns(mux)
 
 	h := newLeaderHandler(t, svc, client)
@@ -190,11 +178,7 @@ func collectAggregateConclusion(t *testing.T, checkRuns chan checkRunCapture, na
 func TestE2EParticipantCommentNudgeFailClosedThroughRollback(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, nudgeLeaderConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)
@@ -257,11 +241,7 @@ func TestE2EParticipantCommentNudgeFailClosedThroughRollback(t *testing.T) {
 func TestE2EParticipantCommentNudgeBlocksOnInProgressParticipant(t *testing.T) {
 	svc := setupE2EServiceWithConfig(t, nudgeLeaderConfig())
 
-	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	client := newFakeGitHubClient(t, server.URL)
+	mux, client := newFakeGitHub(t)
 
 	const headSHA = "abc123"
 	mockLeaderPRHead(mux, headSHA)

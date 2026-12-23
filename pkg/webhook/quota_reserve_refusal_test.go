@@ -113,7 +113,7 @@ func TestFailingAggregateTitleIsPlanFailedUnlessItIsAQuotaWait(t *testing.T) {
 			name:   "plan failure over a stored quota wait",
 			stored: quotaWait,
 			post: func(h *Handler, client *ghclient.InstallationClient) {
-				h.postFailingAggregates(t.Context(), client, "octocat/hello-world", 1, "abc123", map[string]string{aggregateSentinel: "plan failed; see the plan comment"})
+				h.postFailingAggregates(t.Context(), client, "octocat/hello-world", 1, "abc123", map[string]string{aggregateSentinel: "plan failed. See the plan comment"})
 			},
 			reason: githubQuotaReservedBlock.blockingReason,
 		},
@@ -583,7 +583,7 @@ func TestCheckReviewGateRetriesEarlierApprovalRefusedByQuotaReserve(t *testing.T
 	result, err := h.checkReviewGate(t.Context(), client, "octocat/hello-world", 1, "staging", reviewGateSchema("schema/testdb", reviewGateTestHeadSHA))
 
 	require.ErrorIs(t, err, ghclient.ErrGitHubQuotaReserved)
-	require.NotErrorIs(t, err, errApprovalNotComparable)
+	require.NotErrorIs(t, err, api.ErrApprovalNotComparable)
 	assert.Nil(t, result, "no block is returned, so no comment asks for an approval of the latest commit")
 	assert.Positive(t, reserve.refused.Load(), "the comparison reached a read the quota reserve refused")
 }

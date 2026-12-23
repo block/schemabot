@@ -3,6 +3,8 @@ package livee2e
 import (
 	"regexp"
 	"strings"
+
+	"github.com/block/schemabot/pkg/state"
 )
 
 // Comment is one pull request conversation comment.
@@ -29,6 +31,11 @@ const (
 	StatusFailed            = "Failed"
 	StatusReverted          = "Reverted"
 	StatusRolledBack        = "Rolled Back"
+
+	// StatusInProgressDegraded is a rollout still copying after one of its
+	// deployments failed. The runner waits only for StatusInProgress, so a run
+	// whose apply degrades times out rather than reading the rollout as healthy.
+	StatusInProgressDegraded = StatusInProgress + " " + state.DegradedQualifier
 )
 
 var (
@@ -67,11 +74,17 @@ func ParseApplyStatus(body string) (ApplyStatus, bool) {
 		return ApplyStatus{ApplyID: id[1]}, true
 	}
 	// A revert window appends its countdown after " | ", and a sharded apply
-	// appends its change count after " — "; the label is the part before.
+	// appends its change count after " · " (" — " on earlier releases). The
+	// label is the part before.
 	label, _, _ := strings.Cut(status[1], " | ")
 	label, _, _ = strings.Cut(label, " — ")
+	label = shardedChangeCount.ReplaceAllString(label, "")
 	return ApplyStatus{ApplyID: id[1], Status: strings.TrimSpace(label)}, true
 }
+
+// shardedChangeCount is the change count a sharded apply's status line ends
+// with, as in "In Progress · 2 of 4 changes applied".
+var shardedChangeCount = regexp.MustCompile(` · \d+ of \d+ .*$`)
 
 func isStatusComment(body string) bool {
 	headline := firstLine(body)

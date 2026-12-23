@@ -25,30 +25,30 @@ func TestFailedRollbackFooterFinishesTheUndo(t *testing.T) {
 	rendered := RenderApplySummaryComment(summary)
 	assert.Contains(t, rendered, "Rollback Failed")
 	assert.Contains(t, rendered, "\n---\n\n"+finish)
-	assert.NotContains(t, rendered, presentation.RetryLabel)
+	assert.NotContains(t, rendered, presentation.RetryLabel(""))
 
 	progress := sampleApplyData(state.Apply.Failed, sampleRollbackTables(state.Task.Failed))
 	progress.Rollback = true
 	rendered = RenderApplyStatusComment(progress)
 	assert.Contains(t, rendered, "\n---\n\n"+finish)
-	assert.NotContains(t, rendered, presentation.RetryLabel)
+	assert.NotContains(t, rendered, presentation.RetryLabel(""))
 
 	sharded := shardedRollbackFailedData()
 	rendered = RenderShardedApplySummaryComment(sharded)
 	assert.Contains(t, rendered, "\n---\n\n"+finish)
-	assert.NotContains(t, rendered, presentation.RetryLabel)
+	assert.NotContains(t, rendered, presentation.RetryLabel(""))
 	rendered = RenderShardedApplyComment(sharded)
 	assert.Contains(t, rendered, "\n---\n\n"+finish)
-	assert.NotContains(t, rendered, presentation.RetryLabel)
+	assert.NotContains(t, rendered, presentation.RetryLabel(""))
 
 	sharded.Rollback = false
 	rendered = RenderShardedApplySummaryComment(sharded)
-	assert.Contains(t, rendered, presentation.RetryLabel+":\n```\nschemabot apply -e staging\n```\n")
+	assert.Contains(t, rendered, presentation.RetryLabel("")+":\n```\nschemabot apply -e staging\n```\n")
 	assert.NotContains(t, rendered, presentation.RollbackFailedLeftInPlace)
 
 	apply := sampleSummaryData(state.Apply.Failed, sampleRollbackTables(state.Task.Failed))
 	rendered = RenderApplySummaryComment(apply)
-	assert.Contains(t, rendered, presentation.RetryLabel+":\n```\nschemabot apply -e staging\n```\n")
+	assert.Contains(t, rendered, presentation.RetryLabel("")+":\n```\nschemabot apply -e staging\n```\n")
 	assert.NotContains(t, rendered, presentation.RollbackFailedLeftInPlace)
 }
 

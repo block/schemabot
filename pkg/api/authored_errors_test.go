@@ -37,6 +37,10 @@ type authoredErrorCase struct {
 // for the person reading the pull request. The text a plan failure shows comes
 // from here, so each entry is a sentence that is safe to publish.
 var markedErrorTypes = map[string]authoredErrorCase{
+	"CheckpointExpiredError": {
+		err:      &CheckpointExpiredError{},
+		contains: "It can no longer resume. Its checkpoint expired. Start a new apply.",
+	},
 	"DatabaseNotConfiguredError": {
 		err:      &DatabaseNotConfiguredError{Database: "payments"},
 		contains: `database "payments" is not configured on this server`,
@@ -55,7 +59,7 @@ var markedErrorTypes = map[string]authoredErrorCase{
 	},
 	"RolloutMemberSelectionError": {
 		err:      &RolloutMemberSelectionError{Database: "payments", Environment: "staging", Selector: "eu", Valid: []string{"us/east", "us/west"}},
-		contains: `target "eu" is not a rollout member of database "payments" environment "staging"; valid targets: us/east, us/west`,
+		contains: `target "eu" is not a rollout member of database "payments" environment "staging". Valid targets: us/east, us/west`,
 	},
 	"NamespaceCoverageError": {
 		err:      &NamespaceCoverageError{Database: "payments", Environment: "staging", Uncovered: []string{"ledger"}},
@@ -107,6 +111,7 @@ var markedErrorTypes = map[string]authoredErrorCase{
 var unmarkedErrorTypes = map[string]string{
 	// Their text carries a cause that can name a host, a DSN, or a driver's words.
 	"RemoteDeploymentUnavailableError": "text carries the data plane's dial error",
+	"ternClientUnavailableError":       "text carries the client build failure",
 	"NamespaceResolutionError":         "text carries the data plane's error",
 	"DropTablesCheckError":             "text carries a storage error",
 	"UnselectedTableDropCheckError":    "text carries its cause; a schema file parse failure inside it is marked by itself",
@@ -121,6 +126,7 @@ var unmarkedErrorTypes = map[string]string{
 	"ChangeGateRefusedError":          "rendered by the change gate refusal comment",
 	"ChangeGateUnavailableError":      "rendered through its UserMessage",
 	"PullRequestApprovalRefusedError": "answers a freeze approval request, not a plan",
+	"OverrideReasonTooLongError":      "rendered by the invalid override reason comment",
 
 	// No plan reaches them: they answer a pull, an apply, a rollback, or a
 	// control request.
@@ -146,7 +152,7 @@ var unmarkedErrorTypes = map[string]string{
 	"RepoGitHubAppNotConfiguredError": "answers a webhook delivery or a webhook operator request, which names it in a message of its own",
 	"controlOperationHTTPError":       "answers a control request",
 	"pendingDropRestoreRefusal":       "answers a pending drop restore",
-	"rollbackRestoresKeptError":       "answers an apply",
+	"RollbackRestoresKeptError":       "answers an apply",
 	"configError":                     "stops server startup on a bad config",
 }
 

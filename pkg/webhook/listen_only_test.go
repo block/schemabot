@@ -155,9 +155,10 @@ func listenOnlyAggregateClear(t *testing.T, status int) (int32, []map[string]any
 			return
 		}
 		require.NoError(t, json.NewEncoder(w).Encode(gh.PullRequest{
-			State: new("open"),
-			Head:  &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
-			Base:  &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
+			AuthorAssociation: new("MEMBER"),
+			State:             new("open"),
+			Head:              &gh.PullRequestBranch{Ref: new("feature-branch"), SHA: new("abc123")},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456")},
 		}))
 	})
 

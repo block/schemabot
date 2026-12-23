@@ -3,7 +3,12 @@ package planetscale
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -284,6 +289,70 @@ func TestProgress_CancelInFlightTooLongWarns(t *testing.T) {
 			assert.Equal(t, deployState.InProgressCancel, warning["deployment_state"])
 			assert.Equal(t, tt.elapsed.String(), warning["elapsed"])
 			assert.Equal(t, cancelInFlightWarnAfter.String(), warning["warn_after"])
+		})
+	}
+}
+
+// A progress poll that cannot read the deploy request because PlanetScale is
+// unreachable, or answers through its edge as unavailable, reports a provider
+// outage by type, so a caller keeps polling a deploy that is still running
+// whatever the failure's text says. A failure that says something about the
+// request itself is not an outage, and a deploy request that is gone stays
+// permanent.
+func TestProgress_UnreachableAPIIsReportedAsAnOutage(t *testing.T) {
+	tests := []struct {
+		name          string
+		getErr        error
+		wantOutage    bool
+		wantPermanent bool
+	}{
+		{
+			name: "DNS lookup fails",
+			getErr: &url.Error{Op: "Get", URL: "https://api.planetscale.com/x", Err: &net.DNSError{
+				Err: "no such host", Name: "api.planetscale.com", IsNotFound: true,
+			}},
+			wantOutage: true,
+		},
+		{
+			name: "edge answers with a 502 page",
+			getErr: &ps.Error{Code: ps.ErrResponseMalformed, Meta: map[string]string{
+				"body": "<html><body>502 Bad Gateway</body></html>", "http_status": "Bad Gateway",
+			}},
+			wantOutage: true,
+		},
+		{name: "provider asks for a retry", getErr: &ps.Error{Code: ps.ErrRetry}, wantOutage: true},
+		{name: "error body not in the API's error shape", getErr: &ps.Error{Code: ps.ErrInternal}, wantOutage: true},
+		{
+			name:       "provider throttles with a JSON 429",
+			getErr:     createBranchErrorFromAPI(t, http.StatusTooManyRequests, `{"code":"too_many_requests","message":"Too many requests"}`),
+			wantOutage: true,
+		},
+		{name: "response body cut short", getErr: io.ErrUnexpectedEOF, wantOutage: true},
+		{name: "unknown failure", getErr: errors.New("boom")},
+		{name: "permission denied", getErr: &ps.Error{Code: ps.ErrPermission}},
+		{name: "deploy request not found", getErr: &ps.Error{Code: ps.ErrNotFound}, wantPermanent: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &resumeDeployClient{getErr: tt.getErr}
+			e := NewWithClient(slog.New(slog.NewTextHandler(io.Discard, nil)),
+				func(_, _ string) (psclient.PSClient, error) { return client, nil })
+			encoded, err := encodePSMetadata(&psMetadata{BranchName: "schemabot-testdb-prog", DeployRequestID: 73})
+			require.NoError(t, err)
+
+			_, err = e.Progress(t.Context(), &engine.ProgressRequest{
+				Database:    "testdb",
+				ResumeState: &engine.ResumeState{Metadata: encoded},
+				Credentials: &engine.Credentials{Metadata: map[string]string{
+					"organization": "org",
+					"token_name":   "token",
+					"token_value":  "secret",
+				}},
+			})
+
+			require.ErrorIs(t, err, tt.getErr)
+			assert.Equal(t, tt.wantOutage, engine.IsOutage(err))
+			assert.Equal(t, tt.wantPermanent, !engine.IsRetryable(err))
 		})
 	}
 }

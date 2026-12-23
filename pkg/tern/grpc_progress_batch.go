@@ -34,7 +34,7 @@ const (
 
 // errProgressBatchFallback tells the caller to ask Progress for its operation
 // directly, because this round's batch could not answer it.
-var errProgressBatchFallback = errors.New("batch progress could not answer this operation; asking progress for it directly")
+var errProgressBatchFallback = errors.New("batch progress could not answer this operation, so progress is asked for it directly")
 
 // remoteProgressBatcher collects the progress polls this client's drives make
 // for operations that share one remote apply, and answers each round of them
@@ -272,8 +272,9 @@ func batchEntryAnswer(logger *slog.Logger, key progressBatchKey, operationID str
 	code := codes.Code(entry.GetErrorCode())
 	switch {
 	case code == codes.Unimplemented:
-		// A direct call answers for itself; Unimplemented from a poll ends
-		// the drive, so it is never handed back from a batch.
+		// An entry answered Unimplemented means the data plane cannot batch
+		// this operation. Asking for it directly gets the answer a direct call
+		// gives, so the batch never hands back an Unimplemented of its own.
 		logger.Warn("batch progress answered an operation Unimplemented; asking progress for it directly", attrs...)
 		return progressBatchAnswer{err: errProgressBatchFallback}
 	case code != codes.OK:

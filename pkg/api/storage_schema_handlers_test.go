@@ -183,7 +183,7 @@ func TestHandleStorageSchemaPlan_RefusesWithoutLocalService(t *testing.T) {
 	rec := storageSchemaPlanRequestFor(t, svc, "")
 	require.Equal(t, http.StatusNotImplemented, rec.Code)
 	assert.Contains(t, rec.Body.String(), "does not expose its own storage schema")
-	assert.Contains(t, rec.Body.String(), "name a deployment")
+	assert.Contains(t, rec.Body.String(), "Name a deployment")
 }
 
 // A named deployment is read through its own endpoint, and the report is
@@ -518,7 +518,7 @@ func TestStorageSchemaRoutes_FailureStatusSaysWhoseProblemItIs(t *testing.T) {
 			name:        "the answering instance's own failure",
 			err:         errors.New("dial postgres://schemabot:hunter2@db.example:5432/schemabot: connection refused"),
 			wantCode:    http.StatusInternalServerError,
-			wantBody:    "see the answering deployment's logs",
+			wantBody:    "See the answering deployment's logs",
 			wantNotBody: "db.example",
 		},
 		{
@@ -526,13 +526,13 @@ func TestStorageSchemaRoutes_FailureStatusSaysWhoseProblemItIs(t *testing.T) {
 			err:         status.Error(codes.Unimplemented, "unknown service tern.v1.Tern"),
 			wantCode:    http.StatusNotImplemented,
 			wantBody:    "upgrade that deployment",
-			wantNotBody: "see the answering deployment's logs",
+			wantNotBody: "See the answering deployment's logs",
 		},
 		{
 			name:        "a data plane that could not be reached",
 			err:         status.Error(codes.Unavailable, "dial tcp 10.0.0.1:9090: connection refused"),
 			wantCode:    http.StatusServiceUnavailable,
-			wantBody:    "check that it is healthy and retry",
+			wantBody:    "Check that it is healthy and retry",
 			wantNotBody: "10.0.0.1",
 		},
 	}
