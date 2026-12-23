@@ -2741,6 +2741,15 @@ type ApplyOperationStore interface {
 	// the row to; it reports false when either no longer matches.
 	ReturnUnstartedClaim(ctx context.Context, lease OperationLease, claimedFrom string) (bool, error)
 
+	// ResumeRetryClaim moves an operation a driver re-claimed out of
+	// failed_retryable to running, as its drive begins. failed_retryable says
+	// no driver is driving the operation, so a row that kept it under a live
+	// drive would show as retrying until the drive ended. The write is a
+	// compare-and-set on failed_retryable and the lease token; it reports
+	// false when either no longer matches, which includes an operation the
+	// claim already moved.
+	ResumeRetryClaim(ctx context.Context, lease OperationLease) (bool, error)
+
 	// ReleaseFinishedClaim hands back the lease on an operation whose drive has
 	// ended. A drive that finishes leaves its lease in place, so the row it
 	// walks away from is indistinguishable from one a driver just claimed —
