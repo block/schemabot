@@ -187,6 +187,7 @@ func assertCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T, store stor
 	require.NoError(t, events.MarkCommandCommentPosting(ctx, first.ID, first.LeaseToken, storage.WebhookCommandCommentPendingConfirmation))
 	require.NoError(t, events.MarkCommandCommentPosted(ctx, first.ID, first.LeaseToken, 4242))
 	require.NoError(t, events.MarkCommandHandedOver(ctx, first.ID, first.LeaseToken))
+	require.NoError(t, events.RecordCommandAnswer(ctx, first.ID, first.LeaseToken, "the earlier run's answer"))
 	require.NoError(t, events.MarkCompleted(ctx, first.ID, first.LeaseToken))
 
 	_, err = db.ExecContext(ctx, rebind(`UPDATE webhook_events
@@ -202,6 +203,7 @@ func assertCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T, store stor
 	require.NoError(t, err)
 	require.NotNil(t, reopened)
 	assert.Nil(t, reopened.CommandProgress, "the claim reads no plan from before the reopen")
+	assert.Empty(t, reopened.CommandAnswer, "the claim reads no answer from before the reopen")
 	require.ErrorIs(t, events.MarkCommandCommentPosting(ctx, reopened.ID, reopened.LeaseToken, storage.WebhookCommandCommentAutomaticApply), storage.ErrWebhookCommandPlanNotRecorded,
 		"the earlier plan does not let the reopened delivery mark a comment")
 	require.ErrorIs(t, events.MarkCommandCommentPosted(ctx, reopened.ID, reopened.LeaseToken, 5151), storage.ErrWebhookCommandPlanNotRecorded)
