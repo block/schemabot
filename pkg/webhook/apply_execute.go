@@ -57,13 +57,19 @@ type autoApplyComment struct {
 // interrupted reports that the command's run was cancelled before the apply
 // was dispatched, and executeApply stopped without answering the PR and left
 // the pin on the lock, so the durable driver's re-drive gives the answer.
+//
+// retry and answerErr are the disposition of an answer executeApply stopped
+// on before it called the schema change engine, for the core to hand its
+// caller (see applyAnswerer). They are set only on apply-confirm: a durable
+// automatic apply is re-driven by resumeApplyCommand, which never runs
+// executeApply again, so its answers are posted once and end the command.
 func (h *Handler) executeApply(
 	ctx context.Context, client *ghclient.InstallationClient,
 	repo string, pr int, schemaResult *ghclient.SchemaRequestResult, sharedSchemaPeers []sharedSchemaPeerInputs,
 	environment string, installationID int64, requestedBy string,
 	result CommandResult, storedPlan, disclosedPlan *storage.Plan, expectedPendingPlanID string,
 	disclosedCopies []storage.DisclosedCopy, autoComment *autoApplyComment,
-) (interrupted bool) {
+) (interrupted, retry bool, answerErr error) {
 	database := schemaResult.Database
 	dbType := schemaResult.Type
 	actionName := action.ApplyConfirm
@@ -81,6 +87,9 @@ func (h *Handler) executeApply(
 		automaticDelivery = result.Delivery
 	}
 
+	answers := applyAnswerer{h: h, repo: repo, pr: pr, installationID: installationID, result: result,
+		command: actionName, environment: environment, requestedBy: requestedBy, rerun: storedPlan == nil}
+
 	// A refused automatic apply has no pending confirmation to resume.
 	// Admission runs before acceptance, so only this attempt's pin can be released.
 	handleAdmissionError := func(err error) bool {
@@ -93,7 +102,7 @@ func (h *Handler) executeApply(
 			h.restoreApplyLock(releaseCtx, pin, "PR schema admission refused")
 		}
 		if !isPRSchemaRefusal(err) {
-			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, "Could not verify the PR database limit. Retry the command.")
+			retry, answerErr = answers.commandError("Could not verify the PR database limit. Retry the command.")
 		}
 		return true
 	}
@@ -171,8 +180,7 @@ func (h *Handler) executeApply(
 		h.logger.Error("apply rejected: failed final PR freshness fetch",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "action", actionName, "error", err)
-		h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-			"SchemaBot could not verify the current PR state. The apply was rejected. Retry the command.")
+		retry, answerErr = answers.commandError("SchemaBot could not verify the current PR state. The apply was rejected. Retry the command.")
 		h.restoreApplyLock(ctx, pin, "final PR freshness fetch failure")
 		return
 	}
@@ -229,8 +237,7 @@ func (h *Handler) executeApply(
 			h.logger.Error("apply-confirm rejected: could not load the confirmed plan, its review round, or the re-plan to compare with the primary target's changes; the pending confirmation is preserved",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "error", roundErr)
-			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-				"SchemaBot could not verify the plan this confirmation covers, so nothing was applied. Retry the command, and see server logs if it persists.")
+			retry, answerErr = answers.commandError("SchemaBot could not verify the plan this confirmation covers, so nothing was applied. Retry the command, and see server logs if it persists.")
 			return
 		}
 		switch refusal {
@@ -240,15 +247,14 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
 			h.restoreApplyLock(ctx, pin, reason)
-			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-				unconfirmedWorkMessage(memberWork{}, reason))
+			retry, answerErr = answers.commandError(unconfirmedWorkMessage(memberWork{}, reason))
 			return
 		case api.ConvergedRoundPrimaryGainedWork:
 			h.logger.Info("apply-confirm refused: the primary target has changes the confirmed comment did not show",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID)
 			h.restoreApplyLock(ctx, pin, "the primary target has changes the confirmation did not cover")
-			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
+			retry, answerErr = answers.commandError(
 				fmt.Sprintf("The comment this confirmation acts on showed target %s already at the desired schema, but it now has changes of its own, so nothing was applied. Run apply again for this environment to review and confirm the current plans.", ui.CodeSpan(primary)))
 			return
 		case api.ConvergedRoundAccepts:
@@ -292,7 +298,7 @@ func (h *Handler) executeApply(
 	case api.RolloutRunsEveryTarget:
 		uncovered, coverErr := h.service.ConfirmationCoversMemberWork(ctx, confirm)
 		if coverErr != nil {
-			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, storedPlan != nil, pin, planResp.PlanID,
+			retry, answerErr = h.rejectUnverifiedMemberWork(ctx, answers, pin, planResp.PlanID,
 				"could not verify that the reviewed plans cover the other targets' work", coverErr,
 				"the plans this apply covers")
 			return
@@ -308,7 +314,7 @@ func (h *Handler) executeApply(
 		// refusal.
 		refusal, refusalErr := h.memberWorkRefusal(ctx, planResp.PlanID, environment, rollout, primaryTargetConverged)
 		if refusalErr != nil {
-			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, storedPlan != nil, pin, planResp.PlanID,
+			retry, answerErr = h.rejectUnverifiedMemberWork(ctx, answers, pin, planResp.PlanID,
 				"could not verify that the other targets' plans can run from this apply", refusalErr,
 				"the other targets' plans")
 			return
@@ -325,7 +331,7 @@ func (h *Handler) executeApply(
 		// confirmation, so an automatic apply rejects it here rather than
 		// pausing on a confirmation that would only be rejected in turn.
 		if storedPlan != nil && planResp.HasBlockedChanges() {
-			h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, pin)
+			retry, answerErr = h.rejectBlockedChanges(ctx, answers, schemaResult, planResp, rolloutPreview, result, pin)
 			return
 		}
 		covered, reason := uncovered.Covered(), uncoveredWorkReason(uncovered, func() string {
@@ -339,7 +345,7 @@ func (h *Handler) executeApply(
 			// plan changed and how.
 			cause, causeErr := h.rolloutPlansChangedCause(ctx, expectedPendingPlanID, planResp.PlanID, environment)
 			if causeErr != nil {
-				h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, true, pin, planResp.PlanID,
+				retry, answerErr = h.rejectUnverifiedMemberWork(ctx, answers, pin, planResp.PlanID,
 					"could not read the targets' plans to say how they changed", causeErr,
 					"the plans this apply covers")
 				return
@@ -396,7 +402,7 @@ func (h *Handler) executeApply(
 			h.logger.Error("re-plan found no changes but could not record the passing check; the aggregate check is left as it was",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "action", actionName, "plan_id", planResp.PlanID, "error", recordErr)
 		}
-		h.postComment(repo, pr, installationID, templates.RenderApplyConfirmNoChanges(database, environment, lockReleased))
+		retry, answerErr = answers.comment(templates.RenderApplyConfirmNoChanges(database, environment, lockReleased))
 		return
 	case api.RolloutRunsPrimary:
 		// The primary target's re-plan runs from this confirmation even when
@@ -409,8 +415,7 @@ func (h *Handler) executeApply(
 				h.logger.Error("apply-confirm rejected: could not load the confirmed plan, its round, or the re-plan to compare the primary target's work; the pending confirmation is preserved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 					"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "error", coverErr)
-				h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-					"SchemaBot could not verify the plan this confirmation covers, so nothing was applied. Retry the command, and see server logs if it persists.")
+				retry, answerErr = answers.commandError("SchemaBot could not verify the plan this confirmation covers, so nothing was applied. Retry the command, and see server logs if it persists.")
 				return
 			}
 			if difference != api.WorkUnchanged {
@@ -423,8 +428,7 @@ func (h *Handler) executeApply(
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 					"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
 				h.restoreApplyLock(ctx, pin, reason)
-				h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-					unconfirmedWorkMessage(rollout.work, reason))
+				retry, answerErr = answers.commandError(unconfirmedWorkMessage(rollout.work, reason))
 				return
 			}
 		}
@@ -440,7 +444,7 @@ func (h *Handler) executeApply(
 	// statement newly resolved to blocked above instead, since how each
 	// statement runs is part of the confirmed plan it is held to.
 	if planResp.HasBlockedChanges() {
-		h.rejectBlockedChanges(ctx, repo, pr, installationID, schemaResult, planResp, rolloutPreview, environment, requestedBy, actionName, result, pin)
+		retry, answerErr = h.rejectBlockedChanges(ctx, answers, schemaResult, planResp, rolloutPreview, result, pin)
 		return
 	}
 
@@ -603,7 +607,7 @@ func (h *Handler) executeApply(
 		automatic := storedPlan != nil
 		nothingToDefer, deferErr := h.service.DeferCutoverHasNothingToDefer(ctx, planResp, environment, runsMemberWork)
 		if deferErr != nil {
-			h.rejectUnverifiedMemberWork(ctx, repo, pr, installationID, schemaResult, environment, requestedBy, actionName, automatic, pin, planResp.PlanID,
+			retry, answerErr = h.rejectUnverifiedMemberWork(ctx, answers, pin, planResp.PlanID,
 				"could not read every target's plan to tell whether --defer-cutover has a cutover to defer", deferErr,
 				"the other targets' plans")
 			return
@@ -620,8 +624,7 @@ func (h *Handler) executeApply(
 			h.logger.Info("apply rejected: --defer-cutover on an apply whose every target runs only direct changes; the pending confirmation is preserved",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "action", actionName,
 				"plan_id", planResp.PlanID, "runs_other_targets", runsMemberWork)
-			h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy,
-				fmt.Sprintf(msgDeferCutoverAllDirectConfirm, environment))
+			retry, answerErr = answers.commandError(fmt.Sprintf(msgDeferCutoverAllDirectConfirm, environment))
 			return
 		}
 	}
@@ -953,43 +956,89 @@ func targetPlanDriftEntries(was, is *storage.Plan, name string) []string {
 // Nothing is known to be wrong with that comment, so an apply-confirm keeps its
 // pending confirmation for a retry. An automatic apply leaves the lock as it
 // found it, as its other failures past the hand-off do: the operator's
-// recovery is re-issuing the command.
+// recovery is re-issuing the command. It returns the disposition of the answer.
 func (h *Handler) rejectUnverifiedMemberWork(
-	ctx context.Context, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
-	environment, requestedBy, actionName string, automatic bool, pin applyLockPin, planID string,
+	ctx context.Context, answers applyAnswerer, pin applyLockPin, planID string,
 	what string, err error, unverified string,
-) {
-	database, dbType := schemaResult.Database, schemaResult.Type
+) (retry bool, answerErr error) {
+	automatic := !answers.rerun
+	attrs := []any{"repo", answers.repo, "pr", answers.pr, "database", pin.database, "database_type", pin.dbType,
+		"environment", answers.environment, "plan_id", planID, "error", err}
 	if automatic {
 		h.logger.Error("automatic apply rejected: "+what+"; leaving the lock as the command found it",
-			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"posted_plan_id", pin.planID, "plan_id", planID, "error", err)
+			append(attrs, "posted_plan_id", pin.planID)...)
 		h.restoreApplyLock(ctx, pin, what)
 	} else {
 		h.logger.Error("apply-confirm rejected: "+what+"; the pending confirmation is preserved",
-			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-			"pending_plan_id", pin.planID, "plan_id", planID, "error", err)
+			append(attrs, "pending_plan_id", pin.planID)...)
 	}
-	h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, unverifiedMemberWorkMessage(unverified, environment, automatic))
+	return answers.commandError(unverifiedMemberWorkMessage(unverified, answers.environment, automatic))
 }
 
 // rejectBlockedChanges rejects an apply whose re-plan the engine blocks and
 // leaves the lock as the command found it: no retry of the command can
 // succeed, so a lock this command took is released rather than held until a
-// manual unlock.
+// manual unlock. It returns the disposition of the answer.
 func (h *Handler) rejectBlockedChanges(
-	ctx context.Context, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult,
-	planResp *apitypes.PlanResponse, rolloutPreview *templates.DeploymentDriftData, environment, requestedBy, actionName string, result CommandResult, pin applyLockPin,
-) {
-	database, dbType := schemaResult.Database, schemaResult.Type
-	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
+	ctx context.Context, answers applyAnswerer, schemaResult *ghclient.SchemaRequestResult,
+	planResp *apitypes.PlanResponse, rolloutPreview *templates.DeploymentDriftData, result CommandResult, pin applyLockPin,
+) (retry bool, answerErr error) {
+	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, answers.environment, answers.requestedBy, result)
 	commentData.ScopedDatabase = result.Database
 	narrowPlanComment(&commentData, planResp, result.Target)
 	h.logger.Info("apply rejected: re-plan contains engine-blocked changes",
-		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-		"action", actionName, "plan_id", planResp.PlanID)
-	h.postComment(repo, pr, installationID, templates.RenderBlockedChangesApplyRejected(commentData))
+		"repo", answers.repo, "pr", answers.pr, "database", schemaResult.Database, "database_type", schemaResult.Type,
+		"environment", answers.environment, "action", answers.command, "plan_id", planResp.PlanID)
+	retry, answerErr = answers.comment(templates.RenderBlockedChangesApplyRejected(commentData))
 	h.restoreApplyLock(ctx, pin, "engine-blocked changes rejection")
+	return retry, answerErr
+}
+
+// applyAnswerer posts the answers executeApply ends a command with, before it
+// calls the schema change engine, and says how the core should end.
+//
+// A durable apply-confirm is re-driven by running its core again, and executeApply
+// again: the pin stays on the lock (restoreApplyLock keeps a lock that already
+// carried the plan), and everything before the answer only reads or stores a
+// plan, so the re-run reaches the same answer (rerun is true). A durable
+// automatic apply is re-driven by resumeApplyCommand from the plan its
+// delivery recorded, which never runs executeApply and answers with a pending
+// confirmation or an out-of-date notice instead, so its answers are posted
+// once and end the command, as they always have (rerun is false).
+//
+// result is the command as it arrived. postTerminalAnswer reads only its
+// identifiers and SuppressRetryComments, which a narrowing of the command's
+// target leaves alone.
+type applyAnswerer struct {
+	h              *Handler
+	repo           string
+	pr             int
+	installationID int64
+	result         CommandResult
+	command        string
+	environment    string
+	requestedBy    string
+	rerun          bool
+}
+
+// commandError answers with a command-failure comment carrying detail.
+func (a applyAnswerer) commandError(detail string) (retry bool, err error) {
+	return a.comment(a.h.commandErrorBody(a.command, a.environment, a.requestedBy, detail))
+}
+
+// comment answers with body. On a command a re-drive runs again, it keeps the
+// delivery retryable when GitHub fails to take the answer (see
+// postTerminalAnswer); otherwise the post is best effort and the command ends.
+func (a applyAnswerer) comment(body string) (retry bool, err error) {
+	if !a.rerun {
+		a.h.postComment(a.repo, a.pr, a.installationID, body)
+		return false, nil
+	}
+	retry, err = a.h.postTerminalAnswer(a.repo, a.pr, a.installationID, a.result, body)
+	if err != nil {
+		return retry, fmt.Errorf("%s %s#%d environment %s: %w", a.command, a.repo, a.pr, a.environment, err)
+	}
+	return retry, nil
 }
 
 // unverifiedMemberWorkMessage tells the operator that nothing ran because

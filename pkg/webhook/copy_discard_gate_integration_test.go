@@ -483,9 +483,10 @@ func TestE2EReplanDiscardingCopyDowngradesToConfirm(t *testing.T) {
 	// dispatch re-plans.
 	seedCopyArtifacts(t, dbName)
 
-	h.executeApply(t.Context(), installClient, repo, pr, schemaResult, nil, "staging", 1, "testuser",
+	_, _, answerErr := h.executeApply(t.Context(), installClient, repo, pr, schemaResult, nil, "staging", 1, "testuser",
 		CommandResult{Action: action.Apply, Environment: "staging", Found: true, IsMention: true},
 		storedPlan, storedPlan, planResp.PlanID, nil, nil)
+	require.NoError(t, answerErr)
 
 	select {
 	case body := <-result.comments:
