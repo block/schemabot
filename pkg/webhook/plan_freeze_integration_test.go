@@ -59,7 +59,7 @@ func TestE2EPlanCommandShowsTheFreezes(t *testing.T) {
 	assert.Contains(t, body, "❄️ **Database `"+dbName+"` in `staging` is frozen, so applying this plan would be refused now.**")
 	assert.Contains(t, body, "| `"+inEffect+"` | Database `"+dbName+"` | until lifted | incident 42 |")
 	assert.Contains(t, body, "SchemaBot lets it through and records your reason.")
-	assert.Contains(t, body, "❄️ **A freeze is scheduled in `staging`.**")
+	assert.Contains(t, body, "❄️ **Upcoming freeze in `staging`.**")
 	assert.Contains(t, body, "| `"+scheduled+"` | Database `"+dbName+"` | "+startsAt.Format(time.RFC3339)+" | until "+endsAt.Format(time.RFC3339)+" | launch week code freeze |")
 	assert.Contains(t, body, "CREATE TABLE `users`", "the plan itself still posts")
 }

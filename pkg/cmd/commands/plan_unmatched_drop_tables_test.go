@@ -178,7 +178,7 @@ func TestPlanCmd_NamesTheFreezes(t *testing.T) {
 	assert.Contains(t, out, "❄️ Database testdb in staging is frozen, so applying this plan would be refused now.\n"+
 		"   freeze-0000000000000001  incident 42  (database testdb, until lifted)\n"+
 		`Wait for the freeze to end before you apply. If this change can't wait, apply with --override "<reason>": as the server's override policy says, SchemaBot lets it through on your reason, or asks a freeze approver to approve it first.`+"\n", out)
-	assert.Contains(t, out, "❄️ A freeze is scheduled in staging.", out)
+	assert.Contains(t, out, "❄️ Upcoming freeze in staging.", out)
 	assert.Contains(t, out, "   freeze-0000000000000002  launch week  (database testdb, starts "+startsAt.Format(time.RFC3339)+", until "+endsAt.Format(time.RFC3339)+")", out)
 	assert.NotContains(t, out, "another database", "a freeze of another database is not named")
 }

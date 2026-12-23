@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/engine"
+	ternv1 "github.com/block/schemabot/pkg/proto/ternv1"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
@@ -119,6 +120,90 @@ func TestGRPCClient_ProcessPendingControlRequestsAtPoll(t *testing.T) {
 		assert.Empty(t, server.getRevertApplyID(), "no request is acted on when the read failed")
 		assert.Zero(t, controlRequests.pendingReads)
 	})
+}
+
+// The data plane accepts a pending skip-revert and the write that records it on
+// the apply fails. The accepted skip can no longer be sent, so the request
+// completes, and a later poll writes revert_skipped_at from the completed
+// request once storage recovers. The apply is never left with a completed
+// request and no recorded skip.
+func TestGRPCClient_RecordsAcceptedSkipRevertAfterFailedWrite(t *testing.T) {
+	server := &capturingTernServer{}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+	apply := &storage.Apply{
+		ID: 1, ApplyIdentifier: "apply-skiprevert-write-fails",
+		Database: "testdb", DatabaseType: storage.DatabaseTypeVitess,
+		Environment: "staging", Engine: storage.EnginePlanetScale,
+		ExternalID: "remote-skiprevert-write-fails", State: state.Apply.RevertWindow,
+	}
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID: apply.ID, Operation: storage.ControlOperationSkipRevert,
+		Status: storage.ControlRequestPending, RequestedBy: "cli:alice",
+	}}}
+	stored := *apply
+	applies := &mockApplyStore{apply: &stored, revertSkippedErr: errors.New("storage unavailable")}
+	client.storage = &mockStorage{applies: applies, tasks: &mockTaskStore{}, logs: &mockApplyLogStore{}, controlRequests: controlRequests}
+
+	_, err := client.processPendingControlRequestsAtPoll(t.Context(), apply, applyTaskScope{}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "remote-skiprevert-write-fails", server.getSkipRevertApplyID(), "the skip is sent to the data plane")
+	assert.Nil(t, applies.revertSkippedAt, "the failed write recorded nothing")
+	got, err := controlRequests.GetByOperation(t.Context(), apply.ID, storage.ControlOperationSkipRevert)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, storage.ControlRequestCompleted, got.Status, "the data plane accepted the skip, so the request completes")
+
+	_, err = client.processPendingControlRequestsAtPoll(t.Context(), apply, applyTaskScope{}, nil)
+	require.NoError(t, err)
+	assert.Nil(t, applies.revertSkippedAt, "a failing write is retried at the next poll and still records nothing")
+
+	applies.revertSkippedErr = nil
+	_, err = client.processPendingControlRequestsAtPoll(t.Context(), apply, applyTaskScope{}, nil)
+	require.NoError(t, err)
+	assert.NotNil(t, applies.revertSkippedAt, "the poll after storage recovers records the accepted skip")
+
+	writes := applies.revertSkippedWrites
+	_, err = client.processPendingControlRequestsAtPoll(t.Context(), apply, applyTaskScope{}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, writes, applies.revertSkippedWrites, "a recorded skip is not written again")
+}
+
+// The poll that finds the apply completed is the drive's last. When the
+// per-poll write of an accepted skip fails on that poll, the drive writes it
+// once more before it stores the terminal state, so the completed apply still
+// records that its revert was skipped.
+func TestGRPCClient_RecordsAcceptedSkipRevertBeforeSettling(t *testing.T) {
+	server := &capturingTernServer{
+		progressState:    ternv1.State_STATE_COMPLETED,
+		progressStateSet: true,
+		progressTables: []*ternv1.TableProgress{{
+			Namespace: "default", TableName: "users", Status: state.Task.Completed, PercentComplete: 100,
+		}},
+	}
+	client, cleanup := testCapturingGRPCClient(t, server)
+	defer cleanup()
+	apply := &storage.Apply{
+		ID: 1, ApplyIdentifier: "apply-skiprevert-settles",
+		Database: "testdb", DatabaseType: storage.DatabaseTypeVitess,
+		Environment: "staging", Engine: storage.EnginePlanetScale,
+		ExternalID: "remote-skiprevert-settles", State: state.Apply.RevertWindow,
+	}
+	completedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
+	controlRequests := &testControlRequestStore{requests: []*storage.ApplyControlRequest{{
+		ApplyID: apply.ID, Operation: storage.ControlOperationSkipRevert,
+		Status: storage.ControlRequestCompleted, RequestedBy: "cli:alice", CompletedAt: &completedAt,
+	}}}
+	stored := *apply
+	applies := &mockApplyStore{apply: &stored, failRevertSkippedWrites: 1}
+	task := &storage.Task{ID: 1, TaskIdentifier: "task-users", ApplyID: apply.ID, Namespace: "default", TableName: "users", State: state.Task.RevertWindow}
+	client.storage = &mockStorage{applies: applies, tasks: &mockTaskStore{tasks: []*storage.Task{task}}, logs: &mockApplyLogStore{}, controlRequests: controlRequests}
+
+	require.NoError(t, client.pollForCompletion(t.Context(), apply, false, wholeApplyTaskScope(), false))
+	assert.Equal(t, state.Apply.Completed, apply.State)
+	assert.Equal(t, 2, applies.revertSkippedWrites, "the poll's write fails and the drive writes once more before settling")
+	require.NotNil(t, applies.revertSkippedAt, "the completed apply records the accepted skip")
+	assert.True(t, completedAt.Equal(*applies.revertSkippedAt), "the record keeps the time the skip was accepted")
 }
 
 // The set reports an operation pending when any request for it is in the

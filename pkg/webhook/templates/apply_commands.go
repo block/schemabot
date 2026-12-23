@@ -119,7 +119,7 @@ func RenderPRCommandNotAuthorized(data ActorAuthorizationCommentData) string {
 	hasOthers := len(data.OtherPrincipals) > 0
 	switch {
 	case hasOperators:
-		fmt.Fprintf(&sb, "**Operators of `%s`** — members of these teams, or these users, can run it:\n", data.Database)
+		fmt.Fprintf(&sb, "**Operators of `%s`** can run it:\n", data.Database)
 		writeMentionList(&sb, data.OperatorPrincipals)
 		if hasOthers {
 			sb.WriteString("\n**Other authorized teams and users**:\n")
@@ -127,7 +127,7 @@ func RenderPRCommandNotAuthorized(data ActorAuthorizationCommentData) string {
 		}
 		writeAskPrincipalsGuidance(&sb, data.OperatorPrincipals, data.OtherPrincipals)
 	case hasOthers:
-		sb.WriteString("**Who can run this command** — members of these teams, or these users:\n")
+		sb.WriteString("**Who can run this command**:\n")
 		writeMentionList(&sb, data.OtherPrincipals)
 		writeAskPrincipalsGuidance(&sb, data.OtherPrincipals)
 	case data.RepoOrgWithoutTeams != "":
@@ -229,7 +229,7 @@ func renderUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBudget) st
 	writePlanMetadata(&sb, data)
 	writePlanAttribution(&sb, data)
 	sb.WriteString("\n")
-	writePlanFreezes(&sb, data.Environment, data.Freezes)
+	writeInEffectFreezes(&sb, data.Environment, data.Freezes)
 
 	// Count and show changes, every target's when the apply runs them.
 	summary := data
@@ -259,6 +259,7 @@ func renderUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBudget) st
 		writeLintViolations(&sb, data.LintViolations)
 	}
 	writeRelatedGuidance(&sb, data.disclosesEverySeverity())
+	writeUpcomingFreezes(&sb, data.Environment, data.Freezes)
 
 	applyCmd := appendNarrowingFlags(appendDatabaseFlag(fmt.Sprintf("schemabot apply -e %s", data.Environment), data.ScopedDatabase), data.Target, data.Shards)
 	if data.Tenant != "" {
@@ -1028,7 +1029,7 @@ func RenderApplyBlockedByNonPassingChecks(environment string, notPassing []Block
 		// one non-passing check has been identified. Render a generic message
 		// rather than an empty Markdown table with column headers but no rows.
 		sb.WriteString("Cannot apply while PR checks are not passing.\n\n")
-		sb.WriteString("Get the checks passing — fix failures and re-run cancelled or stale checks — then retry:\n")
+		sb.WriteString("Fix the failing checks and re-run any cancelled or stale ones, then retry:\n")
 		fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", environment)
 		return sb.String()
 	}
@@ -1038,7 +1039,7 @@ func RenderApplyBlockedByNonPassingChecks(environment string, notPassing []Block
 	for _, f := range notPassing {
 		fmt.Fprintf(&sb, "| %s | %s |\n", inlineCodeCell(f.Name), f.State)
 	}
-	sb.WriteString("\nGet the checks passing — fix failures and re-run cancelled or stale checks — then retry:\n")
+	sb.WriteString("\nFix the failing checks and re-run any cancelled or stale ones, then retry:\n")
 	fmt.Fprintf(&sb, "```\nschemabot apply -e %s\n```\n", environment)
 
 	return offerSupportChannel(sb.String())
@@ -1230,7 +1231,7 @@ func RenderApplyBlockedByUntrustedPriorEnvCheck(priorEnv, checkName string, untr
 	fmt.Fprintf(&sb, "SchemaBot only verifies `%s` through check runs created by trusted SchemaBot deployment Apps.\n\n", priorEnv)
 	sb.WriteString("### Next steps\n")
 	fmt.Fprintf(&sb, "- If the App above is the SchemaBot deployment that owns `%s`, an operator must add its slug to `github.trusted-check-app-slugs` in this deployment's server config.\n", priorEnv)
-	sb.WriteString("- If you do not recognize the App, do not trust it — the check may be impersonating SchemaBot.\n\n")
+	sb.WriteString("- If you do not recognize the App, do not trust it. The check may be impersonating SchemaBot.\n\n")
 	fmt.Fprintf(&sb, "Re-running `schemabot plan -e %s` will not resolve this.\n", priorEnv)
 
 	return offerSupportChannel(sb.String())
