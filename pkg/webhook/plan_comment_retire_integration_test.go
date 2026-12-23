@@ -283,41 +283,45 @@ func createRunningApplyForHead(t *testing.T, st storage.Storage, repo string, pr
 // databaseType.
 func createRunningApplyOfType(t *testing.T, st storage.Storage, repo string, pr int, database, databaseType, environment, headSHA string) {
 	t.Helper()
+	createRunningApply(t, st, &storage.Apply{
+		Repository: repo, PullRequest: pr, Database: database, DatabaseType: databaseType, Environment: environment,
+	}, headSHA)
+}
+
+// createRunningApply records a plan for headSHA and stores apply as a running
+// apply of it, keeping the PR, database, environment and recorded plan
+// comment the caller set on apply.
+func createRunningApply(t *testing.T, st storage.Storage, apply *storage.Apply, headSHA string) {
+	t.Helper()
 	ctx := t.Context()
 
 	planID, err := st.Plans().Create(ctx, &storage.Plan{
-		PlanIdentifier: fmt.Sprintf("plan_%s_%s", database, headSHA),
-		Database:       database,
-		DatabaseType:   databaseType,
-		Repository:     repo,
-		PullRequest:    pr,
-		Environment:    environment,
+		PlanIdentifier: fmt.Sprintf("plan_%s_%s", apply.Database, headSHA),
+		Database:       apply.Database,
+		DatabaseType:   apply.DatabaseType,
+		Repository:     apply.Repository,
+		PullRequest:    apply.PullRequest,
+		Environment:    apply.Environment,
 		HeadSHA:        headSHA,
 		CreatedAt:      time.Now(),
 	})
 	require.NoError(t, err)
 	lock := &storage.Lock{
-		DatabaseName: database,
-		DatabaseType: databaseType,
-		Repository:   repo,
-		PullRequest:  pr,
-		Owner:        fmt.Sprintf("%s#%d", repo, pr),
+		DatabaseName: apply.Database,
+		DatabaseType: apply.DatabaseType,
+		Repository:   apply.Repository,
+		PullRequest:  apply.PullRequest,
+		Owner:        fmt.Sprintf("%s#%d", apply.Repository, apply.PullRequest),
 	}
 	require.NoError(t, st.Locks().Acquire(ctx, lock))
-	lock, err = st.Locks().Get(ctx, database, databaseType)
+	lock, err = st.Locks().Get(ctx, apply.Database, apply.DatabaseType)
 	require.NoError(t, err)
-	_, err = st.Applies().Create(ctx, &storage.Apply{
-		ApplyIdentifier: fmt.Sprintf("apply_%s_%s", database, headSHA),
-		LockID:          lock.ID,
-		PlanID:          planID,
-		Database:        database,
-		DatabaseType:    databaseType,
-		Repository:      repo,
-		PullRequest:     pr,
-		Environment:     environment,
-		Engine:          "spirit",
-		State:           state.Apply.Running,
-	})
+	apply.ApplyIdentifier = fmt.Sprintf("apply_%s_%s", apply.Database, headSHA)
+	apply.LockID = lock.ID
+	apply.PlanID = planID
+	apply.Engine = "spirit"
+	apply.State = state.Apply.Running
+	_, err = st.Applies().Create(ctx, apply)
 	require.NoError(t, err)
 }
 
@@ -896,6 +900,118 @@ func TestPlanCommentAnApplyDidNotRelyOnIsStillDeleted(t *testing.T) {
 			"the apply relied on the shaB comment, minimized since, so the shaA comment is still deleted")
 		assert.Equal(t, []string{"IC_node1002"}, fake.minimizedNodes())
 		assert.Equal(t, []string{"shaD"}, unretiredHeads(t, st, repo, 42, "retired_orders", "mysql"))
+	})
+}
+
+// twoVisiblePlanComments is a PR whose database shows two staging plan
+// comments: one at shaA, and one at shaB whose sweep failed to delete the
+// shaA comment, so both stay on the PR.
+type twoVisiblePlanComments struct {
+	h            *Handler
+	st           storage.Storage
+	fake         *planCommentFakeGitHub
+	shaA, shaB   int64
+	databaseSlot planCommentDatabase
+}
+
+// postTwoVisiblePlanComments posts the two comments of a
+// twoVisiblePlanComments on a fresh handler and records their storage IDs.
+func postTwoVisiblePlanComments(t *testing.T, repo, database string) *twoVisiblePlanComments {
+	t.Helper()
+	h, st, fake := setupPlanCommentHandler(t, repo, true)
+	slot := planCommentSlot{Database: database, DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "shaA"}
+	fake.setCurrentHead("shaA")
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaA")
+	fake.setDeleteFails(1001, true)
+	slot.HeadSHA = "shaB"
+	fake.setCurrentHead("shaB")
+	h.postTrackedPlanComment(repo, 42, 12345, slot, "plan at shaB")
+	fake.setDeleteFails(1001, false)
+
+	comments, err := st.PlanComments().ListUnretiredForSlot(t.Context(), repo, 42, database, "mysql")
+	require.NoError(t, err)
+	require.Len(t, comments, 2, "the injected failure leaves the shaA comment on the PR")
+	return &twoVisiblePlanComments{
+		h: h, st: st, fake: fake,
+		shaA: comments[0].ID, shaB: comments[1].ID,
+		databaseSlot: planCommentDatabase{planCommentPR: planCommentPR{repo: repo, pr: 42}, database: database, databaseType: "mysql"},
+	}
+}
+
+// createStagingApply stores a running staging apply at shaB2 that recorded
+// planCommentID, zero for none.
+func (p *twoVisiblePlanComments) createStagingApply(t *testing.T, planCommentID int64) {
+	t.Helper()
+	createRunningApply(t, p.st, &storage.Apply{
+		Repository: p.databaseSlot.repo, PullRequest: 42, Database: p.databaseSlot.database, DatabaseType: "mysql", Environment: "staging",
+		PlanCommentID: planCommentID,
+	}, "shaB2")
+}
+
+// postAtShaC posts the staging plan comment at shaC that supersedes both.
+func (p *twoVisiblePlanComments) postAtShaC() {
+	p.fake.setCurrentHead("shaC")
+	p.h.postTrackedPlanComment(p.databaseSlot.repo, 42, 12345, planCommentSlot{
+		Database: p.databaseSlot.database, DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "shaC",
+	}, "plan at shaC")
+}
+
+// An apply records the plan comment the PR showed when it was made, and
+// clean-up follows that record even where recorded times point at another
+// comment. Comments at shaA and shaB are both on the PR, and an apply at
+// shaB2 runs before a comment at shaC supersedes them both. An apply that
+// recorded no comment, as an older release made, is still judged by recorded
+// times.
+func TestPlanCommentCleanupFollowsThePlanCommentTheApplyRecorded(t *testing.T) {
+	t.Run("the apply recorded the older comment though the newer one was recorded first", func(t *testing.T) {
+		// The apply read the PR's comments before the shaB comment was
+		// recorded, so it acted on the shaA comment, but recorded times put
+		// the shaB comment on the PR first.
+		const repo = "org/plan-retire-recorded-older-comment"
+		p := postTwoVisiblePlanComments(t, repo, "recorded_orders")
+		backdatePlanComments(t, repo)
+		p.createStagingApply(t, p.shaA)
+
+		p.postAtShaC()
+
+		assert.Equal(t, []string{"IC_node1001"}, p.fake.minimizedNodes(), "the shaA comment the apply recorded is minimized")
+		assert.Equal(t, []int64{1002}, p.fake.deletedCommentIDs(), "the apply did not act on the shaB comment")
+	})
+
+	t.Run("the apply recorded the newer comment though recorded times put it after the apply", func(t *testing.T) {
+		const repo = "org/plan-retire-recorded-newer-comment"
+		p := postTwoVisiblePlanComments(t, repo, "recorded_late_orders")
+		p.fake.setCurrentHead("shaB2")
+		recorded := p.h.planCommentAppliedFrom(t.Context(), p.databaseSlot, "staging")
+		require.Equal(t, p.shaB, recorded, "an apply acts on the newest comment covering its environment")
+		p.createStagingApply(t, recorded)
+		backdatePlanComments(t, repo)
+		shiftRecordedTimes(t, repo, "UPDATE plan_comments SET created_at = created_at + INTERVAL 2 MINUTE WHERE repository = ? AND github_comment_id = 1002")
+
+		p.postAtShaC()
+
+		assert.Equal(t, []string{"IC_node1002"}, p.fake.minimizedNodes(), "the shaB comment the apply recorded is minimized")
+		assert.Equal(t, []int64{1001}, p.fake.deletedCommentIDs(), "the apply did not act on the shaA comment")
+	})
+
+	t.Run("an apply that recorded no comment is judged by recorded times", func(t *testing.T) {
+		const repo = "org/plan-retire-unrecorded-comment"
+		p := postTwoVisiblePlanComments(t, repo, "unrecorded_orders")
+		backdatePlanComments(t, repo)
+		p.createStagingApply(t, 0)
+
+		p.postAtShaC()
+
+		assert.Equal(t, []string{"IC_node1002"}, p.fake.minimizedNodes(),
+			"recorded times put the shaB comment on the PR before the apply, so the apply relied on it")
+		assert.Equal(t, []int64{1001}, p.fake.deletedCommentIDs())
+	})
+
+	t.Run("an apply made while the PR shows no comment for its environment records none", func(t *testing.T) {
+		p := postTwoVisiblePlanComments(t, "org/plan-retire-no-comment-to-record", "uncovered_orders")
+
+		recorded := p.h.planCommentAppliedFrom(t.Context(), p.databaseSlot, "production")
+		assert.Zero(t, recorded, "no comment on the PR covers production")
 	})
 }
 

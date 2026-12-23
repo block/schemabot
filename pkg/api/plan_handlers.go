@@ -787,6 +787,12 @@ type ApplyRequest struct {
 	// change the primary plan does not carry: no other caller confirms them.
 	// Direct API callers cannot assert it through JSON.
 	ConfirmedMemberWork bool `json:"-"`
+	// PlanCommentID is set only by a pull request apply: it names the plan
+	// comment the PR showed for the plan's database and environment when the
+	// apply was made, by its storage ID, and is recorded on the apply (see
+	// storage.Apply.PlanCommentID). Zero records none. Direct API callers
+	// cannot set it through JSON.
+	PlanCommentID int64 `json:"-"`
 }
 
 // handlePlan handles POST /api/plan requests.
@@ -3182,6 +3188,7 @@ func (s *Service) createStoredApply(
 		LockID:                lockID,
 		ExpectedLockOwner:     req.ExpectedLockOwner,
 		ExpectedPendingPlanID: req.ExpectedPendingPlanID,
+		PlanCommentID:         req.PlanCommentID,
 		PlanID:                plan.ID,
 		Database:              plan.Database,
 		DatabaseType:          plan.DatabaseType,

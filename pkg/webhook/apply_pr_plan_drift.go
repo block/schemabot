@@ -93,6 +93,30 @@ func (h *Handler) visiblePlanCommentCovering(ctx context.Context, current *stora
 	return nil, nil
 }
 
+// planCommentAppliedFrom returns the storage ID of the plan comment the PR
+// shows for the database and environment as the apply is made, which is the
+// comment the apply acts on, so plan comment clean-up reads it from the apply
+// instead of working it out from recorded times. It returns 0 when the PR
+// shows no such comment or it cannot be read: the apply then records none,
+// and clean-up falls back to recorded times, as for an apply an older release
+// made.
+func (h *Handler) planCommentAppliedFrom(ctx context.Context, slot planCommentDatabase, environment string) int64 {
+	comment, err := h.visiblePlanCommentCovering(ctx, &storage.Plan{
+		Repository: slot.repo, PullRequest: slot.pr,
+		Database: slot.database, DatabaseType: slot.databaseType, Environment: environment,
+	})
+	if err != nil {
+		h.logger.Warn("could not read the plan comment this apply acts on; the apply records none, and plan comment clean-up falls back to recorded times for it",
+			"repo", slot.repo, "pr", slot.pr, "database", slot.database,
+			"database_type", slot.databaseType, "environment", environment, "error", err)
+		return 0
+	}
+	if comment == nil {
+		return 0
+	}
+	return comment.ID
+}
+
 // lastPostedPlanOfChange returns, of the plans, the one whose comment began
 // posting last among those showing the same change as current, or nil.
 func lastPostedPlanOfChange(plans []*storage.Plan, current *storage.Plan) *storage.Plan {

@@ -644,6 +644,34 @@ func (h *Handler) planCommentIsActioned(ctx context.Context, evidence *planComme
 // PR showed is the newest comment of the database, neither minimized nor
 // deleted, whose environments include the apply's.
 //
+// An apply records that comment when it is made (storage.Apply.PlanCommentID),
+// and that record decides: such an apply relied on this comment exactly when
+// it recorded this comment. Only an apply that recorded none, such as one an
+// older release made, is judged by recorded times
+// (applyThatReliedOnPlanCommentByTime).
+func (h *Handler) applyThatReliedOnPlanComment(ctx context.Context, evidence *planCommentApplyEvidence, prior *storage.PlanComment) (*storage.Apply, error) {
+	applies, err := evidence.appliesOf(ctx, h.service.Storage().Applies(), prior)
+	if err != nil {
+		return nil, err
+	}
+	var unrecorded []*storage.Apply
+	for _, apply := range applies {
+		recorded := apply.PlanCommentID != 0
+		if recorded && apply.PlanCommentID == prior.ID {
+			return apply, nil
+		}
+		if !recorded && applyTargetsPlanCommentScope(apply, prior) {
+			unrecorded = append(unrecorded, apply)
+		}
+	}
+	return h.applyThatReliedOnPlanCommentByTime(ctx, evidence, prior, unrecorded)
+}
+
+// applyThatReliedOnPlanCommentByTime judges candidates, the applies of the
+// comment's database in an environment it covers that recorded no plan
+// comment, by recorded times. It returns one made while the comment was the
+// plan the PR showed, or nil when there is none.
+//
 // Recorded times only bound the real ones, so each comparison leans toward
 // keeping the comment. The comment is visible now, so it was visible when the
 // apply was made, and it counts as posted by the time its first plan began
@@ -651,17 +679,7 @@ func (h *Handler) planCommentIsActioned(ctx context.Context, evidence *planComme
 // covering the same environment was surely on the PR when the apply was made
 // (newerPlanCommentShownAtApply). Timestamps carry whole seconds on some
 // storage engines, so every tie counts toward keeping the comment.
-func (h *Handler) applyThatReliedOnPlanComment(ctx context.Context, evidence *planCommentApplyEvidence, prior *storage.PlanComment) (*storage.Apply, error) {
-	applies, err := evidence.appliesOf(ctx, h.service.Storage().Applies(), prior)
-	if err != nil {
-		return nil, err
-	}
-	var candidates []*storage.Apply
-	for _, apply := range applies {
-		if applyTargetsPlanCommentScope(apply, prior) {
-			candidates = append(candidates, apply)
-		}
-	}
+func (h *Handler) applyThatReliedOnPlanCommentByTime(ctx context.Context, evidence *planCommentApplyEvidence, prior *storage.PlanComment, candidates []*storage.Apply) (*storage.Apply, error) {
 	if len(candidates) == 0 {
 		return nil, nil
 	}

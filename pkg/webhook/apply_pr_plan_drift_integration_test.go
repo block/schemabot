@@ -198,17 +198,24 @@ func (f *prPlanDriftFixture) pushWithoutSchemaChange(t *testing.T) {
 
 // The PR shows a plan of its head, then a push changes no schema file, and
 // the database is left as it was. An automatic apply of the new head plans
-// what the PR's comment shows, so it runs without waiting for apply-confirm.
+// what the PR's comment shows, so it runs without waiting for apply-confirm,
+// and the apply records that comment as the one it acted on.
 func TestE2EAutomaticApplyRunsWhenThePlanCommentOfAnEarlierHeadStillMatches(t *testing.T) {
 	f := newPRPlanDriftFixture(t, "webhook_apply_pr_plan_carried_same")
 
 	planned := f.run("schemabot plan -e staging", "the PR's plan comment")
 	require.Contains(t, planned, "idx_actor_id", "the PR's plan shows the index it adds")
+	visible, err := f.svc.Storage().PlanComments().ListUnretiredForSlot(t.Context(), "octocat/hello-world", 1, f.dbName, storage.DatabaseTypeMySQL)
+	require.NoError(t, err)
+	require.NotEmpty(t, visible)
 	f.pushWithoutSchemaChange(t)
 
 	applied := f.run("schemabot apply -e staging", "the apply comment")
 	assert.Contains(t, applied, "**Applying now**", "the apply runs the plan the PR showed")
 	assert.NotContains(t, applied, "Confirmation required")
+	awaitApplyOn(t, f.svc, f.result, f.dbName, func(apply *storage.Apply) bool {
+		return apply.PlanCommentID == visible[len(visible)-1].ID
+	}, "the apply records the plan comment the PR showed")
 }
 
 // planCommentFailureStorage fails recording a posted plan comment while
