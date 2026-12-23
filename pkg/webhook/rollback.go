@@ -72,10 +72,14 @@ const (
 // The command's own terminal answers go out through postTerminalAnswer. Under
 // the durable driver, an answer GitHub fails to take for a reason that may
 // clear returns retry=true wrapping errAnswerNotPosted, and the re-drive runs
-// the command again to the same answer. That re-run is safe because each
-// answer that follows a lock the command took is posted after the command
-// released that lock, and a plan the command stored but never pinned cannot
-// be confirmed.
+// the command again. Most answers come before the command reads the lock, so
+// the re-run reaches the same answer. An answer that says the lock changed
+// while the command planned is different: a re-run would read the newer lock
+// as its starting point and pin over it. So that answer is posted only after
+// the delivery records the plan the command never pinned, and the re-drive
+// resumes from that record and answers without writing the lock. An answer
+// that follows a lock the command took is posted after the command released
+// it, and a plan the command stored but never pinned cannot be confirmed.
 //
 // The parent context scopes the command beyond its own timeout: the
 // request path passes context.Background(), while the durable driver
@@ -371,16 +375,18 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 			h.logger.Info("rollback plan not pinned: the lock was released or pinned to another plan while the rollback was planning; nothing was pinned",
 				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planResp.PlanID, "observed_pending_plan_id", observedPin)...)
 			h.logRollbackLockReleaseFailure(repo, pr, database, dbType, lockOwner, releaseErr)
-			return h.postTerminalAnswer(repo, pr, installationID, result, h.commandErrorBody(action.Rollback, environment, requestedBy,
-				rollbackCommandOutOfDateMessage(applyID, database, environment, h.deploymentTenant())))
+			return h.answerUnpinnedRollback(ctx, repo, pr, installationID, result, apply, planResp.PlanID, lockOwner,
+				h.commandErrorBody(action.Rollback, environment, requestedBy, rollbackCommandOutOfDateMessage(applyID, database, environment, h.deploymentTenant())))
 		}
 		h.logRollbackLockWriteFailure("pin rollback plan on lock", apply, err, "plan_id", planResp.PlanID)
 		message := rollbackLockFailureMessage(err, database, "save the rollback plan on the lock for "+ui.CodeSpan(database))
 		if errors.Is(err, storage.ErrLockHeld) {
 			// Another command holds the lock now. The refusal is the
-			// command's answer, so a durable driver must not re-drive it.
+			// command's answer: a re-drive that planned again could take the
+			// lock once that command released it, so it answers from the
+			// recorded plan instead.
 			h.logRollbackLockReleaseFailure(repo, pr, database, dbType, lockOwner, releaseErr)
-			return h.postTerminalAnswer(repo, pr, installationID, result,
+			return h.answerUnpinnedRollback(ctx, repo, pr, installationID, result, apply, planResp.PlanID, lockOwner,
 				h.commandErrorBody(action.Rollback, environment, requestedBy, message))
 		}
 		h.postRollbackRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments, message)
@@ -460,9 +466,11 @@ func (h *Handler) postPinnedRollbackPlan(ctx context.Context, repo string, pr in
 	if !stillPinned {
 		h.logger.Info("rollback plan comment not posted: the lock no longer pins this plan, so it is answered as out of date and the lock is left as it is",
 			append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID)...)
-		h.postCommandError(repo, pr, installationID, action.Rollback, apply.Environment, requestedBy,
-			rollbackCommandOutOfDateMessage(apply.ApplyIdentifier, apply.Database, apply.Environment, h.deploymentTenant()))
-		return false, nil
+		// A durable delivery recorded this plan before the post, so a re-drive
+		// takes the resume path, finds the pin gone, and answers the same way
+		// without writing the lock.
+		return h.postTerminalAnswer(repo, pr, installationID, result, h.commandErrorBody(action.Rollback, apply.Environment, requestedBy,
+			rollbackCommandOutOfDateMessage(apply.ApplyIdentifier, apply.Database, apply.Environment, h.deploymentTenant())))
 	}
 	commentID, err := h.postCommentReportingID(repo, pr, installationID, body)
 	if err != nil {
@@ -555,6 +563,31 @@ func rollbackCommandOutOfDateMessage(applyID, database, environment, tenant stri
 	return fmt.Sprintf("The rollback plan this command made for %s in %s is no longer the pending rollback: the lock was released, another command pinned another plan, or its plan comment could not be posted. Nothing was changed. Comment %s to make a fresh rollback plan.",
 		ui.CodeSpan(database), ui.CodeSpan(environment),
 		ui.CodeSpan(templates.TenantCommand("schemabot "+action.Rollback+" "+applyID, environment, tenant)))
+}
+
+// answerUnpinnedRollback posts the answer to a rollback whose plan could not
+// be pinned because the lock changed while it planned: an operator released
+// it, another command pinned another plan, or another owner holds it. A
+// re-drive that planned again would read that newer lock as its own starting
+// point and pin over it, so a durable delivery first records the plan it
+// never pinned. The re-drive then takes the resume path, finds the plan is
+// not the pending rollback, and answers that it is out of date without
+// writing the lock. When the record cannot be written, the answer is posted
+// once and the delivery completes, since a re-drive without the record would
+// reopen the same window.
+func (h *Handler) answerUnpinnedRollback(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, apply *storage.Apply, planID, lockOwner, body string) (bool, error) {
+	if delivery := result.Delivery; delivery != nil {
+		if err := h.webhookEventStore().RecordCommandPlan(ctx, delivery.ID, delivery.LeaseToken, storage.WebhookCommandPlan{
+			PlanID:    planID,
+			LockOwner: lockOwner,
+		}); err != nil {
+			h.logger.Error("failed to record the unpinned rollback plan on the delivery; posting its answer once, with no re-drive if the post fails, so a later attempt cannot pin over the lock that changed",
+				append(apply.LogAttrs(), "command", action.Rollback, "plan_id", planID, "delivery_id", delivery.DeliveryID, "error", err)...)
+			h.postComment(repo, pr, installationID, body)
+			return false, nil
+		}
+	}
+	return h.postTerminalAnswer(repo, pr, installationID, result, body)
 }
 
 // rollbackPinIntact reports whether the live lock still pins the rollback
