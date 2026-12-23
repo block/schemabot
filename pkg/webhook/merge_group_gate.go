@@ -1,0 +1,199 @@
+package webhook
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/block/schemabot/pkg/checkstate"
+	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/storage"
+)
+
+// mergeGroup is the part of a merge_group delivery that decides its check: the
+// repository, the merge group's head commit, and the full ref that names the
+// queued pull request the group was built for.
+type mergeGroup struct {
+	repo, headSHA, headRef string
+}
+
+// queuedPullRequest is the pull request a merge group was built for and its
+// stored check rows. number is 0 when the group's ref names no pull request.
+type queuedPullRequest struct {
+	repo   string
+	number int
+	rows   []*storage.Check
+}
+
+// mergeGroupVerdict is what a queued pull request's stored check state says
+// about the merge group built for it. It carries no GitHub types: the decision
+// reads stored rows only, and postMergeGroupChecks turns it into a Check Run.
+type mergeGroupVerdict struct {
+	passes  bool
+	title   string
+	summary string
+}
+
+// postMergeGroupChecks publishes, on the merge group's head commit, the outcome
+// the PR-head aggregate fold gives the pull request the group was built for
+// (MG-1, MG-6). It reads that pull request's stored check state once and adds
+// no GitHub request beyond the environment coverage reads and the Check Run
+// lookup and write the merge group check always made.
+//
+// The group's head_ref names the queued pull request. Each queued pull request
+// has its own merge group, built on the groups ahead of it, so the pull request
+// the ref names is the one whose state this group's check reports. A ref that
+// names no pull request fails the check closed: with the pull request unknown,
+// nothing shows its state is safe to merge.
+//
+// A check that does not pass is published as completed and failing. Nothing
+// updates a merge group's check after this delivery, so an in-progress run
+// would hold the queue until its timeout, while a failing run ejects the entry
+// at once and its summary says what to fix before queueing the pull request
+// again.
+func (h *Handler) postMergeGroupChecks(ctx context.Context, client *ghclient.InstallationClient, group mergeGroup) error {
+	operation := mergeGroupCheckContent().operation
+	targets, err := h.passingAggregateCheckTargets(ctx, client, group.repo, group.headSHA, operation)
+	if err != nil {
+		return err
+	}
+	queued, err := h.loadQueuedPullRequest(ctx, group)
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
+		verdict := h.mergeGroupVerdictFor(ctx, queued, target)
+		h.logger.Info("merge group verdict from stored check state",
+			"repo", group.repo, "pr", queued.number, "head_sha", group.headSHA, "check_name", target.name,
+			"environment", target.environment, "passes", verdict.passes)
+		write := aggregateHeadWrite{
+			repo: group.repo, headSHA: group.headSHA, operation: operation,
+			target: target, opts: mergeGroupCheckRunOptions(target, verdict),
+		}
+		if err := h.publishAggregateOnHead(ctx, client, write); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// loadQueuedPullRequest reads the stored check rows of the pull request the
+// merge group's head_ref names. A ref that names none loads nothing and
+// returns number 0, which the verdict fails closed on. A failed read is an
+// error, so no check is published on state SchemaBot could not read.
+func (h *Handler) loadQueuedPullRequest(ctx context.Context, group mergeGroup) (queuedPullRequest, error) {
+	number := ghclient.MergeQueuePRFromRef(group.headRef)
+	if number == 0 {
+		h.logger.Warn("merge_group head_ref names no pull request; the merge group check will fail closed",
+			"repo", group.repo, "head_sha", group.headSHA, "head_ref", group.headRef)
+		return queuedPullRequest{repo: group.repo}, nil
+	}
+	rows, err := h.service.Storage().Checks().GetByPR(ctx, group.repo, number)
+	if err != nil {
+		return queuedPullRequest{}, fmt.Errorf("read stored check state of queued %s#%d for merge group %s: %w", group.repo, number, group.headSHA, err)
+	}
+	return queuedPullRequest{repo: group.repo, number: number, rows: rows}, nil
+}
+
+// mergeGroupVerdictFor decides whether the queued pull request, from its stored
+// rows, may pass target's check.
+//
+// The check passes only when the pull request's stored aggregate for the
+// environment is a completed success with no guard block, and the
+// per-database rows still fold to a success on the commit that aggregate was
+// published for. Either alone could be stale: the aggregate is the last
+// published fold, which can lag a row changed since, and the rows alone leave
+// out participant results the aggregate folded in.
+func (h *Handler) mergeGroupVerdictFor(ctx context.Context, queued queuedPullRequest, target aggregateCheckTarget) mergeGroupVerdict {
+	pr := queued.number
+	if pr == 0 {
+		return blockedMergeGroupVerdict("SchemaBot cannot tell which pull request this merge group was built for.\n\n" +
+			"Remove the pull request from the merge queue and add it again. If this keeps happening, the SchemaBot server log records the merge group ref it received.")
+	}
+	aggregate := storedAggregateForEnvironment(queued.rows, target.environment)
+	if aggregate == nil {
+		return blockedMergeGroupVerdict(fmt.Sprintf("SchemaBot has no stored check state for pull request #%d.\n\n"+
+			"Push a commit to the pull request, or run `schemabot checks backfill %s --pr %d`, so SchemaBot records its check state, then add it to the merge queue again.",
+			pr, queued.repo, pr))
+	}
+	tenant := h.deploymentTenant()
+	if guardBlockHoldsAggregate(aggregate) {
+		return diagnosedMergeGroupVerdict(pr, checkstate.Diagnose(aggregate, aggregate.HeadSHA, nil, "", tenant))
+	}
+	contributions, _, stopped, conclusion, status := h.aggregateOutcome(ctx, queued.repo, pr, aggregate.HeadSHA, perDatabaseRowsForEnvironment(queued.rows, target.environment))
+	if !isPassingOutcome(status, conclusion) {
+		title, summary := aggregateSummary(contributions, conclusion, stopped, nil, tenant)
+		return blockedMergeGroupVerdict(fmt.Sprintf("SchemaBot's check on pull request #%d is not passing: %s.\n\n%s\n\n"+
+			"Resolve this on the pull request, then add it to the merge queue again.", pr, title, summary))
+	}
+	if !isPassingOutcome(aggregate.Status, aggregate.Conclusion) {
+		return diagnosedMergeGroupVerdict(pr, checkstate.Diagnose(aggregate, aggregate.HeadSHA, nil, "", tenant))
+	}
+	return mergeGroupVerdict{
+		passes:  true,
+		title:   mergeGroupCheckContent().title,
+		summary: fmt.Sprintf("SchemaBot's check on queued pull request #%d passes, and its stored check state agrees.", pr),
+	}
+}
+
+// diagnosedMergeGroupVerdict blocks the merge group with what a stored row's
+// diagnosis says and the way to clear it.
+func diagnosedMergeGroupVerdict(pr int, d checkstate.Disposition) mergeGroupVerdict {
+	return blockedMergeGroupVerdict(fmt.Sprintf("SchemaBot's check on pull request #%d is not passing. %s\n\n%s Then add the pull request to the merge queue again.",
+		pr, d.Summary, d.Remedy))
+}
+
+// blockedMergeGroupVerdict is a failing merge group check whose summary says
+// what is wrong and what to do.
+func blockedMergeGroupVerdict(summary string) mergeGroupVerdict {
+	if len(summary) > maxCheckRunTextLength {
+		summary = strings.ToValidUTF8(summary[:maxCheckRunTextLength], "")
+	}
+	return mergeGroupVerdict{title: "Queued pull request is not ready to merge", summary: summary}
+}
+
+// storedAggregateForEnvironment returns the stored aggregate row for
+// environment, or nil when the pull request has none.
+func storedAggregateForEnvironment(rows []*storage.Check, environment string) *storage.Check {
+	for _, c := range rows {
+		if isAggregateCheck(c) && c.Environment == environment {
+			return c
+		}
+	}
+	return nil
+}
+
+// perDatabaseRowsForEnvironment returns the per-database rows an environment's
+// aggregate folds. The unscoped aggregate folds every row.
+func perDatabaseRowsForEnvironment(rows []*storage.Check, environment string) []*storage.Check {
+	var perDatabase []*storage.Check
+	for _, c := range rows {
+		if foldsIntoAggregate(c, environment) {
+			perDatabase = append(perDatabase, c)
+		}
+	}
+	return perDatabase
+}
+
+// foldsIntoAggregate reports whether the stored row is a per-database row the
+// environment's aggregate folds.
+func foldsIntoAggregate(c *storage.Check, environment string) bool {
+	if isAggregateCheck(c) {
+		return false
+	}
+	return environment == aggregateSentinel || c.Environment == environment
+}
+
+// mergeGroupCheckRunOptions is the Check Run a verdict publishes for target.
+func mergeGroupCheckRunOptions(target aggregateCheckTarget, verdict mergeGroupVerdict) ghclient.CheckRunOptions {
+	conclusion := checkConclusionFailure
+	if verdict.passes {
+		conclusion = checkConclusionSuccess
+	}
+	return ghclient.CheckRunOptions{
+		Name:       target.name,
+		Status:     checkStatusCompleted,
+		Conclusion: conclusion,
+		Output:     &ghclient.CheckRunOutput{Title: verdict.title, Summary: verdict.summary},
+	}
+}

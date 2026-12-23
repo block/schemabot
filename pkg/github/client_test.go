@@ -1384,6 +1384,27 @@ func TestMergeQueueHeadFromUnexpectedBranchName(t *testing.T) {
 		mergeQueueHeadFrom("heads/gh-readonly-queue/main/pr-x-1a2b", "sha8"))
 }
 
+// The merge_group webhook carries the group's full ref. The pull request
+// number is read from it, including for a base branch with slashes in its
+// name, and any ref that does not name a pull request reads as 0.
+func TestMergeQueuePRFromRef(t *testing.T) {
+	t.Parallel()
+
+	for ref, want := range map[string]int{
+		"refs/heads/gh-readonly-queue/main/pr-412-0a1b2c3d":            412,
+		"refs/heads/gh-readonly-queue/release/2026-11/pr-418-4e5f6a7b": 418,
+		"refs/heads/gh-readonly-queue/main/pr-7-pr-9-feed":             7,
+		"gh-readonly-queue/main/pr-12-abc":                             0,
+		"refs/heads/feature/pr-412-0a1b2c3d":                           0,
+		"refs/heads/gh-readonly-queue/main/group-7":                    0,
+		"refs/heads/gh-readonly-queue/main/pr-x-1a2b":                  0,
+		"refs/heads/gh-readonly-queue/main/pr--5-1a2b":                 0,
+		"": 0,
+	} {
+		assert.Equal(t, want, MergeQueuePRFromRef(ref), ref)
+	}
+}
+
 // A failed listing is an error, never an empty queue, so a caller cannot
 // mistake a GitHub failure for a queue with nothing blocked in it.
 func TestListMergeQueueHeadsReturnsListingFailure(t *testing.T) {

@@ -466,21 +466,55 @@ queue entry would block indefinitely.
 
 | Action | Meaning | SchemaBot behavior |
 | --- | --- | --- |
-| `checks_requested` | A PR entered the merge queue; GitHub asks for checks on the merge-group head SHA. | Publish a passing aggregate check on the merge-group head SHA — one per gated environment, using the same check names as the PR-head aggregates. |
+| `checks_requested` | A PR entered the merge queue; GitHub asks for checks on the merge-group head SHA. | Publish an aggregate check on the merge-group head SHA, one per gated environment, using the same check names as the PR-head aggregates. It passes only when the queued PR's stored check state passes. |
 | `destroyed` | A PR left the merge queue. | Ignored; no check is needed on any commit. |
 
-Publishing a passing check is safe because SchemaBot applies and gates schema
-changes *before* a PR can enter the queue: branch protection already required
-the PR-head check to pass, so the merge group sits strictly downstream of an
-already-completed, already-gated apply. A repository SchemaBot does not manage,
-or one with check publishing disabled, gets no merge-group check because its
-check is not required there.
+SchemaBot applies and gates schema changes *before* a PR can enter the queue, and
+branch protection required the PR-head check to pass at that point. That can stop
+being true while the PR waits. Another PR's apply can change the live schema,
+which blocks the queued PR's check state until it is planned again (MG-15). A
+started apply on the queued PR can still be running (MG-6). A result can need
+action. The queue tests only the merge-group commit, so a pass posted without
+looking would let that PR merge.
+
+The `merge_group` payload's `head_ref`
+(`refs/heads/gh-readonly-queue/<base>/pr-<n>-<sha>`) names the queued PR.
+SchemaBot reads that PR's stored check state with `storage.CheckStore.GetByPR`,
+which is a storage read and sends no GitHub request, and publishes the outcome
+the PR-head aggregate would give. For each environment the check passes only
+when the PR's stored aggregate is a completed success with no guard block and
+its per-database rows still fold to a success on the commit that aggregate was
+published for.
+
+| Stored state of the queued PR | Merge-group check |
+| --- | --- |
+| Aggregate and per-database rows pass | Completed, success. |
+| A row blocks, is in progress (a started apply), needs action, or was recorded for another commit | Completed, failure. The summary names what holds the PR and how to clear it. |
+| A guard block holds the aggregate, or the aggregate is not passing | Completed, failure, with the same reading `schemabot checks show` gives. |
+| No stored state for the PR | Completed, failure. The summary says to push a commit or run `schemabot checks backfill <repo> --pr <n>`, then queue the PR again. |
+| `head_ref` names no PR | Completed, failure. The summary says to remove the PR from the queue and add it again. The ref is in the server log. |
+| The stored state cannot be read | Nothing is published and the delivery fails, so it is retried (MG-1). |
+
+A check that does not pass is published as completed and failing, not as in
+progress. Nothing updates a merge-group check after its delivery, so an
+in-progress run would hold the queue until GitHub's checks timeout, while a
+failing run removes the entry at once. Once the PR's own check passes again,
+queue the PR again.
+
+Each queued PR has its own merge group, built on the groups ahead of it, and
+SchemaBot checks only the PR the group's `head_ref` names. A PR ahead whose state
+turned blocking after its own group passed is not seen by the groups behind it.
+Whether GitHub names every PR of a group that merges several PRs together in
+`head_ref` has not been verified. A repository SchemaBot does not manage, or one
+with check publishing disabled, gets no merge-group check because its check is
+not required there.
 
 A `checks_requested` delivery lost during a GitHub or SchemaBot outage leaves
 its merge group without the check, and the queue stalls behind it.
 [`checks backfill`](#backfilling-missing-check-runs) reads the merge queue of
-each repository it sweeps and posts the same passing check on every merge
-group missing one. Before it posts, the server lists the queue again and
+each repository it sweeps and posts a passing check on every merge
+group missing one. Unlike the webhook, the backfill does not read the queued
+PR's stored check state. Before it posts, the server lists the queue again and
 posts only on heads the queue still holds, and it skips the repositories this
 webhook would skip. A `gh-readonly-queue/` branch counts only when GitHub's
 merge queue for its base branch has an entry whose head is that branch's
