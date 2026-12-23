@@ -333,7 +333,9 @@ terminated visibly rather than retried forever or dropped in silence. *Enforced:
 webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` and
 `pkg/webhook/durable_reconcile.go`, backed by the `webhook_events` table
 (`pkg/storage/internal/sqlstore/webhook_events.go`), and for a re-driven command, its row's record
-(`resumeRollbackCommand`, `pkg/webhook/rollback.go`; `resumeApplyCommand`,
+(`resumeRollbackCommand`, `pkg/webhook/rollback.go`, and the delivery lease that a rollback pin's
+withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsumedRollbackPin`,
+`pkg/storage/internal/sqlstore/locks.go`; `resumeApplyCommand`,
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
 `ApplyStore.GetByLockAndPendingPlan`).
 
@@ -588,6 +590,8 @@ repository; and `TestE2EGitHubRequestsDoNotGrowWithNonSchemaFiles`
 one-line edits outside its schema directory and requires the same GitHub requests, with the diff
 served, refused as too large, and naming pure renames. It covers an auto-plan when the PR opens and
 when a push lands, a plan command, and a plan command in a repository whose tree GitHub truncates.
+It also covers the aggregate fold's discovery of the databases the head changes, with every
+environment allowed and scoped by `allowed_environments`.
 The merge gate's re-plan of another open PR decides from stored plans whether to post a plan
 comment (`replanChangedShownPlan` in `pkg/webhook/merge_gate_plan_comment.go`);
 `pkg/webhook/merge_gate_plan_comment_integration_test.go` pins the requests a comment adds and
@@ -1354,7 +1358,8 @@ check on every lease-scoped storage write
 (`pkg/storage/internal/sqlstore/applies.go`, `pkg/storage/internal/sqlstore/apply_operations.go`,
 `pkg/storage/internal/sqlstore/tasks.go`, `pkg/storage/internal/sqlstore/apply_comments.go`,
 `pkg/storage/internal/sqlstore/apply_logs.go`, `pkg/storage/internal/sqlstore/checks.go`,
-`pkg/storage/internal/sqlstore/control_requests.go`), and the lease-token match in
+`pkg/storage/internal/sqlstore/control_requests.go`), the delivery lease a rollback pin's
+withdrawal holds (`pkg/storage/internal/sqlstore/locks.go`), and the lease-token match in
 `outcomeWriteLanded` (`pkg/tern/local_apply_failure.go`) before a drive adopts an outcome write
 that returned an error.
 
@@ -3091,9 +3096,10 @@ The strongest invariants are enforced by structure, so regressions fail CI inste
 
 - **GitHub request cost.** An integration test plans the same pull request with one and with
   hundreds of edits outside its schema directory and fails on any GitHub request the second makes
-  that the first does not. It drives the auto-plan on open and on push, the plan command, and the
-  plan command in a repository whose tree GitHub truncates, so a lookup per changed file on those
-  paths fails CI instead of exhausting the rate limit in production (AV-15).
+  that the first does not. It drives the auto-plan on open and on push, the plan command, the
+  plan command in a repository whose tree GitHub truncates, and the aggregate fold, so a lookup
+  per changed file on those paths fails CI instead of exhausting the rate limit in production
+  (AV-15).
 
 - **GitHub App permissions.** A test reads the setup guide's permission tables and fails on any
   permission that existing installs do not already grant unless it is marked optional and names
