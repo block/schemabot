@@ -1534,7 +1534,7 @@ func (h *Handler) restoreApplyLock(ctx context.Context, pin applyLockPin, reason
 		h.logger.Info("kept the PR's lock after the apply was refused: it carried this plan before the command", pin.logAttrs(reason)...)
 		return false, false
 	case found.PendingPlanID == "":
-		cleared, err := h.service.Storage().Locks().ClearPendingPlanID(ctx, pin.database, pin.dbType, pin.owner(), pin.planID)
+		cleared, err := h.service.Storage().Locks().ClearPendingPlanID(ctx, &storage.Lock{DatabaseName: pin.database, DatabaseType: pin.dbType, Owner: pin.owner(), PendingPlanID: pin.planID}, nil)
 		if err != nil {
 			h.logger.Error("failed to withdraw the refused apply's plan from the PR's lock; the lock stays pinned to it", append(pin.logAttrs(reason), "error", err)...)
 			return false, false
