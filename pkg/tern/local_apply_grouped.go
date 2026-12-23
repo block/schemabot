@@ -1611,6 +1611,10 @@ type timeoutStopState struct {
 	// escalated is set once the timeline records a failure that outlived
 	// timeoutStopEscalationAfter.
 	escalated bool
+	// acceptanceLogged is set once the server log says the engine accepted
+	// the stop, so a stop the engine takes several ticks to carry out is not
+	// logged at Info on every tick.
+	acceptanceLogged bool
 }
 
 // reset forgets everything recorded, for when the apply leaves the state whose
@@ -1657,9 +1661,8 @@ func (c *LocalClient) stopForManualActionTimeout(ctx context.Context, eng engine
 	} else {
 		w.logger.Info(fmt.Sprintf("waiting-for-%s timed out, cancelling apply", w.waitingFor),
 			"timeout", waitingForManualActionTimeout)
-		c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelWarn, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
+		w.record.announced = c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelWarn, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
 			fmt.Sprintf("Waiting for %s timed out after %s, cancelling", w.waitingFor, waitingForManualActionTimeout), "", "")
-		w.record.announced = true
 	}
 	result, err := eng.Stop(ctx, controlReq)
 	refusal, refused := controlResultRefusal("stop", result)
@@ -1669,9 +1672,21 @@ func (c *LocalClient) stopForManualActionTimeout(ctx context.Context, eng engine
 	case refused:
 		c.reportTimeoutStopRefusal(ctx, w, refusal)
 	default:
-		w.record.failingSince = time.Time{}
-		w.logger.Info("the engine accepted the stop for the timed-out wait", w.logAttrs()...)
+		reportTimeoutStopAccepted(w)
 	}
+}
+
+// reportTimeoutStopAccepted ends the stop's failure streak and logs the
+// engine's acceptance, at Info the first time and at Debug while the engine
+// is still carrying the stop out.
+func reportTimeoutStopAccepted(w manualWaitTimeout) {
+	w.record.failingSince = time.Time{}
+	if w.record.acceptanceLogged {
+		w.logger.Debug("the engine accepted the stop for the timed-out wait again; it has not stopped yet", w.logAttrs()...)
+		return
+	}
+	w.logger.Info("the engine accepted the stop for the timed-out wait", w.logAttrs()...)
+	w.record.acceptanceLogged = true
 }
 
 // reportTimeoutStopFailure logs a stop of a timed-out wait that failed with an
@@ -1687,9 +1702,8 @@ func (c *LocalClient) reportTimeoutStopFailure(ctx context.Context, w manualWait
 		return
 	}
 	if !w.record.escalated {
-		c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
+		w.record.escalated = c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
 			fmt.Sprintf("Stopping the apply after its wait for %s timed out has failed for %s. SchemaBot keeps retrying every progress tick. See server logs", w.waitingFor, ui.FormatHumanDuration(failingFor.Round(time.Second))), "", "")
-		w.record.escalated = true
 	}
 	w.logger.Error("stopping the apply after its wait timed out has been failing beyond the escalation window; the apply keeps waiting and the drive keeps retrying",
 		w.logAttrs("failing_for", failingFor, "error", stopErr)...)
@@ -1704,9 +1718,8 @@ func (c *LocalClient) reportTimeoutStopRefusal(ctx context.Context, w manualWait
 	if w.record.refusalRecorded {
 		return
 	}
-	c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
+	w.record.refusalRecorded = c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
 		fmt.Sprintf("The engine did not stop the apply after its wait for %s timed out: %s. SchemaBot keeps retrying every progress tick", w.waitingFor, refusal), "", "")
-	w.record.refusalRecorded = true
 }
 
 // autoTriggerCutover fires the engine cutover for a drive that is not

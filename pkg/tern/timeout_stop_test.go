@@ -1,7 +1,11 @@
 package tern
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -164,4 +168,97 @@ func TestTimedOutManualWaitRecordsAgainAfterTheApplyLeavesTheWait(t *testing.T) 
 			assert.Equal(t, 2, countLogMessagesContaining(f.logs.logs, "did not stop the apply"), "the second wait's refusal is recorded")
 		})
 	}
+}
+
+// failFirstAppendStore fails the first write of a timeline event whose
+// message contains failing, and stores every other write.
+type failFirstAppendStore struct {
+	*mockApplyLogStore
+	failing string
+	failed  bool
+}
+
+func (s *failFirstAppendStore) Append(ctx context.Context, log *storage.ApplyLog) error {
+	if !s.failed && strings.Contains(log.Message, s.failing) {
+		s.failed = true
+		return errors.New("append failed")
+	}
+	return s.mockApplyLogStore.Append(ctx, log)
+}
+
+// A timeline event the drive records once is written again at the next tick
+// when its first write fails, so a storage error does not lose it for the
+// rest of the drive claim.
+func TestTimedOutManualWaitRecordsAnEventAgainWhenItsWriteFailed(t *testing.T) {
+	for _, event := range []struct {
+		name      string
+		message   string
+		configure func(*revertWindowTickFixture)
+	}{
+		{
+			name:    "the timeout",
+			message: "timed out after",
+			configure: func(f *revertWindowTickFixture) {
+				f.eng.stopResult = &engine.ControlResult{Accepted: false, Message: "the deploy request is locked"}
+			},
+		},
+		{
+			name:    "the refusal",
+			message: "did not stop the apply",
+			configure: func(f *revertWindowTickFixture) {
+				f.eng.stopResult = &engine.ControlResult{Accepted: false, Message: "the deploy request is locked"}
+			},
+		},
+		{
+			name:    "the escalation",
+			message: "has failed for",
+			configure: func(f *revertWindowTickFixture) {
+				f.eng.stopErr = errors.New("connection reset by peer")
+				f.ps.timeoutStop.failingSince = time.Now().Add(-timeoutStopEscalationAfter - time.Minute)
+			},
+		},
+	} {
+		t.Run(event.name, func(t *testing.T) {
+			f := newTimeoutStopFixture(timeoutStopWaits[1])
+			event.configure(f)
+			f.client.storage.(*exactProgressStorage).logs = &failFirstAppendStore{mockApplyLogStore: f.logs, failing: event.message}
+
+			for range 3 {
+				f.tick(t)
+			}
+
+			assert.Equal(t, 1, countLogMessagesContaining(f.logs.logs, event.message),
+				"the event whose first write failed lands at the next tick, and only once")
+		})
+	}
+}
+
+// An accepted stop ends the stop's failure streak, so an error after it starts
+// a new escalation window instead of escalating at once from the earlier one.
+func TestTimedOutManualWaitAcceptedStopEndsTheFailureStreak(t *testing.T) {
+	f := newTimeoutStopFixture(timeoutStopWaits[1])
+	f.ps.timeoutStop.failingSince = time.Now().Add(-time.Hour)
+
+	f.tick(t) // the engine accepts the stop
+	f.eng.stopErr = errors.New("connection reset by peer")
+	f.tick(t)
+
+	assert.Zero(t, countLogMessagesContaining(f.logs.logs, "has failed for"),
+		"the error after the accepted stop is inside a new escalation window")
+}
+
+// An engine can accept the stop and still report the wait for a few ticks
+// while it carries the stop out. The server log says it accepted the stop at
+// Info once, not on every tick.
+func TestTimedOutManualWaitLogsAnAcceptedStopOnce(t *testing.T) {
+	f := newTimeoutStopFixture(timeoutStopWaits[1])
+	var logs bytes.Buffer
+	f.client.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	for range 3 {
+		f.tick(t)
+	}
+
+	assert.Equal(t, 3, f.eng.stopCount, "the stop is sent at every tick until the engine stops")
+	assert.Equal(t, 1, strings.Count(logs.String(), "the engine accepted the stop for the timed-out wait"))
 }
