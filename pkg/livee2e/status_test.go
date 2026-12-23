@@ -30,6 +30,7 @@ func TestParseApplyStatusReadsTheRenderedTemplate(t *testing.T) {
 	cases := map[string]string{
 		state.Apply.Pending:           StatusQueued,
 		state.Apply.Running:           StatusInProgress,
+		state.Apply.RunningDegraded:   StatusInProgressDegraded,
 		state.Apply.Resuming:          StatusResuming,
 		state.Apply.WaitingForCutover: StatusWaitingForCutover,
 		state.Apply.CuttingOver:       StatusCuttingOver,

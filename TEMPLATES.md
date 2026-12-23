@@ -3225,12 +3225,6 @@ schemabot apply -e staging --override "<why it can't wait>"
 
 *Requested by @jackjackbits at 2026-03-15 14:30:00 UTC · planned from [`abcdef1`](https://github.com/block/schemabot/commit/abcdef1234567890abcdef1234567890abcdef12)*
 
-❄️ **Upcoming freeze in `staging`.** An apply that starts before the freeze keeps running through it. During the freeze, the `apply`, `start` and `cutover` commands need `--override`.
-
-| Freeze | Scope | Starts | Holds | Reason |
-| :-- | :-- | :-- | :-- | :-- |
-| `freeze-8c41d2e9a7f03b56` | Whole environment | 2026-12-19T00:00:00Z | until 2026-12-26T00:00:00Z | Holiday code freeze |
-
 ```sql
 CREATE TABLE `users` (
     `id` bigint unsigned NOT NULL AUTO_INCREMENT,
@@ -3266,6 +3260,13 @@ ALTER TABLE `products`
    *Consider dropping index `idx_category` as it is fully covered by `idx_category_price`. The longer index can satisfy all queries that would use the shorter index.*
 
 📋 **Plan**: **2** tables to create, **1** table to alter
+
+
+❄️ **Upcoming freeze in `staging`.** An apply that starts before the freeze keeps running through it. During the freeze, the `apply`, `start` and `cutover` commands need `--override`.
+
+| Freeze | Scope | Starts | Holds | Reason |
+| :-- | :-- | :-- | :-- | :-- |
+| `freeze-8c41d2e9a7f03b56` | Whole environment | 2026-12-19T00:00:00Z | until 2026-12-26T00:00:00Z | Holiday code freeze |
 
 
 ---
@@ -14343,7 +14344,7 @@ schemabot apply -e production
 
 *Applied by @jackjackbits at 2026-03-15 14:30:00 UTC*
 
-**Status**: In Progress · 0 of 1 change applied
+**Status**: In Progress (degraded) · 0 of 1 change applied
 
 **Shards**: 3 failed, 4 running table copy, 9 halted
 
