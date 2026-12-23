@@ -993,18 +993,7 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedSuperseded)
 		return nil
 	}
-	var publishErr error
-	if concludedBlocking(stored) {
-		// A stored result that blocks must reach the Check Run that branch
-		// protection reads: when the fold fails, the Check Run may still show the
-		// pass this plan replaced. The retry skips this PR as already re-planned,
-		// so the queued catch-up is what corrects the Check Run (MG-1, MG-10).
-		publishErr = h.publishSiblingCheckRun(prCtx, client, req, stored)
-	} else {
-		// A passing result cannot let a merge through that the stored state
-		// blocks, so a failed fold is left to the fold's own re-fold timer.
-		h.updateAggregateCheck(prCtx, client, repo, pr, sha)
-	}
+	publishErr := h.publishReplannedSiblingCheck(prCtx, client, req, repo, pr, sha, stored)
 	h.postPlanCommentWhenReplanChanged(prCtx, client, req, schemaResult, planReq, planResp, drift, driftPreview)
 
 	h.logger.Info("merge gate re-planned sibling PR against the changed schema",
@@ -1014,6 +1003,23 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 		"has_changes", planResp.HasChanges())
 	metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeRefreshed)
 	return publishErr
+}
+
+// publishReplannedSiblingCheck updates a re-planned sibling PR's aggregate
+// Check Run on head sha from the result the re-plan stored. It returns an error
+// only when a blocking result could not reach the Check Run.
+func (h *Handler) publishReplannedSiblingCheck(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, repo string, pr int, sha string, stored *storage.Check) error {
+	if concludedBlocking(stored) {
+		// A stored result that blocks must reach the Check Run that branch
+		// protection reads: when the fold fails, the Check Run may still show the
+		// pass this plan replaced. The retry skips this PR as already re-planned,
+		// so the queued catch-up is what corrects the Check Run (MG-1, MG-10).
+		return h.publishSiblingCheckRun(ctx, client, req, stored)
+	}
+	// A passing result cannot let a merge through that the stored state
+	// blocks, so a failed fold is left to the fold's own re-fold timer.
+	h.updateAggregateCheck(ctx, client, repo, pr, sha)
+	return nil
 }
 
 // blockCheckForFailedRefresh fails a sibling PR's stored check state closed
