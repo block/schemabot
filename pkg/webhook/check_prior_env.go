@@ -17,10 +17,11 @@ import (
 // order must have a successful SchemaBot check.
 // Returns blocked=true when a prior environment verifiably fails the gate
 // (caller should return). Each such block is the command's terminal answer and
-// is posted through postTerminalAnswer: when the durable driver's post fails in
-// a way that may clear, the block is returned together with an error wrapping
-// errAnswerNotPosted, so the caller returns it as a retryable error and the
-// re-drive posts the answer again. A failure to read a prior environment's state — a
+// is posted through postPriorEnvBlock, which records it on a durable delivery
+// first: when the post fails in a way that may clear, the block is returned
+// together with an error wrapping errAnswerNotPosted, so the caller returns it
+// as a retryable error and the re-drive posts the recorded block without
+// running the gate again. A failure to read a prior environment's state — a
 // storage read for a locally owned environment or a GitHub Check Run lookup
 // for a remotely owned one — stops the command (fail closed) and is returned
 // as an error, not a block: the ordering could not be verified, so the outcome
@@ -66,7 +67,7 @@ func (h *Handler) checkPriorEnvironments(
 			"environment", environment,
 			"promotion_order", order)
 		metrics.RecordPromotionConfigErrorBlock(ctx, repo, database, environment)
-		_, err = h.postTerminalAnswer(repo, pr, installationID, result,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByUnlistedEnvironment(environment, order))
 		return true, err
 	}
@@ -174,8 +175,31 @@ func (h *Handler) checkPriorEnvViaLocal(
 	default:
 		body = templates.RenderApplyBlockedByPriorEnv(database, environment, priorEnv, verdict == api.PriorEnvFailed)
 	}
-	_, err = h.postTerminalAnswer(repo, pr, installationID, result, body)
+	err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result, body)
 	return true, err
+}
+
+// postPriorEnvBlock posts an environment-order block, the command's terminal
+// answer, and returns an error wrapping errAnswerNotPosted when a durable
+// delivery should be re-driven to post it again. The block depends on state
+// that changes: once the prior environment is clean, running the gate again
+// would let the command plan or apply after the author was told it would not
+// (RV-3). So a durable delivery records the block before posting it, and the
+// re-drive posts the recorded block instead of running the command. When the
+// record cannot be written, the block is posted once and the delivery
+// completes, since a re-drive without the record would run the gate again.
+func (h *Handler) postPriorEnvBlock(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, body string) error {
+	if delivery := result.Delivery; delivery != nil {
+		if err := h.webhookEventStore().RecordCommandAnswer(ctx, delivery.ID, delivery.LeaseToken, body); err != nil {
+			h.logger.Error("failed to record the environment-order block on the delivery; posting it once, with no re-drive if the post fails, so a later attempt cannot run the gate again",
+				"repo", repo, "pr", pr, "command", result.Action, "environment", result.Environment, "database", result.Database,
+				"delivery_id", delivery.DeliveryID, "error", err)
+			h.postComment(repo, pr, installationID, body)
+			return nil
+		}
+	}
+	_, err := h.postTerminalAnswer(repo, pr, installationID, result, body)
+	return err
 }
 
 func (h *Handler) waitForLocalPriorEnvCheck(
@@ -292,7 +316,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 		for _, appSlug := range untrustedApps {
 			metrics.RecordUntrustedAggregateNamedCheck(ctx, repo, environment, appSlug, metrics.CheckTrustGatePromotion)
 		}
-		_, err = h.postTerminalAnswer(repo, pr, installationID, result,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByUntrustedPriorEnvCheck(priorEnv, checkName, untrustedApps))
 		return true, err
 	}
@@ -306,7 +330,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 				"head_sha", prInfo.HeadSHA, "last_checked_sha", lastCheckedSHA,
 				"check_name", checkName,
 				"attempts", h.priorEnvCheckMaxAttemptCount())
-			_, err = h.postTerminalAnswer(repo, pr, installationID, result,
+			err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 				templates.RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, lastCheckedSHA, prInfo.HeadSHA, retry))
 			return true, err
 		}
@@ -316,7 +340,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			"environment", environment, "prior_environment", priorEnv,
 			"check_name", checkName,
 			"attempts", h.priorEnvCheckMaxAttemptCount())
-		_, err = h.postTerminalAnswer(repo, pr, installationID, result,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByMissingPriorEnvCheck(priorEnv))
 		return true, err
 	}
@@ -337,7 +361,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			"check_name", checkName,
 			"check_status", checkResult.Status, "check_conclusion", checkResult.Conclusion,
 			"attempts", h.priorEnvCheckMaxAttemptCount())
-		_, err = h.postTerminalAnswer(repo, pr, installationID, result,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv, retry))
 		return true, err
 	case isStoppedAppliesAggregate(checkResult):
@@ -346,7 +370,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			"database", database,
 			"environment", environment, "prior_environment", priorEnv,
 			"check_name", checkName, "check_title", checkResult.Title)
-		_, err = h.postTerminalAnswer(repo, pr, installationID, result,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByStoppedPriorEnvApply(database, environment, priorEnv, retry))
 		return true, err
 	case checkResult.Conclusion == checkConclusionActionRequired:
@@ -358,10 +382,10 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			checkURL := fmt.Sprintf("https://github.com/%s/runs/%d", repo, checkResult.ID)
 			comment = templates.RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL)
 		}
-		_, err = h.postTerminalAnswer(repo, pr, installationID, result, comment)
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result, comment)
 		return true, err
 	default:
-		_, err = h.postTerminalAnswer(repo, pr, installationID, result,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByPriorEnv(database, environment, priorEnv, checkResult.Conclusion == checkConclusionFailure))
 		return true, err
 	}
