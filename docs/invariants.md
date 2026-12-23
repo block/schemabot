@@ -2459,7 +2459,9 @@ A plan comment's post is recorded before it is made, so a post whose outcome was
 or a plan the PR showed that no tracked comment accounts for, also waits for confirmation
 (`planThisPRShowedBefore`, `visiblePlanCommentCovering`, `prRoundOtherTargetsChanged` and
 `planChangedSincePRPlanCause` in `pkg/webhook/apply_pr_plan_drift.go`, called from `applyCommandCore` in
-`pkg/webhook/apply_handlers.go`; `publishPlans` in `pkg/webhook/plan_comment_retire.go`).
+`pkg/webhook/apply_handlers.go`; `publishPlans` in `pkg/webhook/plan_comment_retire.go`, which
+records the posts of one PR, database and environment one at a time, in the order they begin,
+through `MarkPosting` and `MarkPostingUnlessNewerPosting` in `pkg/storage/internal/sqlstore/plans.go`).
 The cross-deployment comparison a plan is reviewed against
 is a separate, earlier mechanism (`pkg/tern/change_set_compare.go`, applied on the review-drift
 and rollup paths). Rollback confirmation also re-checks the lock owner and pinned plan in the
