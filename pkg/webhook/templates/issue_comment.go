@@ -555,7 +555,11 @@ func PreviewCommentStartCommandAlreadyRequested() string {
 // in the headline of every frozen body. IsFrozenByEarlierRelease requires it
 // alongside an earlier release's prefix, so a live comment that merely opens
 // with the same words as a prefix is never misread as already frozen.
-const supersededFoldMarker = " [a new progress comment]("
+const supersededFoldMarker = " [" + progressSuccessorLink + "]("
+
+// progressSuccessorLink is the link text every rotation fold points at its
+// successor progress comment with.
+const progressSuccessorLink = "a new progress comment"
 
 // SupersededProgressData contains the data every superseded-comment fold
 // shares: where the successor comment lives and the superseded comment's last
@@ -580,10 +584,30 @@ type SupersededProgressData struct {
 // Every rotation flavor shares this shape and differs only in its headline
 // and fold label.
 func renderSupersededFold(headline, foldLabel, repo string, pr int, newCommentID int64, previousBody string) string {
+	return renderFoldLinkingSuccessor(headline, progressSuccessorLink, foldLabel, SupersededProgressData{
+		Repo: repo, PR: pr, NewCommentID: newCommentID, PreviousBody: previousBody,
+	})
+}
+
+// renderFoldLinkingSuccessor renders a frozen body whose headline ends in a
+// link, worded as successorLink, to the comment that replaced it.
+func renderFoldLinkingSuccessor(headline, successorLink, foldLabel string, data SupersededProgressData) string {
 	return fmt.Sprintf(
-		"%s"+supersededFoldMarker+"%s#issuecomment-%d).\n\n"+
+		"%s [%s](%s#issuecomment-%d).\n\n"+
 			"<details>\n<summary>%s</summary>\n\n%s\n\n</details>\n",
-		headline, caller.PullRequestURL(repo, pr), newCommentID, foldLabel, previousBody)
+		headline, successorLink, caller.PullRequestURL(data.Repo, data.PR), data.NewCommentID, foldLabel, data.PreviousBody)
+}
+
+// RenderInterruptedAutomaticApplyComment renders the frozen body written over
+// the comment that announced an automatic apply, once a re-drive finds the
+// apply never started and posts its plan again for apply-confirm. The
+// announcement stays on the PR as a record, collapsed into a details block,
+// with a pointer to the comment that now waits for confirmation. Its successor
+// is a plan comment rather than a progress comment, so the link says so.
+func RenderInterruptedAutomaticApplyComment(data SupersededProgressData) string {
+	return renderFoldLinkingSuccessor(
+		"Automatic apply announcement. The apply was interrupted before it started and did not run, so its plan now waits for confirmation in",
+		"a new comment", "Automatic apply announcement", data)
 }
 
 // Every rotation's headline describes the period the frozen comment covered

@@ -116,6 +116,7 @@ func previewCommentAllOutput() {
 		{"SCHEMA CHANGE APPLY (UNSAFE CHANGES NOT CHECKED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlanUnsafeConsentUnchecked()) }},
 		{"SCHEMA CHANGE APPLY (REFUSED BY A CHANGE GATE)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlanChangeGateRefused()) }},
 		{"SCHEMA CHANGE APPLY (REFUSED BY A CHANGE GATE, REFUSAL NOT POSTED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlanRefusalUnposted()) }},
+		{"SCHEMA CHANGE APPLY (AUTOMATIC APPLY INTERRUPTED BEFORE IT STARTED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlanInterruptedAutomaticApply()) }},
 		{"SCHEMA CHANGE APPLY (UNSAFE + ALLOWED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlanUnsafe()) }},
 		{"UNSAFE CHANGES BLOCKED", func() { fmt.Print(webhooktemplates.PreviewCommentUnsafeBlocked()) }},
 		{"DROP COLUMN BLOCKED", func() { fmt.Print(webhooktemplates.PreviewCommentDropColumnBlocked()) }},
@@ -436,6 +437,7 @@ func previewCommentApplyFlowAllOutput() {
 		{"SCHEMA CHANGE APPLY (UNSAFE CHANGES NOT CHECKED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlanUnsafeConsentUnchecked()) }},
 		{"SCHEMA CHANGE APPLY (REFUSED BY A CHANGE GATE)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlanChangeGateRefused()) }},
 		{"SCHEMA CHANGE APPLY (REFUSED BY A CHANGE GATE, REFUSAL NOT POSTED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlanRefusalUnposted()) }},
+		{"SCHEMA CHANGE APPLY (AUTOMATIC APPLY INTERRUPTED BEFORE IT STARTED)", func() { fmt.Print(webhooktemplates.PreviewCommentApplyPlanInterruptedAutomaticApply()) }},
 		{"SCHEMA CHANGE APPLY (VITESS + OPTIONS)", func() { fmt.Print(webhooktemplates.PreviewCommentVitessApplyPlan()) }},
 		{"APPLY STARTED", func() { fmt.Print(webhooktemplates.PreviewCommentApplyStarted()) }},
 		// Blocked applies: the apply command was rejected before starting

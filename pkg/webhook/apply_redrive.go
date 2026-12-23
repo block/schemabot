@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
@@ -48,7 +49,8 @@ func (h *Handler) postPendingConfirmation(
 			return true, fmt.Errorf("record pending confirmation plan %s on delivery %s %s#%d: %w", planID, delivery.DeliveryID, repo, pr, err)
 		}
 	}
-	return h.postRecordedPendingConfirmation(ctx, repo, pr, installationID, requestedBy, result, database, dbType, environment, planID, body, reason, false)
+	_, retry, err := h.postRecordedPendingConfirmation(ctx, repo, pr, installationID, requestedBy, result, database, dbType, environment, planID, body, reason, false)
+	return retry, err
 }
 
 // postRecordedPendingConfirmation posts the pending confirmation's comment for
@@ -69,17 +71,19 @@ func (h *Handler) postPendingConfirmation(
 // command that pinned another plan, since this attempt pinned or checked it
 // gets the out-of-date answer instead of a confirmation for a plan the lock no
 // longer offers.
+//
+// It returns the posted comment's ID, zero when no confirmation was posted.
 func (h *Handler) postRecordedPendingConfirmation(
 	ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult,
 	database, dbType, environment, planID, body, reason string, keepPinOnFailure bool,
-) (bool, error) {
+) (int64, bool, error) {
 	delivery := result.Delivery
 	lockOwner := fmt.Sprintf("%s#%d", repo, pr)
 	attrs := []any{"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID, "reason", reason}
 	if delivery != nil {
 		attrs = append(attrs, "delivery_id", delivery.DeliveryID)
 	}
-	notPosted := func(err error) (bool, error) {
+	notPosted := func(err error) (int64, bool, error) {
 		// A displaced attempt shares the recorded plan with the attempt that
 		// now holds the delivery, so a release keyed on the plan alone would
 		// take that attempt's pin. Its own failure proves nothing about the
@@ -87,18 +91,18 @@ func (h *Handler) postRecordedPendingConfirmation(
 		if isWebhookEventLeaseGone(err) || (delivery != nil && h.deliveryDisplaced(ctx, delivery)) {
 			h.logger.Warn("pending confirmation comment not posted: another driver owns the delivery and resumes it from the recorded plan, so the pin stays",
 				append(attrs, "error", err)...)
-			return true, err
+			return 0, true, err
 		}
 		if keepPinOnFailure {
 			h.logger.Error("failed to post the re-driven pending confirmation comment; the pin and the recorded plan stay, so the retry resumes them and posts the comment again instead of planning from the top",
 				append(attrs, "error", err)...)
-			return true, err
+			return 0, true, err
 		}
 		h.logger.Error("failed to post the comment the pending confirmation is confirmed against, so the confirmation is withdrawn rather than left recording consent for a disclosure that was never shown",
 			append(attrs, "error", err)...)
 		h.withdrawUnpostedConfirmation(ctx, applyLockPin{repo: repo, pr: pr, database: database, dbType: dbType, environment: environment,
 			planID: planID, found: result.LockFound}, reason, delivery)
-		return true, err
+		return 0, true, err
 	}
 	if delivery != nil {
 		// Marked before the plan's own posting record: a displaced attempt
@@ -112,12 +116,13 @@ func (h *Handler) postRecordedPendingConfirmation(
 	if err != nil {
 		h.logger.Error("failed to read the lock again before posting the pending confirmation; the pin stays and the delivery stays retryable",
 			append(attrs, "error", err)...)
-		return true, fmt.Errorf("read lock before posting pending confirmation plan %s %s#%d: %w", planID, repo, pr, err)
+		return 0, true, fmt.Errorf("read lock before posting pending confirmation plan %s %s#%d: %w", planID, repo, pr, err)
 	}
 	if lock == nil || lock.Owner != lockOwner || lock.PendingPlanID != planID {
 		h.logger.Info("the pending confirmation's plan stopped being pinned before its comment was posted; answering that the plan is out of date and leaving the lock as it is",
 			append(attrs, "lock_present", lock != nil)...)
-		return h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, environment, database, result)
+		retry, err := h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, environment, database, result)
+		return 0, retry, err
 	}
 	commentID, err := h.publishPlans(ctx, []string{planID}, nil, func() (int64, error) {
 		return h.postCommentReportingID(repo, pr, installationID, body)
@@ -135,7 +140,7 @@ func (h *Handler) postRecordedPendingConfirmation(
 				append(attrs, "comment_id", commentID, "error", err)...)
 		}
 	}
-	return false, nil
+	return commentID, false, nil
 }
 
 // withdrawUnpostedConfirmation withdraws a pending confirmation whose comment
@@ -479,12 +484,63 @@ func (h *Handler) postStoredPendingConfirmation(ctx context.Context, client *ghc
 		}
 		return h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, environment, database, result)
 	}
-	retry, err := h.postRecordedPendingConfirmation(ctx, repo, pr, installationID, requestedBy, result, database, dbType, environment, progress.PlanID, body,
+	// The announcement's ID comes from the record this attempt was claimed
+	// with. The post's own posting mark clears it from storage.
+	announcementID := interruptedAnnouncementID(progress)
+	confirmationID, retry, err := h.postRecordedPendingConfirmation(ctx, repo, pr, installationID, requestedBy, result, database, dbType, environment, progress.PlanID, body,
 		"re-driven pending confirmation post failure", true)
 	if err != nil {
 		return retry, fmt.Errorf("apply command post recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
 	}
+	h.foldInterruptedAnnouncement(ctx, client, announcementID, templates.SupersededProgressData{Repo: repo, PR: pr, NewCommentID: confirmationID})
 	return retry, nil
+}
+
+// interruptedAnnouncementID returns the GitHub ID of the comment that
+// announced the automatic apply a re-drive asks to confirm instead, or zero
+// when the delivery's record names no posted announcement. A retry after the
+// re-drive's posting mark succeeded and its post then failed finds zero: the
+// mark cleared the ID, which the record keeps only for the comment of its
+// current kind, so that retry leaves the announcement as it was posted.
+func interruptedAnnouncementID(progress *storage.WebhookCommandProgress) int64 {
+	if progress.CommentKind != storage.WebhookCommandCommentAutomaticApply || progress.CommentPostedAt == nil {
+		return 0
+	}
+	return progress.CommentID
+}
+
+// foldInterruptedAnnouncement edits the comment that announced an automatic
+// apply the re-drive found never started, so it stops saying the apply is
+// running: the announcement folds into a details block under a pointer to the
+// pending confirmation, successor, posted below it, as a rotated progress
+// comment does. The edit is best effort. The confirmation is already posted
+// and recorded, so a failure is logged and changes nothing else.
+func (h *Handler) foldInterruptedAnnouncement(ctx context.Context, client *ghclient.InstallationClient, announcementID int64, successor templates.SupersededProgressData) {
+	fields := []any{"repo", successor.Repo, "pr", successor.PR, "announcement_comment_id", announcementID, "confirmation_comment_id", successor.NewCommentID}
+	if announcementID == 0 {
+		h.logger.Debug("no automatic apply announcement is recorded as posted for this re-drive; no comment to fold", fields...)
+		return
+	}
+	if successor.NewCommentID == 0 {
+		h.logger.Info("the re-drive posted no pending confirmation, so the automatic apply announcement is left as it was posted", fields...)
+		return
+	}
+	editCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	announcement, err := client.GetIssueComment(editCtx, successor.Repo, announcementID)
+	if err != nil {
+		h.logger.Error("failed to read the automatic apply announcement to fold it; it still says the apply is running, above the pending confirmation",
+			append(fields, "error", err)...)
+		return
+	}
+	successor.PreviousBody = announcement
+	folded := templates.RenderInterruptedAutomaticApplyComment(successor)
+	if _, err := client.EditIssueComment(editCtx, successor.Repo, announcementID, folded); err != nil {
+		h.logger.Error("failed to fold the automatic apply announcement; it still says the apply is running, above the pending confirmation",
+			append(fields, "error", err)...)
+		return
+	}
+	h.logger.Info("folded the automatic apply announcement under a pointer to its pending confirmation", fields...)
 }
 
 // answerApplyOutOfDate answers an apply whose plan is no longer the pending

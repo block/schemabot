@@ -10,10 +10,12 @@ package webhook
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -158,6 +160,7 @@ func (s *applyRedriveStorage) Locks() storage.LockStore { return s.locks }
 type applyRedriveFixture struct {
 	svc        *api.Service
 	h          *Handler
+	mux        *http.ServeMux
 	result     *planFlowResult
 	events     *applyRedriveEvents
 	plans      *applyRedrivePlans
@@ -186,6 +189,7 @@ func newApplyRedriveFixture(t *testing.T, dbName string) *applyRedriveFixture {
 	})
 
 	mux, client := newFakeGitHub(t)
+	f.mux = mux
 	f.result = setupFakeGitHubForPlan(t, mux, map[string]string{"events.sql": indexAddSchema},
 		fmt.Sprintf("database: %s\ntype: mysql\n", dbName), dbName)
 	f.h = newE2EHandler(t, f.svc, client)
@@ -583,6 +587,7 @@ func TestE2EAutomaticApplyDisplacedBeforeHandOverAsksForConfirmation(t *testing.
 // this late on its own.
 func TestE2EAutomaticApplyRestartAfterHandOverAsksForConfirmation(t *testing.T) {
 	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_handed_over")
+	edits := f.serveCommentEdits(http.StatusOK)
 	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
 	progress := f.progress(t)
 	plans := f.storedPlans(t)
@@ -592,6 +597,62 @@ func TestE2EAutomaticApplyRestartAfterHandOverAsksForConfirmation(t *testing.T) 
 	assert.False(t, retry)
 	f.requireConvertedConfirmation(t, progress.PlanID)
 	assert.Equal(t, plans, f.storedPlans(t), "the re-drive plans nothing")
+
+	edit := f.requireAnnouncementEdited(t, edits, progress.CommentID)
+	assert.True(t, strings.HasPrefix(edit.Body, "Automatic apply announcement. The apply was interrupted before it started and did not run"),
+		"the announcement no longer reads as a running apply: %s", edit.Body)
+	assert.Contains(t, edit.Body, fmt.Sprintf("[a new comment](https://github.com/octocat/hello-world/pull/1#issuecomment-%d)", f.progress(t).CommentID),
+		"the announcement points at the pending confirmation")
+	assert.Contains(t, edit.Body, "<details>\n<summary>Automatic apply announcement</summary>\n\n", "the announcement is kept, folded")
+	assert.Contains(t, edit.Body, automaticApplyFooter, "the folded announcement keeps its original text")
+}
+
+// A re-drive of an interrupted automatic apply posts its pending
+// confirmation, and GitHub refuses the edit that folds the announcement. The
+// edit is best effort: the confirmation still stands and the delivery
+// completes.
+func TestE2EAutomaticApplyRedriveWhoseAnnouncementEditFailsStillAsksForConfirmation(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_edit_fails")
+	edits := f.serveCommentEdits(http.StatusInternalServerError)
+	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
+	progress := f.progress(t)
+
+	retry, err := f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry, "a failed edit leaves nothing to retry")
+	f.requireAnnouncementEdited(t, edits, progress.CommentID)
+	f.requireConvertedConfirmation(t, progress.PlanID)
+}
+
+// serveCommentEdits has the fake GitHub answer each posted comment with an ID
+// of its own, serve a posted comment's body to a read, and answer an edit with
+// status. It returns the edits the fake receives.
+func (f *applyRedriveFixture) serveCommentEdits(status int) <-chan gateRefusalEdit {
+	edits := recordCommentEdits(f.mux, f.result, status)
+	f.mux.HandleFunc("GET /repos/octocat/hello-world/issues/comments/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.result.postedMu.Lock()
+		defer f.result.postedMu.Unlock()
+		for _, c := range f.result.postedComments {
+			if strconv.FormatInt(c.ID, 10) == r.PathValue("id") {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": c.ID, "body": c.Body})
+				return
+			}
+		}
+		http.NotFound(w, r)
+	})
+	return edits
+}
+
+// requireAnnouncementEdited returns the one edit the re-drive made, and checks
+// that it targets the comment that announced the automatic apply.
+func (f *applyRedriveFixture) requireAnnouncementEdited(t *testing.T, edits <-chan gateRefusalEdit, announcementID int64) gateRefusalEdit {
+	t.Helper()
+	require.NotZero(t, announcementID, "the first attempt recorded its announcement's ID")
+	require.Len(t, edits, 1, "the re-drive edits one comment")
+	edit := <-edits
+	assert.Equal(t, strconv.FormatInt(announcementID, 10), edit.ID, "the re-drive edits the announcement")
+	return edit
 }
 
 // A re-drive of an interrupted automatic apply fails to post its pending
@@ -601,6 +662,7 @@ func TestE2EAutomaticApplyRestartAfterHandOverAsksForConfirmation(t *testing.T) 
 // nobody asked.
 func TestE2EAutomaticApplyRedriveWhoseConfirmationPostFailsAsksAgain(t *testing.T) {
 	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_post_fails")
+	edits := f.serveCommentEdits(http.StatusOK)
 	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
 	progress := f.progress(t)
 	plans := f.storedPlans(t)
@@ -622,6 +684,7 @@ func TestE2EAutomaticApplyRedriveWhoseConfirmationPostFailsAsksAgain(t *testing.
 	f.requireConvertedConfirmation(t, progress.PlanID)
 	assert.Equal(t, 1, f.automaticApplyComments(), "the apply is not announced again")
 	assert.Equal(t, plans, f.storedPlans(t), "no attempt plans again")
+	assert.Empty(t, edits, "the failed attempt's posting mark cleared the announcement's ID, so the retry leaves the announcement as it was posted")
 }
 
 // The operator confirms the pending confirmation a re-drive posted in place

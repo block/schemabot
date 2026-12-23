@@ -3198,6 +3198,19 @@ func PreviewCommentApplyPlanRefusalUnposted() string {
 	})
 }
 
+// PreviewCommentApplyPlanInterruptedAutomaticApply renders the comment that
+// announced an automatic apply after a re-drive found the apply never started:
+// the announcement collapses into a details block under a pointer to the
+// pending confirmation the re-drive posted below it.
+func PreviewCommentApplyPlanInterruptedAutomaticApply() string {
+	return RenderInterruptedAutomaticApplyComment(SupersededProgressData{
+		Repo:         "acme/myapp",
+		PR:           42,
+		NewCommentID: 2222222222,
+		PreviousBody: PreviewCommentApplyPlan(),
+	})
+}
+
 // =============================================================================
 // Vitess Plan Comment Previews
 // =============================================================================
