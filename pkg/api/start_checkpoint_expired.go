@@ -97,6 +97,18 @@ func (s *Service) stoppedOperationsResumeWindow(ops []*storage.ApplyOperation, c
 	return presentation.RolloutResumeWindow(windows, s.clock.Now())
 }
 
+// holdClaimAtCheckpoints runs the claim checkpoints a driver passes before it
+// drives an operation it claimed, and reports whether it must not drive it. A
+// stopped operation whose window to resume closed while its start waited is
+// not resumed (CO-12). A stop freeze in effect holds an operation that has not
+// started, so the driver stops the apply instead (AZ-11).
+func (s *Service) holdClaimAtCheckpoints(ctx context.Context, driverID int, apply *storage.Apply, op *storage.ApplyOperation, ops []*storage.ApplyOperation, opLease storage.OperationLease) bool {
+	if s.holdClaimForExpiredCheckpoint(ctx, apply, op, ops) {
+		return true
+	}
+	return s.holdClaimForStopFreeze(ctx, driverID, apply, op, opLease)
+}
+
 // holdClaimForExpiredCheckpoint is the claim checkpoint for a start. A start
 // is checked when it is recorded, but it can wait for a driver, and a driver
 // can claim it after the stored window to resume has closed. Resuming then
@@ -106,11 +118,16 @@ func (s *Service) stoppedOperationsResumeWindow(ops []*storage.ApplyOperation, c
 // operator starts a new apply. It returns true when the driver must not drive
 // the operation.
 //
-// A claim that does not start a stopped operation, or one with no pending
-// start such as a stopped operation claimed to deliver a cancel, is not
-// checked. When the pending start cannot be read or failed, the operation is
-// not driven: its claim goes back and is skipped for heldClaimRetryAfter, and
-// the next claim checks again.
+// Only a claim from stopped is checked. A stopped operation claimed with no
+// pending start was claimed to deliver a cancel, or the start it was claimed
+// for was settled since by a driver holding another member of the rollout;
+// holdClaimOfSettledStart decides those. When a read or write the check needs
+// fails, the operation is not driven: its claim goes back to stopped, under a
+// context that outlives a shutdown, and is skipped for heldClaimRetryAfter, so
+// the next claim is again a claim from stopped and is checked again. A driver
+// that dies between the claim and this check leaves the operation resuming,
+// and the next claim recovers it as started work without this check, since a
+// resuming operation can already have reached its engine.
 func (s *Service) holdClaimForExpiredCheckpoint(ctx context.Context, apply *storage.Apply, op *storage.ApplyOperation, ops []*storage.ApplyOperation) bool {
 	if !state.IsState(op.State, state.ApplyOperation.Stopped) {
 		return false
@@ -120,34 +137,82 @@ func (s *Service) holdClaimForExpiredCheckpoint(ctx context.Context, apply *stor
 		return false
 	}
 	attrs := op.LogAttrs()
-	opLease := op.Lease()
-	notDriven := func() bool {
-		s.returnUnstartedClaim(ctx, op, opLease, attrs)
-		s.skipHeldOperation(op.ID)
-		return true
-	}
 	start, err := controls.GetPending(ctx, apply.ID, storage.ControlOperationStart)
 	if err != nil {
 		s.logger.Error("operator: could not read the pending start before checking the stopped operation's window to resume; the operation is not driven until the next attempt",
 			append(attrs, "error", err)...)
-		return notDriven()
+		return s.holdStoppedClaim(ctx, op)
 	}
 	if start == nil {
-		s.logger.Debug("operator: the stopped operation was claimed with no pending start, so its window to resume is not checked", attrs...)
-		return false
+		return s.holdClaimOfSettledStart(ctx, apply, op)
 	}
 	window := s.stoppedOperationsResumeWindow(ops, op)
 	if !presentation.ResumeWindowHasClosed(window, s.clock.Now()) {
 		return false
 	}
+	attrs = append(attrs, "resume_window", window.State, "resume_by", window.ResumeBy)
 	reason := apply.OperatorFacingMessage((&CheckpointExpiredError{ExpiredAt: window.ResumeBy}).Error())
 	if err := controls.FailPending(ctx, apply.ID, storage.ControlOperationStart, reason); err != nil {
 		s.logger.Error("operator: the stopped operation's window to resume has closed, and failing its pending start did not succeed; the operation is not driven until the next attempt",
-			append(attrs, "resume_window", window.State, "resume_by", window.ResumeBy, "error", err)...)
-		return notDriven()
+			append(attrs, "error", err)...)
+		return s.holdStoppedClaim(ctx, op)
 	}
-	s.returnUnstartedClaim(ctx, op, opLease, attrs)
+	s.returnStoppedClaim(ctx, op)
 	s.logger.Info("operator: the stopped operation's window to resume closed before a driver claimed its start; the start is failed and the operation stays stopped for a new apply",
-		append(attrs, "requested_by", start.RequestedBy, "resume_window", window.State, "resume_by", window.ResumeBy)...)
+		append(attrs, "requested_by", start.RequestedBy)...)
 	return true
+}
+
+// holdClaimOfSettledStart decides a claim from stopped that has no pending
+// start. A claim to deliver a cancel is driven. So is a claim whose start was
+// completed since, as a start that resumed another member of the rollout is.
+// A claim whose start was failed since, as the claim checkpoint of a driver
+// holding another member fails a start whose window closed, is not driven:
+// the drive would resume this member past its window with no start to answer.
+// It goes back to stopped, and with no pending start it is not claimed again.
+func (s *Service) holdClaimOfSettledStart(ctx context.Context, apply *storage.Apply, op *storage.ApplyOperation) bool {
+	attrs := op.LogAttrs()
+	start, err := s.storage.ControlRequests().GetByOperation(ctx, apply.ID, storage.ControlOperationStart)
+	if err != nil {
+		s.logger.Error("operator: could not read the start of the stopped operation claimed with no pending start; the operation is not driven until the next attempt",
+			append(attrs, "error", err)...)
+		return s.holdStoppedClaim(ctx, op)
+	}
+	if start == nil || start.Status != storage.ControlRequestFailed {
+		s.logger.Debug("operator: the stopped operation was claimed with no pending start, and no start of it failed, so its window to resume is not checked", attrs...)
+		return false
+	}
+	cancelling, err := s.cancelPendingForApply(ctx, apply)
+	if err != nil {
+		s.logger.Error("operator: could not read whether a cancel is pending for the stopped operation whose start failed; the operation is not driven until the next attempt",
+			append(attrs, "error", err)...)
+		return s.holdStoppedClaim(ctx, op)
+	}
+	if cancelling {
+		s.logger.Debug("operator: the stopped operation whose start failed was claimed to deliver a pending cancel", attrs...)
+		return false
+	}
+	s.returnStoppedClaim(ctx, op)
+	s.logger.Info("operator: the start the stopped operation was claimed for failed before its drive; the operation stays stopped",
+		append(attrs, "start_error", start.ErrorMessage)...)
+	return true
+}
+
+// holdStoppedClaim hands back a claim from stopped that the checkpoint could
+// not admit, and skips the operation for heldClaimRetryAfter. It returns true,
+// for the caller to return.
+func (s *Service) holdStoppedClaim(ctx context.Context, op *storage.ApplyOperation) bool {
+	s.returnStoppedClaim(ctx, op)
+	s.skipHeldOperation(op.ID)
+	return true
+}
+
+// returnStoppedClaim moves a claim from stopped back to stopped. It runs under
+// a context detached from the driver's, since a read can fail because the
+// driver is shutting down, and a claim left resuming would be recovered past
+// the claim checkpoint.
+func (s *Service) returnStoppedClaim(ctx context.Context, op *storage.ApplyOperation) {
+	returnCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishedClaimReleaseTimeout)
+	defer cancel()
+	s.returnUnstartedClaim(returnCtx, op, op.Lease(), op.LogAttrs())
 }

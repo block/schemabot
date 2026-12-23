@@ -1071,6 +1071,23 @@ func claimStartsOperation(op *storage.ApplyOperation) bool {
 	}
 }
 
+// claimReturnsUnstarted reports whether a claim the driver hands back before
+// its drive is returned to the state it was claimed from rather than released
+// in place. A pending claim's first start goes back to pending. A stopped
+// claim goes back to stopped whether or not the operation ran before its stop:
+// released in place, it would stay resuming, and the next claim would recover
+// it as started work, past the claim checkpoints that a start passes (CO-12).
+func claimReturnsUnstarted(op *storage.ApplyOperation) bool {
+	switch {
+	case state.IsState(op.State, state.ApplyOperation.Pending):
+		return op.StartsAttempt
+	case state.IsState(op.State, state.ApplyOperation.Stopped):
+		return true
+	default:
+		return false
+	}
+}
+
 // wakeIdleDriver hands the driver pool one wake token, so an idle peer runs
 // its claim ladder now rather than on its next poll tick. A driver calls it
 // after a claim that started an operation: the wake that queued the work
@@ -1294,14 +1311,7 @@ func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner
 		metrics.RecordOperatorClaimFailure(ctx, "operation_parent_missing")
 		return claimSpent
 	}
-	// The claim checkpoint for a start: a stopped operation whose window to
-	// resume closed while its start waited is not resumed (CO-12).
-	if s.holdClaimForExpiredCheckpoint(ctx, apply, op, ops) {
-		return claimSpent
-	}
-	// The claim checkpoint: a stop freeze in effect holds an operation that
-	// has not started, so the driver stops the apply instead (AZ-11).
-	if s.holdClaimForStopFreeze(ctx, driverID, apply, op, opLease) {
+	if s.holdClaimAtCheckpoints(ctx, driverID, apply, op, ops, opLease) {
 		return claimSpent
 	}
 	mode, err := tern.DecideApplyDriveMode(ctx, s.storage, apply, ops)
@@ -3037,7 +3047,7 @@ func (s *Service) recheckOperationLease(ctx context.Context, driverID int, op *s
 // driver's own claim — keeps the row unclaimable for a full staleness window,
 // which is the stall the release exists to avoid.
 func (s *Service) releaseOperationClaimBeforeDrive(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) {
-	if op.StartsAttempt && state.IsState(op.State, state.ApplyOperation.Pending, state.ApplyOperation.Stopped) {
+	if claimReturnsUnstarted(op) {
 		// A claim that never dispatched should remain eligible for its first
 		// start on the next drive. The compare-and-set restores the claim's
 		// prior state only while this driver still owns the unchanged row.
