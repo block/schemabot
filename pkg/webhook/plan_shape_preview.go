@@ -137,7 +137,7 @@ func shardedSchemasWithSomeFindings() []api.DeploymentPlanDiff {
 			if t > 0 {
 				m.LintViolations = append(m.LintViolations, &ternv1.LintViolation{
 					Namespace: ns, Table: "estimates", Linter: "invisible_index_before_drop", Severity: "warning",
-					Message: "Index `estimates_series` should be made invisible before dropping to ensure it is not in use",
+					Message: "Index `estimates_series` on columns (`quote_id`) should be made invisible before dropping to ensure it is not in use",
 				})
 			}
 		}

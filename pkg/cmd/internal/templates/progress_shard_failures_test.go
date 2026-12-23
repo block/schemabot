@@ -365,7 +365,7 @@ func TestPartlyRetryingApplyReadsAsRunningOnEverySurface(t *testing.T) {
 	})
 
 	assert.Contains(t, cli, "Running · 3 shards waiting to retry")
-	assert.Contains(t, pr, "**Status**: Running · 3 shards waiting to retry — ")
+	assert.Contains(t, pr, "**Status**: Running · 3 shards waiting to retry · ")
 }
 
 // The status list reads a retrying sharded apply whose other shards still

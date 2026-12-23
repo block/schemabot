@@ -68,9 +68,11 @@ type LockListResponse struct {
 	Locks []*LockInfo `json:"locks"`
 }
 
-// LockConflictResponse is returned when a lock is already held.
+// LockConflictResponse is returned when a lock is already held. ErrorCode is
+// always database_locked, so a client branches on it as on any other error.
 type LockConflictResponse struct {
 	Error       string    `json:"error"`
+	ErrorCode   string    `json:"error_code"`
 	CurrentLock *LockInfo `json:"current_lock"`
 }
 
@@ -151,12 +153,13 @@ func (s *Service) handleLockAcquire(w http.ResponseWriter, r *http.Request) {
 		// Lock is held by someone else - return the current lock info
 		existing, getErr := s.storage.Locks().Get(ctx, req.Database, req.DatabaseType)
 		if getErr != nil || existing == nil {
-			s.writeError(w, http.StatusConflict, "lock is already held")
+			s.writeErrorCode(w, http.StatusConflict, apitypes.ErrCodeDatabaseLocked, "lock is already held")
 			return
 		}
 
 		s.writeJSON(w, http.StatusConflict, LockConflictResponse{
 			Error:       "lock is already held by another owner",
+			ErrorCode:   apitypes.ErrCodeDatabaseLocked,
 			CurrentLock: lockToInfo(existing),
 		})
 		return

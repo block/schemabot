@@ -73,6 +73,13 @@ const DirectWriteReasonNotFreezeApprover = "not_freeze_approver"
 // caller whose subject is in the pull request identity domain.
 const DirectWriteReasonPullRequestIdentity = "pull_request_identity"
 
+// FreezeApproverTeams returns the freeze.github_teams whose members may
+// approve a freeze override on a PR of repo: those of repo's organization, as
+// GitHubTeamsInRepoOrg describes.
+func (c *ServerConfig) FreezeApproverTeams(repo string) []string {
+	return GitHubTeamsInRepoOrg(repo, c.Freeze.GitHubTeams)
+}
+
 // validateFreeze rejects freeze groups that could never take effect,
 // malformed or repeated approver teams, and an unknown override policy.
 func (c *ServerConfig) validateFreeze() error {

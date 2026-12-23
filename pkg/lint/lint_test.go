@@ -506,3 +506,31 @@ func TestLintSchema_FindingWithoutASuggestion(t *testing.T) {
 	assert.Equal(t, "has_float", results[0].Linter)
 	assert.Empty(t, results[0].Suggestion)
 }
+
+// A lint error the existing table already has is a warning when a change only
+// touches that table, so the change plans without --allow-unsafe. The same
+// definition on a table the change creates is still an error.
+func TestPlanChangesWarnsOnErrorsTheTableAlreadyHas(t *testing.T) {
+	const suffix = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+	const before = "CREATE TABLE `orders` (`order_ref` varchar(64) NOT NULL, PRIMARY KEY (`order_ref`))" + suffix
+	const after = "CREATE TABLE `orders` (`order_ref` varchar(64) NOT NULL COMMENT 'external reference', PRIMARY KEY (`order_ref`))" + suffix
+
+	t.Run("a comment on an existing varchar primary key", func(t *testing.T) {
+		current := []table.TableSchema{{Name: "orders", Schema: before}}
+		desired := []table.TableSchema{{Name: "orders", Schema: after}}
+		plan, err := PlanChanges(current, desired, nil, New().SpiritConfig())
+		require.NoError(t, err)
+		require.Len(t, plan.Statements(), 1)
+		assert.Contains(t, plan.Statements()[0], "external reference")
+		assert.False(t, plan.HasErrors(), "an error the table already has must not need --allow-unsafe")
+		assert.True(t, plan.HasWarnings(), "an error the table already has must still be reported")
+	})
+
+	t.Run("a new table with a varchar primary key", func(t *testing.T) {
+		desired := []table.TableSchema{{Name: "orders", Schema: after}}
+		plan, err := PlanChanges(nil, desired, nil, New().SpiritConfig())
+		require.NoError(t, err)
+		require.Len(t, plan.Statements(), 1)
+		assert.True(t, plan.HasErrors(), "an error on a table the change creates must need --allow-unsafe")
+	})
+}

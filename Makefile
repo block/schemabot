@@ -32,7 +32,7 @@ E2E_GRPC_MD_RUN ?= TestGRPCMultiDeploy
 # reproducing on CI runners.
 export COMPOSE_BAKE := false
 
-.PHONY: help lint lint-fix setup docs-toc check-docs-toc check-docs-refs docs-assets templates check-templates check-terminology check-vulnerabilities test test-unit test-consumer-module test-e2e test-e2e-grpc test-e2e-grpc-multideploy test-e2e-k8s test-e2e-k8s-multi-target test-e2e-local-down test-e2e-mysql test-e2e-vitess test-integration test-localscale build-localscale-image test-coverage build install clean proto up up-telemetry up-grpc down down-grpc status mysql logs logs-grpc test-endpoints plan-testapp apply-testapp seed-testapp seed-testapp-large seed-vitess demo demo-full demo-vitess demo-grpc demo-grpc-logs wait-healthy wait-healthy-grpc wait-localscale cli
+.PHONY: help lint lint-fix setup docs-toc check-docs-toc check-docs-refs docs-assets templates check-templates check-terminology check-vulnerabilities test test-unit test-unit-go test-unit-scripts test-consumer-module test-e2e test-e2e-grpc test-e2e-grpc-multideploy test-e2e-k8s test-e2e-k8s-multi-target test-e2e-local-down test-e2e-mysql test-e2e-vitess test-integration test-localscale build-localscale-image test-coverage build install clean proto up up-telemetry up-grpc down down-grpc status mysql logs logs-grpc test-endpoints plan-testapp apply-testapp seed-testapp seed-testapp-large seed-vitess demo demo-full demo-vitess demo-grpc demo-grpc-logs wait-healthy wait-healthy-grpc wait-localscale cli
 
 # Multi-line message definitions
 define HELP_HEADER
@@ -651,8 +651,16 @@ cli: build ## Install schemabot CLI to /usr/local/bin
 test: proto test-unit test-consumer-module test-integration test-e2e ## Run all tests
 
 # Run unit tests only (with race detection, no testcontainers)
-test-unit: ## Run unit tests with race detection
-	$(GOTEST) -race ./...
+test-unit: test-unit-go test-unit-scripts ## Run unit tests with race detection
+
+# UNIT_PKGS narrows the Go packages for the CI shards that split the Unit Tests
+# job (scripts/ci/unit-shard-packages.sh). A local run tests every package.
+UNIT_PKGS ?= ./...
+
+test-unit-go: ## Run the Go unit tests in UNIT_PKGS (default ./...) with race detection
+	$(GOTEST) -race $(UNIT_PKGS)
+
+test-unit-scripts: ## Run the Python tests for the scripts the test targets use
 	python3 -B -m unittest discover -s scripts -p 'test_e2e_seed.py'
 	python3 -B -m unittest discover -s scripts -p 'test_check_terminology.py'
 

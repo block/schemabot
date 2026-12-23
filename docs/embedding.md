@@ -140,7 +140,11 @@ rules:
   stored state.
 - **Typed errors.** Control calls return `engine.AlreadyCompletedError`,
   `engine.UnsupportedOperationError` or `engine.PermanentError`, and the driver reads the type to
-  decide whether to retry (`engine.IsRetryable`).
+  decide whether to retry (`engine.IsRetryable`). A progress poll that failed because the provider
+  could not be reached, or answered as unavailable or throttled, returns `engine.OutageError`
+  (`engine.NewOutageError`), so a group finalizer keeps polling through the outage instead of
+  spending its retries. An error that is not one still gets that allowance when its text reads
+  as a refused or reset connection, a timeout, or throttling.
 - **A passing contract suite.** Run `enginetest.Run` from `pkg/engine/enginetest` with your own
   `Harness`.
 

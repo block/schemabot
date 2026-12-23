@@ -1208,7 +1208,10 @@ func (s *Service) claimGateClosedBeforeRung(stop <-chan struct{}, driverID int, 
 // the same tasks as the whole apply. It reports claimSettled only when the
 // drive succeeded and settled the operation it claimed.
 func (s *Service) recoverApplyOperation(ctx context.Context, driverID int, owner string, pass claimPass) claimOutcome {
-	claimOptions := s.operationClaimOptions(driverID)
+	// A freed driver that starts an operation goes to the apply holding the
+	// fewest drivers, so applies that run at once share the drivers rather
+	// than the oldest holding its whole cap while the rest wait.
+	claimOptions := append(s.operationClaimOptions(driverID), storage.ClaimFewestHeldFirst())
 	if pass == passExpectsWork {
 		claimOptions = append(claimOptions, storage.ReportClaimContention())
 	}

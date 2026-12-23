@@ -120,6 +120,7 @@ const (
 	ErrCodeLockNotOwned            = "lock_not_owned"            // Lock release denied because the caller is not the owner
 	ErrCodeLockInUse               = "lock_in_use"               // Lock release pinned to a lock row refused: an apply that can still change records that row as its lock; lock_holder names it
 	ErrCodeLockReplaced            = "lock_replaced"             // Lock release pinned to a lock row refused: a different lock now holds the database; nothing was released
+	ErrCodeDatabaseLocked          = "database_locked"           // Lock acquire refused: another owner holds the database lock; current_lock names it
 	ErrCodeRateLimited             = "rate_limited"              // Caller or target exceeded its request budget; retry after the advertised delay
 	ErrCodeUnsafeOptInRequired     = "unsafe_opt_in_required"    // Plan carries an unsafe change. Retry with allow_unsafe=true to consent to it
 	ErrCodePlanBlocked             = "plan_blocked"              // Plan carries a change the engine refuses; no retry or option can apply it
@@ -2868,8 +2869,9 @@ const (
 	// apply was already cutting over.
 	ControlStatusAlreadyInProgress = "already_in_progress"
 	// ControlStatusAlreadyRequested answers a control command that joined an
-	// earlier request for the same operation still pending, so nothing new
-	// was recorded.
+	// earlier request for the same operation still pending, or that repeats a
+	// revert-window control the engine already accepted, so nothing new was
+	// recorded.
 	ControlStatusAlreadyRequested = "already_requested"
 	// ControlStatusStartWithdrawn answers a stop that arrived while the
 	// schema change was stopped with a start queued that had not taken effect:

@@ -56,13 +56,7 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 
 	dr, err := e.getDeployRequest(ctx, client, credOrg(req.Credentials), req.Database, meta.DeployRequestID)
 	if err != nil {
-		// Deploy request not found is permanent (e.g., server restarted
-		// with fresh LocalScale state but stale apply record).
-		var psErr *ps.Error
-		if errors.As(err, &psErr) && psErr.Code == ps.ErrNotFound {
-			return nil, engine.NewPermanentError("deploy request #%d not found: %w", meta.DeployRequestID, err)
-		}
-		return nil, fmt.Errorf("get deploy request: %w", err)
+		return nil, deployRequestReadError(meta.DeployRequestID, err)
 	}
 
 	engineState, knownState := deployStateToEngineState(dr.DeploymentState)
@@ -253,6 +247,22 @@ func (e *Engine) Progress(ctx context.Context, req *engine.ProgressRequest) (*en
 	}
 
 	return result, nil
+}
+
+// deployRequestReadError classifies a failed read of the deploy request that
+// Progress follows. A deploy request PlanetScale no longer has is permanent,
+// as when the server restarted with fresh LocalScale state but a stale apply
+// record. A provider that could not be reached, or answered as unavailable or
+// throttled, is reported as an engine.OutageError. Anything else is retryable.
+func deployRequestReadError(deployRequestID uint64, err error) error {
+	var psErr *ps.Error
+	if errors.As(err, &psErr) && psErr.Code == ps.ErrNotFound {
+		return engine.NewPermanentError("deploy request #%d not found: %w", deployRequestID, err)
+	}
+	if isProviderOutage(err) {
+		return engine.NewOutageError(fmt.Errorf("get deploy request: %w", err))
+	}
+	return fmt.Errorf("get deploy request: %w", err)
 }
 
 // cancelInFlightWarnAfter is how long a deploy request may sit in

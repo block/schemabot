@@ -346,6 +346,8 @@ func jsonErrorFormatFor(ctx *kong.Context) jsonErrorFormat {
 // gives them, so a script acts on them without parsing the message. They are
 // the server's data as it sent them, as every --json answer is; only the
 // message is cleaned, since it is the text the person at the terminal reads.
+// A lock refusal carries the lock another owner holds, under the name the
+// API's lock conflict gives it, so a script learns who holds the database.
 type jsonError struct {
 	Error jsonErrorBody `json:"error"`
 }
@@ -355,6 +357,7 @@ type jsonErrorBody struct {
 	Message         string                          `json:"message"`
 	Blockers        []apitypes.ChangeGateBlocker    `json:"blockers,omitempty"`
 	OverrideRequest *apitypes.FreezeOverrideRequest `json:"override_request,omitempty"`
+	CurrentLock     *client.LockInfo                `json:"current_lock,omitempty"`
 }
 
 // writeJSONError writes err to w as a jsonError in the given format. Like
@@ -373,6 +376,9 @@ func writeJSONError(w io.Writer, format jsonErrorFormat, err error) {
 	if fromAPI {
 		body.Blockers = apiErr.Blockers
 		body.OverrideRequest = apiErr.OverrideRequest
+	}
+	if locked, ok := errors.AsType[*commands.DatabaseLockedError](err); ok {
+		body.CurrentLock = locked.Lock
 	}
 	enc := json.NewEncoder(w)
 	// The message quotes commands such as --override "<reason>", which a

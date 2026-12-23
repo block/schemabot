@@ -407,6 +407,111 @@ func TestServeShutsDownWhenAListenerFails(t *testing.T) {
 	}
 }
 
+// gatedHandler holds the goroutine that logs the record gate until release is
+// closed, standing in for a scheduler that starts that goroutine late. When
+// trigger is set, the first record with that message closes release
+// releaseDelay later.
+type gatedHandler struct {
+	slog.Handler
+	gate         string
+	trigger      string
+	releaseDelay time.Duration
+	release      chan struct{}
+	once         *sync.Once
+}
+
+func (h gatedHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h gatedHandler) Handle(ctx context.Context, r slog.Record) error {
+	switch r.Message {
+	case h.gate:
+		<-h.release
+	case h.trigger:
+		h.once.Do(func() { time.AfterFunc(h.releaseDelay, func() { close(h.release) }) })
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+// A listener can fail before another server's goroutine has reached its Serve
+// call. The run must still have closed every listener it bound when it
+// returns, so a restarted process can bind the same ports at once. The HTTP
+// and metrics runs are waited for, and the gRPC listener is closed after the
+// gRPC server stops, since GracefulStop closes only a listener Serve has
+// taken.
+func TestServeReleasesEveryPortWhenAServeCallStartsLate(t *testing.T) {
+	cases := []struct {
+		name    string
+		failing string
+		handler func(release chan struct{}) gatedHandler
+		late    []string
+	}{
+		{
+			name:    "the gRPC server starts after the http listener fails",
+			failing: "http",
+			handler: func(release chan struct{}) gatedHandler {
+				return gatedHandler{Handler: slog.DiscardHandler, gate: "starting gRPC server", release: release, once: &sync.Once{}}
+			},
+			late: []string{"grpc"},
+		},
+		{
+			name:    "the http server starts after the gRPC listener fails",
+			failing: "grpc",
+			handler: func(release chan struct{}) gatedHandler {
+				return gatedHandler{Handler: slog.DiscardHandler, gate: "starting http server", trigger: "shutting down server", releaseDelay: 200 * time.Millisecond, release: release, once: &sync.Once{}}
+			},
+			late: []string{"http", "metrics"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			handler := tc.handler(release)
+			if handler.trigger == "" {
+				t.Cleanup(func() { close(release) })
+			}
+			held, ports := holdPorts(t, 3)
+			grpcPort, httpPort, metricsPort := ports[0], ports[1], ports[2]
+			portOf := map[string]int{"grpc": grpcPort, "http": httpPort, "metrics": metricsPort}
+			started := make(chan struct{}, 1)
+			srv, serverClosed := newBindTestServer(t, slog.New(handler), metricsPort, http.NotFoundHandler(), func() { started <- struct{}{} })
+
+			failAccept := make(chan struct{})
+			srv.listen = func(ctx context.Context, name, port string) (net.Listener, error) {
+				listener, err := held.listen(ctx, name, port)
+				if err != nil || name != tc.failing {
+					return listener, err
+				}
+				return &acceptFailsListener{Listener: listener, fail: failAccept, closed: make(chan struct{})}, nil
+			}
+
+			runCtx, signalled, stopWatching := watchForShutdownSignal(t.Context())
+			defer stopWatching()
+			served := make(chan error, 1)
+			go func() {
+				served <- serveUntilShutdown(runCtx, srv, signalled, strconv.Itoa(httpPort), strconv.Itoa(grpcPort))
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(runShutdownDeadline):
+				require.FailNowf(t, "run did not start", "the server did not start within %s", runShutdownDeadline)
+			}
+			close(failAccept)
+
+			select {
+			case err := <-served:
+				*serverClosed = true
+				require.ErrorIs(t, err, errAcceptBroken)
+			case <-time.After(runShutdownDeadline):
+				require.FailNowf(t, "run did not stop", "the server kept running %s after its %s listener failed", runShutdownDeadline, tc.failing)
+			}
+			for _, name := range tc.late {
+				held.requireReleased(t, portOf[name], name, true)
+			}
+		})
+	}
+}
+
 // temporaryAcceptError is an accept failure the listener expects to clear,
 // such as running out of file descriptors for a moment.
 type temporaryAcceptError struct{}
