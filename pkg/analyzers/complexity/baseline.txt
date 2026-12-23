@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 362 functions over the limit, 4516 branches over it in total. Both should only go down.
+# Progress: 362 functions over the limit, 4475 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -21,7 +21,7 @@ pkg/api/control_handlers.go Service.cutoverRequestReadiness 20
 pkg/api/control_handlers.go Service.cutoverTurnForRequest 20
 pkg/api/control_handlers.go Service.executeCutoverForApply 37
 pkg/api/control_handlers.go Service.executeReleaseForApply 27
-pkg/api/control_handlers.go Service.executeRevertWindowControl 20
+pkg/api/control_handlers.go Service.executeRevertWindowControl 19
 pkg/api/control_handlers.go Service.executeStartForApply 36
 pkg/api/control_handlers.go Service.queueStopForApplyOwner 19
 pkg/api/ensure_schema.go ensureMySQLSchema 22
@@ -104,13 +104,13 @@ pkg/cmd/commands/status.go StatusCmd.Run 17
 pkg/cmd/commands/stop.go StopCmd.Run 17
 pkg/cmd/commands/storage_schema.go StorageApplyCmd.Run 21
 pkg/cmd/commands/unlock.go UnlockCmd.Run 27
-pkg/cmd/commands/watch_tui.go WatchModel.Update 62
+pkg/cmd/commands/watch_tui.go WatchModel.Update 59
 pkg/cmd/commands/watch_tui_view.go WatchModel.progressSections 94
 pkg/cmd/internal/templates/pending_drop_restore.go WritePendingDropRestore 19
 pkg/cmd/internal/templates/plan.go WritePlanHeader 16
 pkg/cmd/internal/templates/preview_dispatch.go PreviewCLIOutput 192
 pkg/cmd/internal/templates/progress.go FormatNamespacedTablesWithActivity 21
-pkg/cmd/internal/templates/progress.go FormatProgressState 29
+pkg/cmd/internal/templates/progress.go FormatProgressState 28
 pkg/cmd/internal/templates/progress.go FormatTableProgressWithActivity 66
 pkg/cmd/internal/templates/progress.go WriteProgress 55
 pkg/cmd/internal/templates/progress.go stateColorFunc 17
@@ -126,15 +126,15 @@ pkg/ddl/postgres_parser.go PostgresAddColumnManualReason 16
 pkg/ddl/postgres_parser.go classifyPostgresNode 20
 pkg/ddl/table_change.go specElements 17
 pkg/e2eutil/localscale.go LocalScaleCleanupSchema 16
-pkg/engine/planetscale/apply.go Engine.Apply 53
+pkg/engine/planetscale/apply.go Engine.Apply 49
 pkg/engine/planetscale/apply.go Engine.resumeApply 53
-pkg/engine/planetscale/apply.go Engine.resumeExistingDeployRequest 22
+pkg/engine/planetscale/apply.go Engine.resumeExistingDeployRequest 21
 pkg/engine/planetscale/apply.go remainingPlannedChanges 16
 pkg/engine/planetscale/branch.go Engine.diffKeyspace 19
 pkg/engine/planetscale/branch_cleanup.go Engine.ReclaimCancelledResumeState 16
 pkg/engine/planetscale/plan.go Engine.Plan 17
 pkg/engine/planetscale/planetscale.go deployStateToMessage 19
-pkg/engine/planetscale/progress.go Engine.Progress 34
+pkg/engine/planetscale/progress.go Engine.Progress 32
 pkg/engine/planetscale/progress.go Engine.showVitessMigrationsForKeyspace 19
 pkg/engine/planetscale/progress.go aggregateShardProgress 27
 pkg/engine/planetscale/progress.go selectSchemaChangeContext 17
@@ -198,7 +198,7 @@ pkg/pendingdrops/restore.go checkRestorable 16
 pkg/presentation/presentation.go aggregateLabel 18
 pkg/presentation/shard_rollup.go TaskAttentionRank 18
 pkg/serve/local.go RunLocal 26
-pkg/serve/serve.go Build 29
+pkg/serve/serve.go Build 28
 pkg/serve/serve.go serveUntilShutdown 22
 pkg/state/apply.go DeriveApplyState 28
 pkg/state/apply.go DeriveRolloutApplyState 21
@@ -211,7 +211,7 @@ pkg/storage/internal/sqlstore/applies.go applyStore.lockUndrivenApplies 17
 pkg/storage/internal/sqlstore/applies.go applyStore.updateOnce 33
 pkg/storage/internal/sqlstore/applies.go insertApplyTasksAndOperations 18
 pkg/storage/internal/sqlstore/apply_operations.go applyOperationStore.SaveExternalID 17
-pkg/storage/internal/sqlstore/apply_operations.go applyOperationStore.claimNextApplyOperation 24
+pkg/storage/internal/sqlstore/apply_operations.go applyOperationStore.claimNextApplyOperation 22
 pkg/storage/internal/sqlstore/checks.go checkRowUnchanged 24
 pkg/storage/internal/sqlstore/control_requests.go controlRequestStore.recordRemoteFailure 18
 pkg/storage/internal/sqlstore/control_requests.go controlRequestStore.requestPending 30
@@ -250,7 +250,7 @@ pkg/tern/local_apply.go LocalClient.tryResolveStaleTask 24
 pkg/tern/local_apply.go deriveOverallState 34
 pkg/tern/local_apply_failure.go LocalClient.markApplyRetryableWithTasks 16
 pkg/tern/local_apply_grouped.go LocalClient.executeGroupedApply 35
-pkg/tern/local_apply_grouped.go LocalClient.handleAtomicProgressTick 135
+pkg/tern/local_apply_grouped.go LocalClient.handleAtomicProgressTick 131
 pkg/tern/local_apply_sequential.go LocalClient.executeApplySequential 24
 pkg/tern/local_apply_sequential.go LocalClient.finalizeSequentialApply 23
 pkg/tern/local_apply_sequential.go LocalClient.pollTaskToCompletion 55
@@ -279,7 +279,7 @@ pkg/tern/local_control_reconcile.go LocalClient.adoptEngineTerminalTruth 18
 pkg/tern/local_control_resume.go LocalClient.driveFinalizerToTerminal 17
 pkg/tern/local_control_resume.go LocalClient.driveGroupFinalizer 36
 pkg/tern/local_control_resume.go LocalClient.launchAtomicResume 27
-pkg/tern/local_control_resume.go LocalClient.processPendingStartControlRequest 23
+pkg/tern/local_control_resume.go LocalClient.processPendingStartControlRequest 22
 pkg/tern/local_control_resume.go LocalClient.replanAndFilterTasks 23
 pkg/tern/local_control_resume.go LocalClient.resolveStartRequest 28
 pkg/tern/local_control_resume.go LocalClient.resumeApplySequential 35
@@ -294,12 +294,12 @@ pkg/vschema/mutations.go Mutations 17
 pkg/webhook/actor_authorization.go Handler.authorizeConfiguredDatabaseActor 20
 pkg/webhook/aggregate_scope.go Handler.discoverAggregatePRScope 27
 pkg/webhook/apply_check_records.go Handler.updateCheckRecordForApplyStart 19
-pkg/webhook/apply_execute.go Handler.executeApply 93
+pkg/webhook/apply_execute.go Handler.executeApply 91
 pkg/webhook/apply_execute.go dispatchErrorMessage 18
 pkg/webhook/apply_execute.go newlyDirectChanges 19
 pkg/webhook/apply_execute.go targetPlanDriftEntries 17
-pkg/webhook/apply_handlers.go Handler.applyCommandCore 99
-pkg/webhook/apply_handlers.go Handler.applyConfirmCommandCore 27
+pkg/webhook/apply_handlers.go Handler.applyCommandCore 88
+pkg/webhook/apply_handlers.go Handler.applyConfirmCommandCore 19
 pkg/webhook/apply_handlers.go Handler.unlockCommandCore 39
 pkg/webhook/apply_pr_plan_drift.go unsafeChangesNotShown 21
 pkg/webhook/check_aggregate_render.go Handler.refreshAggregateRolloutCounts 23

@@ -391,7 +391,7 @@ func (c *LocalClient) queueCutoverRequest(ctx context.Context, apply *storage.Ap
 		}
 		request.Metadata = metadata
 	}
-	existing, alreadyPending, err := recordCutoverRequest(ctx, controlStore, request, commandID)
+	existing, alreadyPending, err := recordControlCommand(ctx, controlStore, request, commandID)
 	if err != nil {
 		return nil, fmt.Errorf("record cutover control request for apply %s: %w", apply.ApplyIdentifier, err)
 	}
@@ -439,11 +439,11 @@ func (c *LocalClient) queueCutoverRequest(ctx context.Context, apply *storage.Ap
 	return &ternv1.CutoverResponse{Accepted: true, CommandId: commandID}, nil
 }
 
-// recordCutoverRequest records a cutover request for the operator command
+// recordControlCommand records a control request for the operator command
 // commandID. A request that names its command is recorded once per command,
 // so a re-send of a command the apply already settled returns the settled
 // row; one that names none is recorded as a new command on every send.
-func recordCutoverRequest(ctx context.Context, controlStore storage.ControlRequestStore, request *storage.ApplyControlRequest, commandID string) (*storage.ApplyControlRequest, bool, error) {
+func recordControlCommand(ctx context.Context, controlStore storage.ControlRequestStore, request *storage.ApplyControlRequest, commandID string) (*storage.ApplyControlRequest, bool, error) {
 	if commandID == "" {
 		return controlStore.RequestPending(ctx, request)
 	}
@@ -539,11 +539,8 @@ func (c *LocalClient) processPendingCutoverControlRequest(ctx context.Context, a
 		}
 		return fmt.Errorf("process pending cutover for apply %s: %s", apply.ApplyIdentifier, message)
 	}
-	if state.IsState(apply.State, state.Apply.Recovering) {
-		logger.Info("pending cutover request is waiting for recovery to complete",
-			"requested_by", controlRequestCaller(controlReq),
-			"state", apply.State)
-		return nil
+	if handled, err := c.cutoverRequestNeedsNoSend(ctx, apply, tasks, controlReq, logger); handled {
+		return err
 	}
 	readyForCutover, err := applyReadyForCutoverRequest(ctx, c.storage, apply)
 	if err != nil {
@@ -593,7 +590,7 @@ func (c *LocalClient) processPendingCutoverControlRequest(ctx context.Context, a
 		// completing; the request stays pending, the next progress tick sends it
 		// again, and progress reports the cutover if it already took. A window
 		// bounds the wait for a database that stays unreachable.
-		settle, holdErr := holdCutoverRequestWithUnknownOutcome(ctx, c.storage, apply, controlReq, 0, unknownSince, time.Now(), err, logger)
+		settle, holdErr := holdControlRequestWithUnknownOutcome(ctx, c.storage, apply, controlReq, 0, unknownSince, time.Now(), err, logger)
 		if holdErr != nil {
 			return fmt.Errorf("process pending cutover for apply %s: %w (and %w)", apply.ApplyIdentifier, err, holdErr)
 		}
@@ -3691,15 +3688,16 @@ func (c *LocalClient) getActiveTaskForDatabase(ctx context.Context, database str
 
 // boundCutoverRequestTurn decides what the drive owning tasks does with a
 // pending cutover request bound to operation boundID. take is true only for
-// that operation's own drive while the operation is parked at the cutover. A
-// sibling's drive leaves the request pending, or settles it once the
-// operation it is for has ended, so the request never waits on a drive that
-// no longer exists. The dispatcher picks the operation by naming it. The
-// drive still re-checks the hold when it takes the request (storage
-// CutoverBlocker, the rule the automatic cutover claim follows), because an
-// earlier member can fail or stop between the request's acceptance and its
-// consumption; a held request stays pending until the hold clears or the
-// operation ends.
+// that operation's own drive while the operation is parked at the cutover.
+// That drive completes the request without sending it again once the engine
+// is already cutting the operation over. A sibling's drive leaves the request
+// pending, or settles it once the operation it is for has ended, so the
+// request never waits on a drive that no longer exists. The dispatcher picks
+// the operation by naming it. The drive still re-checks the hold when it takes
+// the request (storage CutoverBlocker, the rule the automatic cutover claim
+// follows), because an earlier member can fail or stop between the request's
+// acceptance and its consumption; a held request stays pending until the hold
+// clears or the operation ends.
 func (c *LocalClient) boundCutoverRequestTurn(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, controlReq *storage.ApplyControlRequest, boundID int64, logger *slog.Logger) (take bool, err error) {
 	driveOperationID, err := applyOperationIDForTasks(tasks)
 	if err != nil {
@@ -3712,6 +3710,14 @@ func (c *LocalClient) boundCutoverRequestTurn(ctx context.Context, apply *storag
 		return false, fmt.Errorf("apply operation store is not configured")
 	}
 	if driveOperationID == boundID {
+		// No recovery gate is needed before this check: a resumed drive moves
+		// every task that has not ended to recovering or running before it
+		// drives, so a stored cutting_over never survives into a new drive.
+		if cutoverAlreadyTaken(tasks) {
+			logger.Info("completing pending cutover request whose operation the engine is already cutting over",
+				"requested_by", controlRequestCaller(controlReq), "bound_operation_id", boundID)
+			return false, c.completeRunningCutoverRequest(ctx, apply, controlReq, boundID, logger)
+		}
 		if !tasksParkedAtCutover(tasks) {
 			logger.Info("pending cutover request is waiting for its operation to park at the cutover",
 				"requested_by", controlRequestCaller(controlReq), "bound_operation_id", boundID)
@@ -3817,7 +3823,7 @@ func (c *LocalClient) cutOverBoundOperation(ctx context.Context, apply *storage.
 		return false, nil
 	}
 	if cutoverOutcomeStillUnknown(err, unknownSince) {
-		settle, holdErr := holdCutoverRequestWithUnknownOutcome(ctx, c.storage, apply, controlReq, operationID, unknownSince, time.Now(), err, logger, "bound_operation_id", operationID)
+		settle, holdErr := holdControlRequestWithUnknownOutcome(ctx, c.storage, apply, controlReq, operationID, unknownSince, time.Now(), err, logger, "bound_operation_id", operationID)
 		if holdErr != nil {
 			return false, fmt.Errorf("process pending cutover for apply %s operation %d: %w (and %w)", apply.ApplyIdentifier, operationID, err, holdErr)
 		}

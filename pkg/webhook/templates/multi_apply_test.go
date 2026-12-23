@@ -57,7 +57,7 @@ func TestRenderMultiDeploymentApplyComment_BarrierInProgress(t *testing.T) {
 	// Single next-action points at the cutover-ready deployment, even though the
 	// aggregate is still running. The apply was not deferred, so SchemaBot cuts
 	// eu over itself and the comment offers no command to run.
-	assert.Contains(t, out, "SchemaBot will run the cutover for `eu` next — no action needed.")
+	assert.Contains(t, out, "SchemaBot will run the cutover for `eu` next. No action is needed.")
 	assert.NotContains(t, out, "To run the cutover")
 	assert.NotContains(t, out, "schemabot cutover")
 
@@ -125,7 +125,7 @@ func TestRenderMultiDeploymentApplyComment_TerminalFailureOffersRetry(t *testing
 	})
 
 	footer := out[strings.LastIndex(out, "\n---\n"):]
-	assert.Contains(t, footer, "To retry once the failure above is resolved — a new apply plans again from the live schema and runs only what is not applied yet:\n```\nschemabot apply -e production\n```\n")
+	assert.Contains(t, footer, "After you fix the error above, retry with:\n```\nschemabot apply -e production\n```\n")
 	assert.NotContains(t, out, "schemabot stop")
 	assert.NotContains(t, out, "schemabot revert")
 	assert.NotContains(t, out, presentation.RetryOnceSettledNote)
@@ -449,7 +449,7 @@ func TestRenderMultiDeploymentApplySummaryComment_FailedDeploymentSummary(t *tes
 	// The failed deployment's section carries the single-deployment summary's
 	// error and retry guidance.
 	assert.Contains(t, out, "lock wait timeout")
-	assert.Contains(t, out, presentation.RetryLabel+":")
+	assert.Contains(t, out, presentation.RetryLabel("")+":")
 }
 
 // When the first deployment's engine rejects the change before copying a
@@ -579,7 +579,7 @@ func TestRenderMultiDeploymentApplyComment_NoNextActionWhenCompleted(t *testing.
 	assert.NotContains(t, out, "schemabot cutover")
 	assert.NotContains(t, out, "schemabot revert")
 	assert.NotContains(t, out, "To resume:")
-	assert.NotContains(t, out, "To retry")
+	assert.NotContains(t, out, "retry with:")
 	assert.NotContains(t, out, "Last updated")
 }
 
@@ -1162,7 +1162,7 @@ func TestRenderMultiDeploymentApplyComment_DeferredCutoverOffersCommand(t *testi
 
 	assert.Contains(t, out, "To run the cutover for `eu`:\n```\nschemabot cutover apply-123 -e production\n```")
 	assert.NotContains(t, out, "--deployment")
-	assert.NotContains(t, out, "no action needed")
+	assert.NotContains(t, out, "No action is needed")
 }
 
 // A cutover suggestion names the member it applies to, so an operator reading it
@@ -1235,7 +1235,7 @@ func TestRenderMultiDeploymentApplyComment_HostileMemberNamesCannotWriteMarkdown
 		Environment: "production",
 	})
 	assert.NotContains(t, automatic, "\n## Injected")
-	assert.Contains(t, automatic, "SchemaBot will run the cutover for `` us` ## Injected [click](https://example.invalid) `` next — no action needed.")
+	assert.Contains(t, automatic, "SchemaBot will run the cutover for `` us` ## Injected [click](https://example.invalid) `` next. No action is needed.")
 }
 
 // Every control command addresses the whole apply, so a rollout writes its
@@ -1316,7 +1316,7 @@ func TestRenderMultiDeploymentApplyComment_LiveMemberKeepsStopBesideThePendingAc
 		},
 		"automatic cutover ready beside a copying sibling": {
 			ops:  []presentation.Operation{barrierOp("us", so.WaitingForCutover), barrierOp("eu", so.Running)},
-			lead: "SchemaBot will run the cutover for `us` next — no action needed.\n",
+			lead: "SchemaBot will run the cutover for `us` next. No action is needed.\n",
 		},
 		"revert window beside a running sibling": {
 			ops:  []presentation.Operation{rollingOp("us", so.RevertWindow), rollingOp("eu", so.Running)},
@@ -1424,7 +1424,7 @@ func TestRenderMultiDeploymentApplyComment_PausedRolloutWithPendingCutoverShares
 		cutoverLine  string
 	}{
 		{name: "deferred", deferCutover: true, cutoverLine: "To run the cutover for `us`:\n```\nschemabot cutover apply-123 -e production\n```\n"},
-		{name: "automatic", cutoverLine: "SchemaBot will run the cutover for `us` next — no action needed.\n"},
+		{name: "automatic", cutoverLine: "SchemaBot will run the cutover for `us` next. No action is needed.\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := RenderMultiDeploymentApplyComment(MultiDeploymentApplyData{
