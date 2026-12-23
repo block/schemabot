@@ -685,10 +685,12 @@ func (s *lockStore) ClearPendingPlanID(ctx context.Context, observed *storage.Lo
 // on the withdrawal belong in the row predicate and the checks below it.
 //
 // The delivery's lease is checked after the lock row is locked and held until
-// the commit, through the dialect's lease fence, so a driver that claims the
-// delivery either commits its claim first and fails the check, or waits until
-// the withdrawal commits. A delivery claimed since the caller's last heartbeat
-// therefore never has its pin taken back by the attempt it displaced.
+// the commit, through the dialect's lease fence. A claim of the delivery that
+// committed first fails the check. A claim that runs while the withdrawal
+// holds the delivery row skips the delivery, since claims select with SKIP
+// LOCKED, and takes it on a later poll, after the withdrawal commits. A
+// delivery claimed since the caller's last heartbeat therefore never has its
+// pin taken back by the attempt it displaced.
 func (s *lockStore) withdrawUnconsumedRollbackPin(ctx context.Context, op string, observed *storage.Lock,
 	lease *storage.WebhookEventLease, write func(ctx context.Context, tx *rebindTx, lockID int64) error) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -744,11 +746,27 @@ func (s *lockStore) lockPinnedRow(ctx context.Context, tx *rebindTx, op string, 
 // the plan having run.
 func (s *lockStore) checkPinWithdrawable(ctx context.Context, tx *rebindTx, op, pendingPlanID string, lease *storage.WebhookEventLease) error {
 	if lease != nil {
-		if err := s.holdWebhookEventLease(ctx, tx, lease); err != nil {
+		if err := s.holdWebhookEventLease(ctx, tx, lease, pendingPlanID); err != nil {
 			return fmt.Errorf("%s: %w", op, err)
 		}
 	}
 	return refuseConsumedRollbackPin(ctx, tx, op, pendingPlanID)
+}
+
+// deliveryRecordsPin locks the webhook delivery's row and reports whether it
+// records the plan the rollback pin pendingPlanID names. The locking read
+// waits for an in-flight write to the row, so a record whose answer was lost
+// is seen once it commits.
+func deliveryRecordsPin(ctx context.Context, tx *rebindTx, deliveryID int64, pendingPlanID string) (bool, error) {
+	var recorded sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT command_plan_id FROM webhook_events WHERE id = ? FOR UPDATE`, deliveryID).Scan(&recorded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read recorded plan of webhook event %d: %w", deliveryID, err)
+	}
+	return recorded.String == strings.TrimPrefix(pendingPlanID, storage.RollbackPendingPlanPrefix), nil
 }
 
 // refuseConsumedRollbackPin returns ErrRollbackPlanAlreadyApplied, naming the
@@ -776,8 +794,9 @@ func refuseConsumedRollbackPin(ctx context.Context, tx *rebindTx, op, pendingPla
 // holdWebhookEventLease locks the webhook delivery's row while checking that it
 // still carries the lease token, so the check holds until tx ends. It returns
 // ErrWebhookEventLeaseLost when the delivery was claimed under another token or
-// no longer exists.
-func (s *lockStore) holdWebhookEventLease(ctx context.Context, tx *rebindTx, lease *storage.WebhookEventLease) error {
+// no longer exists, except that a lease with RecordUncertain gives way only
+// when the delivery records the pin pendingPlanID names.
+func (s *lockStore) holdWebhookEventLease(ctx context.Context, tx *rebindTx, lease *storage.WebhookEventLease, pendingPlanID string) error {
 	if lease.Token == "" {
 		return errors.New("webhook event lease token is required")
 	}
@@ -787,7 +806,17 @@ func (s *lockStore) holdWebhookEventLease(ctx context.Context, tx *rebindTx, lea
 		WHERE w.id = ? AND `+s.dialect.LeaseSourceFence("webhook_events", "w", "id", "lease_token"),
 		lease.ID, lease.Token).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("webhook event %d: %w", lease.ID, storage.ErrWebhookEventLeaseLost)
+		if !lease.RecordUncertain {
+			return fmt.Errorf("webhook event %d: %w", lease.ID, storage.ErrWebhookEventLeaseLost)
+		}
+		recorded, readErr := deliveryRecordsPin(ctx, tx, lease.ID, pendingPlanID)
+		if readErr != nil {
+			return readErr
+		}
+		if recorded {
+			return fmt.Errorf("webhook event %d records pin %s: %w", lease.ID, pendingPlanID, storage.ErrWebhookEventLeaseLost)
+		}
+		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("check lease of webhook event %d: %w", lease.ID, err)

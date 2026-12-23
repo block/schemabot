@@ -285,7 +285,9 @@ type LockStore interface {
 	// transaction and serialized against a claim of the delivery: a delivery
 	// another driver holds now returns false and ErrWebhookEventLeaseLost, and
 	// the lock stays held with its pin, since the driver that holds the
-	// delivery resumes from the pin.
+	// delivery resumes from the pin. A lease with RecordUncertain keeps the pin
+	// that way only when the delivery records it, and otherwise the release
+	// goes ahead, since no attempt can find the pin.
 	ReleaseUnconsumedRollbackPin(ctx context.Context, observed *Lock, lease *WebhookEventLease) (bool, error)
 
 	// ForceRelease releases a lock regardless of owner (admin override).

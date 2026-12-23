@@ -4495,6 +4495,12 @@ type WebhookEventLease struct {
 	ID int64
 	// Token is the lease token the attempt claimed the delivery under.
 	Token string
+	// RecordUncertain says the attempt tried to record the pinned plan on the
+	// delivery and cannot tell whether that write committed. A rollback pin's
+	// withdrawal then gives way to a lost lease only when the delivery records
+	// the pinned plan. Otherwise no attempt can find the pin, so it is
+	// withdrawn.
+	RecordUncertain bool
 }
 
 // WebhookCommandPlan identifies the plan a PR comment command pinned on a

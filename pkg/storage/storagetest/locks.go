@@ -960,6 +960,7 @@ func TestLocks(t *testing.T, h Harness) {
 	})
 
 	t.Run("RollbackPinWithdrawalLeaseMoved", func(t *testing.T) { testRollbackPinWithdrawalLeaseMoved(t, h) })
+	t.Run("RollbackPinWithdrawalRecordUncertain", func(t *testing.T) { testRollbackPinWithdrawalRecordUncertain(t, h) })
 
 	t.Run("AcquireIfPendingPlanID", func(t *testing.T) {
 		ctx := t.Context()
