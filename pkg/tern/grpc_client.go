@@ -3302,9 +3302,8 @@ func (c *GRPCClient) ResumeApplyOperation(ctx context.Context, apply *storage.Ap
 // is the rollout projection, so it reads failed_retryable while any sibling, or
 // this operation before its redispatch claim, is paused for a retry. The drive
 // never writes that parent, but it does compare remote progress against the
-// in-memory state, and the no-backward rule holds a stored failed_retryable
-// against any active report: left in place, the drive would never see its own
-// operation reach the cutover barrier, never park, and hold the lease forever.
+// in-memory state, so it starts from the state of the operation it drives, not
+// from a projection that describes its siblings.
 func (c *GRPCClient) seedOperationDriveStateFromOperation(ctx context.Context, apply *storage.Apply, scope applyTaskScope) {
 	if !scope.usesOperationRemoteResume() {
 		return
@@ -5828,19 +5827,24 @@ func applyStateFromRemoteProgress(storedApplyState, remoteApplyState string, rem
 	if state.IsTerminalApplyState(remoteApplyState) {
 		return remoteApplyState
 	}
+	// Only a drive polls, and a drive holds the lease its claim took by moving
+	// the row from failed_retryable to running. The claim hands the driver the
+	// apply as it was before, so a failed_retryable here is that pre-claim
+	// copy, not the row. Read it as the running state the claim wrote: writing
+	// it back would show the apply as retrying while the data plane runs it,
+	// and would put an immediately claimable state on a leased row.
+	if state.IsState(storedApplyState, state.Apply.FailedRetryable) {
+		storedApplyState = state.Apply.Running
+	}
 	// A remote retryable pause parks the apply between data-plane recovery
 	// attempts. The stored apply must not adopt it while a live drive holds
 	// the row: failed_retryable is immediately claimable (no stale-lease
 	// requirement), so persisting it mid-drive would invite a second driver
 	// onto the same apply. The task rows carry the pause for operator
-	// surfaces; the drive keeps polling until the data plane settles.
+	// surfaces; the drive keeps polling until the data plane settles. A
+	// pre-claim pending copy reads as the running state the claim wrote.
 	if state.IsState(remoteApplyState, state.Apply.FailedRetryable) {
-		// The in-memory apply can still carry its pre-claim snapshot: the
-		// claim moves the row to running but hands the driver the pre-claim
-		// state. Echoing a parked snapshot back would persist an immediately
-		// claimable state onto a leased row, so normalize it to the running
-		// state the claim already wrote.
-		if state.IsState(storedApplyState, state.Apply.FailedRetryable, state.Apply.Pending) {
+		if state.IsState(storedApplyState, state.Apply.Pending) {
 			return state.Apply.Running
 		}
 		return storedApplyState
@@ -5849,9 +5853,6 @@ func applyStateFromRemoteProgress(storedApplyState, remoteApplyState string, rem
 		return remoteApplyState
 	}
 	if state.IsTerminalApplyState(storedApplyState) {
-		return storedApplyState
-	}
-	if state.IsState(storedApplyState, state.Apply.FailedRetryable) {
 		return storedApplyState
 	}
 	if storedCutoverContradictedByEarlierActiveWork(storedApplyState, remoteTasks) {
