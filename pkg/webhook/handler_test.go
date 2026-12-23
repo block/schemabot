@@ -433,11 +433,11 @@ func TestHandleSchemaRequestErrorRendersConfigNotAuthorized(t *testing.T) {
 				logger:                            testLogger(),
 			}
 
-			h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "apply", &schemaConfigOutsideAllowedDirsError{
+			assert.True(t, answeredCleanly(h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "apply", &schemaConfigOutsideAllowedDirsError{
 				Database:     "orders",
 				DatabaseType: "mysql",
 				SchemaPath:   "services/orders/schema",
-			}, false)
+			}, false)))
 
 			body := requireComment(t, comments, "config-not-authorized comment")
 			assert.Contains(t, body, "SchemaBot Configuration Not Authorized")
@@ -475,7 +475,7 @@ func TestHandleSchemaRequestErrorRendersMultipleConfigs(t *testing.T) {
 			{Database: "payments: v2, legacy", SchemaDir: "services/a: b/@acme/team"},
 		}})
 
-		assert.True(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "plan", requestErr, false))
+		assert.True(t, answeredCleanly(h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "plan", requestErr, false)))
 
 		body := requireComment(t, comments, "multiple configs comment")
 		assert.Contains(t, body, "Multiple Databases Detected")
@@ -487,7 +487,7 @@ func TestHandleSchemaRequestErrorRendersMultipleConfigs(t *testing.T) {
 		h, comments, logBuf := newHandler(t)
 		requestErr := fmt.Errorf("%w: dial tcp 10.1.2.3:3306: refused", ghclient.ErrMultipleConfigs)
 
-		assert.True(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "plan", requestErr, false))
+		assert.True(t, answeredCleanly(h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "plan", requestErr, false)))
 
 		body := requireComment(t, comments, "multiple configs comment")
 		assert.Contains(t, body, "### Available Databases\n\n- SchemaBot could not list them here. Each `schemabot.yaml` in this PR names its database under `database`.\n\n")
@@ -526,7 +526,7 @@ func TestHandleSchemaRequestErrorFallbackUsesTheSharedErrorLines(t *testing.T) {
 			Err:        status.Error(codes.Unavailable, dialFailure),
 		})
 
-		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+		assert.False(t, answeredCleanly(h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false)))
 
 		body := requireComment(t, comments, "remote unavailable comment")
 		assert.Contains(t, body, userFacingRemoteUnavailableError("pie", "orders-staging"))
@@ -540,7 +540,7 @@ func TestHandleSchemaRequestErrorFallbackUsesTheSharedErrorLines(t *testing.T) {
 		h, comments, logBuf := newHandler(t)
 		requestErr := fmt.Errorf("plan orders/staging: %w", status.Error(codes.Unavailable, dialFailure))
 
-		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+		assert.False(t, answeredCleanly(h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false)))
 
 		body := requireComment(t, comments, "gRPC unavailable comment")
 		assert.Contains(t, body, userFacingRemoteUnavailableError("", ""))
@@ -552,7 +552,7 @@ func TestHandleSchemaRequestErrorFallbackUsesTheSharedErrorLines(t *testing.T) {
 		h, comments, logBuf := newHandler(t)
 		requestErr := errors.New("plan orders/staging: " + status.Error(codes.Unavailable, dialFailure).Error())
 
-		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+		assert.False(t, answeredCleanly(h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false)))
 
 		body := requireComment(t, comments, "flattened gRPC unavailable comment")
 		assert.Contains(t, body, unexpectedFailureMessage)
@@ -564,7 +564,7 @@ func TestHandleSchemaRequestErrorFallbackUsesTheSharedErrorLines(t *testing.T) {
 		h, comments, logBuf := newHandler(t)
 		requestErr := fmt.Errorf("plan orders/staging: %w", &api.DropTablesCheckError{Database: "orders", Environment: "staging", Err: errors.New("storage read: " + dialFailure)})
 
-		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+		assert.False(t, answeredCleanly(h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false)))
 
 		body := requireComment(t, comments, "drop_tables check comment")
 		assert.Contains(t, body, "SchemaBot could not check whether an apply that may still resume needs a table listed under")
@@ -576,7 +576,7 @@ func TestHandleSchemaRequestErrorFallbackUsesTheSharedErrorLines(t *testing.T) {
 		h, comments, logBuf := newHandler(t)
 		requestErr := fmt.Errorf("plan shop/staging: %w", &api.NamespaceResolutionError{Database: "shop", Environment: "staging", Deployment: "east", Target: "shop-001", Namespaces: []string{"shop"}, Cause: errors.New("resolve: " + dialFailure)})
 
-		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "shop", "hubot", "plan", requestErr, false))
+		assert.False(t, answeredCleanly(h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "shop", "hubot", "plan", requestErr, false)))
 
 		body := requireComment(t, comments, "namespace resolution comment")
 		assert.Contains(t, body, "shares with other databases on target")
@@ -589,7 +589,7 @@ func TestHandleSchemaRequestErrorFallbackUsesTheSharedErrorLines(t *testing.T) {
 		h, comments, _ := newHandler(t)
 		requestErr := &environmentNotConfiguredError{Database: "orders", Environment: "staging"}
 
-		assert.True(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false))
+		assert.True(t, answeredCleanly(h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, false)))
 
 		body := requireComment(t, comments, "environment not configured comment")
 		assert.Contains(t, body, "is not configured on this server")
@@ -616,7 +616,7 @@ func TestHandleSchemaRequestErrorFallbackUsesTheSharedErrorLines(t *testing.T) {
 			Err:        status.Error(codes.Unavailable, dialFailure),
 		}
 
-		assert.False(t, h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, true))
+		assert.False(t, answeredCleanly(h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "orders", "hubot", "plan", requestErr, true)))
 
 		assert.Zero(t, posts.Load())
 	})
@@ -1870,7 +1870,7 @@ func TestSchemaErrorGuidanceUsesServerStrataSetting(t *testing.T) {
 				logger:                            testLogger(),
 			}
 			for _, requestErr := range []error{ghclient.ErrNoConfig, ghclient.ErrInvalidConfig} {
-				h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "plan", requestErr, false)
+				assert.True(t, answeredCleanly(h.handleSchemaRequestError("octocat/hello-world", 1, 12345, "staging", "", "hubot", "plan", requestErr, false)))
 				body := requireComment(t, comments, "setup guidance")
 				assert.Contains(t, body, "`mysql`")
 				assert.Contains(t, body, "`postgres`")
@@ -2017,4 +2017,10 @@ func (s *recordingControlRequestStore) RequestPendingSuperseding(_ context.Conte
 
 func (s *recordingControlRequestStore) StopQueuedStart(_ context.Context, stop *storage.ApplyControlRequest, _ bool) (*storage.ApplyControlRequest, storage.QueuedStartStop, error) {
 	return s.owner.record(stop), "", nil
+}
+
+// answeredCleanly reports whether handleSchemaRequestError recognized the
+// error as the command's answer and had no post failure to report.
+func answeredCleanly(handled bool, answerErr error) bool {
+	return handled && answerErr == nil
 }

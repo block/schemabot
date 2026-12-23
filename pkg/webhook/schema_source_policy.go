@@ -467,19 +467,21 @@ func (h *Handler) unregisteredDatabaseError(repo, databaseName string) error {
 // what the PR happens to touch or on a repository read succeeding. The answer
 // follows the fan-out rules every other discovery outcome follows — silent on
 // an unscoped aggregate fan-out, a comment otherwise. Returns whether the
-// command is answered; the caller stops when it is.
-func (h *Handler) answerUnregisteredDatabase(repo string, pr int, installationID int64, environment, databaseName, tenant, requestedBy, commandName string, suppressRetryComments bool) bool {
+// command is answered; the caller stops when it is. The error is non-nil only
+// when the answer's comment was not posted and a durable re-drive may post it
+// (see handleSchemaRequestError); the command is still answered then.
+func (h *Handler) answerUnregisteredDatabase(repo string, pr int, installationID int64, environment, databaseName, tenant, requestedBy, commandName string, suppressRetryComments bool) (answered bool, answerErr error) {
 	err := h.unregisteredDatabaseError(repo, databaseName)
 	if err == nil {
-		return false
+		return false, nil
 	}
 	if h.silentDiscoveryFailureOnUnscopedFanOut(repo, environment, tenant, err) {
 		h.logger.Debug("unscoped fan-out command names a database this deployment does not serve; staying silent",
 			"repo", repo, "pr", pr, "environment", environment, "database", databaseName, "action", commandName)
-		return true
+		return true, nil
 	}
-	h.handleSchemaRequestError(repo, pr, installationID, environment, databaseName, requestedBy, commandName, err, suppressRetryComments)
-	return true
+	_, answerErr = h.handleSchemaRequestError(repo, pr, installationID, environment, databaseName, requestedBy, commandName, err, suppressRetryComments)
+	return true, answerErr
 }
 
 func (h *Handler) createManagedSchemaRequestFromPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, environment, databaseName, source string) (*ghclient.SchemaRequestResult, error) {

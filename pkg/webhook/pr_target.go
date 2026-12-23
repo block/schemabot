@@ -88,8 +88,11 @@ func (h *Handler) enforcePRTargetDecision(repo string, pr int, installationID in
 	}
 	h.logger.Info("command rejected because PR target is excluded", "repo", repo, "pr", pr, "head_sha", info.HeadSHA, "effective_target", decision.Target, "command", command)
 	if !silent {
-		h.postCommandError(repo, pr, installationID, command, environment, requestedBy,
+		answer := h.commandErrorBody(command, environment, requestedBy,
 			fmt.Sprintf("This PR targets `%s`, where SchemaBot plans and applies are disabled. Retarget it to `%s` or a branch requiring SchemaBot checks, then retry.", sanitizeCheckRunErrorSummary(decision.Target), sanitizeCheckRunErrorSummary(info.DefaultBranch)))
+		if retry, answerErr := h.postTerminalAnswer(repo, pr, installationID, CommandResult{Action: command, SuppressRetryComments: suppressRetryComments}, answer); retry {
+			return false, fmt.Errorf("answer refused PR target for %s#%d: %w", repo, pr, answerErr)
+		}
 	}
 	return true, nil
 }
