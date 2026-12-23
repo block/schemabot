@@ -10,6 +10,7 @@ import (
 	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/auth"
 	"github.com/block/schemabot/pkg/metrics"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // Direct-write authorization decides whether a CLI/direct-API caller may run a
@@ -46,6 +47,10 @@ const (
 	// identity the server did not verify, such as a loopback break-glass
 	// caller. Its groups are only claimed, so the grant does not apply.
 	DirectWriteReasonControlUnverified = "control_identity_unverified"
+	// DirectWriteReasonControlOverrideRefused is a control-group member who
+	// asked for a freeze override that no write or operator group admits them
+	// to ask for in that environment.
+	DirectWriteReasonControlOverrideRefused = "control_override_refused"
 )
 
 // DirectWriteAuthorizationResult describes the decision for a direct API/CLI
@@ -126,6 +131,25 @@ func (c *ServerConfig) AuthorizeDirectControl(user *auth.User, verified bool, da
 		return DirectWriteAuthorizationResult{Allowed: false, Reason: DirectWriteReasonControlUnverified}
 	}
 	return DirectWriteAuthorizationResult{Allowed: true, Reason: DirectWriteReasonControlAllow, MatchedPrincipal: matched}
+}
+
+// AuthorizeControlOverride decides whether a caller already admitted to a
+// start or cutover (AuthorizeDirectControl) may also ask for a freeze override
+// on it. Under the reason override policy the reason alone admits the change,
+// so the grant to ask is the grant to apply: a write group, or an operator
+// group in this environment. A member of the database's control groups only
+// is refused, because their grant reaches every environment but brings in no
+// change past a freeze. Under the approval policy a second person decides, so
+// asking is open to everyone admitted to the command.
+func (c *ServerConfig) AuthorizeControlOverride(user *auth.User, database, environment string) DirectWriteAuthorizationResult {
+	if !c.Freeze.OverrideOnReason() {
+		return DirectWriteAuthorizationResult{Allowed: true, Reason: DirectWriteReasonControlAllow}
+	}
+	result := c.AuthorizeDirectWrite(user, database, environment)
+	if result.Allowed {
+		return result
+	}
+	return DirectWriteAuthorizationResult{Allowed: false, Reason: DirectWriteReasonControlOverrideRefused}
 }
 
 // AuthorizeDirectDatabaseWrite is AuthorizeDirectWrite without the environment
@@ -379,6 +403,39 @@ func (s *Service) authorizeDirectControl(w http.ResponseWriter, r *http.Request,
 	_, verified := auth.VerifiedSubject(r.Context())
 	result := s.config.AuthorizeDirectControl(auth.UserFromContext(r.Context()), verified, database, environment)
 	return s.finishDirectWriteDecision(w, r, operation, database, environment, result)
+}
+
+// authorizeControlOverride refuses a start or cutover that carries a freeze
+// override when the caller reached it only through the database's control
+// groups (AuthorizeControlOverride), and reports whether the request may
+// proceed. The caller checks that the request carries an override.
+func (s *Service) authorizeControlOverride(w http.ResponseWriter, r *http.Request, operation string, apply *storage.Apply) bool {
+	result := s.config.AuthorizeControlOverride(auth.UserFromContext(r.Context()), apply.Database, apply.Environment)
+	if result.Allowed {
+		return true
+	}
+	metrics.RecordDirectWriteAuthorization(r.Context(), operation,
+		s.config.metricDatabaseAttribute(apply.Database), s.config.metricEnvironmentAttribute(apply.Environment),
+		directWriteMetricStatus(result), result.Reason)
+	subject := ""
+	if user := auth.UserFromContext(r.Context()); user != nil {
+		subject = user.Subject
+	}
+	s.logger.Warn("freeze override refused for a caller admitted only by control groups",
+		append(apply.LogAttrs(), "operation", operation, "subject", subject, "reason", result.Reason)...)
+	s.writeError(w, http.StatusForbidden, s.controlOverrideRefusedMessage(operation, apply))
+	return false
+}
+
+// controlOverrideRefusedMessage names the groups that admit a freeze override
+// on a start or cutover, and the command the caller can still run.
+func (s *Service) controlOverrideRefusedMessage(operation string, apply *storage.Apply) string {
+	operatorGroups := "none configured"
+	if dbConfig, ok := s.config.DatabaseConfigs()[apply.Database]; ok && len(trimmedNonEmpty(dbConfig.OperatorGroups)) > 0 {
+		operatorGroups = strings.Join(trimmedNonEmpty(dbConfig.OperatorGroups), ", ")
+	}
+	return fmt.Sprintf("a freeze override on %s for database %q needs membership in a deployment write group (%s), or in an operator group of the database (%s) that covers environment %q. Run %s without an override, or send it from an identity in one of those groups",
+		operation, apply.Database, strings.Join(s.config.Auth.ForwardAuth.WriteGroups, ", "), operatorGroups, apply.Environment, operation)
 }
 
 // authorizeDirectWriteForStoredPlan resolves the target database from the
