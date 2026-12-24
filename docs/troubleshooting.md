@@ -220,10 +220,11 @@ saves the copy's progress so you can resume it.
 | End the apply permanently and discard unfinished work | `schemabot cancel <apply-id> -e <environment>` |
 | Undo a change inside the Vitess revert window | `schemabot revert <apply-id> -e <environment>` |
 
-For a PR comment, put the command on its own line on the PR that started
-the apply. To verify the result, run `schemabot status <apply-id> -e <environment>`
-in your terminal. If the change keeps running after a stop,
-[check the request](#check-whether-a-command-took-effect).
+**PR comment** — Find the PR where SchemaBot posted the apply ID.
+Paste just the command into a new comment as plain text.
+
+**Terminal** — Check the result with `schemabot status <apply-id> -e <environment>`.
+If the change keeps running after a stop, [check the request](#check-whether-a-command-took-effect).
 
 **Vitess and PostgreSQL can't pause a running change.** If you see
 `This schema change can't be paused.`, follow the command in the refusal.
