@@ -53,7 +53,7 @@ apply to the CLI and API.
 | View status, progress or apply logs | Read access |
 | Stop, resume or cancel an existing apply | Control access for that apply |
 | Plan, apply or roll back a change | Write access for that database and environment |
-| Run `checks backfill` or force a lock release | SchemaBot admin access |
+| [Backfill missing GitHub checks](#recover-missing-checks-on-open-prs) or force a lock release | SchemaBot admin access |
 
 A [database operator](auth.md#grant-a-team-access-to-its-database) can
 plan, apply and control changes to a specific database in the allowed
@@ -477,14 +477,19 @@ hostnames and other sensitive details.
 
 ## GitHub is down or checks are stuck
 
-If [GitHub Status](https://www.githubstatus.com) reports an outage affecting
-the API or webhooks, [manage running changes from the CLI](#while-github-is-unavailable).
-If a check or the server logs mention quota or throttling,
-[check the rate limit](#github-api-rate-limits).
+**When to use backfill** — A missing required check blocks a merge.
+SchemaBot normally [recovers missing checks automatically](webhook-recovery.md).
+If checks are still missing after GitHub recovers, a SchemaBot admin can
+[run a backfill](#recover-missing-checks-on-open-prs).
 
-If GitHub accepts requests, [check webhook delivery](webhook-recovery.md#a-short-triage)
-for missing checks across repositories. For one blocked PR,
-[inspect its check](#find-out-why-a-pr-is-blocked).
+`schemabot checks backfill` scans open PRs and recreates missing SchemaBot
+checks. It leaves existing checks alone and never applies schema changes.
+
+- **GitHub is down** — Check [GitHub Status](https://www.githubstatus.com)
+  and [manage running changes from the CLI](#while-github-is-unavailable).
+- **A check or log mentions quota or throttling** — [Check the rate limit](#github-api-rate-limits).
+- **GitHub is healthy but checks are missing across repositories** — [Check webhook delivery](webhook-recovery.md#a-short-triage).
+- **One PR has a check that won't finish** — [Inspect the check](#find-out-why-a-pr-is-blocked).
 
 ### GitHub API rate limits
 
@@ -493,8 +498,8 @@ SchemaBot has [reserved some requests for checks](configuration.md#github-quota-
 Wait until the time shown. If SchemaBot says it will retry, let it.
 Otherwise, rerun the check as requested. A plan comment won't clear this block.
 
-**On the server** — If a backfill or webhook replay is driving up requests,
-pause it. Let healthy applies continue. Even a backfill dry run uses quota.
+**On the server** — If a [backfill](#github-is-down-or-checks-are-stuck) or webhook
+replay is driving up requests, pause it. Let healthy applies continue. Even a backfill dry run uses quota.
 
 - **Primary limit** — Look for `GitHub primary quota exhausted` in the
   server logs. Check `reset_time` for the affected GitHub App installation.
@@ -521,9 +526,8 @@ Once requests succeed, verify that a check updates on an affected PR.
 ### Recover missing checks on open PRs
 
 Wait until the GitHub API accepts requests and quota is available.
-If checks are still missing, a SchemaBot admin can run a
-[backfill](cli.md#recover-missing-github-checks). Start with a dry run
-in the first environment in your rollout.
+A SchemaBot admin can [preview the backfill](cli.md#recover-missing-github-checks)
+with `--dry-run`. Start with the first environment in your rollout.
 
 The example scans PRs updated in the last `2h`. Count back to the start
 of the incident each time you run it. Omit `--last` to scan all open PRs.
@@ -533,7 +537,9 @@ If one check covers all environments, omit `-e <environment>`.
 schemabot checks backfill <owner/repo> -e <environment> --last 2h --dry-run
 ```
 
-Review the findings before you recreate the missing checks.
+Review the findings, then omit `--dry-run` to recreate missing checks.
+By default, backfill defers PRs that need a schema plan. The report
+shows how to plan those PRs separately.
 
 ```bash
 schemabot checks backfill <owner/repo> -e <environment> --last 2h
