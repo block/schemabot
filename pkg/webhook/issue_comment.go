@@ -762,6 +762,7 @@ func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, 
 	}
 	attrs := []any{
 		"repo", repo, "pr", pr, "installation_id", installationID, "command", result.Action,
+		"apply_id", result.ApplyID, "environment", result.Environment,
 		"delivery_id", result.DeliveryID, "command_comment_id", result.CommentID,
 	}
 	switch {
@@ -781,6 +782,51 @@ func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, 
 			append(attrs, "error", postErr)...)
 		return false, nil
 	}
+}
+
+// postRecordedAnswer is postTerminalAnswer for an answer that depends on state
+// that can change, such as a refusal the service did not record: running the
+// command again on a re-drive could act on what the author was told it would
+// not do. So a durable delivery records the answer with RecordCommandAnswer
+// before posting it, and runDurableCommandCore posts the recorded answer
+// instead of running the command again. When the record cannot be written, the
+// answer is posted once and the delivery completes, since a re-drive without
+// the record would decide the command again. When the lease is gone, another
+// driver holds the delivery and is running the command from the top, so this
+// attempt posts nothing: its answer could contradict what that driver does.
+func (h *Handler) postRecordedAnswer(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, body string) (bool, error) {
+	if delivery := result.Delivery; delivery != nil {
+		events := h.webhookEventStore()
+		if events == nil {
+			return h.answerNotRecorded(repo, pr, installationID, result, body, errNoWebhookEventStore)
+		}
+		if err := events.RecordCommandAnswer(ctx, delivery.ID, delivery.LeaseToken, body); err != nil {
+			return h.answerNotRecorded(repo, pr, installationID, result, body, err)
+		}
+		delivery.CommandAnswer = body
+	}
+	return h.postTerminalAnswer(repo, pr, installationID, result, body)
+}
+
+// errNoWebhookEventStore is why an answer is not recorded when SchemaBot has
+// no storage to record it in, as for the answer that says so.
+var errNoWebhookEventStore = errors.New("SchemaBot has no webhook event storage to record the answer in")
+
+// answerNotRecorded handles an answer whose record could not be written. A
+// lost lease returns its error and posts nothing. Any other failure posts the
+// answer once and completes the delivery.
+func (h *Handler) answerNotRecorded(repo string, pr int, installationID int64, result CommandResult, body string, err error) (bool, error) {
+	attrs := []any{"repo", repo, "pr", pr, "command", result.Action, "apply_id", result.ApplyID, "environment", result.Environment,
+		"database", result.Database, "delivery_id", result.Delivery.DeliveryID, "error", err}
+	if isWebhookEventLeaseGone(err) {
+		h.logger.Warn("command answer not posted: another driver now holds the delivery and runs the command again, so this attempt's answer could contradict it",
+			attrs...)
+		return true, err
+	}
+	h.logger.Error("failed to record the command's answer on the delivery. SchemaBot posts it once, with no re-drive if the post fails, so a later attempt cannot decide the command again",
+		attrs...)
+	h.postComment(repo, pr, installationID, body)
+	return false, nil
 }
 
 // answerPostMayClear reports whether GitHub refused a comment post for a

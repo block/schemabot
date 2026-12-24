@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"context"
 	"errors"
 
 	"github.com/block/schemabot/pkg/api"
@@ -37,26 +38,27 @@ func (h *Handler) postCommandError(
 }
 
 // postCommandErrorAnswer is postCommandError for the answer that ends a
-// command, scoped to the command's own environment: it returns the
-// disposition the command core hands its caller, as postTerminalAnswer
-// describes.
+// control command, scoped to the command's own environment. The service
+// recorded nothing for it, so it is recorded on the delivery before it is
+// posted, and it returns the disposition the command core hands its caller, as
+// postRecordedAnswer describes.
 func (h *Handler) postCommandErrorAnswer(
-	repo string, pr int, installationID int64, result CommandResult,
+	ctx context.Context, repo string, pr int, installationID int64, result CommandResult,
 	commandName, requestedBy, errorDetail string,
 ) (bool, error) {
-	return h.postTerminalAnswer(repo, pr, installationID, result,
+	return h.postRecordedAnswer(ctx, repo, pr, installationID, result,
 		h.commandErrorBody(commandName, result.Environment, requestedBy, errorDetail))
 }
 
 // postNothingToControl answers a control command that had nothing to act
-// on, headed by that outcome rather than by a failure, and returns the
-// disposition the command core hands its caller, as postTerminalAnswer
-// describes.
+// on, headed by that outcome rather than by a failure. It is recorded on the
+// delivery before it is posted, and it returns the disposition the command
+// core hands its caller, as postRecordedAnswer describes.
 func (h *Handler) postNothingToControl(
-	repo string, pr int, installationID int64, result CommandResult,
+	ctx context.Context, repo string, pr int, installationID int64, result CommandResult,
 	commandName, requestedBy, message string,
 ) (bool, error) {
-	return h.postTerminalAnswer(repo, pr, installationID, result, templates.RenderNothingToControl(templates.SchemaErrorData{
+	return h.postRecordedAnswer(ctx, repo, pr, installationID, result, templates.RenderNothingToControl(templates.SchemaErrorData{
 		RequestedBy:  requestedBy,
 		Timestamp:    templates.NowFunc().UTC().Format("2006-01-02 15:04:05"),
 		Environment:  result.Environment,

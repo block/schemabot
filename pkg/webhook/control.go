@@ -71,7 +71,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 				"requested_by", requestedBy)
 			return nil, false, nil
 		}
-		retry, err := h.postTerminalAnswer(repo, pr, installationID, result,
+		retry, err := h.postRecordedAnswer(ctx, repo, pr, installationID, result,
 			templates.RenderControlMissingApplyID(h.cliName(), command, result.Environment))
 		return nil, retry, err
 	}
@@ -83,7 +83,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_id", result.ApplyID,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy, "SchemaBot service is not configured for "+command+" commands")
+		retry, err := h.postCommandErrorAnswer(ctx, repo, pr, installationID, result, command, requestedBy, "SchemaBot service is not configured for "+command+" commands")
 		return nil, retry, err
 	}
 	store := h.service.Storage()
@@ -95,7 +95,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_id", result.ApplyID,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy, "SchemaBot storage is not configured for "+command+" commands")
+		retry, err := h.postCommandErrorAnswer(ctx, repo, pr, installationID, result, command, requestedBy, "SchemaBot storage is not configured for "+command+" commands")
 		return nil, retry, err
 	}
 	applyStore := store.Applies()
@@ -107,7 +107,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_id", result.ApplyID,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy, "SchemaBot apply storage is not configured for "+command+" commands")
+		retry, err := h.postCommandErrorAnswer(ctx, repo, pr, installationID, result, command, requestedBy, "SchemaBot apply storage is not configured for "+command+" commands")
 		return nil, retry, err
 	}
 	apply, err := applyStore.GetByApplyIdentifier(ctx, result.ApplyID)
@@ -145,7 +145,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_id", result.ApplyID,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy, "Apply not found: "+result.ApplyID)
+		retry, err := h.postCommandErrorAnswer(ctx, repo, pr, installationID, result, command, requestedBy, "Apply not found: "+result.ApplyID)
 		return nil, retry, err
 	}
 	if apply.Repository != repo || apply.PullRequest != pr {
@@ -158,7 +158,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_pr", apply.PullRequest,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy, "Apply "+result.ApplyID+" is not associated with this PR")
+		retry, err := h.postCommandErrorAnswer(ctx, repo, pr, installationID, result, command, requestedBy, "Apply "+result.ApplyID+" is not associated with this PR")
 		return nil, retry, err
 	}
 	if apply.Environment != result.Environment {
@@ -170,7 +170,7 @@ func (h *Handler) loadApplyForPRControl(ctx context.Context, repo string, pr int
 			"apply_environment", apply.Environment,
 			"requested_environment", result.Environment,
 			"requested_by", requestedBy)
-		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, command, requestedBy,
+		retry, err := h.postCommandErrorAnswer(ctx, repo, pr, installationID, result, command, requestedBy,
 			fmt.Sprintf("Apply %s belongs to environment %q, not %q", result.ApplyID, apply.Environment, result.Environment))
 		return nil, retry, err
 	}
@@ -268,7 +268,7 @@ func runControlCommand[R any](
 			"apply_id", result.ApplyID,
 			"environment", result.Environment,
 			"requested_by", requestedBy)
-		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, actionName, requestedBy,
+		retry, err := h.postCommandErrorAnswer(ctx, repo, pr, installationID, result, actionName, requestedBy,
 			fmt.Sprintf("SchemaBot accepted the %s command but returned no response", actionName))
 		return controlOutcome[R]{retry: retry, err: err}
 	}
@@ -284,7 +284,7 @@ func runControlCommand[R any](
 			"environment", result.Environment,
 			"requested_by", requestedBy,
 			"error_message", errorMessage(resp))
-		retry, err := h.postCommandErrorAnswer(repo, pr, installationID, result, actionName, requestedBy, detail)
+		retry, err := h.postCommandErrorAnswer(ctx, repo, pr, installationID, result, actionName, requestedBy, detail)
 		return controlOutcome[R]{retry: retry, err: err}
 	}
 	return controlOutcome[R]{resp: resp, apply: apply}
@@ -314,7 +314,7 @@ func prControlCommandID(apply *storage.Apply, result CommandResult) string {
 func (h *Handler) answerControlExecuteError(ctx context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult, actionName string, err error) (bool, error) {
 	wrapped := fmt.Errorf("%s command apply %s for %s#%d: %w", actionName, result.ApplyID, repo, pr, err)
 	if _, refused := errors.AsType[*api.ChangeGateRefusedError](err); refused {
-		return h.postTerminalAnswer(repo, pr, installationID, result,
+		return h.postRecordedAnswer(ctx, repo, pr, installationID, result,
 			h.changeGateRefusalBody(repo, actionName, result.Environment, requestedBy, err))
 	}
 	if isChangeGateError(err) {
@@ -327,17 +327,17 @@ func (h *Handler) answerControlExecuteError(ctx context.Context, repo string, pr
 		return true, wrapped
 	}
 	if expired, ok := errors.AsType[*api.CheckpointExpiredError](err); ok {
-		return h.postNothingToControl(repo, pr, installationID, result, actionName, requestedBy, checkpointExpiredMessage(expired, result.Environment, h.deploymentTenant()))
+		return h.postNothingToControl(ctx, repo, pr, installationID, result, actionName, requestedBy, checkpointExpiredMessage(expired, result.Environment, h.deploymentTenant()))
 	}
 	if api.ControlOperationErrorCode(err) == apitypes.ErrCodeStoppedAfterStart {
-		return h.postNothingToControl(repo, pr, installationID, result, actionName, requestedBy, h.stoppedAfterStartReply(ctx, repo, pr, result))
+		return h.postNothingToControl(ctx, repo, pr, installationID, result, actionName, requestedBy, h.stoppedAfterStartReply(ctx, repo, pr, result))
 	}
 	refusal, _ := api.AuthoredControlFailureMessage(err)
 	if message, ok := nothingToControlMessage(api.ControlOperationErrorCode(err), refusal, result.ApplyID, result.Environment, h.deploymentTenant()); ok {
-		return h.postNothingToControl(repo, pr, installationID, result, actionName, requestedBy, message)
+		return h.postNothingToControl(ctx, repo, pr, installationID, result, actionName, requestedBy, message)
 	}
 	if api.IsTerminalControlError(err) {
-		return h.postCommandErrorAnswer(repo, pr, installationID, result, actionName, requestedBy,
+		return h.postCommandErrorAnswer(ctx, repo, pr, installationID, result, actionName, requestedBy,
 			controlOperationFailureMessage(err, actionName, result.ApplyID, result.Environment))
 	}
 	h.postControlRetryableError(repo, pr, installationID, requestedBy, result, actionName,
@@ -405,7 +405,12 @@ func (h *Handler) withPullRequestOverrideRequester(ctx context.Context, client *
 //     an authorization block on the merits, a freeze refusal, or a rejection
 //     the requester can act on, such as a state conflict. Once the operation
 //     returns without an error it has been decided, so a missing response or
-//     a rejection is never retried.
+//     a rejection is never retried for the operation's sake.
+//   - retry=true, err wrapping errAnswerNotPosted — a terminal answer GitHub
+//     failed to take under a durable driver. The answers the service did not
+//     record are recorded on the delivery first, so the re-drive posts the
+//     recorded answer instead of running the command again
+//     (postRecordedAnswer, runDurableCommandCore).
 //   - retry=false, err!=nil — a GitHub App resolution failure for the
 //     authorization client: a re-drive reproduces it and no PR comment could
 //     be posted, so the error is recorded on the delivery as its only triage
@@ -513,7 +518,7 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 			"repo", repo, "pr", pr, "apply_id", result.ApplyID, "environment", result.Environment,
 			"requested_by", requestedBy, "delivery_id", result.DeliveryID, "comment_id", result.CommentID)
 		start := "`" + templates.TenantCommand("schemabot start "+result.ApplyID, result.Environment, h.deploymentTenant()) + "`"
-		return h.postCommandErrorAnswer(repo, pr, installationID, result, action.Start, requestedBy,
+		return h.postCommandErrorAnswer(ctx, repo, pr, installationID, result, action.Start, requestedBy,
 			fmt.Sprintf("SchemaBot could not tell when this start was sent, so it cannot tell whether a later stop keeps apply `%s` stopped. To resume it, comment %s again.", result.ApplyID, start))
 	}
 
