@@ -3054,6 +3054,16 @@ func (c *GRPCClient) mirrorRemoteResumeWindow(ctx context.Context, apply *storag
 	return nil
 }
 
+// mirrorPolledResumeWindow stores the resume window a regular poll read. The
+// poll loop keeps running, so a failure is logged and the next poll writes
+// the window again.
+func (c *GRPCClient) mirrorPolledResumeWindow(ctx context.Context, apply *storage.Apply, scope applyTaskScope, resp *ternv1.ProgressResponse, last *remoteResumeWindowMirror) {
+	if err := c.mirrorRemoteResumeWindow(ctx, apply, scope, resp, last); err != nil {
+		c.applyLogger(apply).WarnContext(ctx, "cannot store the remote schema change's resume window on the control plane; the next poll retries",
+			append(apply.MutableLogAttrs(), "error", err)...)
+	}
+}
+
 // mirrorRemoteControlRejections records, on the control plane, the control
 // requests the data plane accepted and then failed. Accepting a control RPC
 // only means the request was queued: the engine call happens later on the data
@@ -6144,10 +6154,7 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 			// metadata runs in the data plane, so the control plane never sees it
 			// otherwise.
 			lastDisplayBlob = c.mirrorRemoteDisplayMetadata(ctx, apply, scope, resp.Metadata, lastDisplayBlob)
-			if err := c.mirrorRemoteResumeWindow(ctx, apply, scope, resp, &resumeWindow); err != nil {
-				c.applyLogger(apply).WarnContext(ctx, "cannot store the remote schema change's resume window on the control plane; the next poll retries",
-					append(apply.MutableLogAttrs(), "error", err)...)
-			}
+			c.mirrorPolledResumeWindow(ctx, apply, scope, resp, &resumeWindow)
 
 			// Update apply state from the remote response. An exact apply-id poll
 			// must return a concrete state; unknown states are unsafe to reconcile.
