@@ -558,12 +558,14 @@ and verify its required checks on GitHub.
 
 ### If you need to disable a required check
 
-During a GitHub outage, leave the check enabled and wait for GitHub to
+**If GitHub is down**, leave the check enabled and wait for GitHub to
 recover. SchemaBot can usually restore missing checks on its own.
 
-If there's no clear path to recovery, consider disabling the check only
-when both conditions apply.
+**If GitHub is working but SchemaBot can't post checks**, look for
+[API rate limits](#github-api-rate-limits) or a [webhook processing failure](webhook-recovery.md#a-short-triage).
+Consider temporarily disabling the check only if all three conditions apply.
 
+- There's no clear path to restoring SchemaBot checks.
 - The check blocks urgent work or prevents many PRs from merging.
 - Backfill hasn't resolved the problem or you can't run it safely.
 
