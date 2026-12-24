@@ -1324,6 +1324,23 @@ dialects by the storage parity suite (`pkg/storage/storagetest/ended_operation_a
 drive tail leaves SchemaBot's stop pending for the settle (`completeLandedStopForHeldOpenApply`,
 `pkg/api/operator.go`).
 
+### ST-12: Paused for retry means no driver is driving it
+
+`failed_retryable` is stored on an apply or an operation only while no driver drives it. A drive
+that re-claims paused work moves it out of the pause before the work runs again, and a drive that
+polls an active data plane never writes the pause back from the copy it claimed. A pause the data
+plane reports during the drive shows on the task rows, and the apply or operation returns to
+`failed_retryable` only when the drive stops for a retry. *Breaks if violated:* the
+apply reads as retrying for as long as its drive runs, and a leased row reads as claimable.
+*Enforced:* the apply claim (`transitionClaimToState`, `pkg/storage/internal/sqlstore/applies.go`),
+the redispatch claim (`moveRedispatchToRunning`, `pkg/storage/internal/sqlstore/apply_operations.go`),
+the operator's move of every other re-claimed operation as its drive begins (`resumeRetryClaim`,
+`pkg/api/operator.go`), and the remote progress resolver, which reads a claimed pause as running
+(`applyStateFromRemoteProgress`, `pkg/tern/grpc_client.go`). Pinned across the claim paths by
+`TestOperator_ReclaimedRetryableWorkIsRunningWhenItsDriveBegins`, and per engine by
+`TestGRPCClient_ReclaimedRetryableApplyShowsRunningAfterOnePoll` and
+`TestResumeApplyWithTasks_ReclaimedRetryStaysRunningWhileTheEngineRuns`.
+
 ## Ownership and leases (OW)
 
 ### OW-1: Every drive runs under a claim
@@ -1926,8 +1943,16 @@ nothing, so the stopped apply does not hold the database against that new apply.
 resumes every member. *Breaks if violated:* a start the operator sent to resume a change quietly
 copies the table again from the beginning, at the full cost of a new apply, under an apply that
 reads as resumed. *Enforced:* `ExecuteStart` in `pkg/api/control_handlers.go`, which checks the
-stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and
-`TestStartAfterCheckpointExpiredIsRefused` in `pkg/api`.
+stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and the claim
+checkpoint in the same file, which checks them again when a driver claims a start that waited past
+the deadline, fails the start with the same reply, and leaves the operation stopped. A claim the
+checkpoint cannot decide, and a rollout member whose shared start another member's driver failed,
+goes back to stopped undriven. A driver that dies between its claim and the check leaves the
+operation resuming, and the next claim recovers it as started work without the check.
+`TestStartAfterCheckpointExpiredIsRefused`,
+`TestClaimedStartIsRefusedWhenTheResumeWindowClosedWhileItWaited`,
+`TestClaimCheckpointThatCannotDecideReturnsTheClaimToStopped` and
+`TestSecondClaimOfAFailedStartIsNotDriven` in `pkg/api`.
 
 ## Operator surfaces (UX)
 
