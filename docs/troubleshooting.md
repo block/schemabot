@@ -628,3 +628,7 @@ Consider temporarily disabling the check only if all three conditions apply.
    files. Review any proposed changes with the database owner. If the
    files describe the intended schema, [open a PR to reconcile the drift](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit).
    Run the plan again after the fix to verify that no changes remain.
+
+> **Managing many repositories?** Consider a dedicated [organization ruleset](https://docs.github.com/en/organizations/managing-organization-settings/creating-rulesets-for-repositories-in-your-organization)
+> for SchemaBot's required checks. You can then disable or restore enforcement
+> across all repositories it covers in a single change.
