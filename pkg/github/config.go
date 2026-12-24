@@ -1212,8 +1212,14 @@ func sortedConfigs(configsByPath map[string]DiscoveredConfig) []DiscoveredConfig
 	for _, dc := range configsByPath {
 		configs = append(configs, dc)
 	}
+	// Configs that declare the same database tie, so the schema directory
+	// breaks the tie: a list that names only the first few must name the same
+	// ones on every delivery.
 	sort.Slice(configs, func(i, j int) bool {
-		return configs[i].Config.Database < configs[j].Config.Database
+		if configs[i].Config.Database != configs[j].Config.Database {
+			return configs[i].Config.Database < configs[j].Config.Database
+		}
+		return configs[i].SchemaDir < configs[j].SchemaDir
 	})
 	return configs
 }

@@ -3541,6 +3541,27 @@ func (s *applyOperationStore) ReleaseClaim(ctx context.Context, lease storage.Op
 	return rows > 0, nil
 }
 
+// ResumeRetryClaim moves a re-claimed failed_retryable operation to running
+// under the lease its claim rotated on.
+func (s *applyOperationStore) ResumeRetryClaim(ctx context.Context, lease storage.OperationLease) (bool, error) {
+	if !lease.Valid() {
+		return false, fmt.Errorf("resume retry claim of apply_operation %d: %w", lease.OperationID, storage.ErrApplyLeaseLost)
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE apply_operations
+		SET state = ?, error_message = '', completed_at = NULL, updated_at = NOW()
+		WHERE id = ? AND lease_token = ? AND state = ?
+	`, state.ApplyOperation.Running, lease.OperationID, lease.Token, state.ApplyOperation.FailedRetryable)
+	if err != nil {
+		return false, fmt.Errorf("resume retry claim of apply_operation %d: %w", lease.OperationID, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read resume retry claim rows affected for apply_operation %d: %w", lease.OperationID, err)
+	}
+	return rows > 0, nil
+}
+
 // ReturnUnstartedClaim undoes the claim of an operation the claiming driver
 // will not start: the pending claim's move to running and started_at stamp,
 // or the stopped claim's move to resuming, with the lease it rotated on. The
