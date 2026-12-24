@@ -614,8 +614,8 @@ Consider temporarily disabling the check only if all three conditions apply.
    commands to verify the settings match what you recorded.
 
 5. **Check for unapplied changes in every environment.** Check GitHub
-   for schema PRs that merged without an apply. They won't appear in
-   `status`. Even a completed apply may predate the final edit to a PR.
+   for schema PRs that merged during the bypass. A PR without an apply
+   won't appear in `status`. A completed apply may predate the PR's final edit.
 
    From an up-to-date checkout of the default branch, run this command
    for each database and environment affected by the merged PRs.
@@ -624,10 +624,12 @@ Consider temporarily disabling the check only if all three conditions apply.
    schemabot plan -s <schema-dir> -e <environment>
    ```
 
-   A successful plan with no changes means the managed schema matches the
-   files. Review any proposed changes with the database owner. If the
-   files describe the intended schema, [open a PR to reconcile the drift](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit).
-   Run the plan again after the fix to verify that no changes remain.
+   If the plan succeeds with no changes, the managed schema matches the
+   files. If it proposes changes, compare them with the merged PRs.
+
+   - **Only the intended changes are missing.** [Open a PR to reconcile the drift](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit).
+   - **The plan includes unexpected changes.** Don't apply it. Ask the PR
+     authors to confirm which changes should be live in this environment.
 
 > **Managing many repositories?** Consider a dedicated [organization ruleset](https://docs.github.com/en/organizations/managing-organization-settings/creating-rulesets-for-repositories-in-your-organization)
 > for SchemaBot's required checks. You can then disable or restore enforcement
