@@ -67,6 +67,13 @@ func IsAggregate(check *storage.Check) bool {
 	return check.DatabaseType == AggregateSentinel && check.DatabaseName == AggregateSentinel
 }
 
+// IsPendingDatabase reports whether a database's stored row is a plan that
+// found changes no apply has made yet and nothing else blocks: the database
+// is waiting only for its apply.
+func IsPendingDatabase(check *storage.Check) bool {
+	return check.Status == StatusCompleted && check.Conclusion == ConclusionActionRequired && check.HasChanges && check.BlockingReason == "" && check.DatabaseType != AggregateSentinel
+}
+
 // Durable blocking reasons recorded on a check row. A writer sets one when the
 // block has to survive later writes that did not re-evaluate the condition, so
 // a non-empty value is always a deliberate decision to keep the gate closed.
@@ -103,10 +110,11 @@ const (
 	// person controls has to change before a re-plan can lift it.
 	blockGuard blockClass = iota
 	// blockReconciliation: work may have reached the target, so the target and
-	// the pull request may no longer describe the same schema. SchemaBot does
-	// not settle that question on its own: once the apply has settled, a person
-	// makes the two agree and then plans the environment, and that plan
-	// replaces the block, passing only if the target matches the pull request.
+	// the pull request may no longer describe the same schema. Once the apply
+	// has settled, a person makes the two agree and then plans the environment,
+	// and that plan replaces the block, passing only if the target matches the
+	// pull request. SchemaBot runs that plan itself only for a schema change the
+	// pull request removed after its own apply completed (MG-10).
 	blockReconciliation
 	// blockAwaitingReport: another deployment owes a result. SchemaBot lifts
 	// the block when that result arrives.
@@ -406,11 +414,12 @@ func orPlaceholder(value, placeholder string) string {
 }
 
 // ReconciliationRemedy says what clears the block a settled apply left on the
-// databases the given plan commands cover. SchemaBot never runs that plan on
-// its own (MG-10): a plan reads the target's schema, not everything an apply
-// can leave on it, so one run before anyone has looked could pass over what
-// the apply left behind. A person first makes the pull request and the target
-// agree, and their plan then records that the two match.
+// databases the given plan commands cover. A person first makes the pull
+// request and the target agree, and their plan then records that the two
+// match. SchemaBot runs that plan on its own only when the pull request
+// removed a schema change after its own apply completed (MG-10): the pull
+// request then asks nothing of the database, so a plan that finds nothing to
+// do shows the target already holds what merging would leave there.
 func ReconciliationRemedy(planCommands ...string) string {
 	return reconciliationRemedy("make the pull request and the target agree: apply the change again, or change the pull request to match the target", planCommands)
 }

@@ -743,11 +743,12 @@ func registerUnreadablePullRequest(mux *http.ServeMux, pr int) {
 func registerPullRequestState(mux *http.ServeMux, pr int, prState string, merged bool) {
 	mux.HandleFunc(fmt.Sprintf("GET /repos/octocat/hello-world/pulls/%d", pr), func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(gh.PullRequest{
-			State:  &prState,
-			Merged: &merged,
-			Head:   &gh.PullRequestBranch{Ref: new("other-branch"), SHA: new("otherhead")},
-			Base:   &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
-			User:   &gh.User{Login: new("otheruser")},
+			AuthorAssociation: new("MEMBER"),
+			State:             &prState,
+			Merged:            &merged,
+			Head:              &gh.PullRequestBranch{Ref: new("other-branch"), SHA: new("otherhead")},
+			Base:              &gh.PullRequestBranch{Ref: new("main"), SHA: new("def456"), Repo: &gh.Repository{DefaultBranch: new("main")}},
+			User:              &gh.User{Login: new("otheruser")},
 		})
 	})
 }

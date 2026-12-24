@@ -985,7 +985,7 @@ When the cutover opens a revert window, the command prints the `revert` and
 `skip-revert` commands once and keeps watching until the window closes. When a
 deployment fails under `on_failure: pause`, the command prints the `release`
 command and exits with an error. If the apply refused the cutover, the command
-fails, says why the cutover did not run, and names the command to try again.
+fails, says why the cutover request failed, and names the command to try again.
 
 When a [freeze](#freeze-an-environment) covers the change, **Enter** in the watch is
 refused like the command, and the change does not start. The watch's keys
@@ -1171,7 +1171,7 @@ The following changes will be applied to rollback:
     ALTER TABLE `orders`
         DROP INDEX `idx_status`;
 ⛔ Apply blocked: 1 unsafe change(s) detected
-  1. orders: Index "idx_status" should be made invisible before dropping to ensure it's not needed
+  1. orders: Index "idx_status" on columns ("status") should be made invisible before dropping to ensure it's not needed
 
 🚨 To proceed with these destructive changes, re-run with --allow-unsafe:
 
@@ -1199,7 +1199,7 @@ The following changes will be applied to rollback:
 🚨 Unsafe Changes (--allow-unsafe enabled)
 
 The following unsafe changes will be applied:
-  1. orders: Index "idx_status" should be made invisible before dropping to ensure it's not needed
+  1. orders: Index "idx_status" on columns ("status") should be made invisible before dropping to ensure it's not needed
 
 Do you want to apply this rollback? Only 'yes' will be accepted: no
 Rollback cancelled.
@@ -1808,7 +1808,7 @@ The `⠋` is a Braille spinner (animated in the TUI, static here).
 | Cutting over | `Cutover in progress - please wait...` |
 | Stopped | `To resume from where it stopped:` followed by `schemabot start <id> -e <env>` |
 
-A rollout of several targets offers the same keys: `s` stops every target still copying, and the footer reads `ESC detach • s stop` while it does. Above the keys, the rollout's own footer names its next step, such as the target whose cutover SchemaBot runs next, and a stopped rollout ends on the same resume command as a single target.
+A rollout of several targets offers the same keys: `s` stops every target still copying, and the footer reads `ESC detach • s stop` while it does. Above the keys, the rollout's own footer names its next step, such as the target whose cutover SchemaBot runs next, and a stopped rollout ends on the same resume command as a single target. When the rollout waits for a cutover you run, the keys line reads `Press Enter to run the cutover for <deployment>`.
 
 </details>
 
@@ -1901,6 +1901,16 @@ own refusal does (see [Freezes](freeze.md#read-a-refusal)):
 ```console
 $ schemabot apply -s schema -e production -y -o json 2>/dev/null
 {"error":{"code":"change_gate_refused","message":"❄️ production is frozen. This change did not start. freeze-3f9a1c2e7b4d8a06  Holiday code freeze  (until lifted) If this change can't wait, run the same command with --override \"<reason>\".","blockers":[{"gate":"freeze","id":"freeze-3f9a1c2e7b4d8a06","reason":"Holiday code freeze"}]}}
+```
+
+An apply or rollback refused because another owner holds the database lock
+carries the code `database_locked`, the same code the API's lock acquire gives
+it. The error also carries `current_lock`, the lock that refused it, with its
+owner and, for a pull request, its repository and number:
+
+```console
+$ schemabot apply -s schema -e production -y -o json 2>/dev/null
+{"error":{"code":"database_locked","message":"shop is locked by another owner. Wait for their schema change to finish, or ask them to release the lock with `schemabot unlock -d shop`.","current_lock":{"id":7,"database":"shop","database_type":"mysql","owner":"github:octo/shop#42","repository":"octo/shop","pull_request":42,"created_at":"2026-12-20T09:14:02Z"}}}
 ```
 
 `progress --json` prints one snapshot of the change and never opens the

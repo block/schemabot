@@ -1635,7 +1635,7 @@ func planRolloutTargetRowsData(total int) PlanCommentData {
 	unsafe := func(n int) []UnsafeChangeData {
 		return []UnsafeChangeData{{
 			Table:      "orders",
-			Reason:     fmt.Sprintf("Index `idx_legacy_%03d` should be made invisible before dropping", n),
+			Reason:     fmt.Sprintf("Index `idx_legacy_%03d` on columns (`status`) should be made invisible before dropping", n),
 			DDL:        fmt.Sprintf("ALTER TABLE `orders` DROP INDEX `idx_legacy_%03d`", n),
 			ChangeType: "drop",
 		}}
@@ -2180,6 +2180,18 @@ func PreviewCommentStoppedAfterStartResumed() string {
 	})
 }
 
+// PreviewCommentCommandOutcomeUnknown renders the answer to a command whose
+// driver stopped before it recorded what the command did.
+func PreviewCommentCommandOutcomeUnknown() string {
+	return RenderCommandOutcomeUnknown(SchemaErrorData{
+		RequestedBy: previewRequestedBy,
+		Timestamp:   "2026-01-15 14:30:00",
+		CommandName: action.Unlock,
+		ErrorDetail: "SchemaBot stopped before it recorded whether this command finished. " +
+			"Check the latest SchemaBot comments on this PR for its result before you comment the command again.",
+	})
+}
+
 // PreviewCommentStartCheckpointExpired renders the reply to a start on a
 // stopped schema change whose checkpoint expired: SchemaBot refuses the start
 // and names the new apply that begins the row copy over.
@@ -2310,10 +2322,39 @@ func PreviewCommentApplyBlockedClosedPR() string {
 	return RenderApplyBlockedClosedPR("staging", previewRequestedBy, false)
 }
 
+// PreviewCommentApplyBlockedDraftPR renders a sample apply rejection for a
+// draft PR.
+func PreviewCommentApplyBlockedDraftPR() string {
+	return RenderApplyBlockedDraftPR("staging", previewRequestedBy)
+}
+
 // PreviewCommentApplyBlockedMergedPR renders a sample apply rejection for a
 // merged PR.
 func PreviewCommentApplyBlockedMergedPR() string {
 	return RenderApplyBlockedClosedPR("staging", previewRequestedBy, true)
+}
+
+// previewForkPR is the fork and author the fork PR previews name.
+var previewForkPR = ForkPRData{Author: "stranger", HeadRepo: "stranger/orders-service"}
+
+// PreviewCommentAutoPlanNotRunForFork renders a sample comment for a PR from a
+// fork whose author the repository does not trust, which SchemaBot does not
+// plan on its own.
+func PreviewCommentAutoPlanNotRunForFork() string {
+	return RenderAutoPlanNotRunForFork(previewForkPR)
+}
+
+// PreviewCommentPlanBlockedForkPR renders a sample plan rejection for a PR
+// from a fork whose author the repository does not trust, commented by someone
+// who is not an owner, member, or collaborator either.
+func PreviewCommentPlanBlockedForkPR() string {
+	return RenderPlanBlockedForkPR("staging", previewRequestedBy, previewForkPR)
+}
+
+// PreviewCommentApplyBlockedForkPR renders a sample apply rejection for a PR
+// from a fork whose author the repository does not trust.
+func PreviewCommentApplyBlockedForkPR() string {
+	return RenderApplyBlockedForkPR("staging", previewRequestedBy, previewForkPR)
 }
 
 // PreviewCommentApplyConfirmNoLock renders a sample "no lock found" comment.
@@ -2561,7 +2602,7 @@ func PreviewCommentBlockedByPriorCheck() string {
 
 // PreviewCommentApplyBlockedByPriorEnvFailed renders a sample "production blocked by failed staging" comment.
 func PreviewCommentApplyBlockedByPriorEnvFailed() string {
-	return RenderApplyBlockedByPriorEnv("testapp", "production", "staging", "failed", "Fix the issue and re-apply staging")
+	return RenderApplyBlockedByPriorEnv("testapp", "production", "staging", true)
 }
 
 // PreviewCommentApplyBlockedByPriorEnvInProgress renders a sample "production blocked by in-progress staging" comment.
@@ -2802,8 +2843,8 @@ func PreviewCommentPlanManyLintWarnings() string {
 			},
 		},
 		UnsafeChanges: []UnsafeChangeData{
-			{Table: "orders", Reason: `Index "idx_legacy_status" should be made invisible before dropping to ensure it's not needed`},
-			{Table: "order_events", Reason: `Index "idx_events_archived" should be made invisible before dropping to ensure it's not needed`},
+			{Table: "orders", Reason: `Index "idx_legacy_status" on columns ("status") should be made invisible before dropping to ensure it's not needed`},
+			{Table: "order_events", Reason: `Index "idx_events_archived" on columns ("archived") should be made invisible before dropping to ensure it's not needed`},
 		},
 		LintViolations: []LintViolationData{
 			{Message: `Primary key column "order_ref" has type "varchar"`, Table: "orders", LinterName: "primary_key"},

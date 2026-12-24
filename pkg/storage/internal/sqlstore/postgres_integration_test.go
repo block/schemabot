@@ -67,6 +67,7 @@ func TestPostgresStorageParity(t *testing.T) {
 
 	h := postgresHarness{db: db, dsn: dsn}
 	storagetest.Run(t, h)
+	storagetest.TestWebhookStuckSweepHandsEachRowToOneSweep(t, h)
 	t.Run("SettingsUpdatedAtAdvances", func(t *testing.T) { testPostgresSettingsUpdatedAtAdvances(t, h) })
 	t.Run("LeaseGuardedApplyLogAppend", func(t *testing.T) { testPostgresLeaseGuardedApplyLogAppend(t, h) })
 	t.Run("DerivedStateProjectionSingleTableGuards", func(t *testing.T) { testPostgresDerivedStateProjectionSingleTableGuards(t, h) })
@@ -138,6 +139,13 @@ func TestPostgresStorageParity(t *testing.T) {
 	})
 	t.Run("RollbackPinWithdrawalWaitsForApplyCreate", func(t *testing.T) {
 		testRollbackPinWithdrawalWaitsForApplyCreate(t, func(t *testing.T) *Storage {
+			t.Helper()
+			clearPostgresTables(t, h.db)
+			return NewPostgres(h.db)
+		}, postgresLockWaiter(h.db))
+	})
+	t.Run("RollbackPinWithdrawalWaitsForDeliveryClaim", func(t *testing.T) {
+		testRollbackPinWithdrawalWaitsForDeliveryClaim(t, func(t *testing.T) *Storage {
 			t.Helper()
 			clearPostgresTables(t, h.db)
 			return NewPostgres(h.db)
@@ -1345,6 +1353,15 @@ func TestPostgresCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T) {
 	clearPostgresTables(t, db)
 
 	assertCommandProgressIgnoresAPlanFromBeforeAReopen(t, NewPostgres(db), db, PostgresDialect{}.Rebind)
+}
+
+// The stuck sweep reads each row under its lock on PostgreSQL too.
+func TestPostgresStuckSweepReadsEachRowUnderItsLock(t *testing.T) {
+	db, fixtureDB, _ := startStoragePostgres(t, "sqlstore_webhook_stuck_sweep")
+	applyPostgresTestSchema(t, fixtureDB)
+	clearPostgresTables(t, db)
+
+	assertStuckSweepReadsEachRowUnderItsLock(t, NewPostgres(db), db, PostgresDialect{}.Rebind)
 }
 
 // Retention keeps the newest covering row of each pull request on PostgreSQL

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // A pull request in a large repository edits hundreds of files outside any
@@ -35,7 +37,9 @@ import (
 // deployments, they also cover the leader's fold after an auto-plan and the
 // check refresh a plan command makes when the PR changes only participants'
 // schema inputs: both compare what the PR proposes against the default branch
-// and read the participants' Check Runs.
+// and read the participants' Check Runs. They also cover the aggregate fold
+// that is about to pass and first discovers which databases the head changes,
+// both with every environment allowed and scoped by allowed_environments.
 //
 // A file changed by at most one line could be a symlink, whose content is its
 // target on one line, so outside a monorepo, where no configured schema
@@ -71,6 +75,69 @@ func TestE2EGitHubRequestsDoNotGrowWithNonSchemaFiles(t *testing.T) {
 			})
 		}
 	}
+	for _, fold := range aggregateFoldCostCases() {
+		t.Run(fold.name, func(t *testing.T) {
+			few := githubRequestsToFoldAggregate(t, fold, 1)
+			many := githubRequestsToFoldAggregate(t, fold, 250)
+			require.NotEmpty(t, few, "the fold made GitHub requests to count")
+			assert.Positive(t, few["GET /repos/octocat/hello-world/contents/orders/schemabot.yaml"], "the fold read the config of a database the PR changes")
+			assert.Equal(t, few, many, "GitHub requests by method and path, for one non-schema file vs many")
+		})
+	}
+}
+
+// aggregateFoldCost is an aggregate fold of a PR that changes the schema of
+// two databases, each with a passing result on the head, so the fold is about
+// to pass and first discovers which databases the head changes. The fold
+// discovers them one way when the server allows every environment and another
+// way when allowed_environments scopes it, so each way is a case.
+type aggregateFoldCost struct {
+	name                string
+	allowedEnvironments []string
+}
+
+func aggregateFoldCostCases() []aggregateFoldCost {
+	return []aggregateFoldCost{
+		{name: "aggregate fold, every environment allowed"},
+		{name: "aggregate fold, scoped by allowed_environments", allowedEnvironments: []string{"production"}},
+	}
+}
+
+// githubRequestsToFoldAggregate runs fold for a PR that also edits
+// nonSchemaFiles documentation files in directories of their own, and returns
+// every GitHub request the fold made, counted by method and path.
+func githubRequestsToFoldAggregate(t *testing.T, fold aggregateFoldCost, nonSchemaFiles int) map[string]int {
+	t.Helper()
+	paths := slices.Clone(twoDatabasePRPaths)
+	for i := range nonSchemaFiles {
+		paths = append(paths, fmt.Sprintf("docs/guides/section%03d/internal/page.md", i))
+	}
+	cfg := unscopedTwoDatabaseConfig()
+	if fold.allowedEnvironments != nil {
+		cfg.AllowedEnvironments = fold.allowedEnvironments
+		for name, db := range cfg.Databases {
+			db.AllowedRepos = []string{"octocat/hello-world"}
+			cfg.Databases[name] = db
+		}
+	}
+	store := &foldCheckStore{byPR: []*storage.Check{passingProductionRow("orders"), passingProductionRow("payments")}}
+
+	mux := http.NewServeMux()
+	requests := &githubRequestCounter{counts: make(map[string]int)}
+	server := httptest.NewServer(requests.wrap(defaultOpenPullRequest(mux)))
+	t.Cleanup(server.Close)
+	client := newGitHubClient(t, gh.WithURLs(new(server.URL+"/"), nil))
+	h, installClient := newFoldHandlerOnClient(t, cfg, store, client)
+	serveHeadSHA(t, mux, "abc123")
+	serveUnscopedPRInputs(t, mux, paths, twoDatabasePRConfigs)
+	serveCheckRunCreate(t, mux)
+
+	_, err := h.updateAggregateCheckOnce(t.Context(), installClient, "octocat/hello-world", 1, "abc123")
+	require.NoError(t, err)
+
+	require.Len(t, store.upserted, 1)
+	assert.Equal(t, checkConclusionSuccess, store.upserted[0].Conclusion, "the fold was about to pass, so it proved which databases the head changes")
+	return requests.snapshot()
 }
 
 // assertGitHubCostDoesNotGrow checks the requests a plan flow made for one

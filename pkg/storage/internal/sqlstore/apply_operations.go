@@ -2242,11 +2242,162 @@ func releasedFailureExemptionArgs() []any {
 // Oldest-first is fair only between applies of comparable width. On its own it
 // lets one wide fan-out hold every driver on the plane for as long as its
 // slowest operation runs, so the pending arm is additionally capped at
-// maxDriversPerApply fresh leases per apply (see freshLeaseCountSQL).
+// maxDriversPerApply fresh leases per apply (see freshLeaseCountSQL). With
+// FewestHeldFirst set, a claim that starts an operation goes further and
+// prefers the apply holding the fewest drivers (see claimFewestHeldFirst).
 func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner string, opts ...storage.OperationClaimOption) (*storage.ApplyOperation, error) {
 	if owner == "" {
 		return nil, fmt.Errorf("operator owner is required to claim apply_operation: %w", storage.ErrApplyLeaseLost)
 	}
+	claimFilter := storage.BuildOperationClaimFilter(opts...)
+	if claimFilter.FewestHeldFirst {
+		return s.claimFewestHeldFirst(ctx, owner, claimFilter)
+	}
+	return s.claimNextApplyOperation(ctx, owner, claimFilter, 0)
+}
+
+// claimFewestHeldFirst gives a driver that frees up to start an operation to
+// the apply holding the fewest drivers among those with an operation it can
+// start. It claims under a lower ceiling on the drivers an apply may already
+// hold, one ceiling per number of drivers some apply holds, lowest first, and
+// then under the server's own cap. The first claim that takes a row wins.
+//
+// The ceilings decide only which apply a start goes to. The claim query still
+// decides what can start. The arms that recover an operation whose driver
+// crashed, deliver a stop or cancel, or run a deploy an operator started take
+// no ceiling, so they match on every claim in the same oldest-first order as
+// without this: each acts on work already running or on a person's command,
+// and the order shares drivers among new starts only. An apply that waits on a person to cut it
+// over takes no ceiling either: deferred applies take drivers in turn instead
+// (deferredCutoverQueueClause), and holding one back would keep the apply at
+// the front of that queue from reaching its cutover.
+//
+// Only applies with an operation waiting to start set the ceilings. When none
+// of them holds a driver, every apply that could take one holds the same
+// number, so the claim runs once, under the server's cap. That includes the
+// idle poll, which finds no operation waiting.
+func (s *applyOperationStore) claimFewestHeldFirst(ctx context.Context, owner string, claimFilter storage.OperationClaimFilter) (*storage.ApplyOperation, error) {
+	levels, err := s.heldDriverLevels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, ceiling := range heldDriverCeilings(levels, s.maxDriversPerApply) {
+		op, err := s.claimNextApplyOperation(ctx, owner, claimFilter, ceiling)
+		if err != nil || op != nil {
+			return op, err
+		}
+	}
+	return s.claimNextApplyOperation(ctx, owner, claimFilter, 0)
+}
+
+// heldDriverCeilings returns the ceilings claimFewestHeldFirst tries before the
+// server's cap, lowest first: one above each number of drivers an apply holds,
+// including none, and each below maxDriversPerApply. levels lists, ascending,
+// how many drivers each apply holds, counting only applies that hold at least
+// one. It returns none when levels is empty.
+func heldDriverCeilings(levels []int, maxDriversPerApply int) []int {
+	if len(levels) == 0 {
+		return nil
+	}
+	ceilings := []int{1}
+	for _, held := range levels {
+		ceiling := held + 1
+		if ceiling >= maxDriversPerApply {
+			break
+		}
+		if ceiling > ceilings[len(ceilings)-1] {
+			ceilings = append(ceilings, ceiling)
+		}
+	}
+	if ceilings[0] >= maxDriversPerApply {
+		return nil
+	}
+	return ceilings
+}
+
+// heldDriverLevelsSQL lists, ascending and without repeats, how many fresh
+// operation leases each apply holds, counted as freshLeaseCountSQL counts
+// them. It counts only applies that hold at least one lease and have an
+// operation waiting to start, since only those can take a start a ceiling
+// holds back. Applies that defer their cutover are left out, since their
+// claims take no ceiling. It takes four format arguments, the occupying-state
+// placeholder list, the staleness cutoff, the waiting-state placeholder list
+// and the deferred-apply predicate, then one positional argument per
+// occupying state and one per waiting state.
+const heldDriverLevelsSQL = `
+	SELECT DISTINCT levels.held
+	FROM (
+		SELECT apply_operations.apply_id, COUNT(*) AS held
+		FROM apply_operations
+		WHERE apply_operations.lease_owner <> ''
+			AND apply_operations.state IN (%s)
+			AND apply_operations.updated_at >= %s
+			AND EXISTS (
+				SELECT 1
+				FROM apply_operations waiting
+				WHERE waiting.apply_id = apply_operations.apply_id
+					AND waiting.state IN (%s)
+			)
+			AND NOT %s
+		GROUP BY apply_operations.apply_id
+	) AS levels
+	ORDER BY levels.held`
+
+// heldDriverLevels reads, ascending, how many drivers each apply with an
+// operation waiting to start holds (see heldDriverLevelsSQL).
+func (s *applyOperationStore) heldDriverLevels(ctx context.Context) ([]int, error) {
+	occupyingStates := driverOccupyingOperationStates()
+	staleClaimCutoff := s.dialect.RelativeTime(TimestampPrecisionDefault, BeforeCurrentTime, LiteralIntervalAmount(uint64(storage.ApplyLeaseStaleAfter.Microseconds())), IntervalMicrosecond)
+	waitingStates := waitingToStartOperationStates()
+	query := fmt.Sprintf(heldDriverLevelsSQL, placeholders(len(occupyingStates)), staleClaimCutoff, placeholders(len(waitingStates)), s.deferredCutoverApplySQL())
+	args := append(stringArgs(occupyingStates), stringArgs(waitingStates)...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read how many drivers each apply holds to order the claim: %w", err)
+	}
+	defer utils.CloseAndLog(rows)
+	var levels []int
+	for rows.Next() {
+		var held int
+		if err := rows.Scan(&held); err != nil {
+			return nil, fmt.Errorf("scan how many drivers an apply holds: %w", err)
+		}
+		levels = append(levels, held)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read how many drivers each apply holds to order the claim: %w", err)
+	}
+	return levels, nil
+}
+
+// waitingToStartOperationStates are the operation states a claim that starts
+// work takes a row from: a first start, a resume after a stop, and a retry.
+// The claim's own gates still decide whether the row can start; this list only
+// decides which applies set the ceilings, so naming a state the gates then
+// refuse costs one claim pass and never a wrong order.
+func waitingToStartOperationStates() []string {
+	return []string{state.ApplyOperation.Pending, state.ApplyOperation.Stopped, state.ApplyOperation.FailedRetryable}
+}
+
+// heldDriverCeilingClause bounds the arms that start an operation to applies
+// holding fewer than ceiling fresh operation leases, leaving out applies that
+// defer their cutover (see claimFewestHeldFirst). It is empty when ceiling is
+// zero. The fragment begins with AND and binds the arguments it returns.
+func (s *applyOperationStore) heldDriverCeilingClause(staleClaimCutoff string, ceiling int) (string, []any) {
+	if ceiling <= 0 {
+		return "", nil
+	}
+	occupyingStates := driverOccupyingOperationStates()
+	clause := `
+				AND (` + s.deferredCutoverApplySQL() + ` OR ` +
+		fmt.Sprintf(freshLeaseCountSQL, placeholders(len(occupyingStates)), staleClaimCutoff) + ` < ?)`
+	return clause, append(stringArgs(occupyingStates), ceiling)
+}
+
+// claimNextApplyOperation is FindNextApplyOperation's claim. A positive
+// ceiling also holds the arms that start an operation to applies holding
+// fewer than that many fresh operation leases (heldDriverCeilingClause).
+func (s *applyOperationStore) claimNextApplyOperation(ctx context.Context, owner string, claimFilter storage.OperationClaimFilter, ceiling int) (*storage.ApplyOperation, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin claim apply_operation transaction: %w", err)
@@ -2262,7 +2413,6 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 	// position unchanged. notDeferredRecovery, its crash-recovery form, binds
 	// arguments that follow that arm's own; the stale-active arm and the
 	// failed_retryable arm's crash-recovery branch take it.
-	claimFilter := storage.BuildOperationClaimFilter(opts...)
 	driverCap, driverCapArgs := s.driverCapClause(staleClaimCutoff, claimFilter.DeploymentDriverCaps)
 	// copyStartCap gates the arms that start or restart a copy: the pending
 	// arm, a stopped operation's resume, and a deliberate redispatch. Each is
@@ -2270,8 +2420,9 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 	// placementGateClause). The deferred-deploy arm starts no copy and takes
 	// driverCap alone; crash recovery takes neither.
 	placementGate, placementGateArgs := placementGateClause(staleClaimCutoff)
-	copyStartCap := driverCap + placementGate
-	copyStartCapArgs := append(append([]any{}, driverCapArgs...), placementGateArgs...)
+	ceilingGate, ceilingGateArgs := s.heldDriverCeilingClause(staleClaimCutoff, ceiling)
+	copyStartCap := driverCap + ceilingGate + placementGate
+	copyStartCapArgs := append(append(append([]any{}, driverCapArgs...), ceilingGateArgs...), placementGateArgs...)
 	notDeferred := s.deferredCutoverWorkExclusion(claimFilter)
 	// startExclusions gates every arm that starts or resumes work: the
 	// deferred-cutover exclusion and the operations the driver holds back
@@ -2835,8 +2986,9 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 		// paused operation it holds open is the only work its budget bounds.
 		// GREATEST makes concurrent redispatches commute: two operators can claim
 		// different failed_retryable operations of the same apply at once, the
-		// row lock this UPDATE takes serializes them, and the parent ends at the
-		// higher of the two attempts whichever commits first.
+		// parent row lock bumpRedispatchAttempt takes first serializes them, and
+		// the parent ends at the higher of the two attempts whichever commits
+		// first.
 		if ad.State == state.ApplyOperation.FailedRetryable {
 			// Advance the operation's own attempt only on a genuine deliberate
 			// redispatch — the parent apply is in a redispatch state. A
@@ -2844,30 +2996,11 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 			// the parent apply is already active (running) with a stale heartbeat
 			// (its retry was admitted, then the driver crashed); that re-lease
 			// must leave attempt untouched so the count records only deliberate
-			// retries. The dispatch idempotency key does not read it. The parent-state
-			// gate mirrors the budget bump below; the join lets one statement both
-			// test the parent state and write the child row. Unlike the budget
-			// bump this is not gated on the drive mode: attempt is
+			// retries. The dispatch idempotency key does not read it. Unlike the
+			// budget bump this is not gated on the drive mode: attempt is
 			// operation-local and a sibling's retry must never advance it.
-			attemptBump := s.dialect.JoinedUpdate(
-				"apply_operations", "o", "applies", "a", "a.id = o.apply_id",
-				[]JoinedUpdateAssignment{
-					{Column: "attempt", Expr: "o.attempt + 1"},
-					{Column: "updated_at", Expr: "NOW()"},
-				},
-				"o.id = ? AND a.state IN ("+redispatchParentPlaceholders+")",
-			)
-			res, err := tx.ExecContext(ctx, attemptBump, append([]any{ad.ID}, stringArgs(redispatchParents)...)...)
-			if err != nil {
-				return nil, fmt.Errorf("advance attempt for apply_operation %d redispatch: %w", ad.ID, err)
-			}
-			bumped, err := res.RowsAffected()
-			if err != nil {
-				return nil, fmt.Errorf("read attempt bump rows affected for apply_operation %d: %w", ad.ID, err)
-			}
-			if bumped > 0 {
-				ad.Attempt++
-				ad.StartsAttempt = true
+			if err := s.bumpRedispatchAttempt(ctx, tx, ad); err != nil {
+				return nil, err
 			}
 
 			underOperationLease, err := redispatchDrivesUnderOperationLease(ctx, tx, ad)
@@ -2920,6 +3053,50 @@ func (s *applyOperationStore) FindNextApplyOperation(ctx context.Context, owner 
 	ad.LeaseAcquiredAt = &leaseAcquiredAt
 
 	return ad, nil
+}
+
+// bumpRedispatchAttempt advances a redispatched operation's own attempt while
+// its parent apply is in a redispatch state (redispatchParentStates). The
+// parent-state gate mirrors the budget bump that follows it; the join lets one
+// statement both test the parent state and write the child row.
+//
+// It first takes the parent apply row's update lock. Two drivers can claim two
+// failed_retryable operations of one apply at once, and each claim later
+// updates the parent row for the retry budget. A claim that held only a share
+// lock on that row until then would wait for the other claim's share lock to
+// upgrade, and the database would abort one claim as a deadlock: PostgreSQL's
+// share-locking fence and InnoDB's join both take one. Taking the update lock
+// first queues the second claim here instead. The state test still goes
+// through JoinedStateFence, so a parent transition such as an expiry sweep
+// that committed while the claim waited is the state the bump reads, on every
+// dialect.
+func (s *applyOperationStore) bumpRedispatchAttempt(ctx context.Context, tx *rebindTx, ad *storage.ApplyOperation) error {
+	if _, err := tx.ExecContext(ctx, `SELECT id FROM applies WHERE id = ? FOR UPDATE`, ad.ApplyID); err != nil {
+		return fmt.Errorf("lock parent apply %d for apply_operation %d redispatch: %w", ad.ApplyID, ad.ID, err)
+	}
+	redispatchParents := redispatchParentStates()
+	redispatchParentPlaceholders := placeholders(len(redispatchParents))
+	attemptBump := s.dialect.JoinedUpdate(
+		"apply_operations", "o", "applies", "a", "a.id = o.apply_id",
+		[]JoinedUpdateAssignment{
+			{Column: "attempt", Expr: "o.attempt + 1"},
+			{Column: "updated_at", Expr: "NOW()"},
+		},
+		"o.id = ? AND "+s.dialect.JoinedStateFence("applies", "a", "state", redispatchParentPlaceholders),
+	)
+	res, err := tx.ExecContext(ctx, attemptBump, append([]any{ad.ID}, stringArgs(redispatchParents)...)...)
+	if err != nil {
+		return fmt.Errorf("advance attempt for apply_operation %d redispatch: %w", ad.ID, err)
+	}
+	bumped, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read attempt bump rows affected for apply_operation %d: %w", ad.ID, err)
+	}
+	if bumped > 0 {
+		ad.Attempt++
+		ad.StartsAttempt = true
+	}
+	return nil
 }
 
 // redispatchDrivesUnderOperationLease reports whether the operator will drive
@@ -3360,6 +3537,27 @@ func (s *applyOperationStore) ReleaseClaim(ctx context.Context, lease storage.Op
 	rows, err := result.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("read release claim rows affected for apply_operation %d: %w", lease.OperationID, err)
+	}
+	return rows > 0, nil
+}
+
+// ResumeRetryClaim moves a re-claimed failed_retryable operation to running
+// under the lease its claim rotated on.
+func (s *applyOperationStore) ResumeRetryClaim(ctx context.Context, lease storage.OperationLease) (bool, error) {
+	if !lease.Valid() {
+		return false, fmt.Errorf("resume retry claim of apply_operation %d: %w", lease.OperationID, storage.ErrApplyLeaseLost)
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE apply_operations
+		SET state = ?, error_message = '', completed_at = NULL, updated_at = NOW()
+		WHERE id = ? AND lease_token = ? AND state = ?
+	`, state.ApplyOperation.Running, lease.OperationID, lease.Token, state.ApplyOperation.FailedRetryable)
+	if err != nil {
+		return false, fmt.Errorf("resume retry claim of apply_operation %d: %w", lease.OperationID, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read resume retry claim rows affected for apply_operation %d: %w", lease.OperationID, err)
 	}
 	return rows > 0, nil
 }

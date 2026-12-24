@@ -41,6 +41,8 @@ func userMessageRegistry() []usermsg.Messager {
 			Blockers: []apitypes.ChangeGateBlocker{{Gate: "freeze", ID: "frz-1", Reason: "SEV-1234"}},
 		}), " ")},
 		&refusalError{text: stopRefusalText(apitypes.ErrCodeStopUnsupportedFinishes)},
+		&DatabaseLockedError{Database: "orders", Lock: &client.LockInfo{Database: "orders", Owner: "cli:alice@laptop"}},
+		&DatabaseLockedError{Database: "orders"},
 		&refusalError{text: "the lock on orders (mysql) is held by cli:alice@laptop, so it was not released. Only its owner can release it, unless you pass --force"},
 		&authoredError{text: "stopped following logs after 10 consecutive failed polls. Following logs does not affect the apply. Run the same logs command again to keep following", cause: assert.AnError},
 		&usageError{message: "an apply ID is required. Find it with `schemabot status -d <database>`."},

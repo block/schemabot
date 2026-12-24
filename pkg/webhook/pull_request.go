@@ -294,11 +294,14 @@ func (h *Handler) autoPlanBootstrap(parent context.Context, repo string, install
 	return ctx, cancel, client, nil
 }
 
+// autoPlanTimeout bounds the work of one auto-plan run.
+const autoPlanTimeout = 30 * time.Second
+
 // autoPlanContext returns the bounded work context for one auto-plan run
 // started from parent, with a PR-info cache that dedupes FetchPullRequest calls
 // within the webhook delivery.
 func autoPlanContext(parent context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(withRunParent(parent), 30*time.Second)
+	ctx, cancel := context.WithTimeout(withRunParent(parent), autoPlanTimeout)
 	return ghclient.WithPRInfoCache(ctx), cancel
 }
 
@@ -720,7 +723,8 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	// Clean up stale checks from databases no longer in the PR, on the new HEAD
 	// SHA. This runs to completion before any plan below launches, so every
 	// plan's aggregate fold sees the rows cleanup settles.
-	h.cleanupStaleChecks(repo, pr, headSHA, installationID, affectedDatabases)
+	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, affectedDatabases,
+		staleCleanupScope{skipRemovedSchemaPlans: opts.deferSchemaPlans})
 
 	if len(configs) > 0 {
 		// A database this head dropped, or now plans under another type, gets
@@ -813,6 +817,16 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 		return autoPlanDispatch{message: "no schema files in PR"}, nil
 	}
 
+	// The guards above and the stale-check sweep run for every PR, so a fork
+	// PR's stored check state is as current as any other PR's before the
+	// skip leaves its plans pending.
+	if !pullRequestFacts(fresh).FromTrustedSource() {
+		if err := h.holdAutoPlanForUntrustedAuthor(ctx, client, repo, pr, installationID, headSHA, fresh, configs, shouldPostComment, source, deliveryID); err != nil {
+			return autoPlanDispatch{message: "skipped: PR author is not trusted to auto-plan"}, err
+		}
+		return autoPlanDispatch{message: "skipped: PR author is not trusted to auto-plan"}, nil
+	}
+
 	// Discovery is complete. Publish empty environments and pending placeholders
 	// before independent database planners can finish in a different order.
 	if len(h.service.Config().AllowedEnvironments) > 0 {
@@ -830,7 +844,7 @@ func (h *Handler) dispatchAutoPlanForPR(ctx context.Context, client *ghclient.In
 	for _, cfg := range planConfigs {
 		database := cfg.Config.Database
 		h.goSafe(repo, pr, installationID, deliveryID, func() {
-			h.handleMultiEnvPlan(repo, pr, database, tenant, installationID, "", true, commandScopeDatabases, postPlanComment, 0, unmanagedPlanNote, admission)
+			h.handleMultiEnvPlan(repo, pr, database, tenant, installationID, "", "", true, commandScopeDatabases, postPlanComment, 0, unmanagedPlanNote, admission)
 		})
 	}
 
@@ -1027,6 +1041,11 @@ func (h *Handler) notifyUnmanagedDiscoveredConfigs(repo string, pr int, installa
 	if ok {
 		environments = config.OrderedEnvironments(config.KnownEnvironments())
 	}
+	// The notice names a sample of the configs and counts the rest, so this
+	// line is where an operator finds every directory it left out.
+	h.logger.Info("posting notice for schema configs in PR that no deployment manages",
+		"repo", repo, "pr", pr, "head_sha", headSHA, "source", source,
+		"databases", unmanagedSchemaDatabases(notice), "schema_paths", unmanagedSchemaPaths(notice))
 	h.postComment(repo, pr, installationID, templates.RenderUnmanagedSchemaConfigsNotice(environments, notice))
 	return nil
 }
@@ -1725,14 +1744,27 @@ func checkDatabaseKeysForConfigs(configs []ghclient.DiscoveredConfig) map[checkD
 // as new check runs on this SHA (not updated on the old SHA) so GitHub shows them
 // on the current commit.
 func (h *Handler) cleanupStaleChecks(repo string, pr int, headSHA string, installationID int64, affectedDatabases map[checkDatabaseKey]bool) {
-	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, affectedDatabases, "")
+	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, affectedDatabases, staleCleanupScope{})
+}
+
+// staleCleanupScope narrows a stale cleanup to the rows of one environment,
+// and says whether it plans the rows it blocks because the pull request
+// removed a change whose apply completed.
+type staleCleanupScope struct {
+	// environment is the one environment whose rows the cleanup sees, or ""
+	// for every environment.
+	environment string
+	// skipRemovedSchemaPlans leaves those rows blocked without planning them,
+	// for a caller asked not to plan, such as a backfill run without --plan.
+	skipRemovedSchemaPlans bool
 }
 
 // cleanupStaleChecksInEnvironment is cleanupStaleChecks narrowed to the rows of
 // one environment, for a command that speaks for that environment only. An
 // empty environment covers every environment, as a push does. The settle rules
 // are the same either way; the environment only decides which rows they see.
-func (h *Handler) cleanupStaleChecksInEnvironment(repo string, pr int, headSHA string, installationID int64, affectedDatabases map[checkDatabaseKey]bool, environment string) {
+func (h *Handler) cleanupStaleChecksInEnvironment(repo string, pr int, headSHA string, installationID int64, affectedDatabases map[checkDatabaseKey]bool, scope staleCleanupScope) {
+	environment := scope.environment
 	ctx, cancel := aggregateFoldContext()
 	defer cancel()
 
@@ -1784,7 +1816,7 @@ func (h *Handler) cleanupStaleChecksInEnvironment(repo string, pr int, headSHA s
 	for key := range affectedDatabases {
 		plannedDatabaseNames[key.databaseName] = true
 	}
-	cleaned := false
+	var settled []*storage.Check
 
 	for _, check := range checks {
 		if isAggregateCheck(check) {
@@ -1830,11 +1862,15 @@ func (h *Handler) cleanupStaleChecksInEnvironment(repo string, pr int, headSHA s
 			"previous_blocking_reason", check.BlockingReason, "apply_id", check.ApplyID)
 
 		if h.settleStaleCheckState(ctx, repo, pr, headSHA, check) {
-			cleaned = true
+			settled = append(settled, check)
 		}
 	}
+	// A row blocked because the PR removed a change whose apply completed is
+	// planned before any fold, so the Check Run goes straight from its last
+	// state to the plan's answer and never shows a block the plan lifts.
+	h.planRemovedSchemaRowsBeforeFold(installationID, removedSchemaRowsAmong(repo, pr, headSHA, settled), scope)
 
-	if !cleaned {
+	if len(settled) == 0 {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
 			Operation:  "stale_check_cleanup",
 			Repository: repo,
