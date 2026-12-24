@@ -257,24 +257,38 @@ type LockStore interface {
 
 	// ClearPendingPlanID withdraws a pending plan from a lock the owner keeps
 	// holding, only while both its owner and pending plan still match: the lock
-	// stays held with no pending plan and no disclosure record. It reports
+	// stays held with no pending plan and no disclosure record. The observed
+	// lock supplies the database, owner and pending plan, and nothing else is
+	// read from it. It reports
 	// whether it cleared the plan; a mismatch is a no-op so a newer intent
 	// pinned since stays intact. An empty pendingPlanID never matches. A
 	// rollback pin (RollbackPendingPlanPrefix) whose plan already produced an
 	// apply is not cleared: it returns false and ErrRollbackPlanAlreadyApplied,
 	// since that apply was created from the pin and later confirms find it
-	// through it (ST-2).
-	ClearPendingPlanID(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error)
+	// through it (ST-2). A non-nil lease also makes a rollback pin's
+	// withdrawal conditional on that webhook delivery lease, as for
+	// ReleaseUnconsumedRollbackPin; any other pending plan ignores it.
+	ClearPendingPlanID(ctx context.Context, observed *Lock, lease *WebhookEventLease) (bool, error)
 
 	// ReleaseUnconsumedRollbackPin releases a lock only while its owner and
 	// rollback pin (RollbackPendingPlanPrefix) still match and no apply was
-	// stored from the pinned plan. A mismatch is a no-op that reports false. A
+	// stored from the pinned plan. The observed lock supplies the database,
+	// owner and pin, and nothing else is read from it. A mismatch is a no-op
+	// that reports false. A
 	// plan that already produced an apply returns false and
 	// ErrRollbackPlanAlreadyApplied, naming the apply, and the lock stays held.
 	// The apply check and the release are decided under the lock row's lock, so a
 	// rollback-confirm storing its apply concurrently either commits first and
 	// the release refuses, or finds the lock gone.
-	ReleaseUnconsumedRollbackPin(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error)
+	// A non-nil lease also makes the release conditional on that webhook
+	// delivery still carrying the lease token, decided in the same
+	// transaction and serialized against a claim of the delivery: a delivery
+	// another driver holds now returns false and ErrWebhookEventLeaseLost, and
+	// the lock stays held with its pin, since the driver that holds the
+	// delivery resumes from the pin. A lease with RecordUncertain keeps the pin
+	// that way only when the delivery records it, and otherwise the release
+	// goes ahead, since no attempt can find the pin.
+	ReleaseUnconsumedRollbackPin(ctx context.Context, observed *Lock, lease *WebhookEventLease) (bool, error)
 
 	// ForceRelease releases a lock regardless of owner (admin override).
 	// Used by `schemabot unlock` command and --force flag.
@@ -2726,6 +2740,15 @@ type ApplyOperationStore interface {
 	// write is guarded on the lease token and on the state the claim moved
 	// the row to; it reports false when either no longer matches.
 	ReturnUnstartedClaim(ctx context.Context, lease OperationLease, claimedFrom string) (bool, error)
+
+	// ResumeRetryClaim moves an operation a driver re-claimed out of
+	// failed_retryable to running, as its drive begins. failed_retryable says
+	// no driver is driving the operation, so a row that kept it under a live
+	// drive would show as retrying until the drive ended. The write is a
+	// compare-and-set on failed_retryable and the lease token; it reports
+	// false when either no longer matches, which includes an operation the
+	// claim already moved.
+	ResumeRetryClaim(ctx context.Context, lease OperationLease) (bool, error)
 
 	// ReleaseFinishedClaim hands back the lease on an operation whose drive has
 	// ended. A drive that finishes leaves its lease in place, so the row it

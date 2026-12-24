@@ -87,11 +87,11 @@ func (m WatchModel) triggerDeploy() tea.Cmd {
 	}
 }
 
-func (m WatchModel) triggerCutover() tea.Cmd {
+func (m WatchModel) triggerCutover(request int) tea.Cmd {
 	return func() tea.Msg {
 		result, err := callCutoverAPI(m.endpoint, m.environment, m.applyID)
 		if err != nil {
-			return cutoverResultMsg{success: false, err: err}
+			return cutoverResultMsg{success: false, err: err, request: request}
 		}
 
 		if !result.Accepted {
@@ -99,10 +99,10 @@ func (m WatchModel) triggerCutover() tea.Cmd {
 			if errMsg == "" {
 				errMsg = "cutover not accepted"
 			}
-			return cutoverResultMsg{success: false, err: fmt.Errorf("%s", errMsg)}
+			return cutoverResultMsg{success: false, err: fmt.Errorf("%s", errMsg), request: request}
 		}
 
-		return cutoverResultMsg{success: true}
+		return cutoverResultMsg{success: true, request: request}
 	}
 }
 

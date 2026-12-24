@@ -421,6 +421,15 @@ func stopGRPCServer(grpcServer *grpc.Server, logger *slog.Logger, drainTimeout t
 	}
 }
 
+// closeStoppedGRPCListener closes the gRPC listener once the server has
+// stopped. The server has usually closed it already, so a listener that is
+// already closed is not an error.
+func closeStoppedGRPCListener(listener net.Listener, logger *slog.Logger) {
+	if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		logger.Warn("could not close the gRPC listener after the gRPC server stopped", "error", err)
+	}
+}
+
 func logShutdownCause(ctx context.Context, logger *slog.Logger, signalled <-chan os.Signal) {
 	select {
 	case sig := <-signalled:
@@ -595,6 +604,15 @@ func serveUntilShutdown(runCtx context.Context, srv *Server, signalled <-chan os
 				errCh <- fmt.Errorf("grpc server on port %s: %w", grpcPort, err)
 			}
 		}()
+		// GracefulStop closes only a listener Serve has already taken. A run
+		// that ends before the goroutine above reaches Serve leaves the
+		// listener to that call, which closes it only once it starts, so the
+		// run closes it itself after the server stops and never returns while
+		// it still holds the gRPC port. Deferred calls run in reverse order, so
+		// this close runs after stopGRPCServer. The run does not wait for Serve
+		// to return instead: Serve returns only once the graceful stop is
+		// done, and stopGRPCServer gives up on a stop that outlasts its drain.
+		defer closeStoppedGRPCListener(grpcListener, srv.logger)
 		defer stopGRPCServer(grpcServer, srv.logger, grpcDrainTimeout)
 	}
 
@@ -767,6 +785,20 @@ func registerPlanetScaleMTLS(cfg *api.ServerConfig, logger *slog.Logger) error {
 	return nil
 }
 
+// validateConfigForBuild runs the config checks Build makes before it opens
+// anything. A host that builds its config without the YAML loader skips
+// Validate, so these hold it to the same rules: the experimental Strata gate,
+// the storage retention windows, and the retired keys that fail startup.
+func validateConfigForBuild(cfg *api.ServerConfig) error {
+	if err := cfg.ValidateExperimentalStrata(); err != nil {
+		return err
+	}
+	if err := validateStorageRetentionWindows(cfg); err != nil {
+		return err
+	}
+	return cfg.ValidateRetiredKeys()
+}
+
 // Build constructs a SchemaBot server from cfg without opening any listener. It
 // resolves and migrates storage, constructs the service, registers
 // embedder-supplied engines, builds the webhook runtime and (when a target
@@ -777,10 +809,7 @@ func registerPlanetScaleMTLS(cfg *api.ServerConfig, logger *slog.Logger) error {
 //
 // Documented in docs/embedding.md (The embedding seam); update it in the same change.
 func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server, error) {
-	if err := cfg.ValidateExperimentalStrata(); err != nil {
-		return nil, err
-	}
-	if err := validateStorageRetentionWindows(cfg); err != nil {
+	if err := validateConfigForBuild(cfg); err != nil {
 		return nil, err
 	}
 	o := options{logger: slog.Default()}
@@ -799,6 +828,7 @@ func Build(ctx context.Context, cfg *api.ServerConfig, opts ...Option) (*Server,
 		logger = logger.With("schemabot_version", version)
 	}
 	logger.Info("building server", "version", version, "commit", o.commit, "built", o.date)
+	cfg.WarnRetiredKeys(logger)
 
 	queues, err := sqspublisher.NewDestinations(ctx, cfg.SQSChangeEvents)
 	if err != nil {

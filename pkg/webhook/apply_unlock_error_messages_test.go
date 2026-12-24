@@ -142,7 +142,7 @@ func TestFailureLinesKeepNamesInOneCodeSpan(t *testing.T) {
 		"rollout first target": {rolloutShapeRefusalMessage(&api.RolloutShapeRefusedError{Refusal: api.RolloutMultiTargetDeploymentsRefused, FirstTarget: name}, action.Apply, "staging", ""),
 			"starting with `` schemabot apply -e staging --target a`b ``."},
 		"pending targets":    {memberWork{names: []string{"orders", name}}.pendingTargets(), "targets `orders`, " + span + " need this change"},
-		"primary difference": {primaryTargetDifferenceReason(name, workObjects), "target " + span},
+		"primary difference": {primaryTargetDifferenceReason(name, api.WorkObjects), "target " + span},
 	}
 	for caseName, tc := range cases {
 		t.Run(caseName, func(t *testing.T) { assert.Contains(t, tc.got, tc.want) })

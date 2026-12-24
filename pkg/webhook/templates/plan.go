@@ -1119,7 +1119,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	if data.PlanChangedCause != nil {
 		writePausedApplyCause(&sb, data.PlanChangedCause)
 	}
-	writePlanFreezesIfApplyOffered(&sb, data)
+	writeInEffectFreezesIfApplyOffered(&sb, data)
 	// Review-time deployment drift is shown before the change list — and before
 	// the no-changes short-circuit — because a non-primary deployment can drift
 	// even when the primary plan is a clean no-op.
@@ -1258,6 +1258,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// summarized together, as a sharded keyspace's shards are.
 	writePlanSummary(&sb, summary, summaryStatements, summaryKeyspaceUpdates)
 	writeOptions(&sb, data)
+	writeUpcomingFreezesIfApplyOffered(&sb, data)
 
 	// Footer
 	sb.WriteString("\n---\n\n")
@@ -3863,7 +3864,7 @@ func writeDeploymentDrift(sb *strings.Builder, drift *DeploymentDriftData, revie
 	}
 
 	if !drift.Computed {
-		sb.WriteString(glyph.Attention + " **Could not verify deployment drift** — the plan check is failing closed until it can be confirmed.\n\n")
+		sb.WriteString(glyph.Attention + " **Could not verify deployment drift.** The plan check is failing closed until it can be confirmed.\n\n")
 		return
 	}
 
@@ -3903,9 +3904,9 @@ func writeDeploymentDrift(sb *strings.Builder, drift *DeploymentDriftData, revie
 		// only mirrored members can be out of agreement with each other. Calling
 		// an independent environment's failure "drift" would send an operator to
 		// reconcile targets that are supposed to differ.
-		sb.WriteString(glyph.Attention + " **Some targets could not be planned** — every target must have a plan before an apply can run, so the plan check is failing closed:\n\n")
+		sb.WriteString(glyph.Attention + " **Some targets could not be planned.** Every target must have a plan before an apply can run, so the plan check is failing closed:\n\n")
 	default:
-		sb.WriteString(glyph.Attention + " **Deployment drift detected** — some deployments no longer match this plan, so the plan check is failing closed:\n\n")
+		sb.WriteString(glyph.Attention + " **Deployment drift detected.** Some deployments no longer match this plan, so the plan check is failing closed:\n\n")
 	}
 	// A clean rollup has nothing more to say unless some member will refuse a
 	// change at apply, which the per-member list below is the only place to
@@ -6318,7 +6319,7 @@ func titleDatabaseType(databaseType string) string {
 // writeEnvironmentPlanSection writes the plan body for a single environment within a multi-env comment.
 func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, budget *ddlBlockBudget) {
 	writeBaseSchema(sb, plan.BaseSchema)
-	writePlanFreezesIfApplyOffered(sb, *plan)
+	writeInEffectFreezesIfApplyOffered(sb, *plan)
 	// Deployment drift is shown before the change list and before the no-changes
 	// short-circuit: a non-primary deployment can drift even when this
 	// environment's primary plan is a clean no-op.
@@ -6343,6 +6344,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 			writeTableSizesSection(sb, summary)
 			writePlanWideLint(sb, *plan, budget)
 			writePlanSummary(sb, summary, summaryStatements, summaryKeyspaceUpdates)
+			writeUpcomingFreezesIfApplyOffered(sb, *plan)
 			if plan.MemberApplyRefusal != "" {
 				writeMemberApplyRefusal(sb, plan.MemberApplyRefusalTarget, plan.MemberApplyRefusal)
 				sb.WriteString("\n")
@@ -6416,6 +6418,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	// Summary (after DDL, matching CLI layout). Target plans are summarized
 	// together, as a sharded keyspace's shards are.
 	writePlanSummary(sb, summary, summaryStatements, summaryKeyspaceUpdates)
+	writeUpcomingFreezesIfApplyOffered(sb, *plan)
 
 	// An apply this section's other targets' plans would refuse is not offered
 	// in the footer, so the section says why.

@@ -58,6 +58,30 @@ func NewPermanentError(msg string, args ...any) error {
 	return &PermanentError{Err: fmt.Errorf(msg, args...)}
 }
 
+// OutageError is an engine's report that it could not reach its provider, or
+// that the provider answered as unavailable or throttled. The failure says
+// nothing about the schema change itself, which may still be running at the
+// provider, so a caller can keep polling instead of treating it as a fault.
+// The engine classifies what it saw, so callers check the type rather than the
+// error's text.
+type OutageError struct {
+	Err error
+}
+
+func (e *OutageError) Error() string { return e.Err.Error() }
+func (e *OutageError) Unwrap() error { return e.Err }
+
+// NewOutageError wraps err as a provider outage.
+func NewOutageError(err error) error {
+	return &OutageError{Err: err}
+}
+
+// IsOutage reports whether err is, or wraps, an OutageError.
+func IsOutage(err error) bool {
+	var outage *OutageError
+	return errors.As(err, &outage)
+}
+
 // NotReadyError wraps an error to indicate the engine's backend was not yet
 // ready to accept the operation and is expected to accept it once it catches
 // up. Polling drives should treat this as an expected condition and reattempt

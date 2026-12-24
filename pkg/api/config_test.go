@@ -441,17 +441,6 @@ default_tern_deployment: default
 `,
 		},
 		{
-			name: "repo deployment routing",
-			content: `
-tern_deployments:
-  default:
-    staging: "localhost:9090"
-repos:
-  org/repo:
-    default_tern_deployment: default
-`,
-		},
-		{
 			name: "database environment field",
 			content: `
 databases:

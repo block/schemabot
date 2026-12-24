@@ -1219,7 +1219,7 @@ func TestRenderApplyStatusComment_Failed(t *testing.T) {
 	assert.Contains(t, result, "📊 1/3 complete")
 	assert.Contains(t, result, "1 failed")
 	assert.Contains(t, result, "1 cancelled")
-	assert.Contains(t, result, presentation.RetryLabel+":")
+	assert.Contains(t, result, presentation.RetryLabel("")+":")
 	assert.Contains(t, result, "schemabot apply -e staging")
 }
 
@@ -1670,7 +1670,7 @@ func TestRenderApplyStatusComment_WaitingForCutoverAutomatic(t *testing.T) {
 	result := RenderApplyStatusComment(data)
 
 	assert.Contains(t, result, "Waiting for Cutover")
-	assert.Contains(t, result, "SchemaBot triggers cutover automatically — no action needed.")
+	assert.Contains(t, result, "SchemaBot runs the cutover automatically. No action is needed.")
 	assert.NotContains(t, result, "schemabot cutover", "offering the manual command tells the operator to act when no action is needed")
 }
 
@@ -2140,7 +2140,7 @@ func TestPreviewCommentApplyWaitingForCutoverAutomatic(t *testing.T) {
 	result := PreviewCommentApplyWaitingForCutoverAutomatic()
 
 	assert.Contains(t, result, "Waiting for Cutover")
-	assert.Contains(t, result, "SchemaBot triggers cutover automatically")
+	assert.Contains(t, result, "SchemaBot runs the cutover automatically")
 	assert.NotContains(t, result, "schemabot cutover", "a non-deferred apply cuts over on its own — offering the command tells the operator to act when no action is needed")
 }
 
@@ -2505,7 +2505,7 @@ func TestRenderApplyBlockedByNonPassingChecks_EmptyList(t *testing.T) {
 		assert.Contains(t, result, "## ⛔ Apply Blocked")
 		assert.Contains(t, result, "— Staging")
 		assert.Contains(t, result, "Cannot apply while PR checks are not passing.")
-		assert.Contains(t, result, "Get the checks passing — fix failures and re-run cancelled or stale checks — then retry:\n```\nschemabot apply -e staging\n```",
+		assert.Contains(t, result, "Fix the failing checks and re-run any cancelled or stale ones, then retry:\n```\nschemabot apply -e staging\n```",
 			"retry command must be inside a fenced code block immediately after the retry copy")
 		assert.NotContains(t, result, "| Check | Status |",
 			"empty-list branch must not emit a table header with no data rows")
@@ -3045,7 +3045,7 @@ func TestRenderApplySummaryComment_Rollback(t *testing.T) {
 	completed := RenderApplySummaryComment(data)
 	assert.Contains(t, completed, "## ⏪ Rollback Complete")
 	assert.Contains(t, completed, "— Staging")
-	assert.Contains(t, completed, "Rolled back successfully — the schema change has been reverted.")
+	assert.Contains(t, completed, "Rolled back successfully. The schema change has been reverted.")
 	assert.NotContains(t, completed, "Schema Change Applied")
 	assert.Contains(t, completed, "<details><summary>Apply details (1 table)</summary>")
 	assert.Contains(t, completed, "_Apply ID: `apply-123`_")
@@ -3055,7 +3055,7 @@ func TestRenderApplySummaryComment_Rollback(t *testing.T) {
 	plural.Tables = append(plural.Tables,
 		TableProgressData{TableName: "orders", DDL: "ALTER TABLE `orders` DROP INDEX `idx_user_id`", Status: "completed"})
 	assert.Contains(t, RenderApplySummaryComment(plural),
-		"Rolled back successfully — the schema changes have been reverted.")
+		"Rolled back successfully. The schema changes have been reverted.")
 
 	data.State = state.Apply.Failed
 	data.ErrorMessage = "copy interrupted"
