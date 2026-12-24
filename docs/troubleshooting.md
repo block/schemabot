@@ -499,7 +499,7 @@ Wait until the time shown. If SchemaBot says it will retry, let it.
 Otherwise, rerun the check as requested. A plan comment won't clear this block.
 
 **On the server** — If a [backfill](#github-is-down-or-checks-are-stuck) or webhook
-replay is driving up requests, pause it. Let healthy applies continue. Even a backfill dry run uses quota.
+replay is driving up requests, pause it. Let healthy applies continue.
 
 - **Primary limit** — Look for `GitHub primary quota exhausted` in the
   server logs. Check `reset_time` for the affected GitHub App installation.
@@ -525,7 +525,10 @@ Once requests succeed, verify that a check updates on an affected PR.
 
 ### Recover missing checks on open PRs
 
-Wait until the GitHub API accepts requests and quota is available.
+Check the SchemaBot server logs for the affected GitHub App installation.
+If requests to GitHub still fail or hit [rate limits](#github-api-rate-limits),
+wait before starting a backfill. Even a dry run uses GitHub API quota.
+
 A SchemaBot admin can [preview the backfill](cli.md#recover-missing-github-checks)
 with `--dry-run`. Start with the first environment in your rollout.
 
@@ -567,14 +570,49 @@ Consider temporarily disabling the check only if all three conditions apply.
 
 - There's no clear path to restoring SchemaBot checks.
 - The check blocks urgent work or prevents many PRs from merging.
-- Backfill hasn't resolved the problem or you can't run it safely.
+- [Backfill](#recover-missing-checks-on-open-prs) didn't restore the checks,
+  or SchemaBot's requests to GitHub are still failing or hitting rate limits.
 
-1. **Before disabling the check**, record each affected repository and its
-   original ruleset or branch protection settings. Ask authors to hold
-   schema PRs and keep them out of the merge queue.
-2. **While the check is off**, track every schema PR that merges.
-3. **Once checks resume**, restore the requirement and verify that GitHub
-   enforces it in each repository.
+1. **Before disabling the check**, ask authors to hold schema PRs and keep
+   them out of the merge queue. Record the start time in UTC. Save the
+   output of `schemabot status -e <environment>` for each environment
+   so you know which changes were already running.
+
+   For each affected repository and branch, save the output of these
+   read-only [GitHub CLI](https://cli.github.com/) commands. The first
+   shows active rulesets that require checks. The second shows required
+   checks from classic branch protection.
+
+   ```bash
+   gh api --paginate 'repos/<owner/repo>/rules/branches/<branch>' \
+     --jq '.[] | select(.type == "required_status_checks")'
+   gh api 'repos/<owner/repo>/branches/<branch>/protection' \
+     --jq '.required_status_checks'
+   ```
+
+   Record the check names and any pinned GitHub App IDs. If a request
+   returns 404, verify your access and the branch settings in GitHub.
+
+2. **While the check is off**, use GitHub to track merges in each repository.
+   A PR that merged without an apply won't appear in the apply history.
+   Replace `<start-utc>` with the time you recorded, such as `2026-01-15T14:00:00Z`.
+
+   ```bash
+   gh pr list --repo <owner/repo> --base <branch> --state merged \
+     --search 'merged:>=<start-utc>' --limit 100 --json number,mergedAt,url
+   ```
+
+   If you get 100 results, search shorter windows with `merged:<start-utc>..<end-utc>`.
+   Check each PR's files and record the schema directories it changed.
+
+   ```bash
+   gh pr diff <pr> --repo <owner/repo> --name-only
+   ```
+
+3. **Once checks resume**, restore the requirement. Rerun both `gh api`
+   commands and compare the results with the saved settings. Repeat the
+   merge search to catch PRs that merged just before you restored the check.
+
 4. **Check for schema drift.** A PR may have merged before its changes
    reached the database. Backfill can't fix that. A completed apply
    may predate the last edit to the PR.
