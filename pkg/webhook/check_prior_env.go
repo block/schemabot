@@ -184,39 +184,16 @@ func (h *Handler) checkPriorEnvViaLocal(
 // delivery should be re-driven to post it again. The block depends on state
 // that changes: once the prior environment is clean, running the gate again
 // would let the command plan or apply after the author was told it would not
-// (RV-3). So a durable delivery records the block before posting it, and the
-// re-drive posts the recorded block instead of running the command. When the
-// record cannot be written, the block is posted once and the delivery
-// completes, since a re-drive without the record would run the gate again.
-// When the lease is gone, another driver holds the delivery and is running the
-// command from the top, so this attempt posts nothing: its block could
-// contradict what that driver does.
+// (RV-3). So the block goes through postRecordedAnswer, which records it on a
+// durable delivery before posting it, and the re-drive posts the recorded
+// block instead of running the command. When the record cannot be written, the
+// block is posted once and the delivery completes, since a re-drive without
+// the record would run the gate again. When the lease is gone, another driver
+// holds the delivery and is running the command from the top, so this attempt
+// posts nothing: its block could contradict what that driver does.
 func (h *Handler) postPriorEnvBlock(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, body string) error {
-	if delivery := result.Delivery; delivery != nil {
-		if err := h.webhookEventStore().RecordCommandAnswer(ctx, delivery.ID, delivery.LeaseToken, body); err != nil {
-			return h.priorEnvBlockNotRecorded(repo, pr, installationID, result, body, err)
-		}
-		delivery.CommandAnswer = body
-	}
-	_, err := h.postTerminalAnswer(repo, pr, installationID, result, body)
+	_, err := h.postRecordedAnswer(ctx, repo, pr, installationID, result, body)
 	return err
-}
-
-// priorEnvBlockNotRecorded handles a block whose record could not be written.
-// A lost lease returns its error and posts nothing. Any other failure posts
-// the block once and completes the delivery.
-func (h *Handler) priorEnvBlockNotRecorded(repo string, pr int, installationID int64, result CommandResult, body string, err error) error {
-	attrs := []any{"repo", repo, "pr", pr, "command", result.Action, "environment", result.Environment, "database", result.Database,
-		"delivery_id", result.Delivery.DeliveryID, "error", err}
-	if isWebhookEventLeaseGone(err) {
-		h.logger.Warn("environment-order block not posted: another driver now holds the delivery and runs the command again, so this attempt's block could contradict it",
-			attrs...)
-		return err
-	}
-	h.logger.Error("failed to record the environment-order block on the delivery; posting it once, with no re-drive if the post fails, so a later attempt cannot run the gate again",
-		attrs...)
-	h.postComment(repo, pr, installationID, body)
-	return nil
 }
 
 func (h *Handler) waitForLocalPriorEnvCheck(
