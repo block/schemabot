@@ -26,7 +26,7 @@
 | Another PR holds the database lock | [Database locks](locks.md) |
 | The plan reports `schema_refused` or lists lint issues | [Plan refusals](apply-lifecycle.md#refused-at-plan-time) · [Lint severity levels](lint-and-safety-levels.md#lint-severity-levels) |
 | You need to pause, resume or cancel a running change | [Intervene in a running apply](#intervene-in-a-running-apply) |
-| Requests time out or writes are blocked during a change | [Check whether to intervene](#if-the-database-is-under-pressure) |
+| Latency rises, requests time out or writes are blocked during a change | [Check whether to intervene](#if-the-database-is-under-pressure) |
 | The apply is running but the row count stays the same | [Check the engine](#progress-is-flat) |
 | The apply is waiting or you are unsure what its state means | [Read the apply state](#an-apply-is-stuck) |
 | A MySQL copy stopped or its checkpoint expired | [Check the deadline to resume](#stop-and-resume-a-mysql-copy) |
@@ -240,10 +240,11 @@ See the [engine capabilities](engines.md#capability-matrix).
 
 ### Stop and resume a MySQL copy
 
-**A [throttled copy](mysql.md#throttling) resumes on its own.** If the copy
-is [still affecting application traffic](#if-the-database-is-under-pressure),
-use `stop` to pause it and save a checkpoint. The CLI can print this
-message before the copy has stopped.
+**A [throttled copy](mysql.md#throttling) resumes on its own.** If you
+[need to intervene](#if-the-database-is-under-pressure), try `stop` first.
+It saves a checkpoint so you can resume. `cancel` discards that progress.
+
+The CLI can print this message before the copy has stopped.
 
 ```console
 $ schemabot stop apply-example-81 -e staging
@@ -299,7 +300,7 @@ Add `-d <database>` if the PR changes several databases.
 
 ## An apply is stuck
 
-**If writes are blocked or requests time out, [check whether to intervene](#if-the-database-is-under-pressure).**
+**If latency rises, requests time out or writes are blocked, [check whether to intervene](#if-the-database-is-under-pressure).**
 If `stop` or `cancel` had no effect, [check the request](#check-whether-a-command-took-effect).
 Otherwise, read the current state.
 
@@ -322,13 +323,15 @@ schemabot status <apply-id> -e <environment>
 ### If the database is under pressure
 
 Run `schemabot status <apply-id> -e <environment>` to confirm the database
-and environment. Check which requests time out or which writes are blocked.
+and environment. Check how the change affects application traffic.
 
 - **MySQL row copy** — Leave the copy running by default. On Aurora,
   Spirit's [adaptive throttling](mysql.md#throttling) slows or pauses the
   copy as load rises. It resumes automatically when load drops.
-  Run `schemabot stop <apply-id> -e <environment>` only if the copy
-  still causes timeouts or blocks writes. Confirm `Stopped` with
+  Your application can miss its latency target before Spirit pauses.
+  Compare commit latency with its usual level. If the copy puts your
+  application's latency target at risk, run
+  `schemabot stop <apply-id> -e <environment>`. Confirm `Stopped` with
   `schemabot status <apply-id> -e <environment>` and
   [check the resume deadline](#stop-and-resume-a-mysql-copy).
 - **Vitess** — [Throttle the deploy request](vitess.md#throttling) in
@@ -347,8 +350,8 @@ return to normal.
 Read the [engine log](#watch-progress-and-read-logs) for the affected target. One target can
 finish while others are still working.
 
-- **MySQL** — If you see `(throttled)` or `throttled=true`, leave the
-  change running. Spirit resumes on its own. If the pause lasts,
+- **MySQL** — `(throttled)` or `throttled=true` means Spirit is waiting
+  for load to drop. It resumes on its own. If the pause lasts,
   [check the throttle reason](mysql.md#throttling).
 - **Vitess** — Check the [deploy request in PlanetScale](vitess.md#throttling)
   for throttling. SchemaBot does not show the reason.
