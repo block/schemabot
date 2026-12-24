@@ -18,7 +18,7 @@
 
 | What you see | Where to go |
 |---|---|
-| A PR cannot merge and you don't know why | [Find out why a PR is blocked](#find-out-why-a-pr-is-blocked) |
+| A pull request (PR) cannot merge and you don't know why | [Find out why a PR is blocked](#find-out-why-a-pr-is-blocked) |
 | The SchemaBot check is missing or stays at **Expected** on one PR | [If the check is stuck](pre-merge-workflow.md#if-the-check-is-stuck) |
 | Many PRs have missing or unfinished checks | [GitHub is down or checks are stuck](#github-is-down-or-checks-are-stuck) |
 | Webhooks never reach the server | [GitHub App troubleshooting](github-app-setup.md#troubleshooting) |
@@ -38,10 +38,9 @@
 | The server won't start while setting up storage | [When a pod will not start](storage-schema.md#when-a-pod-will-not-start) |
 | SchemaBot's own storage database is down | [Storage outage behavior](storage-outage-behavior.md) |
 
-An **apply** is one run of a schema change. Run commands in a terminal
-unless a step says to comment on a pull request (PR). [Connect the CLI](cli.md#connect-to-a-server) to the server that
-handles the change. Replace placeholders such as `<environment>` with your
-values, without the angle brackets.
+An **apply** is one run of a schema change. [Connect the CLI](cli.md#connect-to-a-server)
+to the server that handles the change. Replace placeholders such as
+`<environment>` with your values, without the angle brackets.
 
 **What access do you need?** These [permissions](auth.md#what-read-and-write-access-include)
 apply to the CLI and API.
@@ -117,10 +116,14 @@ schemabot pull -d <database> -e <environment>
 
 ## Find out why a PR is blocked
 
-Run `schemabot checks show <owner/repo> <pr> -e <environment>` to compare
-GitHub's check with SchemaBot's records. If one check covers all environments,
-run `schemabot checks show <owner/repo> <pr>` instead. The server explains
-this case with the following message.
+Compare GitHub's check with SchemaBot's records in your terminal.
+
+```bash
+schemabot checks show <owner/repo> <pr> -e <environment>
+```
+
+If you see the following message, one check covers all environments.
+Run `schemabot checks show <owner/repo> <pr>` instead.
 
 ```text
 this instance publishes one check for every environment, so there is no environment to narrow to. Omit the environment
@@ -164,7 +167,7 @@ See the [full example](cli.md#explain-a-blocked-check). For scripts, add `--json
 
 ### Find the apply ID and check its status
 
-Find the apply ID on the PR or in the list of active and recent applies.
+Find the apply ID on the PR or list active and recent applies in your terminal.
 Check the database and environment before you send a command. If they
 don't match, stop and check the ID.
 
@@ -209,25 +212,30 @@ Some changes **copy** rows into a new table while the original stays in
 use. **Cutover** switches traffic to the new table. On MySQL, a **checkpoint**
 saves the copy's progress so you can resume it.
 
-| What you need | Command |
+| What you need | Terminal or PR comment |
 |---|---|
 | Pause a MySQL copy and keep its checkpoint | `schemabot stop <apply-id> -e <environment>` |
 | [Resume the stopped copy before its checkpoint expires](#stop-and-resume-a-mysql-copy) | `schemabot start <apply-id> -e <environment>` |
 | Finish a deferred cutover on MySQL or Vitess when the owner is ready | `schemabot cutover <apply-id> -e <environment>` |
 | End the apply permanently and discard unfinished work | `schemabot cancel <apply-id> -e <environment>` |
 | Undo a change inside the Vitess revert window | `schemabot revert <apply-id> -e <environment>` |
-| Roll back the latest eligible change on an open PR | `schemabot rollback <apply-id> -e <environment>` on the PR. [Review the rollback plan](rollback.md#roll-back-from-the-pull-request) before confirming. |
-| Undo a merged change | [Open a PR with the inverse change](rollback.md#once-the-pull-request-has-merged) |
+
+For a PR comment, put the command on its own line on the PR that started
+the apply. To verify the result, run `schemabot status <apply-id> -e <environment>`
+in your terminal. If the change keeps running after a stop,
+[check the request](#check-whether-a-command-took-effect).
 
 **Vitess and PostgreSQL can't pause a running change.** If you see
 `This schema change can't be paused.`, follow the command in the refusal.
 Cancel only if you intend to end the apply. A cancel leaves completed changes in place.
 See the [engine capabilities](engines.md#capability-matrix).
 
-You can also post a control command such as
-`schemabot stop <apply-id> -e <environment>` on the PR that started the
-apply. Run `schemabot status <apply-id> -e <environment>` to confirm the
-result. If the change keeps running after a stop, [check the request](#check-whether-a-command-took-effect).
+**To undo a completed change**, check whether the PR has merged.
+
+- **Open PR** — Comment `schemabot rollback <apply-id> -e <environment>` to
+  roll back the latest eligible change. [Review the rollback plan](rollback.md#roll-back-from-the-pull-request)
+  before confirming.
+- **Merged PR** — [Open a PR with the inverse change](rollback.md#once-the-pull-request-has-merged).
 
 ### Stop and resume a MySQL copy
 
@@ -280,10 +288,11 @@ Resuming from checkpoint...
 
 **If the checkpoint expired**, SchemaBot refuses to resume. If you see
 `It can no longer resume. Its checkpoint expired. Start a new apply.`,
-confirm that you still want the change. Comment
-`schemabot apply -e <environment>`
-on the PR to copy the rows from the beginning. Add `-d <database>` if the
-PR changes several databases.
+confirm that you still want to copy the rows from the beginning.
+
+**PR comment** — `schemabot apply -e <environment>`
+
+Add `-d <database>` if the PR changes several databases.
 
 ## An apply is stuck
 
@@ -426,14 +435,24 @@ SchemaBot's internal storage cannot stop work on the target.
 
 ### Once the apply ends
 
-For a PR, keep the lock until the PR merges or closes. [Check the PR](#find-out-why-a-pr-is-blocked)
-on the latest commit. If the apply failed or was cancelled, comment
-`schemabot plan -e <environment>` to see what remains. If you still
-want those changes, comment `schemabot apply -e <environment>`. Add
-`-d <database>` to both comments if the PR changes several databases.
+**On the PR** — Keep the lock until the PR merges or closes.
+[Check the latest commit](#find-out-why-a-pr-is-blocked). If the apply failed
+or was cancelled, review a fresh plan before trying again.
 
-For a CLI-owned lock, the holder runs `schemabot unlock -d <database> -t <type>`
-once the change is done. To abandon a PR, follow the [lock release steps](locks.md#abandoning-a-change).
+| What you need | PR comment |
+|---|---|
+| See which changes remain | `schemabot plan -e <environment>` |
+| Apply the remaining changes only if you still want them | `schemabot apply -e <environment>` |
+
+Add `-d <database>` to both comments if the PR changes several databases.
+To abandon the change, follow the [lock release steps](locks.md#abandoning-a-change).
+
+**Terminal** — If you took the lock from the CLI, release it once the
+change is done.
+
+```bash
+schemabot unlock -d <database> -t <type>
+```
 
 After recovery, you can [report a defect](https://github.com/block/schemabot/issues/new?template=bug-report.md).
 Include the version, engine and relevant logs. Remove credentials, tokens,
