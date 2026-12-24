@@ -558,8 +558,14 @@ and verify its required checks on GitHub.
 
 ### If you need to disable a required check
 
-Consider disabling a check only when it blocks urgent work or many PRs
-and backfill has failed or is unsafe to run.
+During a GitHub outage, leave the check enabled and wait for GitHub to
+recover. SchemaBot can usually restore missing checks on its own.
+
+If there's no clear path to recovery, consider disabling the check only
+when both conditions apply.
+
+- The check blocks urgent work or prevents many PRs from merging.
+- Backfill hasn't resolved the problem or you can't run it safely.
 
 1. **Before disabling the check**, record each affected repository and its
    original ruleset or branch protection settings. Ask authors to hold
