@@ -657,6 +657,7 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 	}
 
 	var targets []*storage.Check
+	var skipErrs []error
 	for _, check := range checks {
 		if isOriginatingChange(check, req) {
 			// The originating PR ran the apply, so its stored check state
@@ -679,6 +680,7 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 				"database", req.DatabaseName, "planned_through_request_id", check.PlannedThroughRequestID,
 				"covered_through_request_id", req.CoveredThroughID)
 			metrics.RecordMergeGatePROutcome(ctx, req.DatabaseName, req.Environment, mergeGateOutcomeSkippedCurrent)
+			skipErrs = append(skipErrs, h.republishCurrentBlockOnRetry(ctx, req, check, finalAttempt))
 			continue
 		}
 		targets = append(targets, check)
@@ -687,7 +689,7 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 		h.logger.Info("merge gate found no sibling PR check state for the target",
 			"apply_id", req.ApplyIdentifier, "environment", req.Environment,
 			"database_type", req.DatabaseType, "database", req.DatabaseName)
-		return nil
+		return errors.Join(skipErrs...)
 	}
 
 	// Every sibling is read from GitHub first and kept only when its PR still
@@ -741,7 +743,7 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 	sem := make(chan struct{}, mergeGatePRConcurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	errs := []error{triageErr}
+	errs := slices.Concat(skipErrs, []error{triageErr})
 	for i, check := range siblings {
 		allowed := replanAllowed[i]
 		if !allowed && deferredByEarlierRequest(check, req) {
@@ -782,16 +784,77 @@ func (h *Handler) fanOutMergeGate(ctx context.Context, req *storage.MergeGateReq
 // on the request's final attempt. It runs on a context detached from the
 // drive's, so a final attempt whose lease was lost or whose process is
 // shutting down still flips the sibling instead of leaving a stale pass.
+//
+// A re-plan that stored a blocking result but could not publish it did not
+// fail: the row already blocks with the re-plan's own summary, and a fail
+// closed write would be refused as older than that plan. Its Check Run is
+// published again instead, and the request fails unless that publish lands.
 func (h *Handler) failClosedOnFinalAttempt(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, cause error) error {
 	if ctx.Err() != nil {
-		h.logger.Warn("merge gate final attempt's context ended before the sibling re-planned; failing the sibling's stored check state closed on a detached context",
+		h.logger.Warn("merge gate final attempt's context ended before the sibling's re-plan finished; settling the sibling's stored check state on a detached context",
 			"repo", check.Repository, "pr", check.PullRequest, "check_head_sha", check.HeadSHA,
 			"environment", req.Environment, "database_type", req.DatabaseType,
 			"database", req.DatabaseName, "apply_id", req.ApplyIdentifier, "error", ctx.Err())
 	}
 	flipCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mergeGateFinalFlipTimeout)
 	defer cancel()
+	if unpublished, ok := errors.AsType[*replanUnpublishedError](cause); ok {
+		return h.publishStoredSiblingBlock(flipCtx, req, unpublished.check)
+	}
 	return h.failClosedAfterRetriesExhausted(flipCtx, req, check, cause)
+}
+
+// replanUnpublishedError is a sibling re-plan that stored a blocking result
+// whose Check Run update failed. check is the row the re-plan stored.
+type replanUnpublishedError struct {
+	check *storage.Check
+	err   error
+}
+
+func (e *replanUnpublishedError) Error() string {
+	return fmt.Sprintf("re-plan of %s#%d stored a blocking result that its Check Run does not show yet: %v",
+		e.check.Repository, e.check.PullRequest, e.err)
+}
+
+func (e *replanUnpublishedError) Unwrap() error { return e.err }
+
+// republishCurrentBlockOnRetry publishes again the Check Run of a sibling a
+// retry skips as already re-planned, when its stored result blocks. An earlier
+// attempt may have stored that result and then failed to publish it and to
+// queue the catch-up, which leaves the Check Run passing while the stored
+// state blocks (MG-1, MG-10). A first attempt has no earlier attempt to
+// repair, and a passing row cannot let a merge through that storage blocks.
+func (h *Handler) republishCurrentBlockOnRetry(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check, finalAttempt bool) error {
+	if req.Attempts <= 1 || !concludedBlocking(check) {
+		return nil
+	}
+	h.logger.Info("merge gate publishing a sibling PR's stored block again on a retry: an earlier attempt may have stored it without updating its Check Run",
+		"apply_id", req.ApplyIdentifier, "repo", check.Repository, "pr", check.PullRequest,
+		"check_head_sha", check.HeadSHA, "environment", req.Environment,
+		"database_type", req.DatabaseType, "database", req.DatabaseName, "attempt", req.Attempts)
+	if finalAttempt {
+		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mergeGateFinalFlipTimeout)
+		defer cancel()
+		ctx = publishCtx
+	}
+	return h.publishStoredSiblingBlock(ctx, req, check)
+}
+
+// publishStoredSiblingBlock folds the aggregate Check Run of a sibling whose
+// stored check state already blocks, resolving the installation itself. When
+// the fold fails it queues a durable re-plan of the head and returns an error,
+// so the request is not recorded as completed while the Check Run may still
+// show a pass.
+func (h *Handler) publishStoredSiblingBlock(ctx context.Context, req *storage.MergeGateRequest, check *storage.Check) error {
+	installationID, err := h.resolveRepoWebhookInstallation(ctx, check.Repository)
+	if err != nil {
+		return fmt.Errorf("stored check state for %s#%d blocks, but its Check Run was not updated and no re-plan could be queued without the installation: %w",
+			check.Repository, check.PullRequest, err)
+	}
+	if err := h.publishFailedClosedCheck(ctx, check, installationID); err != nil {
+		return h.queueCheckRunCatchUp(ctx, req, check, installationID, err)
+	}
+	return nil
 }
 
 // safeRefreshPRPlanForTarget runs one sibling PR's re-plan with panic
@@ -1007,14 +1070,19 @@ func (h *Handler) refreshPRPlanForTarget(ctx context.Context, req *storage.Merge
 
 // publishReplannedSiblingCheck updates a re-planned sibling PR's aggregate
 // Check Run on head sha from the result the re-plan stored. It returns an error
-// only when a blocking result could not reach the Check Run.
+// only when a blocking result could not reach the Check Run, as a
+// *replanUnpublishedError.
 func (h *Handler) publishReplannedSiblingCheck(ctx context.Context, client *ghclient.InstallationClient, req *storage.MergeGateRequest, repo string, pr int, sha string, stored *storage.Check) error {
 	if concludedBlocking(stored) {
 		// A stored result that blocks must reach the Check Run that branch
 		// protection reads: when the fold fails, the Check Run may still show the
-		// pass this plan replaced. The retry skips this PR as already re-planned,
-		// so the queued catch-up is what corrects the Check Run (MG-1, MG-10).
-		return h.publishSiblingCheckRun(ctx, client, req, stored)
+		// pass this plan replaced. The queued catch-up corrects it, and a retry
+		// that finds the PR already re-planned publishes the stored block again
+		// (MG-1, MG-10).
+		if err := h.publishSiblingCheckRun(ctx, client, req, stored); err != nil {
+			return &replanUnpublishedError{check: stored, err: err}
+		}
+		return nil
 	}
 	// A passing result cannot let a merge through that the stored state
 	// blocks, so a failed fold is left to the fold's own re-fold timer.
@@ -1052,15 +1120,7 @@ func (h *Handler) failClosedAfterRetriesExhausted(ctx context.Context, req *stor
 	if !flipped {
 		return nil
 	}
-	installationID, err := h.resolveRepoWebhookInstallation(ctx, check.Repository)
-	if err != nil {
-		return fmt.Errorf("stored check state for %s#%d failed closed, but its Check Run was not updated and no re-plan could be queued without the installation: %w",
-			check.Repository, check.PullRequest, err)
-	}
-	if err := h.publishFailedClosedCheck(ctx, check, installationID); err != nil {
-		return h.queueCheckRunCatchUp(ctx, req, check, installationID, err)
-	}
-	return nil
+	return h.publishStoredSiblingBlock(ctx, req, check)
 }
 
 // failCurrentHeadClosed fails a sibling's stored check state closed at the
