@@ -16,7 +16,12 @@ import (
 // promotion order: all enabled environments before the current one in that
 // order must have a successful SchemaBot check.
 // Returns blocked=true when a prior environment verifiably fails the gate
-// (caller should return). A failure to read a prior environment's state — a
+// (caller should return). Each such block is the command's terminal answer and
+// is posted through postPriorEnvBlock, which records it on a durable delivery
+// first: when the post fails in a way that may clear, the block is returned
+// together with an error wrapping errAnswerNotPosted, so the caller returns it
+// as a retryable error and the re-drive posts the recorded block without
+// running the gate again. A failure to read a prior environment's state — a
 // storage read for a locally owned environment or a GitHub Check Run lookup
 // for a remotely owned one — stops the command (fail closed) and is returned
 // as an error, not a block: the ordering could not be verified, so the outcome
@@ -24,8 +29,8 @@ import (
 // Deployment-shape errors in that class (for example an own-App slug the
 // Check Run trust check cannot verify) may not clear on a re-drive alone, but
 // they are bounded by the driver's retry budget, so the gate does not
-// maintain a separate taxonomy for them. suppressRetryComments silences the
-// read-failure comments on durable attempts, where the driver retries and
+// maintain a separate taxonomy for them. result.SuppressRetryComments silences
+// the read-failure comments on durable attempts, where the driver retries and
 // posts the single terminal answer instead; merit blocks always comment.
 //
 // For environments: [sandbox, staging, production]
@@ -49,7 +54,7 @@ func (h *Handler) checkPriorEnvironments(
 	database, dbType, environment string,
 	environments []string,
 	installationID int64,
-	suppressRetryComments bool,
+	result CommandResult,
 	retry templates.RetryCommand,
 ) (blocked bool, err error) {
 	config := h.service.Config()
@@ -62,9 +67,9 @@ func (h *Handler) checkPriorEnvironments(
 			"environment", environment,
 			"promotion_order", order)
 		metrics.RecordPromotionConfigErrorBlock(ctx, repo, database, environment)
-		h.postComment(repo, pr, installationID,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByUnlistedEnvironment(environment, order))
-		return true, nil
+		return true, err
 	}
 
 	for _, priorEnv := range prior {
@@ -73,12 +78,12 @@ func (h *Handler) checkPriorEnvironments(
 		var blocked bool
 		var err error
 		if config.IsEnvironmentAllowed(priorEnv) {
-			blocked, err = h.checkPriorEnvViaLocal(ctx, repo, pr, headSHA, database, dbType, environment, priorEnv, installationID, suppressRetryComments, retry)
+			blocked, err = h.checkPriorEnvViaLocal(ctx, repo, pr, headSHA, database, dbType, environment, priorEnv, installationID, result, retry)
 		} else {
-			blocked, err = h.checkPriorEnvViaGitHub(ctx, repo, pr, database, environment, priorEnv, installationID, suppressRetryComments, retry)
+			blocked, err = h.checkPriorEnvViaGitHub(ctx, repo, pr, database, environment, priorEnv, installationID, result, retry)
 		}
 		if err != nil {
-			return false, err
+			return blocked, err
 		}
 		if blocked {
 			return true, nil
@@ -113,7 +118,7 @@ func (h *Handler) checkPriorEnvViaLocal(
 	ctx context.Context, repo string, pr int, headSHA string,
 	database, dbType, environment, priorEnv string,
 	installationID int64,
-	suppressRetryComments bool,
+	result CommandResult,
 	retry templates.RetryCommand,
 ) (blocked bool, err error) {
 	if headSHA == "" {
@@ -121,7 +126,7 @@ func (h *Handler) checkPriorEnvViaLocal(
 			"repo", repo, "pr", pr,
 			"database", database, "database_type", dbType,
 			"environment", environment, "prior_environment", priorEnv)
-		if !suppressRetryComments {
+		if !result.SuppressRetryComments {
 			h.postComment(repo, pr, installationID,
 				templates.RenderApplyBlockedByPriorEnvCheckError(priorEnv, "resolve the PR head commit"))
 		}
@@ -135,7 +140,7 @@ func (h *Handler) checkPriorEnvViaLocal(
 			"database", database, "database_type", dbType,
 			"environment", environment, "prior_environment", priorEnv,
 			"error", err)
-		if !suppressRetryComments {
+		if !result.SuppressRetryComments {
 			h.postComment(repo, pr, installationID,
 				templates.RenderApplyBlockedByPriorEnvCheckError(priorEnv, "read SchemaBot storage"))
 		}
@@ -151,29 +156,67 @@ func (h *Handler) checkPriorEnvViaLocal(
 		attrs = append(attrs, "check_id", check.ID, "check_head_sha", check.HeadSHA,
 			"check_status", check.Status, "check_conclusion", check.Conclusion)
 	}
+	var body string
 	switch {
 	case verdict == api.PriorEnvClean:
 		h.logger.Debug("prior environment check passed on the PR head commit, allowing apply", attrs...)
 		return false, nil
 	case verdict == api.PriorEnvMissing:
 		h.logger.Warn("prior environment check is missing, blocking apply", attrs...)
-		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByMissingPriorEnvCheck(priorEnv))
+		body = templates.RenderApplyBlockedByMissingPriorEnvCheck(priorEnv)
 	case verdict == api.PriorEnvRunning:
 		h.logger.Warn("prior environment check is still in progress after retries, blocking apply", attrs...)
-		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv, retry))
+		body = templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv, retry)
 	case verdict == api.PriorEnvOnAnotherCommit:
 		h.logger.Warn("prior environment check was recorded on a commit other than the PR head, blocking apply", attrs...)
-		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByStalePriorEnvCheck(priorEnv, check.HeadSHA, headSHA))
+		body = templates.RenderApplyBlockedByStalePriorEnvCheck(priorEnv, check.HeadSHA, headSHA)
 	case verdict == api.PriorEnvPendingDatabase && validCommandArg.MatchString(database):
-		h.postComment(repo, pr, installationID, templates.RenderPendingPriorDatabases(database, environment, priorEnv, h.deploymentTenant(), []string{database}))
+		body = templates.RenderPendingPriorDatabases(database, environment, priorEnv, h.deploymentTenant(), []string{database})
 	default:
-		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByPriorEnv(database, environment, priorEnv, verdict == api.PriorEnvFailed))
+		body = templates.RenderApplyBlockedByPriorEnv(database, environment, priorEnv, verdict == api.PriorEnvFailed)
 	}
-	return true, nil
+	err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result, body)
+	return true, err
+}
+
+// postPriorEnvBlock posts an environment-order block, the command's terminal
+// answer, and returns an error wrapping errAnswerNotPosted when a durable
+// delivery should be re-driven to post it again. The block depends on state
+// that changes: once the prior environment is clean, running the gate again
+// would let the command plan or apply after the author was told it would not
+// (RV-3). So a durable delivery records the block before posting it, and the
+// re-drive posts the recorded block instead of running the command. When the
+// record cannot be written, the block is posted once and the delivery
+// completes, since a re-drive without the record would run the gate again.
+// When the lease is gone, another driver holds the delivery and is running the
+// command from the top, so this attempt posts nothing: its block could
+// contradict what that driver does.
+func (h *Handler) postPriorEnvBlock(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, body string) error {
+	if delivery := result.Delivery; delivery != nil {
+		if err := h.webhookEventStore().RecordCommandAnswer(ctx, delivery.ID, delivery.LeaseToken, body); err != nil {
+			return h.priorEnvBlockNotRecorded(repo, pr, installationID, result, body, err)
+		}
+		delivery.CommandAnswer = body
+	}
+	_, err := h.postTerminalAnswer(repo, pr, installationID, result, body)
+	return err
+}
+
+// priorEnvBlockNotRecorded handles a block whose record could not be written.
+// A lost lease returns its error and posts nothing. Any other failure posts
+// the block once and completes the delivery.
+func (h *Handler) priorEnvBlockNotRecorded(repo string, pr int, installationID int64, result CommandResult, body string, err error) error {
+	attrs := []any{"repo", repo, "pr", pr, "command", result.Action, "environment", result.Environment, "database", result.Database,
+		"delivery_id", result.Delivery.DeliveryID, "error", err}
+	if isWebhookEventLeaseGone(err) {
+		h.logger.Warn("environment-order block not posted: another driver now holds the delivery and runs the command again, so this attempt's block could contradict it",
+			attrs...)
+		return err
+	}
+	h.logger.Error("failed to record the environment-order block on the delivery; posting it once, with no re-drive if the post fails, so a later attempt cannot run the gate again",
+		attrs...)
+	h.postComment(repo, pr, installationID, body)
+	return nil
 }
 
 func (h *Handler) waitForLocalPriorEnvCheck(
@@ -234,14 +277,14 @@ func (h *Handler) checkPriorEnvViaGitHub(
 	ctx context.Context, repo string, pr int,
 	database, environment, priorEnv string,
 	installationID int64,
-	suppressRetryComments bool,
+	result CommandResult,
 	retry templates.RetryCommand,
 ) (blocked bool, err error) {
 	client, err := h.clientForRepo(repo, installationID)
 	if err != nil {
 		h.logger.Error("failed to create GitHub client for prior env check, stopping apply",
 			"prior_env", priorEnv, "error", err)
-		if !suppressRetryComments {
+		if !result.SuppressRetryComments {
 			h.postComment(repo, pr, installationID,
 				templates.RenderApplyBlockedByPriorEnvCheckError(priorEnv, "create GitHub client"))
 		}
@@ -252,7 +295,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 	if err != nil {
 		h.logger.Error("failed to fetch PR for prior env check, stopping apply",
 			"prior_env", priorEnv, "error", err)
-		if !suppressRetryComments {
+		if !result.SuppressRetryComments {
 			h.postComment(repo, pr, installationID,
 				templates.RenderApplyBlockedByPriorEnvCheckError(priorEnv, "fetch PR details"))
 		}
@@ -268,7 +311,7 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			"environment", environment, "prior_environment", priorEnv,
 			"head_sha", prInfo.HeadSHA,
 			"check_name", checkName, "error", err)
-		if !suppressRetryComments {
+		if !result.SuppressRetryComments {
 			h.postComment(repo, pr, installationID,
 				templates.RenderApplyBlockedByPriorEnvCheckError(priorEnv, "query check runs"))
 		}
@@ -290,9 +333,9 @@ func (h *Handler) checkPriorEnvViaGitHub(
 		for _, appSlug := range untrustedApps {
 			metrics.RecordUntrustedAggregateNamedCheck(ctx, repo, environment, appSlug, metrics.CheckTrustGatePromotion)
 		}
-		h.postComment(repo, pr, installationID,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByUntrustedPriorEnvCheck(priorEnv, checkName, untrustedApps))
-		return true, nil
+		return true, err
 	}
 
 	if checkResult == nil {
@@ -304,9 +347,9 @@ func (h *Handler) checkPriorEnvViaGitHub(
 				"head_sha", prInfo.HeadSHA, "last_checked_sha", lastCheckedSHA,
 				"check_name", checkName,
 				"attempts", h.priorEnvCheckMaxAttemptCount())
-			h.postComment(repo, pr, installationID,
+			err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 				templates.RenderApplyBlockedByPriorEnvNotOnHead(database, environment, checkName, lastCheckedSHA, prInfo.HeadSHA, retry))
-			return true, nil
+			return true, err
 		}
 		h.logger.Warn("no GitHub check found for prior environment, blocking apply",
 			"repo", repo, "pr", pr,
@@ -314,9 +357,9 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			"environment", environment, "prior_environment", priorEnv,
 			"check_name", checkName,
 			"attempts", h.priorEnvCheckMaxAttemptCount())
-		h.postComment(repo, pr, installationID,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByMissingPriorEnvCheck(priorEnv))
-		return true, nil
+		return true, err
 	}
 
 	switch {
@@ -335,18 +378,18 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			"check_name", checkName,
 			"check_status", checkResult.Status, "check_conclusion", checkResult.Conclusion,
 			"attempts", h.priorEnvCheckMaxAttemptCount())
-		h.postComment(repo, pr, installationID,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByPriorEnvInProgress(database, environment, priorEnv, retry))
-		return true, nil
+		return true, err
 	case isStoppedAppliesAggregate(checkResult):
 		h.logger.Info("prior environment GitHub check is held by a stopped apply, blocking apply",
 			"repo", repo, "pr", pr,
 			"database", database,
 			"environment", environment, "prior_environment", priorEnv,
 			"check_name", checkName, "check_title", checkResult.Title)
-		h.postComment(repo, pr, installationID,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByStoppedPriorEnvApply(database, environment, priorEnv, retry))
-		return true, nil
+		return true, err
 	case checkResult.Conclusion == checkConclusionActionRequired:
 		details := readPendingDatabaseMarker(checkResult.Summary, priorEnv)
 		var comment string
@@ -356,12 +399,12 @@ func (h *Handler) checkPriorEnvViaGitHub(
 			checkURL := fmt.Sprintf("https://github.com/%s/runs/%d", repo, checkResult.ID)
 			comment = templates.RenderApplyBlockedByPriorCheck(database, environment, priorEnv, checkURL)
 		}
-		h.postComment(repo, pr, installationID, comment)
-		return true, nil
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result, comment)
+		return true, err
 	default:
-		h.postComment(repo, pr, installationID,
+		err = h.postPriorEnvBlock(ctx, repo, pr, installationID, result,
 			templates.RenderApplyBlockedByPriorEnv(database, environment, priorEnv, checkResult.Conclusion == checkConclusionFailure))
-		return true, nil
+		return true, err
 	}
 }
 

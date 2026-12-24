@@ -507,6 +507,12 @@ type planFlowResult struct {
 	// read and the aggregate Check Run update's head verification fail.
 	FailAllPRReads atomic.Bool
 
+	// RefuseCheckRunWrites is how many Check Run creates or updates still answer
+	// with a 403 before the fake accepts them again. It models GitHub refusing
+	// the aggregate fold's write while every read keeps working. A refused write
+	// is not captured on checkRuns.
+	RefuseCheckRunWrites atomic.Int64
+
 	// BeforePRRead, when set, runs at the start of every /pulls/1 request,
 	// so a test can act at the moment a flow reads the PR.
 	BeforePRRead atomic.Pointer[func()]
@@ -532,6 +538,29 @@ type planFlowResult struct {
 	// FailCheckRunWrites makes every Check Run create and update fail with a
 	// server error, for tests of a delivery that could not post its check.
 	FailCheckRunWrites atomic.Bool
+}
+
+// unlessCheckRunWriteRefused serves a Check Run write with next, except while
+// FailCheckRunWrites is set, when every write answers with a 500, and for the
+// writes RefuseCheckRunWrites says to refuse, which answer with a 403.
+func (p *planFlowResult) unlessCheckRunWriteRefused(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if p.FailCheckRunWrites.Load() {
+			http.Error(w, "check run write failed", http.StatusInternalServerError)
+			return
+		}
+		for {
+			remaining := p.RefuseCheckRunWrites.Load()
+			if remaining <= 0 {
+				next(w, r)
+				return
+			}
+			if p.RefuseCheckRunWrites.CompareAndSwap(remaining, remaining-1) {
+				http.Error(w, `{"message":"Resource not accessible by integration"}`, http.StatusForbidden)
+				return
+			}
+		}
+	}
 }
 
 func (p *planFlowResult) nextHeadSHA() string {
@@ -1136,24 +1165,16 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 	// serves the runs this server actually accepted — the aggregate fold
 	// resolves its reuse/rewind decision from that list.
 	checkRunState := &fakeCheckRunStore{}
-	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
-		if result.FailCheckRunWrites.Load() {
-			http.Error(w, "check run write failed", http.StatusInternalServerError)
-			return
-		}
+	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", result.unlessCheckRunWriteRefused(func(w http.ResponseWriter, r *http.Request) {
 		var body checkRunCapture
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		result.checkRuns <- body
 		id := checkRunState.create(body)
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
-	})
+	}))
 
-	mux.HandleFunc("PATCH /repos/octocat/hello-world/check-runs/", func(w http.ResponseWriter, r *http.Request) {
-		if result.FailCheckRunWrites.Load() {
-			http.Error(w, "check run write failed", http.StatusInternalServerError)
-			return
-		}
+	mux.HandleFunc("PATCH /repos/octocat/hello-world/check-runs/", result.unlessCheckRunWriteRefused(func(w http.ResponseWriter, r *http.Request) {
 		var body checkRunCapture
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		result.checkRuns <- body
@@ -1165,7 +1186,7 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 		checkRunState.update(id, body)
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
-	})
+	}))
 
 	// PR check statuses for enforcePassingChecks. Defaults to all passing
 	// (empty REST responses) so existing tests are unaffected. Tests that need to
