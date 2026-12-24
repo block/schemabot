@@ -2318,6 +2318,11 @@ func executionContractVerdict(execution planner.Execution, table string) (stepVe
 			mode:   engine.ExecutionModeBlocked,
 			reason: unfinishedPartitionedIndexDropReason(table),
 		}, false
+	case planner.ExecutionPartitionedRetype:
+		return stepVerdict{
+			mode:   engine.ExecutionModeBlocked,
+			reason: partitionedRetypeReason(table),
+		}, false
 	default:
 		return stepVerdict{
 			mode:         engine.ExecutionModeBlocked,
@@ -2356,6 +2361,17 @@ func blockingIndexDropReason(table string) string {
 // partition's index while reads and writes on the whole tree wait.
 func partitionedKeyBuildReason(table string) string {
 	return fmt.Sprintf("statement for table %s adds a primary key or unique constraint to a partitioned table, which SchemaBot cannot yet add without blocking reads and writes on the table and every partition while each partition's index builds. Add the key outside SchemaBot, then plan again", quoteName(table))
+}
+
+// partitionedRetypeReason is the sentence for changing a column's type on a
+// partitioned table when a partitioned index reads the column. Only the
+// engine's online retype, which builds a copy of each partition's index
+// concurrently and then swaps the copies in under a brief lock, runs it while
+// writes go on, and SchemaBot does not run that flow. Run as written, the
+// ALTER would rebuild every partition's index while reads and writes on the
+// whole tree wait.
+func partitionedRetypeReason(table string) string {
+	return fmt.Sprintf("statement for table %s changes the type of a column that a partitioned index reads, which SchemaBot cannot yet do without blocking reads and writes on the table and every partition while PostgreSQL rebuilds each partition's index. Change the column's type outside SchemaBot, then plan again", quoteName(table))
 }
 
 // onlineAttachReason is the sentence for attaching a partition. Only the

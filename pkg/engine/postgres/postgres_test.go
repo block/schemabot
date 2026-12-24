@@ -348,6 +348,7 @@ func TestExecutionContractVerdictCoversEveryExecution(t *testing.T) {
 		planner.ExecutionOnlineAttach:                   onlineAttachReason("users"),
 		planner.ExecutionOnlineCreatePartition:          onlineCreatePartitionReason("users"),
 		planner.ExecutionUnfinishedPartitionedIndexDrop: unfinishedPartitionedIndexDropReason("users"),
+		planner.ExecutionPartitionedRetype:              partitionedRetypeReason("users"),
 	}
 	for _, execution := range planner.Executions() {
 		t.Run(string(execution), func(t *testing.T) {
