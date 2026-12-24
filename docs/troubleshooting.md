@@ -23,7 +23,7 @@
 | Many PRs have missing or unfinished checks | [Find the cause](#github-is-down-or-checks-are-stuck) |
 | GitHub is unavailable | [Manage running changes from the CLI](#while-github-is-unavailable) |
 | GitHub limits API requests or a check is waiting for quota | [Check the rate limit](#github-api-rate-limits) |
-| A schema PR merged without passing checks | [Check for schema drift](#check-for-drift-after-a-merge-without-passing-checks) |
+| A schema PR merged without passing checks | [Check for schema drift](#if-you-need-to-disable-a-required-check) |
 | Webhooks never reach the server | [GitHub App troubleshooting](github-app-setup.md#troubleshooting) |
 | A command returns an access error | [Troubleshoot access](auth.md#troubleshoot-access) |
 | Another PR holds the database lock | [Database locks](locks.md) |
@@ -560,27 +560,26 @@ and verify its required checks on GitHub.
 
 Consider disabling a check only when it blocks urgent work or many PRs
 and backfill has failed or is unsafe to run.
-Before disabling the check, record each repository and its original
-ruleset or branch protection settings.
 
-Ask authors to hold schema PRs and keep them out of the merge queue.
-Track any that merge while the check is off. Once checks resume, restore
-the requirement and verify that GitHub enforces it in each repository.
+1. **Before disabling the check**, record each affected repository and its
+   original ruleset or branch protection settings. Ask authors to hold
+   schema PRs and keep them out of the merge queue.
+2. **While the check is off**, track every schema PR that merges.
+3. **Once checks resume**, restore the requirement and verify that GitHub
+   enforces it in each repository.
+4. **Check for schema drift.** A PR may have merged before its changes
+   reached the database. Backfill can't fix that. A completed apply
+   may predate the last edit to the PR.
 
-### Check for drift after a merge without passing checks
+   For each schema PR that merged without passing checks, start from an
+   up-to-date checkout of the default branch. Run this command for every
+   database the PR touched in every environment.
 
-A schema PR can merge before its changes reach the database. Backfill
-can't fix that drift. A completed apply may predate the last edit to the PR.
+   ```bash
+   schemabot plan -s <schema-dir> -e <environment>
+   ```
 
-For each schema PR that merged without passing checks, start from an
-up-to-date checkout of the default branch. Run this command for every
-database the PR touched in every environment.
-
-```bash
-schemabot plan -s <schema-dir> -e <environment>
-```
-
-If the plan succeeds with no changes, the managed schema matches the files.
-If it proposes changes, review them with the database owner. If the
-files describe the intended schema, [open a PR to reconcile the drift](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit).
-Run the plan again after the fix to verify that no changes remain.
+   A successful plan with no changes means the managed schema matches the
+   files. Review any proposed changes with the database owner. If the
+   files describe the intended schema, [open a PR to reconcile the drift](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit).
+   Run the plan again after the fix to verify that no changes remain.
