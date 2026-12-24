@@ -68,6 +68,22 @@ func TestTroubleshootingDocMatchesCode(t *testing.T) {
 		}
 	})
 
+	t.Run("GitHub quota messages", func(t *testing.T) {
+		checks, err := os.ReadFile("../webhook/check_runs.go")
+		require.NoError(t, err)
+		const title = "Waiting for the GitHub quota to reset"
+		assert.Contains(t, string(checks), `"`+title+`"`)
+		assert.Contains(t, doc, "`"+title+"`")
+
+		throttling, err := os.ReadFile("../github/throttling_metrics.go")
+		require.NoError(t, err)
+		const message = "GitHub primary quota exhausted"
+		assert.Contains(t, string(throttling), `"`+message+`"`)
+		assert.Contains(t, doc, "`"+message+"`")
+		assert.Contains(t, string(throttling), `"reset_time"`)
+		assert.Contains(t, doc, "`reset_time`")
+	})
+
 	t.Run("quoted log lines exist", func(t *testing.T) {
 		dispatch, err := os.ReadFile("../tern/grpc_client.go")
 		require.NoError(t, err)

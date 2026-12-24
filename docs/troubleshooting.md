@@ -20,7 +20,10 @@
 |---|---|
 | A pull request (PR) cannot merge and you don't know why | [Find out why a PR is blocked](#find-out-why-a-pr-is-blocked) |
 | The SchemaBot check is missing or stays at **Expected** on one PR | [If the check is stuck](pre-merge-workflow.md#if-the-check-is-stuck) |
-| Many PRs have missing or unfinished checks | [GitHub is down or checks are stuck](#github-is-down-or-checks-are-stuck) |
+| Many PRs have missing or unfinished checks | [Find the cause](#github-is-down-or-checks-are-stuck) |
+| GitHub is unavailable | [Manage running changes from the CLI](#while-github-is-unavailable) |
+| GitHub limits API requests or a check is waiting for quota | [Check the rate limit](#github-api-rate-limits) |
+| A schema PR merged without passing checks | [Check for schema drift](#check-for-drift-after-a-merge-without-passing-checks) |
 | Webhooks never reach the server | [GitHub App troubleshooting](github-app-setup.md#troubleshooting) |
 | A command returns an access error | [Troubleshoot access](auth.md#troubleshoot-access) |
 | Another PR holds the database lock | [Database locks](locks.md) |
@@ -474,11 +477,33 @@ hostnames and other sensitive details.
 
 ## GitHub is down or checks are stuck
 
-If checks stall across repositories, including on PRs that change no
-schema files, check [GitHub Status](https://www.githubstatus.com) and the
-server logs for API rate limits. If GitHub accepts requests, [check webhook
-delivery and processing](webhook-recovery.md#a-short-triage). For one
-blocked PR, [inspect its check](#find-out-why-a-pr-is-blocked).
+If [GitHub Status](https://www.githubstatus.com) reports an outage affecting
+the API or webhooks, [manage running changes from the CLI](#while-github-is-unavailable).
+If a check or the server logs mention quota or throttling,
+[check the rate limit](#github-api-rate-limits).
+
+If GitHub accepts requests, [check webhook delivery](webhook-recovery.md#a-short-triage)
+for missing checks across repositories. For one blocked PR,
+[inspect its check](#find-out-why-a-pr-is-blocked).
+
+### GitHub API rate limits
+
+**On the PR** — If the check says `Waiting for the GitHub quota to reset`,
+SchemaBot has [reserved some requests for checks](configuration.md#github-quota-reserve).
+Wait until the time shown. If SchemaBot says it will retry, let it.
+Otherwise, rerun the check as requested. A plan comment won't clear this block.
+
+**On the server** — If a backfill or webhook replay is driving up requests,
+pause it. Let healthy applies continue. Even a backfill dry run uses quota.
+
+- **Primary limit** — Look for `GitHub primary quota exhausted` in the
+  server logs. Check `reset_time` for the affected GitHub App installation.
+  Wait for its quota to reset before starting another backfill.
+- **Secondary limit** — Let SchemaBot retry. If GitHub sends a `Retry-After`
+  header, wait that long before retrying manually.
+
+Once requests succeed, verify that a check updates on an affected PR.
+[Recover any missing checks](#recover-missing-checks-on-open-prs).
 
 ### While GitHub is unavailable
 
@@ -493,42 +518,63 @@ blocked PR, [inspect its check](#find-out-why-a-pr-is-blocked).
 3. **Keep schema PRs open** until their checks report on the latest commit.
    Ask authors to wait even if they can bypass the required check.
 
-### After GitHub accepts requests again
+### Recover missing checks on open PRs
 
-1. **Recreate missing checks.** Wait for the API rate limit to reset if
-   necessary. Even a dry run requires SchemaBot admin access and uses
-   GitHub requests. Start with the first environment in your rollout.
-   The example scans PRs updated in the last `2h`. Count back to the
-   start of the outage each time you run it. Omit `--last` to scan all
-   open PRs. If one check covers all environments, omit `-e <environment>`
-   from the backfill commands.
+Wait until the GitHub API accepts requests and quota is available.
+If checks are still missing, a SchemaBot admin can run a
+[backfill](cli.md#recover-missing-github-checks). Start with a dry run
+in the first environment in your rollout.
 
-   ```bash
-   schemabot checks backfill <owner/repo> -e <environment> --last 2h --dry-run
-   ```
+The example scans PRs updated in the last `2h`. Count back to the start
+of the incident each time you run it. Omit `--last` to scan all open PRs.
+If one check covers all environments, omit `-e <environment>`.
 
-   Review the findings before you recreate the missing checks.
+```bash
+schemabot checks backfill <owner/repo> -e <environment> --last 2h --dry-run
+```
 
-   ```bash
-   schemabot checks backfill <owner/repo> -e <environment> --last 2h
-   ```
+Review the findings before you recreate the missing checks.
 
-   | What the report shows | What to do |
-   |---|---|
-   | A deferred PR that changes schema | Run the command the report prints, such as `schemabot checks backfill acme/store -e staging --plan --pr 418,431`. Each plan reads the affected databases. |
-   | An existing check stays `in_progress` | [Inspect the PR](#find-out-why-a-pr-is-blocked). Backfill leaves existing checks alone. A running apply can still own the check. |
-   | No findings | Verify the affected PRs on their latest commits. Repeat the sweep for the next environment. |
+```bash
+schemabot checks backfill <owner/repo> -e <environment> --last 2h
+```
 
-   A [backfill](cli.md#recover-missing-github-checks) can exit nonzero
-   because findings remain. Repeat the dry run after the fix. The report
-   omits unfinished checks younger than `--stuck-after`, so even an empty
-   report can miss a check that blocks a merge. [Inspect each affected
-   PR](#find-out-why-a-pr-is-blocked) and verify its required checks on
-   GitHub.
-2. **Treat disabling a required check as a last resort.** Consider it only
-   if stuck checks still block urgent work or many PRs. Record each
-   repository and the original ruleset or branch protection setting.
-   Keep schema PRs out of the merge queue while the check is off. Otherwise
-   a PR can merge before the database matches it. Restore the requirement
-   as soon as checks resume. Verify that GitHub requires the check in every
-   affected repository.
+| What the report shows | What to do |
+|---|---|
+| A deferred PR that changes schema | Run the command the report prints, such as `schemabot checks backfill acme/store -e staging --plan --pr 418,431`. Each plan reads the affected databases. |
+| An existing check stays `in_progress` | [Inspect the PR](#find-out-why-a-pr-is-blocked). Backfill leaves existing checks alone. A running apply can still own the check. |
+| No findings | Verify the affected PRs on their latest commits. Repeat the sweep for the next environment. |
+
+A backfill can exit nonzero because findings remain. Repeat the dry run
+after the fix. The report omits unfinished checks younger than
+`--stuck-after`. Even if the report is empty, [inspect each affected PR](#find-out-why-a-pr-is-blocked)
+and verify its required checks on GitHub.
+
+### If you need to disable a required check
+
+Consider disabling a check only when it blocks urgent work or many PRs
+and backfill has failed or is unsafe to run.
+Before disabling the check, record each repository and its original
+ruleset or branch protection settings.
+
+Ask authors to hold schema PRs and keep them out of the merge queue.
+Track any that merge while the check is off. Once checks resume, restore
+the requirement and verify that GitHub enforces it in each repository.
+
+### Check for drift after a merge without passing checks
+
+A schema PR can merge before its changes reach the database. Backfill
+can't fix that drift. A completed apply may predate the last edit to the PR.
+
+For each schema PR that merged without passing checks, start from an
+up-to-date checkout of the default branch. Run this command for every
+database the PR touched in every environment.
+
+```bash
+schemabot plan -s <schema-dir> -e <environment>
+```
+
+If the plan succeeds with no changes, the managed schema matches the files.
+If it proposes changes, review them with the database owner. If the
+files describe the intended schema, [open a PR to reconcile the drift](pre-merge-workflow.md#reconciling-drift-with-a-nonce-edit).
+Run the plan again after the fix to verify that no changes remain.
