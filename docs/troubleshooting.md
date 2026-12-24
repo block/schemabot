@@ -593,33 +593,32 @@ Consider temporarily disabling the check only if all three conditions apply.
    Record the check names and any pinned GitHub App IDs. If a request
    returns 404, verify your access and the branch settings in GitHub.
 
-2. **While the check is off**, use GitHub to track merges in each repository.
-   A PR that merged without an apply won't appear in the apply history.
-   Replace `<start-utc>` with the time you recorded, such as `2026-01-15T14:00:00Z`.
+2. **Temporarily remove the requirement.** You need permission to edit
+   the rule in GitHub. First check which branches and repositories it covers.
 
-   ```bash
-   gh pr list --repo <owner/repo> --base <branch> --state merged \
-     --search 'merged:>=<start-utc>' --limit 100 --json number,mergedAt,url
-   ```
+   - **Ruleset** — Open **Settings** in the repository or organization
+     that owns the rule. Under **Rulesets**, select the matching ruleset.
+   - **Classic branch protection** — In the repository, open **Settings**
+     → **Branches** and select **Edit** next to the matching rule.
 
-   If you get 100 results, search shorter windows with `merged:<start-utc>..<end-utc>`.
-   Check each PR's files and record the schema directories it changed.
+   Under **Require status checks to pass before merging**, remove only
+   the affected SchemaBot check and select **Save changes**. Leave
+   other checks and branch protections in place.
 
-   ```bash
-   gh pr diff <pr> --repo <owner/repo> --name-only
-   ```
+3. **While the check is off**, run `schemabot status -e <environment>`
+   in each environment. Follow the [PR links in the source column](cli.md#find-recent-changes-and-plans)
+   to see which schema PRs merged.
 
-3. **Once checks resume**, restore the requirement. Rerun both `gh api`
-   commands and compare the results with the saved settings. Repeat the
-   merge search to catch PRs that merged just before you restored the check.
+4. **Once checks resume**, add the check back to the same rule with its
+   original GitHub App source. Save the changes and rerun both `gh api`
+   commands to verify the settings match what you recorded.
 
-4. **Check for schema drift.** A PR may have merged before its changes
-   reached the database. Backfill can't fix that. A completed apply
-   may predate the last edit to the PR.
+5. **Check for unapplied changes in every environment.** Check GitHub
+   for schema PRs that merged without an apply. They won't appear in
+   `status`. Even a completed apply may predate the final edit to a PR.
 
-   For each schema PR that merged without passing checks, start from an
-   up-to-date checkout of the default branch. Run this command for every
-   database the PR touched in every environment.
+   From an up-to-date checkout of the default branch, run this command
+   for each database and environment affected by the merged PRs.
 
    ```bash
    schemabot plan -s <schema-dir> -e <environment>
