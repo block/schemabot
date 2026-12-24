@@ -999,11 +999,11 @@ func (s *actorAuthLockStore) ReleaseIfPendingPlanID(_ context.Context, _, _, _, 
 	return true, nil
 }
 
-func (s *actorAuthLockStore) ClearPendingPlanID(_ context.Context, _, _, _, pendingPlanID string) (bool, error) {
+func (s *actorAuthLockStore) ClearPendingPlanID(_ context.Context, observed *storage.Lock, _ *storage.WebhookEventLease) (bool, error) {
 	if s.releaseErr != nil {
 		return false, s.releaseErr
 	}
-	s.cleared = append(s.cleared, pendingPlanID)
+	s.cleared = append(s.cleared, observed.PendingPlanID)
 	return true, nil
 }
 
