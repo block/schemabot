@@ -66,11 +66,12 @@ func (h *Handler) freezeApproveCommandCore(parent context.Context, repo string, 
 		return h.postTerminalAnswer(repo, pr, installationID, result,
 			templates.RenderFreezeOverrideApprovalFailed("SchemaBot is not configured to approve overrides."))
 	}
-	teams := h.service.Config().Freeze.GitHubTeams
+	teams := h.service.Config().FreezeApproverTeams(repo)
 	approved, err := h.service.ApprovePullRequestOverride(ctx, api.PullRequestApproval{
 		Login: requestedBy, Repository: repo, PullRequest: pr, ID: result.OverrideID,
 		IsApprover: func(ctx context.Context) (bool, error) {
-			// An App never approves, and with no team nobody does.
+			// An App never approves, and with no team of the PR's
+			// organization nobody does.
 			if isAppLogin(requestedBy) || len(teams) == 0 {
 				return false, nil
 			}
@@ -189,12 +190,13 @@ func freezeApproverUncheckedComment(login string) string {
 }
 
 // notApproverReason says why the commenter cannot approve, and whom to ask.
+// teams are the approver teams of the PR repository's organization.
 func notApproverReason(login string, teams []string) string {
 	switch {
 	case isAppLogin(login):
 		return "An App cannot approve an override."
 	case len(teams) == 0:
-		return "Approval from a pull request is not configured: no GitHub team is listed under `freeze.github_teams`."
+		return "Approval from a pull request is not configured for this repository: `freeze.github_teams` lists no team of its organization."
 	default:
 		return fmt.Sprintf("@%s is not a member of a team that may approve an override from a pull request (%s).", login, "`"+strings.Join(teams, "`, `")+"`")
 	}

@@ -1066,14 +1066,18 @@ func neverSubmitted(err error) bool {
 // submitRefusedByServer reports whether err is the apply API refusing the
 // request with a client error. The server answers every refusal of an apply
 // before it creates one, so a 4xx means nothing was queued; a 5xx can come
-// after the apply was stored, so it is not a refusal, except the one the
-// server sends when it could not check the change gates and so started nothing.
+// after the apply was stored, so it is not a refusal, except two the server
+// sends before it stores anything: it could not check the change gates, or it
+// could not reach the engine of the deployment that would run the apply.
 func submitRefusedByServer(err error) bool {
 	apiErr, ok := errors.AsType[*client.APIError](err)
 	if !ok {
 		return false
 	}
-	return apiErr.Status >= 400 && apiErr.Status < 500 || apiErr.ErrorCode == apitypes.ErrCodeChangeGateUnavailable
+	if apiErr.Status >= 400 && apiErr.Status < 500 {
+		return true
+	}
+	return apiErr.ErrorCode == apitypes.ErrCodeChangeGateUnavailable || apiErr.ErrorCode == apitypes.ErrCodeEngineUnavailable
 }
 
 // releaseUnsubmittedLock releases the database lock this command took for a

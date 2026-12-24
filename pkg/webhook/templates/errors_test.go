@@ -533,7 +533,7 @@ func TestRenderRepositoryTreeTruncated(t *testing.T) {
 		assert.Contains(t, body, "## ⚠️ Repository Too Large to Search")
 		assert.Contains(t, body, "**Database**: `payments` | **Environment**: `staging`")
 		assert.Contains(t, body, "GitHub returned a truncated repository tree")
-		assert.Contains(t, body, "it has none it can search exhaustively for `payments`: the database is not configured on this instance, or its `allowed_dirs` leave the location of its config open")
+		assert.Contains(t, body, "For `payments`, those directories don't pin down where its config lives, either because the database is not configured on this instance or because its `allowed_dirs` leave the location open")
 		assert.Contains(t, body, "or check that the database name, from `-d` or from `schemabot.yaml`, matches one this instance serves")
 	})
 

@@ -27,6 +27,47 @@ func TestLockStore_RollbackPinWithdrawalWaitsForApplyCreate(t *testing.T) {
 	}, mysqlLockWaiter(testDB))
 }
 
+// TestLockStore_RollbackPinWithdrawalWaitsForDeliveryClaim runs the withdrawal
+// and delivery claim race against MySQL; TestPostgresStorageParity runs the
+// same scenario against PostgreSQL.
+func TestLockStore_RollbackPinWithdrawalWaitsForDeliveryClaim(t *testing.T) {
+	testRollbackPinWithdrawalWaitsForDeliveryClaim(t, func(t *testing.T) *Storage {
+		t.Helper()
+		clearTables(t)
+		return NewMySQL(testDB)
+	}, mysqlLockWaiter(testDB))
+}
+
+// testRollbackPinWithdrawalWaitsForDeliveryClaim pins that a lease-fenced
+// withdrawal of a rollback pin waits on a claim of its delivery that has not
+// committed. Once the claim commits, the withdrawal sees the new token and
+// leaves the pin, rather than deciding against a snapshot taken before the
+// claim.
+func testRollbackPinWithdrawalWaitsForDeliveryClaim(t *testing.T, newStore func(t *testing.T) *Storage, rowWaiting lockWaiter) {
+	store := newStore(t)
+	ctx := t.Context()
+	seedRollbackPin(ctx, t, store)
+	_, err := store.WebhookEvents().Create(ctx, &storage.WebhookEvent{DeliveryID: "claim-race", Event: "issue_comment",
+		Action: "created", Repository: "org/repo", PullRequest: 42, Payload: []byte(`{}`)})
+	require.NoError(t, err)
+	held, err := store.WebhookEvents().FindNext(ctx, "driver-a", time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, held)
+
+	err = writeDuringUncommittedSteal(t, store, rowWaiting, "FROM webhook_events",
+		func() error {
+			_, err := store.Locks().ReleaseUnconsumedRollbackPin(ctx, withdrawRaceObservedLock(),
+				&storage.WebhookEventLease{ID: held.ID, Token: held.LeaseToken})
+			return err
+		},
+		"UPDATE webhook_events SET lease_token = 'other' WHERE id = ?", held.ID)
+	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
+	lock, err := store.Locks().Get(ctx, withdrawRaceDatabase, storage.DatabaseTypeMySQL)
+	require.NoError(t, err)
+	require.NotNil(t, lock, "the lock stays held")
+	assert.Equal(t, withdrawRacePin, lock.PendingPlanID)
+}
+
 // TestLockStore_ApplyCreateWaitsForRollbackPinWithdrawal runs the other order
 // of that race against MySQL; TestPostgresStorageParity runs it against
 // PostgreSQL.
@@ -56,10 +97,10 @@ func testRollbackPinWithdrawalWaitsForApplyCreate(t *testing.T, newStore func(t 
 		withdraw func(ctx context.Context, store *Storage) (bool, error)
 	}{
 		{"ClearPendingPlanID", func(ctx context.Context, store *Storage) (bool, error) {
-			return store.Locks().ClearPendingPlanID(ctx, database, storage.DatabaseTypeMySQL, owner, pin)
+			return store.Locks().ClearPendingPlanID(ctx, withdrawRaceObservedLock(), nil)
 		}},
 		{"ReleaseUnconsumedRollbackPin", func(ctx context.Context, store *Storage) (bool, error) {
-			return store.Locks().ReleaseUnconsumedRollbackPin(ctx, database, storage.DatabaseTypeMySQL, owner, pin)
+			return store.Locks().ReleaseUnconsumedRollbackPin(ctx, withdrawRaceObservedLock(), nil)
 		}},
 	}
 	for _, tc := range withdrawals {
@@ -140,6 +181,17 @@ const (
 	withdrawRacePin      = storage.RollbackPendingPlanPrefix + "withdraw_race_plan"
 )
 
+// withdrawRaceObservedLock is the lock the withdrawals in the race tests were
+// made against.
+func withdrawRaceObservedLock() *storage.Lock {
+	return &storage.Lock{
+		DatabaseName:  withdrawRaceDatabase,
+		DatabaseType:  storage.DatabaseTypeMySQL,
+		Owner:         withdrawRaceOwner,
+		PendingPlanID: withdrawRacePin,
+	}
+}
+
 // seedRollbackPin stores the rollback plan the race tests pin and a lock that
 // pins it, and returns the plan's row ID and the lock.
 func seedRollbackPin(ctx context.Context, t *testing.T, store *Storage) (int64, *storage.Lock) {
@@ -199,7 +251,7 @@ func testApplyCreateWaitsForRollbackPinWithdrawal(t *testing.T, newStore func(t 
 			withdrawn := make(chan error, 1)
 			go func() {
 				_, err := store.locks.withdrawUnconsumedRollbackPin(ctx, "withdraw rollback pin in race test",
-					withdrawRaceDatabase, storage.DatabaseTypeMySQL, withdrawRaceOwner, withdrawRacePin,
+					withdrawRaceObservedLock(), nil,
 					func(ctx context.Context, tx *rebindTx, lockID int64) error {
 						if err := tc.write(ctx, tx, lockID); err != nil {
 							return err

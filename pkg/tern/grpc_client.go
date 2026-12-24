@@ -242,7 +242,8 @@ type Config struct {
 // Raising it is a SchemaBot change, weighed against the API server's write
 // timeout, which becomes the real limit well before memory does.
 //
-// Documented in docs/embedding.md (Lifecycle rules); update it in the same change.
+// Documented in docs/configuration.md (Connecting through a service mesh or gateway)
+// and docs/embedding.md (Lifecycle rules); update both in the same change.
 const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 
 // retryServiceConfig enables client-side retries for idempotent RPCs.
@@ -278,6 +279,9 @@ const DefaultMaxRecvMsgBytes = 16 << 20 // 16 MiB
 // SkipRevert) are intentionally not retried here: re-sending them could
 // duplicate work or advance an apply twice, and the operator's durable
 // queue already owns redelivery for dispatch failures.
+//
+// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+// update it in the same change.
 const retryServiceConfig = `{
 	"methodConfig": [{
 		"name": [
@@ -321,16 +325,25 @@ const retryServiceConfig = `{
 const (
 	// grpcControlRPCDeadline bounds the polling and control RPCs, which are
 	// storage reads or durable control-request writes on the data plane.
+	//
+	// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+	// update it in the same change.
 	grpcControlRPCDeadline = 60 * time.Second
 
 	// grpcHeavyRPCDeadline bounds the RPCs that do engine or live-schema work
 	// before they return. A deadline on Apply is an ambiguous dispatch outcome
 	// that the driver recovers through the idempotency key.
+	//
+	// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+	// update it in the same change.
 	grpcHeavyRPCDeadline = 5 * time.Minute
 
 	// grpcStorageSchemaApplyDeadline bounds a storage convergence, which the
 	// data plane runs for up to the longest budget a request may name. The
 	// margin covers the response after the convergence stops at that budget.
+	//
+	// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+	// update it in the same change.
 	grpcStorageSchemaApplyDeadline = apitypes.MaxStorageApplyTimeout + grpcControlRPCDeadline
 )
 
@@ -372,6 +385,9 @@ func defaultRPCDeadlineInterceptor(deadlineFor func(fullMethod string) time.Dura
 // address is used to dial, but the :authority pseudo-header is set to the
 // hostname only (without the port) so that intermediaries route based on
 // hostname rather than host:port.
+//
+// Documented in docs/configuration.md (Connecting through a service mesh or gateway);
+// update it in the same change.
 func NewGRPCClient(config Config) (*GRPCClient, error) {
 	host, _, err := net.SplitHostPort(config.Address)
 	if err != nil {
@@ -1233,8 +1249,11 @@ func (c *GRPCClient) processPendingSkipRevertControlRequest(ctx context.Context,
 		return failPendingControlRequests(ctx, c.storage, apply, storage.ControlOperationSkipRevert, message, remoteID)
 	}
 	if apply.Engine == storage.EnginePlanetScale {
+		// The data plane accepted the skip, so the request completes even when
+		// this write fails: the skip is never sent again, and the drive's poll
+		// records the value from the completed request (reconcileAcceptedRevertSkip).
 		if err := c.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
-			c.applyLogger(apply).WarnContext(ctx, "failed to record skip-revert on apply",
+			c.applyLogger(apply).ErrorContext(ctx, "the data plane accepted skip-revert but recording it on the apply failed; the drive records it from the completed request on a later poll",
 				append(apply.MutableLogAttrs(), "error", err)...)
 		}
 	}
@@ -2098,6 +2117,34 @@ func (c *GRPCClient) settleUndispatchedOperationRows(ctx context.Context, apply 
 
 func (c *GRPCClient) Start(ctx context.Context, req *ternv1.StartRequest) (*ternv1.StartResponse, error) {
 	return c.client.Start(ctx, req)
+}
+
+// remoteStartCommandID names the operator command a pending start request
+// carries, the same on every send of it, as remoteCutoverCommandID does for a
+// cutover. A caller may hold a request it read before the operator issued the
+// start again. Its send then carries the older revision's id, which the data
+// plane reads as a delayed send of that command and joins to the newer pending
+// request, so the stale id never revives or refuses the newer start.
+func remoteStartCommandID(controlReq *storage.ApplyControlRequest) string {
+	return storage.NewControlCommandID(controlReq.ID, controlReq.Revision)
+}
+
+// remoteStartAnswer is the outcome of a Start call: the call's error, or a
+// refusal when the data plane answered without accepting the start. A data
+// plane answers a re-send of a start it already failed that way, with the
+// failure's reason.
+func remoteStartAnswer(resp *ternv1.StartResponse, err error) error {
+	if err != nil {
+		return err
+	}
+	if !resp.GetAccepted() {
+		reason := resp.GetErrorMessage()
+		if reason == "" {
+			reason = "it gave no reason. The cause is in the data plane's server log"
+		}
+		return fmt.Errorf("the data plane did not accept the start: %s", reason)
+	}
+	return nil
 }
 
 func (c *GRPCClient) Revert(ctx context.Context, req *ternv1.RevertRequest) (*ternv1.RevertResponse, error) {
@@ -3255,9 +3302,8 @@ func (c *GRPCClient) ResumeApplyOperation(ctx context.Context, apply *storage.Ap
 // is the rollout projection, so it reads failed_retryable while any sibling, or
 // this operation before its redispatch claim, is paused for a retry. The drive
 // never writes that parent, but it does compare remote progress against the
-// in-memory state, and the no-backward rule holds a stored failed_retryable
-// against any active report: left in place, the drive would never see its own
-// operation reach the cutover barrier, never park, and hold the lease forever.
+// in-memory state, so it starts from the state of the operation it drives, not
+// from a projection that describes its siblings.
 func (c *GRPCClient) seedOperationDriveStateFromOperation(ctx context.Context, apply *storage.Apply, scope applyTaskScope) {
 	if !scope.usesOperationRemoteResume() {
 		return
@@ -3523,7 +3569,7 @@ func (c *GRPCClient) startStoppedTasklessRemoteApply(ctx context.Context, apply 
 				"remote_apply_id", remoteID, "remote_state", resp.State.String())...)
 		return false, nil
 	}
-	if _, err := c.client.Start(ctx, &ternv1.StartRequest{ApplyId: remoteID, Environment: apply.Environment, Caller: startReq.RequestedBy}); err != nil {
+	if err := remoteStartAnswer(c.client.Start(ctx, &ternv1.StartRequest{ApplyId: remoteID, Environment: apply.Environment, Caller: startReq.RequestedBy, CommandId: remoteStartCommandID(startReq)})); err != nil {
 		if isStartOutcomeUnknownError(err) {
 			// The data plane records a start durably before it answers, so a
 			// call that ended without a verdict may be resuming the operation.
@@ -3923,10 +3969,11 @@ func (c *GRPCClient) resumeApply(ctx context.Context, apply *storage.Apply, scop
 			if deferred, err := c.completePendingStopBeforeRemoteStart(ctx, apply, scope); err != nil || deferred {
 				return err
 			}
-			_, err := c.client.Start(ctx, &ternv1.StartRequest{
+			err := remoteStartAnswer(c.client.Start(ctx, &ternv1.StartRequest{
 				ApplyId:     remoteID,
 				Environment: apply.Environment,
-			})
+				CommandId:   remoteStartCommandID(startControlReq),
+			}))
 			if err != nil {
 				if isStartOutcomeUnknownError(err) {
 					// The data plane records a start durably before it answers, so a
@@ -4694,11 +4741,14 @@ func isTerminalRemoteProgressError(err error) bool {
 	}
 
 	switch st.Code() {
-	case codes.InvalidArgument, codes.AlreadyExists, codes.PermissionDenied, codes.Unauthenticated,
-		codes.FailedPrecondition, codes.OutOfRange, codes.Unimplemented, codes.DataLoss:
+	case codes.InvalidArgument, codes.AlreadyExists, codes.FailedPrecondition, codes.OutOfRange, codes.DataLoss:
 		return true
+	// The data plane never answers Progress with PermissionDenied, Unauthenticated, or
+	// Unimplemented. They come from the path to it, such as an expired certificate or a
+	// mesh policy change, and say nothing about the apply itself.
 	case codes.OK, codes.NotFound, codes.Internal, codes.Unknown, codes.Unavailable, codes.ResourceExhausted,
-		codes.Aborted, codes.Canceled, codes.DeadlineExceeded:
+		codes.Aborted, codes.Canceled, codes.DeadlineExceeded,
+		codes.PermissionDenied, codes.Unauthenticated, codes.Unimplemented:
 		return false
 	default:
 		return false
@@ -5777,19 +5827,24 @@ func applyStateFromRemoteProgress(storedApplyState, remoteApplyState string, rem
 	if state.IsTerminalApplyState(remoteApplyState) {
 		return remoteApplyState
 	}
+	// Only a drive polls, and a drive holds the lease its claim took by moving
+	// the row from failed_retryable to running. The claim hands the driver the
+	// apply as it was before, so a failed_retryable here is that pre-claim
+	// copy, not the row. Read it as the running state the claim wrote: writing
+	// it back would show the apply as retrying while the data plane runs it,
+	// and would put an immediately claimable state on a leased row.
+	if state.IsState(storedApplyState, state.Apply.FailedRetryable) {
+		storedApplyState = state.Apply.Running
+	}
 	// A remote retryable pause parks the apply between data-plane recovery
 	// attempts. The stored apply must not adopt it while a live drive holds
 	// the row: failed_retryable is immediately claimable (no stale-lease
 	// requirement), so persisting it mid-drive would invite a second driver
 	// onto the same apply. The task rows carry the pause for operator
-	// surfaces; the drive keeps polling until the data plane settles.
+	// surfaces; the drive keeps polling until the data plane settles. A
+	// pre-claim pending copy reads as the running state the claim wrote.
 	if state.IsState(remoteApplyState, state.Apply.FailedRetryable) {
-		// The in-memory apply can still carry its pre-claim snapshot: the
-		// claim moves the row to running but hands the driver the pre-claim
-		// state. Echoing a parked snapshot back would persist an immediately
-		// claimable state onto a leased row, so normalize it to the running
-		// state the claim already wrote.
-		if state.IsState(storedApplyState, state.Apply.FailedRetryable, state.Apply.Pending) {
+		if state.IsState(storedApplyState, state.Apply.Pending) {
 			return state.Apply.Running
 		}
 		return storedApplyState
@@ -5798,9 +5853,6 @@ func applyStateFromRemoteProgress(storedApplyState, remoteApplyState string, rem
 		return remoteApplyState
 	}
 	if state.IsTerminalApplyState(storedApplyState) {
-		return storedApplyState
-	}
-	if state.IsState(storedApplyState, state.Apply.FailedRetryable) {
 		return storedApplyState
 	}
 	if storedCutoverContradictedByEarlierActiveWork(storedApplyState, remoteTasks) {
@@ -6129,6 +6181,7 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 			c.mirrorRemoteControlRejections(ctx, apply, remoteID, resp.SettledControlRequests)
 
 			if remoteProgressIsTerminal(resp.State, resp.Tables) {
+				c.recordRevertSkipBeforeSettling(ctx, logger, apply, oldApplyState)
 				return c.reconcileTerminalRemoteProgress(ctx, apply, resp.Tables, now, scope)
 			}
 			storedTasks, err := c.loadApplyTasks(ctx, apply, scope)
@@ -6165,6 +6218,46 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 	}
 }
 
+// logUnrecordedRemoteRevertSkip logs a poll that could not record an accepted
+// skip-revert. A failure stays at Warn while the acceptance is recent and
+// becomes an Error once it has outlived autoSkipRevertEscalationAfter, as the
+// local drive's retry does. acceptedAt is nil when the poll could not tell
+// whether the skip was accepted.
+func logUnrecordedRemoteRevertSkip(ctx context.Context, logger *slog.Logger, apply *storage.Apply, acceptedAt *time.Time, err error) {
+	if acceptedAt == nil {
+		logger.WarnContext(ctx, "checking for an accepted skip-revert failed; the drive checks again at the next poll",
+			append(apply.MutableLogAttrs(), "error", err)...)
+		return
+	}
+	unrecordedFor := time.Since(*acceptedAt)
+	if unrecordedFor < autoSkipRevertEscalationAfter {
+		logger.WarnContext(ctx, "recording the accepted skip-revert on the apply failed; the drive retries at the next poll",
+			append(apply.MutableLogAttrs(), "unrecorded_for", unrecordedFor, "error", err)...)
+		return
+	}
+	logger.ErrorContext(ctx, "recording the accepted skip-revert on the apply has been failing beyond the escalation window; the apply does not show the revert as skipped, and the drive keeps retrying",
+		append(apply.MutableLogAttrs(), "unrecorded_for", unrecordedFor, "error", err)...)
+}
+
+// recordRevertSkipBeforeSettling makes the drive's last attempt to record an
+// accepted skip-revert before it stores the terminal state progress reported.
+// The skip can be accepted on the same poll that reports the apply terminal,
+// and no poll runs after it, so the per-poll repair would never see it. The
+// attempt reads the apply as it was before this poll, in its revert phase. A
+// write that still fails is logged as an error: the apply settles without a
+// record that its revert was skipped, which changes what its progress shows
+// and nothing else.
+func (c *GRPCClient) recordRevertSkipBeforeSettling(ctx context.Context, logger *slog.Logger, apply *storage.Apply, revertPhaseState string) {
+	inRevertPhase := *apply
+	inRevertPhase.State = revertPhaseState
+	acceptedAt, err := reconcileAcceptedRevertSkip(ctx, c.storage, logger, &inRevertPhase)
+	apply.RevertSkippedAt = inRevertPhase.RevertSkippedAt
+	if err != nil {
+		logger.ErrorContext(ctx, "the apply is settling without a record of a skip-revert the engine may have accepted; if it did, the apply's progress will not show the revert as skipped",
+			append(apply.MutableLogAttrs(), "skip_accepted", acceptedAt != nil, "error", err)...)
+	}
+}
+
 // processPendingControlRequestsAtPoll answers the control requests a remote
 // drive consumes on each progress poll: cancel or stop, then cutover,
 // skip-revert, and revert. The apply's pending requests are read once, and
@@ -6173,9 +6266,15 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 // is settling the apply and the drive should exit. An error means the drive
 // exits for the operator to retry, leaving the request pending. parked, when
 // set, is told what the read found, so a drive held at a deferred cutover
-// stays at full cadence behind a request it consumes here.
+// stays at full cadence behind a request it consumes here. Before it reads the
+// pending requests, a revert-window apply whose skip-revert the engine accepted
+// gets its revert_skipped_at recorded from the completed request, which is the
+// one read a quiet poll makes beyond the pending read.
 func (c *GRPCClient) processPendingControlRequestsAtPoll(ctx context.Context, apply *storage.Apply, scope applyTaskScope, parked *parkedPoll) (standDown bool, err error) {
 	logger := c.applyLogger(apply)
+	if acceptedAt, err := reconcileAcceptedRevertSkip(ctx, c.storage, logger, apply); err != nil {
+		logUnrecordedRemoteRevertSkip(ctx, logger, apply, acceptedAt, err)
+	}
 	pending, err := loadPendingControlOperations(ctx, c.storage, apply)
 	if err != nil {
 		logger.WarnContext(ctx, "pending gRPC control request read failed; current apply owner will exit for operator retry",

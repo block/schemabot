@@ -28,7 +28,7 @@ import (
 
 // handlePlanCommand handles the "schemabot plan -e <env>" command. A non-empty
 // target narrows the plan to that one rollout member of the environment.
-func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, environment, databaseName, target string, shards []string, tenant string, installationID int64, deliveryID, requestedBy string, commentID int64) {
+func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, environment, databaseName, target string, shards []string, tenant string, installationID int64, deliveryID, requestedBy, commenterAssociation string, commentID int64) {
 	ctx, cancel, client, err := h.commandBootstrap(context.Background(), repo, installationID)
 	if err != nil {
 		h.logger.Error("plan: failed to bootstrap command", "error", err)
@@ -127,7 +127,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 
 	// A user-issued plan reads the resolved database's live schema, so it
 	// requires that database's configured principals.
-	if h.planForResolvedDatabaseBlocked(ctx, repo, pr, installationID, requestedBy, schemaResult.Database, environment) {
+	if h.planForResolvedDatabaseBlocked(ctx, client, repo, pr, installationID, requestedBy, commenterAssociation, schemaResult.Database, environment) {
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "plan blocked by actor authorization"})
 		return
 	}
@@ -552,9 +552,13 @@ func (h *Handler) recordPlanFailuresAndFold(ctx context.Context, client *ghclien
 // instance admins. A plan that resolves no managed database (the stuck-check
 // rescue on a PR with no schema changes) never reaches this gate, and databases
 // not configured on this deployment defer to the downstream ownership
-// handling so fan-out deployments stay silent. When blocked, the
-// authorization path has already posted the rejection comment.
-func (h *Handler) planForResolvedDatabaseBlocked(ctx context.Context, repo string, pr int, installationID int64, requestedBy, databaseName, environment string) bool {
+// handling so fan-out deployments stay silent. On a PR from a fork whose
+// author is not trusted, the commenter must be an owner, member, or
+// collaborator (enforceTrustedForkPlan), whether or not
+// PR command authorization is on. commenterAssociation is the comment's
+// author_association. When blocked, the gate that blocked has already posted
+// the rejection comment.
+func (h *Handler) planForResolvedDatabaseBlocked(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, requestedBy, commenterAssociation, databaseName, environment string) bool {
 	if databaseName == "" {
 		h.logger.Debug("plan resolved no database; no authorization gate", "repo", repo, "pr", pr)
 		return false
@@ -564,6 +568,9 @@ func (h *Handler) planForResolvedDatabaseBlocked(ctx context.Context, repo strin
 		h.logger.Debug("plan database is not configured on this deployment; deferring to downstream ownership handling",
 			"repo", repo, "pr", pr, "database", databaseName)
 		return false
+	}
+	if h.enforceTrustedForkPlan(ctx, client, repo, pr, installationID, environment, databaseName, requestedBy, commenterAssociation) {
+		return true
 	}
 	authzClient, err := h.actorAuthorizationClient(repo, pr, installationID, requestedBy, databaseName, environment, action.Plan, false)
 	if err != nil {
@@ -601,7 +608,7 @@ func (h *Handler) planForResolvedDatabaseBlocked(ctx context.Context, repo strin
 // only an auto-plan reads it. unmanagedSchema lists the schema configs the PR
 // also changes that this environment-scoped deployment does not manage; the
 // comment names them, and posts even when it has no plan to show.
-func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant string, installationID int64, requestedBy string, isAutoPlan bool, commandScopeDatabases int, postPlanComment bool, commentID int64, unmanagedSchema []templates.UnmanagedSchemaConfigNoticeData, queued prSchemaAdmission) {
+func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant string, installationID int64, requestedBy, commenterAssociation string, isAutoPlan bool, commandScopeDatabases int, postPlanComment bool, commentID int64, unmanagedSchema []templates.UnmanagedSchemaConfigNoticeData, queued prSchemaAdmission) {
 	ctx, cancel, client, err := h.commandBootstrap(context.Background(), repo, installationID)
 	if err != nil {
 		h.logger.Error("multi-env plan: failed to bootstrap command", "error", err)
@@ -718,7 +725,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 	// A user-issued plan reads the resolved database's live schema, so it
 	// requires that database's configured principals. Auto-plans are
 	// system-triggered with no actor to authorize.
-	if !isAutoPlan && h.planForResolvedDatabaseBlocked(ctx, repo, pr, installationID, requestedBy, schemaDatabase, "") {
+	if !isAutoPlan && h.planForResolvedDatabaseBlocked(ctx, client, repo, pr, installationID, requestedBy, commenterAssociation, schemaDatabase, "") {
 		return
 	}
 
@@ -2218,7 +2225,7 @@ func (h *Handler) settleStaleChecksForEnvironmentPlan(ctx context.Context, repo 
 	h.logger.Info("environment plan runs the stale-check cleanup a push runs, for databases the PR no longer plans",
 		"repo", repo, "pr", pr, "head_sha", headSHA, "environment", environment,
 		"planned_databases", checkDatabaseKeyStrings(planned), "candidate_rows", candidates)
-	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, planned, environment)
+	h.cleanupStaleChecksInEnvironment(repo, pr, headSHA, installationID, planned, staleCleanupScope{environment: environment})
 }
 
 // multiEnvPlanIDs names the stored plan each environment of a combined plan

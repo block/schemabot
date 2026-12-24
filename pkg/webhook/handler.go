@@ -31,6 +31,7 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/ui"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -646,9 +647,11 @@ func (h *Handler) warnIfTerminalCheckRefreshTimedOut(ctx context.Context, a *sto
 // identifier and side effect from the apply it is handed so logs and check
 // updates never mix fields from two apply instances. logCtx names the caller
 // (e.g. "recovered apply") so operators can tell which path refreshed the check.
-func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.Apply, logCtx string) {
+// It reports whether the refresh's own deadline ended it.
+func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.Apply, logCtx string) (reachedDeadline bool) {
 	ctx, cancel := context.WithTimeoutCause(ctx, h.terminalCheckRefreshDeadline(), errTerminalCheckRefreshTimedOut)
 	defer cancel()
+	defer func() { reachedDeadline = errors.Is(context.Cause(ctx), errTerminalCheckRefreshTimedOut) }()
 	fields := applyCheckLogFields(a, logCtx)
 	updated, err := h.updateCheckRecordForApplyResult(ctx, a.Repository, a.PullRequest, a)
 	if err != nil {
@@ -674,6 +677,7 @@ func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.
 		return
 	}
 	h.publishTerminalApplyOutcome(ctx, a, logCtx, fields)
+	return
 }
 
 // refreshRestoreOnlyRollbackCheck refreshes the PR check of a rollback whose
@@ -715,14 +719,65 @@ func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.
 
 // publishTerminalApplyOutcome publishes a terminal apply's stored outcome on
 // the PR's aggregate Check Run, then re-plans the PR when its head moved while
-// the apply held the check.
+// the apply held the check. A PR that closed while the apply ran is cleaned up
+// instead: its close kept the lock and check state for this apply, and nothing
+// else runs the cleanup again once the apply settles.
 func (h *Handler) publishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string, fields func() []any) {
-	checkRecord, prInfo, published := h.publishApplyAggregate(ctx, a, fields, false)
+	checkRecord, prInfo, published, shown := h.publishApplyAggregate(ctx, a, fields, false)
 	h.warnIfTerminalCheckRefreshTimedOut(ctx, a, logCtx, terminalCheckRefreshCutAfterStoredCheck, true)
 	if !published || prInfo == nil {
 		return
 	}
+	if prInfo.IsClosed() {
+		h.settleClosedPRAfterTerminalApply(ctx, a, prInfo, checkRecord, shown, fields)
+		return
+	}
 	h.replanAfterTerminalApply(a, checkRecord, prInfo)
+}
+
+// settleClosedPRAfterTerminalApply runs the close cleanup for a closed PR once
+// nothing it deletes is still needed, and then records the apply's outcome as
+// published. An outcome still owed a publish waits: a merged close deletes the
+// apply's row, and with it the record that reconciliation must publish the
+// outcome again. The outcome stays owed until the cleanup succeeds, so terminal
+// check reconciliation runs a failed cleanup again with its next publish.
+func (h *Handler) settleClosedPRAfterTerminalApply(ctx context.Context, a *storage.Apply, prInfo *github.PullRequestInfo, checkRecord *storage.Check, shown bool, fields func() []any) {
+	owed := checkRecord.OutcomePublishToken != ""
+	if owed && !shown {
+		h.logger.Info("close cleanup after the PR's apply settled waits until the Check Run shows the apply's outcome; terminal check reconciliation publishes it again and then runs the cleanup",
+			fields()...)
+		return
+	}
+	if h.cleanupClosedPRAfterTerminalApply(ctx, a, prInfo) && owed {
+		h.clearOutcomePublishToken(ctx, checkRecord, fields)
+	}
+}
+
+// cleanupClosedPRAfterTerminalApply runs the close cleanup for a PR that closed
+// while a's apply was in flight, and reports whether it finished. Cleanup keeps
+// a closed PR's stored check rows while any of its applies is non-terminal, and
+// releases each database's lock once no apply of the PR holds that database.
+// The close delivery does not run again, so each apply settling is when the
+// retention that apply caused can end. It is the same pass the close delivery
+// runs: it acts on a live read of the PR, and is safe to run on several pods
+// or beside a redelivered close. A cleanup that fails can leave part of the
+// PR's locks and check state behind.
+func (h *Handler) cleanupClosedPRAfterTerminalApply(ctx context.Context, a *storage.Apply, prInfo *github.PullRequestInfo) bool {
+	logFields := append(a.LogAttrs(), "pr_merged", prInfo.Merged)
+	ran, err := h.runPRCloseCleanup(ctx, a.Repository, a.PullRequest, a.InstallationID, prInfo.Merged)
+	switch {
+	case err != nil:
+		h.logger.Warn("close cleanup after the PR's apply settled did not finish, so some of the PR's locks and stored check state may remain; terminal check reconciliation runs it again while the apply's outcome is owed a publish",
+			append(logFields, "error", err)...)
+		return false
+	case !ran:
+		h.logger.Info("close cleanup after the PR's apply settled skipped because the PR is open again",
+			logFields...)
+	default:
+		h.logger.Info("ran close cleanup for a PR whose apply settled after it closed; the cleanup logs any lock or check state it kept for another apply",
+			logFields...)
+	}
+	return true
 }
 
 // republishAggregateForHeldCheck republishes the aggregate Check Run for an
@@ -754,26 +809,29 @@ func applyCheckLogFields(a *storage.Apply, logCtx string) func() []any {
 // re-plan is owed; prInfo is nil when the head could not be read and the
 // publish fell back to the apply's own commit. ownedOnly skips the publish when
 // the stored check state belongs to another apply. published is false when
-// nothing was published. The outcome publishes even when the PR closes while
-// it is being published, since it reports what the apply did (MG-11).
-func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, fields func() []any, ownedOnly bool) (checkRecord *storage.Check, prInfo *github.PullRequestInfo, published bool) {
+// nothing was published, and shown reports whether the Check Run now shows the
+// stored outcome. The outcome publishes even when the PR closes while it is
+// being published, since it reports what the apply did (MG-11). On a closed PR
+// the outcome publish token stays set even when the outcome is shown: the
+// terminal refresh clears it once the close cleanup succeeds.
+func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, fields func() []any, ownedOnly bool) (checkRecord *storage.Check, prInfo *github.PullRequestInfo, published, shown bool) {
 	ctx = withApplyOutcomePublication(ctx)
 	ghInstClient, err := h.clientForRepo(a.Repository, a.InstallationID)
 	if err != nil {
 		h.logger.Warn("observer: aggregate check not refreshed for apply; cannot resolve GitHub App client",
 			append(fields(), "error", err)...)
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	checkRecord, err = h.service.Storage().Checks().Get(ctx, a.Repository, a.PullRequest, a.Environment, a.DatabaseType, a.Database)
 	if err != nil {
 		h.logger.Warn("observer: aggregate check not refreshed for apply; failed to load stored check state",
 			append(fields(), "error", err)...)
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	if checkRecord == nil {
 		h.logger.Debug("observer: no stored check state for apply; nothing to refresh",
 			fields()...)
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	if ownedOnly && checkRecord.ApplyID != a.ID {
 		// Naming the owner costs a lookup, so it is paid only when the line is kept.
@@ -781,7 +839,7 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 			h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
 				append(fields(), "check_apply_id", h.checkOwnerApplyID(ctx, checkRecord, nil))...)
 		}
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	// The stored row names the commit the apply started on. Which commit
 	// carries the update, and whether a re-plan is owed, turn on where the PR
@@ -799,19 +857,22 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 		h.logger.Warn("apply's aggregate refresh targets the apply's commit and no re-plan is considered: could not read the PR head",
 			append(fields(), "check_head_sha", checkRecord.HeadSHA, "error", err)...)
 		h.updateAggregateCheck(ctx, ghInstClient, a.Repository, a.PullRequest, checkRecord.HeadSHA)
-		return checkRecord, nil, true
+		return checkRecord, nil, true, false
 	}
-	shown := h.foldAggregateForApplyOutcome(publishHeadCtx(ctx, a, prInfo), ghInstClient, a.Repository, a.PullRequest, aggregatePublishSHA(checkRecord, prInfo), checkRecord.Environment)
+	shown = h.foldAggregateForApplyOutcome(publishHeadCtx(ctx, a, prInfo), ghInstClient, a.Repository, a.PullRequest, aggregatePublishSHA(checkRecord, prInfo), checkRecord.Environment)
 	switch {
 	case checkRecord.OutcomePublishToken == "":
 		h.logger.Debug("observer: stored check state owes no outcome publish; nothing to clear", fields()...)
 	case !shown:
 		h.logger.Info("observer: aggregate fold left the Check Run without the stored outcome; terminal check reconciliation will publish it again",
 			append(fields(), "check_id", checkRecord.ID)...)
+	case prInfo.IsClosed():
+		h.logger.Debug("observer: the closed PR's stored outcome stays owed a publish until its close cleanup succeeds, so reconciliation retries a cleanup that fails",
+			append(fields(), "check_id", checkRecord.ID)...)
 	default:
 		h.clearOutcomePublishToken(ctx, checkRecord, fields)
 	}
-	return checkRecord, prInfo, true
+	return checkRecord, prInfo, true, shown
 }
 
 // foldAggregateForApplyOutcome folds the PR's aggregate as updateAggregateCheck
@@ -916,6 +977,14 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 			logFields...)
 		return
 	}
+	if !pullRequestFacts(prInfo).FromTrustedSource() {
+		// The new head is a commit no one the repository trusts has asked to
+		// plan. The row recorded for the apply's commit keeps the aggregate
+		// blocking until a maintainer comments `schemabot plan` (AZ-16).
+		h.logger.Warn("no re-plan after terminal apply: the PR comes from a fork whose author is not an owner, member, or collaborator of the repository",
+			append(logFields, "author", prInfo.User, "author_association", prInfo.AuthorAssociation, "head_repo", prInfo.HeadRepo)...)
+		return
+	}
 	release, claimed := h.claimTerminalReplan(terminalReplanKey{
 		repo: a.Repository, pr: a.PullRequest, database: a.Database, headSHA: prInfo.HeadSHA,
 	})
@@ -957,7 +1026,7 @@ func (h *Handler) replanAfterTerminalApply(a *storage.Apply, check *storage.Chec
 		// push changed what the PR plans. It re-plans the one database the
 		// settled apply held the check for.
 		postPlanComment := h.replanPostsPlanComment(context.Background(), a, prInfo.HeadSHA)
-		h.handleMultiEnvPlan(a.Repository, a.PullRequest, a.Database, tenant, a.InstallationID, "", true, 1, postPlanComment, 0, nil, admission)
+		h.handleMultiEnvPlan(a.Repository, a.PullRequest, a.Database, tenant, a.InstallationID, "", "", true, 1, postPlanComment, 0, nil, admission)
 	})
 }
 
@@ -1190,14 +1259,74 @@ func (h *Handler) clientForRepo(repo string, installationID int64) (*github.Inst
 // reconciliation pass refreshes; the rest wait for the next pass.
 const terminalCheckReconcileBatch = 100
 
-// unpublishedOutcomeDeadlineStreakLimit is how many consecutive stored outcomes
-// of one installation an unpublished-outcome pass publishes that each end at
-// the refresh deadline before it skips that installation's remaining rows. A
-// run of them means requests for that installation are not being answered,
+// terminalCheckDeadlineStreakLimit is how many consecutive rows of one
+// installation a terminal check reconciliation stage refreshes that each end
+// at the refresh deadline before it skips that installation's remaining rows.
+// A run of them means requests for that installation are not being answered,
 // and every further row would wait out its own deadline while the inbox sweeps
-// behind the pass wait too. Rows left out keep their outcome publish token and
-// are published by the next pass.
-const unpublishedOutcomeDeadlineStreakLimit = 3
+// behind the pass wait too. Rows left out stay owed and a later pass retries
+// them.
+const terminalCheckDeadlineStreakLimit = 3
+
+// installationDeadlineStreaks is one reconciliation stage's count, per
+// installation, of consecutive rows whose refresh ended at its deadline, and
+// of the rows the stage then left out.
+type installationDeadlineStreaks struct {
+	streaks map[int64]int
+	skipped map[int64]*skippedInstallationRows
+	// order lists installations in the order their first row was skipped.
+	order []int64
+}
+
+// skippedInstallationRows is the first row a stage left out for an
+// installation and how many it left out.
+type skippedInstallationRows struct {
+	first *storage.Apply
+	count int
+}
+
+func newInstallationDeadlineStreaks() *installationDeadlineStreaks {
+	return &installationDeadlineStreaks{streaks: map[int64]int{}, skipped: map[int64]*skippedInstallationRows{}}
+}
+
+// skip reports whether apply's installation has reached the streak limit, and
+// if it has, counts apply as left out.
+func (s *installationDeadlineStreaks) skip(apply *storage.Apply) bool {
+	if s.streaks[apply.InstallationID] < terminalCheckDeadlineStreakLimit {
+		return false
+	}
+	rows := s.skipped[apply.InstallationID]
+	if rows == nil {
+		rows = &skippedInstallationRows{first: apply}
+		s.skipped[apply.InstallationID] = rows
+		s.order = append(s.order, apply.InstallationID)
+	}
+	rows.count++
+	return true
+}
+
+// record counts a row the stage refreshed. A row that reached the deadline
+// extends its installation's streak, and any other row ends it.
+func (s *installationDeadlineStreaks) record(apply *storage.Apply, reachedDeadline bool) {
+	if !reachedDeadline {
+		s.streaks[apply.InstallationID] = 0
+		return
+	}
+	s.streaks[apply.InstallationID]++
+}
+
+// warnSkipped logs msg once for each installation the stage left rows out of,
+// naming the first row left out and how many there were.
+func (s *installationDeadlineStreaks) warnSkipped(logger *slog.Logger, msg string, deadline time.Duration) {
+	for _, installationID := range s.order {
+		rows := s.skipped[installationID]
+		logger.Warn(msg, append(rows.first.LogAttrs(),
+			"installation_id", installationID,
+			"consecutive_deadlines", terminalCheckDeadlineStreakLimit,
+			"deadline", deadline,
+			"skipped", rows.count)...)
+	}
+}
 
 // summaryReconcileBatch bounds how many missing summaries one reconciliation
 // pass posts. Each repair is a GitHub post that can wait out a request timeout,
@@ -1299,46 +1428,22 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 		return
 	}
 	h.logger.Info("found terminal applies whose stored check outcome no Check Run shows", "count", len(applies))
-	deadlineStreaks := map[int64]int{}
-	// skipped holds, per installation in the order its first row was skipped,
-	// that row and how many rows this pass left out.
-	type skippedRows struct {
-		first *storage.Apply
-		count int
-	}
-	var skippedOrder []int64
-	skipped := map[int64]*skippedRows{}
+	streaks := newInstallationDeadlineStreaks()
 	firstSkipped := -1
 	for i, apply := range applies {
-		if deadlineStreaks[apply.InstallationID] >= unpublishedOutcomeDeadlineStreakLimit {
+		if streaks.skip(apply) {
 			h.logger.Debug("skipping stored check outcome this pass: its installation's last publishes each reached the refresh deadline; it stays owed a publish",
 				append(apply.LogAttrs(), "installation_id", apply.InstallationID)...)
 			if firstSkipped < 0 {
 				firstSkipped = i
 			}
-			if skipped[apply.InstallationID] == nil {
-				skipped[apply.InstallationID] = &skippedRows{first: apply}
-				skippedOrder = append(skippedOrder, apply.InstallationID)
-			}
-			skipped[apply.InstallationID].count++
 			continue
 		}
 		h.logger.Info("publishing stored check outcome for terminal apply", apply.LogAttrs()...)
-		if !h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation") {
-			deadlineStreaks[apply.InstallationID] = 0
-			continue
-		}
-		deadlineStreaks[apply.InstallationID]++
+		streaks.record(apply, h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation"))
 	}
-	for _, installationID := range skippedOrder {
-		rows := skipped[installationID]
-		h.logger.Warn("unpublished terminal check reconciliation left out an installation's remaining stored check outcomes this pass after consecutive refresh deadlines; they stay owed a publish and the next pass starts at the first one left out",
-			append(rows.first.LogAttrs(),
-				"installation_id", installationID,
-				"consecutive_deadlines", unpublishedOutcomeDeadlineStreakLimit,
-				"deadline", h.terminalCheckRefreshDeadline(),
-				"skipped", rows.count)...)
-	}
+	streaks.warnSkipped(h.logger, "unpublished terminal check reconciliation left out an installation's remaining stored check outcomes this pass after consecutive refresh deadlines. They stay owed a publish, and the next pass starts at the first one left out",
+		h.terminalCheckRefreshDeadline())
 	if firstSkipped > 0 {
 		// The next pass reads the rows after the cursor, so it starts at the
 		// first row this pass left out. Rows after it that were published are
@@ -1348,7 +1453,16 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 }
 
 // reconcileTerminalApplyChecksInProgress refreshes the checks of terminal
-// applies whose stored check state is still in progress.
+// applies whose stored check state is still in progress. It keeps the same
+// per-installation deadline streak as the unpublished-outcome stage: once an
+// installation's consecutive refreshes each end at the refresh deadline, the
+// stage leaves out the publish of that installation's remaining rows and goes
+// on with the others. It still completes their stored check state, which needs
+// no GitHub request, so they leave this stage's batch for the
+// unpublished-outcome stage to publish under its own streak. That keeps the
+// batch moving with no cursor: rows behind it are read on the next pass, and a
+// row whose stored write fails on every pass does not hold back the rows after
+// it (MG-10).
 func (h *Handler) reconcileTerminalApplyChecksInProgress(ctx context.Context) {
 	applies, err := h.service.Storage().Applies().FindTerminalWithInProgressCheck(ctx, terminalCheckReconcileBatch)
 	if err != nil {
@@ -1361,9 +1475,31 @@ func (h *Handler) reconcileTerminalApplyChecksInProgress(ctx context.Context) {
 		return
 	}
 	h.logger.Info("found terminal applies with in-progress stored check state", "count", len(applies))
+	streaks := newInstallationDeadlineStreaks()
 	for _, apply := range applies {
+		if streaks.skip(apply) {
+			h.completeStoredCheckWithoutPublish(ctx, apply)
+			continue
+		}
 		h.logger.Info("completing stored check state for terminal apply", apply.LogAttrs()...)
-		h.refreshChecksForTerminalApply(ctx, apply, "terminal check reconciliation")
+		streaks.record(apply, h.refreshChecksForTerminalApply(ctx, apply, "terminal check reconciliation"))
+	}
+	streaks.warnSkipped(h.logger, "terminal check reconciliation left out an installation's remaining Check Run publishes this pass after consecutive refresh deadlines. It still completed their stored check state, and the unpublished-outcome stage publishes them",
+		h.terminalCheckRefreshDeadline())
+}
+
+// completeStoredCheckWithoutPublish is the in-progress stage's work on a row
+// whose installation stopped answering: it writes the stored check state, under
+// the refresh deadline, and leaves out the GitHub publish. A row whose write
+// lands leaves the in-progress batch, so the rows behind it are reached.
+func (h *Handler) completeStoredCheckWithoutPublish(ctx context.Context, apply *storage.Apply) {
+	h.logger.Debug("completing stored check state without its Check Run publish this pass: its installation's last refreshes each reached the refresh deadline. The unpublished-outcome stage publishes it",
+		append(apply.LogAttrs(), "installation_id", apply.InstallationID)...)
+	writeCtx, cancel := context.WithTimeout(ctx, h.terminalCheckRefreshDeadline())
+	defer cancel()
+	if _, err := h.updateCheckRecordForApplyResult(writeCtx, apply.Repository, apply.PullRequest, apply); err != nil {
+		h.logger.Error("terminal check reconciliation failed to complete stored check state for a terminal apply whose publish it left out. The row stays in progress, blocks merge, and the next pass reads it again",
+			append(apply.LogAttrs(), "error", err)...)
 	}
 }
 
@@ -1521,6 +1657,21 @@ func (h *Handler) releaseSummaryClaim(ctx context.Context, apply *storage.Apply)
 	}
 }
 
+// maxUnverifiedHeaderLogRunes is how much of a header value is logged. GitHub
+// signs only the body, so a header is unverified even on a delivery whose
+// signature verified. GitHub's event names and
+// delivery IDs are far shorter, so the cut only trims values GitHub did not
+// send.
+const maxUnverifiedHeaderLogRunes = 64
+
+// unverifiedHeaderForLog cuts a header value to maxUnverifiedHeaderLogRunes,
+// so no request, rejected or accepted, can make one log line as large as its
+// headers. The cut falls between runes and drops
+// control characters, so the logged value stays valid UTF-8 on one line.
+func unverifiedHeaderForLog(value string) string {
+	return ui.ClampLine(value, maxUnverifiedHeaderLogRunes)
+}
+
 // ServeHTTP handles incoming webhook requests.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Read body for signature validation
@@ -1530,15 +1681,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			h.logger.Warn("webhook rejected: request body too large",
-				"delivery_id", r.Header.Get(headerDeliveryID),
-				"event", r.Header.Get("X-GitHub-Event"),
+				"delivery_id", unverifiedHeaderForLog(r.Header.Get(headerDeliveryID)),
+				"event", unverifiedHeaderForLog(r.Header.Get("X-GitHub-Event")),
 				"limit_bytes", maxBytesErr.Limit)
 			h.writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return
 		}
 		h.logger.Warn("webhook rejected: failed to read request body",
-			"delivery_id", r.Header.Get(headerDeliveryID),
-			"event", r.Header.Get("X-GitHub-Event"),
+			"delivery_id", unverifiedHeaderForLog(r.Header.Get(headerDeliveryID)),
+			"event", unverifiedHeaderForLog(r.Header.Get("X-GitHub-Event")),
 			"error", err)
 		h.writeError(w, http.StatusBadRequest, "failed to read request body")
 		return
@@ -1546,17 +1697,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Resolve the signing App and verify HMAC. Failures here are recorded
 	// against an unattributed event so the rejection still shows up in the
-	// metrics counter with a clear status.
-	eventType := r.Header.Get("X-GitHub-Event")
+	// metrics counter with a clear status. Nothing proves where a rejected
+	// request came from, so its event header is folded to a known event type
+	// before it reaches the metrics and cut short before it reaches the log.
 	appName, appID, authStatus, ok := h.authenticateWebhook(r, body)
 	if !ok {
+		eventType := r.Header.Get("X-GitHub-Event")
 		h.logger.Warn("webhook rejected",
 			"auth_status", authStatus,
 			"app_name", appName,
 			"app_id", appID,
-			"delivery_id", r.Header.Get(headerDeliveryID),
-			"event", eventType)
-		metrics.RecordWebhookEvent(r.Context(), metricAppName(appName), eventType, "", "", authStatus)
+			"delivery_id", unverifiedHeaderForLog(r.Header.Get(headerDeliveryID)),
+			"event", unverifiedHeaderForLog(eventType))
+		metrics.RecordUnverifiedWebhookEvent(r.Context(), metricAppName(appName), eventType, authStatus)
 		h.writeError(w, http.StatusUnauthorized, "invalid webhook dispatch")
 		return
 	}
@@ -1569,6 +1722,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, body []byte, appName string, appID int64) {
 	eventType := r.Header.Get("X-GitHub-Event")
 	action, repo := webhookMetadata(body)
+	// The signature covers the body, not the headers, so a replayed body can
+	// arrive with any event or delivery header. Logs, traces, and the reply
+	// keep only the start of each.
+	logEvent := unverifiedHeaderForLog(eventType)
+	logDeliveryID := unverifiedHeaderForLog(r.Header.Get(headerDeliveryID))
 
 	// Cross-check that the App that signed the webhook is the App that
 	// owns this repository in config. A signed delivery for a repo owned
@@ -1600,8 +1758,8 @@ func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, bod
 			rejectionLog("webhook rejected: signing App does not own repo",
 				"app_name", appName,
 				"app_id", appID,
-				"delivery_id", r.Header.Get(headerDeliveryID),
-				"event", eventType,
+				"delivery_id", logDeliveryID,
+				"event", logEvent,
 				"action", action,
 				"repo", repo,
 				"error", err)
@@ -1614,7 +1772,7 @@ func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, bod
 	ctx, span := otel.Tracer("schemabot").Start(r.Context(), "webhook",
 		trace.WithAttributes(
 			attribute.String("app_name", appName),
-			attribute.String("event_type", eventType),
+			attribute.String("event_type", logEvent),
 			attribute.String("action", action),
 			attribute.String("repository", repo),
 		),
@@ -1623,8 +1781,8 @@ func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, bod
 
 	h.logger.Debug("webhook received",
 		"app_name", appName,
-		"delivery_id", r.Header.Get(headerDeliveryID),
-		"event", eventType,
+		"delivery_id", logDeliveryID,
+		"event", logEvent,
 		"action", action,
 		"repo", repo)
 
@@ -1643,8 +1801,8 @@ func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, bod
 		installationID, err := h.resolveRepoWebhookInstallation(ctx, repo)
 		if err != nil {
 			h.logger.Error("failed to resolve installation for repo-level webhook",
-				"repo", repo, "event", eventType, "action", action,
-				"delivery_id", r.Header.Get(headerDeliveryID), "error", err)
+				"repo", repo, "event", logEvent, "action", action,
+				"delivery_id", logDeliveryID, "error", err)
 			metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, repo, "installation_resolution_failed")
 			h.writeError(w, http.StatusInternalServerError, "failed to resolve installation for repository webhook")
 			return
@@ -1686,12 +1844,12 @@ func (h *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, bod
 		h.logger.Info("webhook ignored",
 			"reason", "unsupported_event_type",
 			"app_name", appName,
-			"delivery_id", r.Header.Get(headerDeliveryID),
-			"event", eventType,
+			"delivery_id", logDeliveryID,
+			"event", logEvent,
 			"action", action,
 			"repo", repo)
 		h.writeJSON(w, http.StatusOK, map[string]string{
-			"message": fmt.Sprintf("event type '%s' ignored", eventType),
+			"message": fmt.Sprintf("event type '%s' ignored", logEvent),
 		})
 		metrics.RecordWebhookEvent(ctx, metricApp, eventType, action, metricRepo, "ignored")
 	}

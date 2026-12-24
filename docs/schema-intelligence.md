@@ -112,6 +112,8 @@ are schema-directory placeholders, so both are rejected in `--namespace` and
 concrete, unreserved name, or that repeats, answers `400` and says what to
 change. When the deployment that serves the database cannot be reached, pull
 answers `503` with `error_code` `engine_unavailable`; retry after a short wait.
+`POST /api/plan` and `POST /api/apply` answer the same way. An apply refused
+this way was not attempted and nothing was recorded.
 
 A `400` from `POST /api/pull` carries `error_code` `invalid_request` when the
 request itself is wrong: a missing or conflicting `database`, `app`, or
@@ -1109,7 +1111,7 @@ Output excerpt:
 
 To recover: The rollback did not finish, so part of the change it was undoing is still in place.
 Fix the issue above, then make the schema files describe the schema you want and apply them.
-That apply plans again from the live schema and runs only what is not applied yet.
+That apply changes only what still differs from the schema files.
 ```
 
 <details>

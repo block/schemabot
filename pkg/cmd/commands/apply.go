@@ -256,15 +256,7 @@ func (cmd *ApplyCmd) run(ctx context.Context, g *Globals) error {
 			return fmt.Errorf("check lock: %w", err)
 		}
 		if existingLock != nil && existingLock.Owner != owner {
-			templates.WriteLockConflict(templates.LockConflictData{
-				Database:     cfg.Database,
-				DatabaseType: cfg.Type,
-				Owner:        existingLock.Owner,
-				Repository:   existingLock.Repository,
-				PullRequest:  existingLock.PullRequest,
-				CreatedAt:    existingLock.CreatedAt,
-			})
-			return fmt.Errorf("database is locked")
+			return refuseHeldLock(cfg.Database, cfg.Type, existingLock)
 		}
 		lockBefore = existingLock
 	}
@@ -374,31 +366,18 @@ func (cmd *ApplyCmd) run(ctx context.Context, g *Globals) error {
 		}
 
 		// Acquire the lock
+		// answered is the lock the server answered with: the lock taken, or,
+		// when another owner holds the database, that owner's lock.
+		var answered *client.LockInfo
 		err = withLoading("Acquiring database lock...", cmd.Output != OutputFormatJSON, func() error {
-			acquired, created, lockErr := client.AcquireLock(ep, cfg.Database, cfg.Type, owner, cmd.Repository, cmd.PullRequest)
-			lockCreated, lockID = created, acquiredLockID(acquired)
+			var created bool
+			var lockErr error
+			answered, created, lockErr = client.AcquireLock(ep, cfg.Database, cfg.Type, owner, cmd.Repository, cmd.PullRequest)
+			lockCreated, lockID = created, acquiredLockID(answered)
 			return lockErr
 		})
 		if errors.Is(err, client.ErrLockHeld) {
-			// Lock is held by someone else - show conflict message
-			var existingLock *client.LockInfo
-			getErr := withLoading("Checking database lock...", cmd.Output != OutputFormatJSON, func() error {
-				var lockErr error
-				existingLock, lockErr = client.GetLock(ep, cfg.Database, cfg.Type)
-				return lockErr
-			})
-			if getErr != nil || existingLock == nil {
-				return fmt.Errorf("database is locked by another user")
-			}
-			templates.WriteLockConflict(templates.LockConflictData{
-				Database:     cfg.Database,
-				DatabaseType: cfg.Type,
-				Owner:        existingLock.Owner,
-				Repository:   existingLock.Repository,
-				PullRequest:  existingLock.PullRequest,
-				CreatedAt:    existingLock.CreatedAt,
-			})
-			return fmt.Errorf("database is locked")
+			return refuseHeldLock(cfg.Database, cfg.Type, answered)
 		}
 		if client.ServerMayHaveActed(err) {
 			return reportUnansweredLockAcquire(ep, cfg.Database, cfg.Type, owner, lockBefore, cmd.Output != OutputFormatJSON, err)
@@ -541,6 +520,24 @@ func acquiredLockID(lock *client.LockInfo) int64 {
 		return 0
 	}
 	return lock.ID
+}
+
+// refuseHeldLock refuses an apply or rollback because another owner holds the
+// database lock. It shows who holds it, when held names the lock, and returns
+// the refusal, which carries that lock for JSON output.
+func refuseHeldLock(database, dbType string, held *client.LockInfo) error {
+	if held == nil {
+		return &DatabaseLockedError{Database: database}
+	}
+	templates.WriteLockConflict(templates.LockConflictData{
+		Database:     database,
+		DatabaseType: dbType,
+		Owner:        held.Owner,
+		Repository:   held.Repository,
+		PullRequest:  held.PullRequest,
+		CreatedAt:    held.CreatedAt,
+	})
+	return &DatabaseLockedError{Database: database, Lock: held}
 }
 
 // lockKeptReason says why --yield kept the lock for an apply that
@@ -853,7 +850,7 @@ func watchAfterCutover(poller *progressPoller, before *apitypes.ProgressResponse
 		// A cutover the apply refused puts it back to waiting for cutover
 		// with the request marked failed, so the watch ends with the reason.
 		if req := watch.refusal(result); req != nil && state.IsState(curState, state.Apply.WaitingForCutover) {
-			return cutoverDidNotRun(req.ErrorMessage, controlCommandFor("cutover", poller, result))
+			return failedCutoverRequest(req.ErrorMessage, controlCommandFor("cutover", poller, result))
 		}
 
 		// Under an ordered cutover policy each cutover runs one deployment's,
@@ -883,14 +880,23 @@ func watchAfterCutover(poller *progressPoller, before *apitypes.ProgressResponse
 	}
 }
 
-// cutoverDidNotRun is the error of a cutover the apply refused. The reason is
-// the server's own wording of why, so its control runes are removed.
-func cutoverDidNotRun(reason, retryCommand string) error {
-	text := "cutover did not run"
-	if reason = strings.TrimRight(ui.TerminalSafeLine(reason), ". "); reason != "" {
-		text += ": " + reason
-	}
+// failedCutoverRequest is the error of a cutover request the apply failed. The
+// reason is the server's own wording of why, so its control runes are removed.
+func failedCutoverRequest(reason, retryCommand string) error {
+	text := cutoverRequestFailed("cutover request failed", ui.TerminalSafeLine(reason))
 	return authored(fmt.Sprintf("%s. To try again, run '%s'", text, retryCommand), errors.New(text))
+}
+
+// cutoverRequestFailed joins a lead-in to the reason a cutover request failed.
+// The lead-in claims only that the request failed, because a refusal is not
+// the only reason: a cutover whose outcome SchemaBot could not confirm also
+// fails its request, and that cutover may have run. A refusal's reason already
+// says the cutover did not run.
+func cutoverRequestFailed(leadIn, reason string) string {
+	if reason = strings.TrimRight(reason, ". "); reason != "" {
+		return leadIn + ": " + reason
+	}
+	return leadIn
 }
 
 // finishAfterCutover renders the outcome of an apply that reached a terminal

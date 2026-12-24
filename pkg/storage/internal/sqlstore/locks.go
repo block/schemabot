@@ -602,10 +602,11 @@ func (s *lockStore) ReleaseIfPendingPlanID(ctx context.Context, database, dbType
 // decision is made under the lock row's lock, so a rollback-confirm that stores
 // its apply from the plan either commits first and makes this refuse with
 // ErrRollbackPlanAlreadyApplied, or waits and then finds the lock gone. A
-// mismatched owner or pin is a no-op, as for ReleaseIfPendingPlanID.
-func (s *lockStore) ReleaseUnconsumedRollbackPin(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error) {
-	op := fmt.Sprintf("release unconsumed rollback pin %s on lock %s/%s owner=%s", pendingPlanID, database, dbType, owner)
-	return s.withdrawUnconsumedRollbackPin(ctx, op, database, dbType, owner, pendingPlanID, releaseRollbackPinLock)
+// mismatched owner or pin is a no-op, as for ReleaseIfPendingPlanID. A non-nil
+// lease also requires the webhook delivery to still carry its lease token.
+func (s *lockStore) ReleaseUnconsumedRollbackPin(ctx context.Context, observed *storage.Lock, lease *storage.WebhookEventLease) (bool, error) {
+	op := fmt.Sprintf("release unconsumed rollback pin %s on lock %s/%s owner=%s", observed.PendingPlanID, observed.DatabaseName, observed.DatabaseType, observed.Owner)
+	return s.withdrawUnconsumedRollbackPin(ctx, op, observed, lease, releaseRollbackPinLock)
 }
 
 // releaseRollbackPinLock is ReleaseUnconsumedRollbackPin's write: it deletes
@@ -639,17 +640,19 @@ func clearRollbackPin(ctx context.Context, tx *rebindTx, lockID int64) error {
 // under the lock row's lock as in ReleaseUnconsumedRollbackPin. Any other
 // pending plan is cleared in one statement whose WHERE clause requires a
 // non-empty pending plan that differs from the cleared value, so a matched row
-// always changes and RowsAffected is unambiguous.
-func (s *lockStore) ClearPendingPlanID(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error) {
+// always changes and RowsAffected is unambiguous. A rollback pin's withdrawal
+// is also conditional on a non-nil lease, as for ReleaseUnconsumedRollbackPin.
+func (s *lockStore) ClearPendingPlanID(ctx context.Context, observed *storage.Lock, lease *storage.WebhookEventLease) (bool, error) {
+	pendingPlanID, owner := observed.PendingPlanID, observed.Owner
 	if pendingPlanID == "" {
 		return false, nil
 	}
 	if strings.HasPrefix(pendingPlanID, storage.RollbackPendingPlanPrefix) {
-		op := fmt.Sprintf("clear unconsumed rollback pin %s on lock %s/%s owner=%s", pendingPlanID, database, dbType, owner)
-		return s.withdrawUnconsumedRollbackPin(ctx, op, database, dbType, owner, pendingPlanID, clearRollbackPin)
+		op := fmt.Sprintf("clear unconsumed rollback pin %s on lock %s/%s owner=%s", pendingPlanID, observed.DatabaseName, observed.DatabaseType, owner)
+		return s.withdrawUnconsumedRollbackPin(ctx, op, observed, lease, clearRollbackPin)
 	}
-	database = storage.CanonicalKey(database)
-	dbType = storage.CanonicalKey(dbType)
+	database := storage.CanonicalKey(observed.DatabaseName)
+	dbType := storage.CanonicalKey(observed.DatabaseType)
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE locks
 		SET pending_plan_id = '', disclosed_copy_discard = ?, disclosed_copies = NULL, updated_at = NOW()
@@ -665,11 +668,13 @@ func (s *lockStore) ClearPendingPlanID(ctx context.Context, database, dbType, ow
 	return rowsAffected > 0, nil
 }
 
-// withdrawUnconsumedRollbackPin runs write on the lock row that holds
-// pendingPlanID under owner, only while no apply was stored from the rollback
-// plan the pin names. It reports false, without writing, when no row matches
-// the owner and pin, and returns ErrRollbackPlanAlreadyApplied, wrapping the
-// apply that consumed the plan, when one exists.
+// withdrawUnconsumedRollbackPin runs write on the lock row that holds the
+// pending plan of the observed lock under its owner, only while no apply was
+// stored from the rollback plan the pin names. It reports false, without
+// writing, when no row matches the owner and pin, and returns
+// ErrRollbackPlanAlreadyApplied, wrapping the apply that consumed the plan,
+// when one exists. A non-nil lease must still be the lease token of its webhook
+// delivery, or it returns ErrWebhookEventLeaseLost without writing.
 //
 // The row is locked by its database key, the way an apply create's lock intent
 // check reaches it, before the applies are read. A create that locked the row
@@ -678,45 +683,32 @@ func (s *lockStore) ClearPendingPlanID(ctx context.Context, database, dbType, ow
 // nothing. The transaction reads committed, so the applies read after the lock
 // is granted include every apply committed while it waited. Further conditions
 // on the withdrawal belong in the row predicate and the checks below it.
-func (s *lockStore) withdrawUnconsumedRollbackPin(ctx context.Context, op, database, dbType, owner, pendingPlanID string,
-	write func(ctx context.Context, tx *rebindTx, lockID int64) error) (bool, error) {
-	database = storage.CanonicalKey(database)
-	dbType = storage.CanonicalKey(dbType)
-
+//
+// The delivery's lease is checked after the lock row is locked and held until
+// the commit, through the dialect's lease fence. A claim of the delivery that
+// committed first fails the check. A claim that runs while the withdrawal
+// holds the delivery row skips the delivery, since claims select with SKIP
+// LOCKED, and takes it on a later poll, after the withdrawal commits. A
+// delivery claimed since the caller's last heartbeat therefore never has its
+// pin taken back by the attempt it displaced.
+func (s *lockStore) withdrawUnconsumedRollbackPin(ctx context.Context, op string, observed *storage.Lock,
+	lease *storage.WebhookEventLease, write func(ctx context.Context, tx *rebindTx, lockID int64) error) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return false, fmt.Errorf("begin %s: %w", op, err)
 	}
 	defer rollbackTx(ctx, tx, op)
 
-	var lockID int64
-	err = tx.QueryRowContext(ctx, `
-		SELECT id FROM locks
-		WHERE database_name = ? AND database_type = ? AND `+s.dialect.BinaryEquals("owner")+` AND `+s.dialect.BinaryEquals("pending_plan_id")+`
-		FOR UPDATE
-	`, database, dbType, owner, pendingPlanID).Scan(&lockID)
+	lockID, err := s.lockPinnedRow(ctx, tx, op, observed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("lock row for %s: %w", op, err)
+		return false, err
 	}
 
-	planIdentifier := strings.TrimPrefix(pendingPlanID, storage.RollbackPendingPlanPrefix)
-	var consumer string
-	err = tx.QueryRowContext(ctx, `
-		SELECT a.apply_identifier
-		FROM applies a
-		JOIN plans p ON p.id = a.plan_id
-		WHERE p.plan_identifier = ?
-		ORDER BY a.id
-		LIMIT 1
-	`, planIdentifier).Scan(&consumer)
-	if err == nil {
-		return false, fmt.Errorf("%s: rollback plan %s already ran as apply %s: %w", op, planIdentifier, consumer, storage.ErrRollbackPlanAlreadyApplied)
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return false, fmt.Errorf("read applies from rollback plan for %s: %w", op, err)
+	if err := s.checkPinWithdrawable(ctx, tx, op, observed.PendingPlanID, lease); err != nil {
+		return false, err
 	}
 
 	if err := write(ctx, tx, lockID); err != nil {
@@ -726,6 +718,110 @@ func (s *lockStore) withdrawUnconsumedRollbackPin(ctx context.Context, op, datab
 		return false, fmt.Errorf("commit %s: %w", op, err)
 	}
 	return true, nil
+}
+
+// lockPinnedRow locks, and returns the ID of, the lock row that holds the
+// observed lock's pending plan under its owner. It returns sql.ErrNoRows when
+// no row does.
+func (s *lockStore) lockPinnedRow(ctx context.Context, tx *rebindTx, op string, observed *storage.Lock) (int64, error) {
+	var lockID int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT id FROM locks
+		WHERE database_name = ? AND database_type = ? AND `+s.dialect.BinaryEquals("owner")+` AND `+s.dialect.BinaryEquals("pending_plan_id")+`
+		FOR UPDATE
+	`, storage.CanonicalKey(observed.DatabaseName), storage.CanonicalKey(observed.DatabaseType), observed.Owner, observed.PendingPlanID).Scan(&lockID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if err != nil {
+		return 0, fmt.Errorf("lock row for %s: %w", op, err)
+	}
+	return lockID, nil
+}
+
+// checkPinWithdrawable refuses the withdrawal of the rollback pin
+// pendingPlanID unless the caller still holds its webhook delivery lease, when
+// it names one, and no apply was stored from the pinned plan. The lease check
+// comes first, so an attempt that lost the delivery reports that rather than
+// the plan having run.
+func (s *lockStore) checkPinWithdrawable(ctx context.Context, tx *rebindTx, op, pendingPlanID string, lease *storage.WebhookEventLease) error {
+	if lease != nil {
+		if err := s.holdWebhookEventLease(ctx, tx, lease, pendingPlanID); err != nil {
+			return fmt.Errorf("%s: %w", op, err)
+		}
+	}
+	return refuseConsumedRollbackPin(ctx, tx, op, pendingPlanID)
+}
+
+// deliveryRecordsPin locks the webhook delivery's row and reports whether it
+// records the plan the rollback pin pendingPlanID names. The locking read
+// waits for an in-flight write to the row, so a record whose answer was lost
+// is seen once it commits.
+func deliveryRecordsPin(ctx context.Context, tx *rebindTx, deliveryID int64, pendingPlanID string) (bool, error) {
+	var recorded sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT command_plan_id FROM webhook_events WHERE id = ? FOR UPDATE`, deliveryID).Scan(&recorded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read recorded plan of webhook event %d: %w", deliveryID, err)
+	}
+	return recorded.String == strings.TrimPrefix(pendingPlanID, storage.RollbackPendingPlanPrefix), nil
+}
+
+// refuseConsumedRollbackPin returns ErrRollbackPlanAlreadyApplied, naming the
+// apply, when an apply was stored from the rollback plan pendingPlanID pins.
+func refuseConsumedRollbackPin(ctx context.Context, tx *rebindTx, op, pendingPlanID string) error {
+	planIdentifier := strings.TrimPrefix(pendingPlanID, storage.RollbackPendingPlanPrefix)
+	var consumer string
+	err := tx.QueryRowContext(ctx, `
+		SELECT a.apply_identifier
+		FROM applies a
+		JOIN plans p ON p.id = a.plan_id
+		WHERE p.plan_identifier = ?
+		ORDER BY a.id
+		LIMIT 1
+	`, planIdentifier).Scan(&consumer)
+	if err == nil {
+		return fmt.Errorf("%s: rollback plan %s already ran as apply %s: %w", op, planIdentifier, consumer, storage.ErrRollbackPlanAlreadyApplied)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read applies from rollback plan for %s: %w", op, err)
+	}
+	return nil
+}
+
+// holdWebhookEventLease locks the webhook delivery's row while checking that it
+// still carries the lease token, so the check holds until tx ends. It returns
+// ErrWebhookEventLeaseLost when the delivery was claimed under another token or
+// no longer exists, except that a lease with RecordUncertain gives way only
+// when the delivery records the pin pendingPlanID names.
+func (s *lockStore) holdWebhookEventLease(ctx context.Context, tx *rebindTx, lease *storage.WebhookEventLease, pendingPlanID string) error {
+	if lease.Token == "" {
+		return errors.New("webhook event lease token is required")
+	}
+	var id int64
+	err := tx.QueryRowContext(ctx, `
+		SELECT w.id FROM webhook_events w
+		WHERE w.id = ? AND `+s.dialect.LeaseSourceFence("webhook_events", "w", "id", "lease_token"),
+		lease.ID, lease.Token).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		if !lease.RecordUncertain {
+			return fmt.Errorf("webhook event %d: %w", lease.ID, storage.ErrWebhookEventLeaseLost)
+		}
+		recorded, readErr := deliveryRecordsPin(ctx, tx, lease.ID, pendingPlanID)
+		if readErr != nil {
+			return readErr
+		}
+		if recorded {
+			return fmt.Errorf("webhook event %d records pin %s: %w", lease.ID, pendingPlanID, storage.ErrWebhookEventLeaseLost)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check lease of webhook event %d: %w", lease.ID, err)
+	}
+	return nil
 }
 
 // ForceRelease releases a lock regardless of owner (admin override).

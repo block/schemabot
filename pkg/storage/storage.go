@@ -257,24 +257,38 @@ type LockStore interface {
 
 	// ClearPendingPlanID withdraws a pending plan from a lock the owner keeps
 	// holding, only while both its owner and pending plan still match: the lock
-	// stays held with no pending plan and no disclosure record. It reports
+	// stays held with no pending plan and no disclosure record. The observed
+	// lock supplies the database, owner and pending plan, and nothing else is
+	// read from it. It reports
 	// whether it cleared the plan; a mismatch is a no-op so a newer intent
 	// pinned since stays intact. An empty pendingPlanID never matches. A
 	// rollback pin (RollbackPendingPlanPrefix) whose plan already produced an
 	// apply is not cleared: it returns false and ErrRollbackPlanAlreadyApplied,
 	// since that apply was created from the pin and later confirms find it
-	// through it (ST-2).
-	ClearPendingPlanID(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error)
+	// through it (ST-2). A non-nil lease also makes a rollback pin's
+	// withdrawal conditional on that webhook delivery lease, as for
+	// ReleaseUnconsumedRollbackPin; any other pending plan ignores it.
+	ClearPendingPlanID(ctx context.Context, observed *Lock, lease *WebhookEventLease) (bool, error)
 
 	// ReleaseUnconsumedRollbackPin releases a lock only while its owner and
 	// rollback pin (RollbackPendingPlanPrefix) still match and no apply was
-	// stored from the pinned plan. A mismatch is a no-op that reports false. A
+	// stored from the pinned plan. The observed lock supplies the database,
+	// owner and pin, and nothing else is read from it. A mismatch is a no-op
+	// that reports false. A
 	// plan that already produced an apply returns false and
 	// ErrRollbackPlanAlreadyApplied, naming the apply, and the lock stays held.
 	// The apply check and the release are decided under the lock row's lock, so a
 	// rollback-confirm storing its apply concurrently either commits first and
 	// the release refuses, or finds the lock gone.
-	ReleaseUnconsumedRollbackPin(ctx context.Context, database, dbType, owner, pendingPlanID string) (bool, error)
+	// A non-nil lease also makes the release conditional on that webhook
+	// delivery still carrying the lease token, decided in the same
+	// transaction and serialized against a claim of the delivery: a delivery
+	// another driver holds now returns false and ErrWebhookEventLeaseLost, and
+	// the lock stays held with its pin, since the driver that holds the
+	// delivery resumes from the pin. A lease with RecordUncertain keeps the pin
+	// that way only when the delivery records it, and otherwise the release
+	// goes ahead, since no attempt can find the pin.
+	ReleaseUnconsumedRollbackPin(ctx context.Context, observed *Lock, lease *WebhookEventLease) (bool, error)
 
 	// ForceRelease releases a lock regardless of owner (admin override).
 	// Used by `schemabot unlock` command and --force flag.
@@ -383,9 +397,23 @@ type CheckStore interface {
 	// hold the values stored.
 	BlockStaleStartedApply(ctx context.Context, check *Check, headSHA string) (bool, error)
 
+	// SettleRemovedSchemaWithNoOpPlan passes the row of an apply that settled
+	// after the pull request stopped changing its database, once a plan of
+	// the database at check.HeadSHA found the target matches what the pull
+	// request declares. It writes only while the row is still that block:
+	// completed with SchemaRemovedAfterApplyStartedBlockingReason, on
+	// check.HeadSHA, owned by applyID. Any other write that landed since the
+	// caller read the row wins, and an ordered plan older than the row's
+	// stored position is refused (MG-4). The settled row releases the apply's
+	// ownership and records no change, like a plan-only row the pull request
+	// no longer changes. Returns true when the row was settled.
+	SettleRemovedSchemaWithNoOpPlan(ctx context.Context, check *Check, applyID int64, order PlanOrder) (bool, error)
+
 	// MarkPlanPending inserts a blocking placeholder or invalidates a successful
 	// result before retrying a failed plan. Existing blocking state and apply
 	// ownership are preserved; only a replacement result may restore success.
+	// The placeholder's summary is check.ChangeSummary when it is set, and
+	// PlanPendingSummary otherwise.
 	MarkPlanPending(ctx context.Context, check *Check) error
 
 	// ClearAggregateBlock clears the blocking reason on stored aggregate check
@@ -1039,8 +1067,13 @@ type WebhookEventStore interface {
 	// reopenTerminalWebhookEvent), so this sweep is the automatic complement: it
 	// terminalizes rows nobody redelivered, emitting each as a durable failure
 	// (for metrics/alerting) and draining the stuck-processing gauge without
-	// operator action. Returns the number of rows terminated.
-	TerminateStuckProcessing(ctx context.Context, reason string) (int64, error)
+	// operator action. Returns exactly the rows this call terminated, as they
+	// were read just before the update, so the caller can answer a command that
+	// would otherwise never hear back. A row that another caller terminated or a
+	// redelivery reopened first is not returned, so one row is handed to one
+	// caller. When it fails part-way, the rows already terminated are returned
+	// together with the error.
+	TerminateStuckProcessing(ctx context.Context, reason string) ([]*WebhookEvent, error)
 
 	// DeleteTerminalOlderThan deletes at most limit rows that are in a terminal
 	// state (WebhookEventStatesTerminal) and were received more than age ago,
@@ -2707,6 +2740,15 @@ type ApplyOperationStore interface {
 	// write is guarded on the lease token and on the state the claim moved
 	// the row to; it reports false when either no longer matches.
 	ReturnUnstartedClaim(ctx context.Context, lease OperationLease, claimedFrom string) (bool, error)
+
+	// ResumeRetryClaim moves an operation a driver re-claimed out of
+	// failed_retryable to running, as its drive begins. failed_retryable says
+	// no driver is driving the operation, so a row that kept it under a live
+	// drive would show as retrying until the drive ended. The write is a
+	// compare-and-set on failed_retryable and the lease token; it reports
+	// false when either no longer matches, which includes an operation the
+	// claim already moved.
+	ResumeRetryClaim(ctx context.Context, lease OperationLease) (bool, error)
 
 	// ReleaseFinishedClaim hands back the lease on an operation whose drive has
 	// ended. A drive that finishes leaves its lease in place, so the row it

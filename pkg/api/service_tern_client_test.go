@@ -605,4 +605,5 @@ func TestTernClientResolutionPanicFailsTheRequest(t *testing.T) {
 	require.Error(t, result.err)
 	assert.Nil(t, result.client)
 	assert.Contains(t, result.err.Error(), "resolve tern client for orders/staging: panicked: nil config branch")
+	assert.ErrorIs(t, result.err, errTernClientPanicked, "a panic is marked so no caller answers it as retryable")
 }

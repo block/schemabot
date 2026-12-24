@@ -6,7 +6,7 @@ reports the tests. This is a public repo, so leave out internal names,
 hosts, environments, and incident details. Delete these comments and any
 section that does not apply, except Upgrade notes, which always stays. A
 change that weakens or removes an invariant says so above Why, before
-anything else. AGENTS.md (Git section) has the full rules.
+anything else. .agents/skills/pull-requests/SKILL.md has the full rules.
 -->
 
 ## Why

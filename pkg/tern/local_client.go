@@ -370,17 +370,17 @@ func NewLocalClient(cfg LocalConfig, stor storage.Storage, logger *slog.Logger) 
 	if cfg.Type != storage.DatabaseTypeMySQL && cfg.Type != storage.DatabaseTypeVitess && cfg.Type != storage.DatabaseTypePostgres {
 		factory, ok := cfg.EngineFactories[cfg.Type]
 		if !ok {
-			return nil, fmt.Errorf("no engine registered for database type %q", cfg.Type)
+			return nil, fmt.Errorf("%w %q", ErrEngineNotRegistered, cfg.Type)
 		}
 		if factory == nil {
-			return nil, fmt.Errorf("engine factory registered for database type %q is nil", cfg.Type)
+			return nil, fmt.Errorf("engine factory registered for database type %q is nil: %w", cfg.Type, ErrEngineNotRegistered)
 		}
 		eng, err := factory(cfg, logger)
 		if err != nil {
 			return nil, fmt.Errorf("build engine for database type %q: %w", cfg.Type, err)
 		}
 		if eng == nil {
-			return nil, fmt.Errorf("engine factory for database type %q returned a nil engine", cfg.Type)
+			return nil, fmt.Errorf("engine factory for database type %q returned a nil engine: %w", cfg.Type, ErrEngineNotRegistered)
 		}
 		customEngine = eng
 	}
