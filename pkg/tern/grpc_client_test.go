@@ -5680,10 +5680,22 @@ func TestApplyStateFromRemoteProgress(t *testing.T) {
 			expected:    state.Apply.Stopped,
 		},
 		{
-			name:        "stored retryable failure blocks active progress",
+			name:        "active progress replaces a pre-claim retryable snapshot",
 			storedState: state.Apply.FailedRetryable,
 			remoteState: state.Apply.Running,
-			expected:    state.Apply.FailedRetryable,
+			expected:    state.Apply.Running,
+		},
+		{
+			name:        "a pre-claim retryable snapshot does not rewind a later active phase",
+			storedState: state.Apply.FailedRetryable,
+			remoteState: state.Apply.Pending,
+			expected:    state.Apply.Running,
+		},
+		{
+			name:        "a pre-claim retryable snapshot advances with the data plane",
+			storedState: state.Apply.FailedRetryable,
+			remoteState: state.Apply.WaitingForCutover,
+			expected:    state.Apply.WaitingForCutover,
 		},
 		{
 			name:        "remote retryable pause keeps stored active state",

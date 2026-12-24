@@ -1324,6 +1324,23 @@ dialects by the storage parity suite (`pkg/storage/storagetest/ended_operation_a
 drive tail leaves SchemaBot's stop pending for the settle (`completeLandedStopForHeldOpenApply`,
 `pkg/api/operator.go`).
 
+### ST-12: Paused for retry means no driver is driving it
+
+`failed_retryable` is stored on an apply or an operation only while no driver drives it. A drive
+that re-claims paused work moves it out of the pause before the work runs again, and a drive that
+polls an active data plane never writes the pause back from the copy it claimed. A pause the data
+plane reports during the drive shows on the task rows, and the apply or operation returns to
+`failed_retryable` only when the drive stops for a retry. *Breaks if violated:* the
+apply reads as retrying for as long as its drive runs, and a leased row reads as claimable.
+*Enforced:* the apply claim (`transitionClaimToState`, `pkg/storage/internal/sqlstore/applies.go`),
+the redispatch claim (`moveRedispatchToRunning`, `pkg/storage/internal/sqlstore/apply_operations.go`),
+the operator's move of every other re-claimed operation as its drive begins (`resumeRetryClaim`,
+`pkg/api/operator.go`), and the remote progress resolver, which reads a claimed pause as running
+(`applyStateFromRemoteProgress`, `pkg/tern/grpc_client.go`). Pinned across the claim paths by
+`TestOperator_ReclaimedRetryableWorkIsRunningWhenItsDriveBegins`, and per engine by
+`TestGRPCClient_ReclaimedRetryableApplyShowsRunningAfterOnePoll` and
+`TestResumeApplyWithTasks_ReclaimedRetryStaysRunningWhileTheEngineRuns`.
+
 ## Ownership and leases (OW)
 
 ### OW-1: Every drive runs under a claim

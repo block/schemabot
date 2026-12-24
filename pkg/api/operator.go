@@ -1420,7 +1420,7 @@ func (s *Service) recoverSingleApplyOperation(ctx context.Context, driverID int,
 	// re-plan, a task transition — rather than as the claim race it is. Confirm
 	// the operation lease survived the gap and hand the parent back when it did
 	// not, so the peer holding it drives instead.
-	if verdict := s.recheckOperationLease(ctx, driverID, op, opLease); verdict != operationLeaseHeld {
+	if verdict := s.holdOperationForDrive(ctx, driverID, op, opLease); verdict != operationLeaseHeld {
 		s.releaseParentApplyClaim(ctx, driverID, apply, op)
 		// An unproven lease is still this driver's: storage could not answer,
 		// but nothing showed the lease gone. Hand it back rather than sit on a
@@ -1862,14 +1862,9 @@ func (s *Service) driveClaimedMultiOperation(ctx context.Context, driverID int, 
 		return claimSpent
 	}
 
-	// Move the parent pending→running via the projection CAS before the drive.
-	// The claim already set this operation running, so the projection reflects an
-	// in-flight rollout; the driver no longer writes the parent running for
-	// multi-op, so without this the parent would linger pending during a long
-	// drive. The op lease authorizes the derived-state CAS.
-	preDrive, err := s.updateApplyStateFromOperations(operationLeaseCtx, driverID, apply, allowLeaseScopedFailedReopen)
+	preDrive, err := s.projectParentBeforeOperationDrive(operationLeaseCtx, driverID, op, apply)
 	if err != nil {
-		s.logger.Error("operator: failed to project parent running before operation drive; operation will not be driven",
+		s.logger.Error("operator: failed to prepare the parent apply for the operation drive. Operation will not be driven",
 			append(apply.LogAttrs(),
 				"driver", driverID, "apply_operation_id", op.ID,
 				"operation_deployment", op.Deployment, "error", err)...)
@@ -2966,8 +2961,10 @@ type operationLeaseVerdict int
 const (
 	// operationLeaseHeld: the row still carries this drive's token.
 	operationLeaseHeld operationLeaseVerdict = iota
-	// operationLeaseUnproven: storage could not answer. Nothing showed the lease
-	// gone, so this driver still holds it and owes a release.
+	// operationLeaseUnproven: this driver still holds the lease, or nothing
+	// showed it gone, but will not drive under it: storage could not answer, or
+	// the row still carries this driver's token in a state it cannot drive. It
+	// owes a release.
 	operationLeaseUnproven
 	// operationLeaseLost: a successful read showed the lease is no longer this
 	// driver's — the row is gone, a peer rotated the token onto itself, or a
@@ -3024,6 +3021,95 @@ func (s *Service) recheckOperationLease(ctx context.Context, driverID int, op *s
 		return operationLeaseLost
 	}
 	return operationLeaseHeld
+}
+
+// holdOperationForDrive confirms a parent-lease drive still holds the
+// operation lease after its parent claim, and then moves a re-claimed retry
+// out of its pause (resumeRetryClaim).
+func (s *Service) holdOperationForDrive(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) operationLeaseVerdict {
+	if verdict := s.recheckOperationLease(ctx, driverID, op, opLease); verdict != operationLeaseHeld {
+		return verdict
+	}
+	return s.resumeRetryClaim(ctx, driverID, op, opLease)
+}
+
+// projectParentBeforeOperationDrive readies a rollout's parent for an
+// operation drive. A retry the claim re-leased for crash recovery leaves its
+// pause first (resumeRetryClaim), so the projection derives the parent from
+// work that is being driven. The projection then moves the parent
+// pending→running: the claim already set this operation running, and the
+// driver no longer writes the parent running for multi-op, so without it the
+// parent would linger pending during a long drive. The op lease authorizes the
+// derived-state CAS.
+func (s *Service) projectParentBeforeOperationDrive(ctx context.Context, driverID int, op *storage.ApplyOperation, apply *storage.Apply) (applyProjectionResult, error) {
+	opLease := op.Lease()
+	switch s.resumeRetryClaim(ctx, driverID, op, opLease) {
+	case operationLeaseHeld:
+		return s.updateApplyStateFromOperations(ctx, driverID, apply, allowLeaseScopedFailedReopen)
+	case operationLeaseUnproven:
+		s.releaseOperationClaimBeforeDrive(ctx, driverID, op, opLease)
+		return applyProjectionResult{}, fmt.Errorf("move re-claimed retry apply_operation %d to running", op.ID)
+	default:
+		return applyProjectionResult{}, fmt.Errorf("re-claimed retry apply_operation %d moved on before its drive: %w", op.ID, storage.ErrApplyLeaseLost)
+	}
+}
+
+// resumeRetryClaim moves a claimed operation out of failed_retryable as its
+// drive begins (ST-12). A redispatch claim already moved it. A retry driven
+// under its parent's lease, or one re-leased after its driver crashed, comes
+// to the drive still failed_retryable, and would show as retrying for as long
+// as the drive runs. The verdict says whether the driver may drive it, and
+// whether it owes a release when it may not (retryClaimMissVerdict).
+func (s *Service) resumeRetryClaim(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) operationLeaseVerdict {
+	if !state.IsState(op.State, state.ApplyOperation.FailedRetryable) {
+		return operationLeaseHeld
+	}
+	moved, err := s.storage.ApplyOperations().ResumeRetryClaim(ctx, opLease)
+	if err != nil {
+		s.logClaimFailure(ctx, "operator: failed to move the re-claimed retryable operation to running. Operation will not be driven", "retry_claim_resume_error",
+			append(op.LogAttrs(), "driver", driverID, "error", err)...)
+		return operationLeaseUnproven
+	}
+	if !moved {
+		return s.retryClaimMissVerdict(ctx, driverID, op, opLease)
+	}
+	s.logger.Info("operator: re-claimed retryable operation is running again",
+		append(op.LogAttrs(), "driver", driverID)...)
+	op.State = state.ApplyOperation.Running
+	op.ErrorMessage = ""
+	op.CompletedAt = nil
+	return operationLeaseHeld
+}
+
+// retryClaimMissVerdict names why the move out of failed_retryable missed. The
+// compare-and-set is fenced on both the lease token and the state, so the row
+// is re-read to tell the two apart. When the lease moved, a peer has the row
+// and there is nothing to hand back. When the row left failed_retryable while
+// this driver still holds the lease, no peer can claim it until the lease goes
+// stale, so the driver owes a release.
+func (s *Service) retryClaimMissVerdict(ctx context.Context, driverID int, op *storage.ApplyOperation, opLease storage.OperationLease) operationLeaseVerdict {
+	current, err := s.storage.ApplyOperations().Get(ctx, op.ID)
+	if err != nil {
+		s.logClaimFailure(ctx, "operator: the re-claimed retryable operation did not move to running, and re-reading it failed. Operation will not be driven", "retry_claim_reread_error",
+			append(op.LogAttrs(), "driver", driverID, "error", err)...)
+		return operationLeaseUnproven
+	}
+	if current == nil {
+		s.logger.Error("operator: the re-claimed retryable operation disappeared before its drive began. Operation will not be driven",
+			append(op.LogAttrs(), "driver", driverID)...)
+		metrics.RecordOperatorClaimFailure(ctx, "retry_claim_missing")
+		return operationLeaseLost
+	}
+	if current.LeaseToken != opLease.Token {
+		s.logger.Warn("operator: a peer took or released the re-claimed retryable operation's lease before its drive began. Operation will not be driven",
+			append(op.LogAttrs(), "driver", driverID, "current_lease_owner", current.LeaseOwner)...)
+		metrics.RecordOperatorClaimFailure(ctx, "retry_claim_lease_moved")
+		return operationLeaseLost
+	}
+	s.logger.Warn("operator: the re-claimed retryable operation left failed_retryable before its drive began. This driver hands back its lease and does not drive it",
+		append(op.LogAttrs(), "driver", driverID, "operation_state", current.State)...)
+	metrics.RecordOperatorClaimFailure(ctx, "retry_claim_state_moved")
+	return operationLeaseUnproven
 }
 
 // releaseOperationClaimBeforeDrive hands back an operation lease this driver
