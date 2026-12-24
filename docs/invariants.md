@@ -1943,8 +1943,16 @@ nothing, so the stopped apply does not hold the database against that new apply.
 resumes every member. *Breaks if violated:* a start the operator sent to resume a change quietly
 copies the table again from the beginning, at the full cost of a new apply, under an apply that
 reads as resumed. *Enforced:* `ExecuteStart` in `pkg/api/control_handlers.go`, which checks the
-stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and
-`TestStartAfterCheckpointExpiredIsRefused` in `pkg/api`.
+stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and the claim
+checkpoint in the same file, which checks them again when a driver claims a start that waited past
+the deadline, fails the start with the same reply, and leaves the operation stopped. A claim the
+checkpoint cannot decide, and a rollout member whose shared start another member's driver failed,
+goes back to stopped undriven. A driver that dies between its claim and the check leaves the
+operation resuming, and the next claim recovers it as started work without the check.
+`TestStartAfterCheckpointExpiredIsRefused`,
+`TestClaimedStartIsRefusedWhenTheResumeWindowClosedWhileItWaited`,
+`TestClaimCheckpointThatCannotDecideReturnsTheClaimToStopped` and
+`TestSecondClaimOfAFailedStartIsNotDriven` in `pkg/api`.
 
 ## Operator surfaces (UX)
 
