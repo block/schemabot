@@ -113,9 +113,10 @@ func TestE2EReplanDDLDriftWithGainedDropAsksForUnsafeConsentAgain(t *testing.T) 
 		DatabaseName: dbName, DatabaseType: "mysql", Owner: "octocat/hello-world#1",
 		Repository: "octocat/hello-world", PullRequest: 1, PendingPlanID: planResp.PlanID,
 	}))
-	f.handler.executeApply(t.Context(), installClient, "octocat/hello-world", 1, schemaResult, nil, "staging", 1, "testuser",
+	_, _, answerErr := f.handler.executeApply(t.Context(), installClient, "octocat/hello-world", 1, schemaResult, nil, "staging", 1, "testuser",
 		CommandResult{Action: action.Apply, Environment: "staging", Found: true, IsMention: true, AllowUnsafe: true},
 		startedFrom, startedFrom, planResp.PlanID, nil, nil)
+	require.NoError(t, answerErr)
 
 	body := awaitCommentContaining(t, f.result, "Confirmation required")
 	assert.Contains(t, body, "Schema changes differ from the plan this apply was started from")

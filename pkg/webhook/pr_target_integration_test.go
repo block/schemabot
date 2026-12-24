@@ -155,7 +155,8 @@ func TestRetargetedCommandPreservesConfirmationBeforePlanResponses(t *testing.T)
 				disclosed, err := svc.Storage().Plans().Get(t.Context(), planID)
 				require.NoError(t, err)
 				fixture.BaseRef.Store(new("parent"))
-				h.executeApply(t.Context(), ic, "octocat/hello-world", 1, schema, nil, "staging", 12345, "alice", CommandResult{}, nil, disclosed, planID, nil, nil)
+				_, _, answerErr := h.executeApply(t.Context(), ic, "octocat/hello-world", 1, schema, nil, "staging", 12345, "alice", CommandResult{}, nil, disclosed, planID, nil, nil)
+				require.NoError(t, answerErr)
 			}
 
 			body := requireComment(t, fixture.comments, "excluded target rejection")

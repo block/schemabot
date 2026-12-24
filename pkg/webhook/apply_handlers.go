@@ -713,11 +713,12 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// cancelled before the dispatch leaves the answer to the re-drive, which
 	// finds no apply stored against the pin and posts the pending
 	// confirmation.
-	if h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, storedPlan, storedPlan, planResp.PlanID, disclosed, autoComment) {
+	interrupted, retry, answerErr := h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, storedPlan, storedPlan, planResp.PlanID, disclosed, autoComment)
+	if interrupted {
 		return true, fmt.Errorf("apply command %s#%d database %s environment %s: run cancelled while the apply was dispatched: %w",
 			repo, pr, database, environment, context.Cause(parent))
 	}
-	return false, nil
+	return retry, answerErr
 }
 
 // gatedApply is a planned PR apply on its way to the lock: who asked for it
@@ -901,7 +902,10 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 // the run was cancelled before the apply was dispatched: then it posted no
 // failure comment and the core reports retry=true, because the re-drive gives
 // the command's answer. A cancel that lands after the apply was stored leaves
-// the outcome terminal, so the stored apply is not re-driven.
+// the outcome terminal, so the stored apply is not re-driven. An answer that
+// executeApply stops on before the apply is dispatched, and that GitHub failed
+// to take, keeps the durable delivery retryable (AV-7): the re-run reaches the
+// same answer, because the pin stays on the lock.
 //
 // The core logs each failure at its site, so the request path can discard
 // the result without losing observability.
@@ -1058,11 +1062,12 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	// the operator confirmed, so confirming again runs it (OW-13).
 	result.LockFound = existingLock
 
-	if h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, nil, storedPlan, existingLock.PendingPlanID, disclosedCopies, nil) {
+	interrupted, retry, answerErr := h.executeApply(ctx, client, repo, pr, schemaResult, sharedSchemaPeers, environment, installationID, requestedBy, result, nil, storedPlan, existingLock.PendingPlanID, disclosedCopies, nil)
+	if interrupted {
 		return true, fmt.Errorf("apply-confirm command %s#%d database %s environment %s: run cancelled while the apply was dispatched: %w",
 			repo, pr, database, environment, context.Cause(parent))
 	}
-	return false, nil
+	return retry, answerErr
 }
 
 // disclosureDescribesThisApply returns the consent recorded on the pending
