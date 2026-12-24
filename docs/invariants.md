@@ -337,7 +337,10 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsumedRollbackPin`,
 `pkg/storage/internal/sqlstore/locks.go`; `resumeApplyCommand`,
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
-`ApplyStore.GetByLockAndPendingPlan`).
+`ApplyStore.GetByLockAndPendingPlan`). An environment-order block is recorded on its row before
+it is posted (`postPriorEnvBlock`, `pkg/webhook/check_prior_env.go`), and a retry posts the
+recorded answer instead of running the command again (`runDurableCommandCore`,
+`pkg/webhook/issue_comment.go`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
 

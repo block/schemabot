@@ -752,7 +752,9 @@ var errAnswerNotPosted = errors.New("the command's answer was not posted to the 
 // the post can finish it while another pod re-drives; either way the PR shows
 // the answer twice. The re-drive also runs the command again rather than
 // replaying the first answer, so it answers with what the command decides on
-// that attempt.
+// that attempt, unless the command recorded its answer on the delivery with
+// RecordCommandAnswer before posting it: runDurableCommandCore then posts the
+// recorded answer without running the command.
 func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, result CommandResult, body string) (retry bool, err error) {
 	postErr := h.postCommentReportingError(repo, pr, installationID, body)
 	if postErr == nil {
@@ -1257,7 +1259,7 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 		// have drifted apart; fail the delivery rather than call a nil core.
 		return false, fmt.Errorf("durable issue_comment delivery %s has no command core for %q", event.DeliveryID, result.Action)
 	}
-	coreRetry, coreErr := core(ctx, h, durableCommand{
+	coreRetry, coreErr := h.runDurableCommandCore(ctx, core, durableCommand{
 		receivedAt:     event.ReceivedAt,
 		repo:           repo,
 		pr:             pr,
@@ -1276,6 +1278,22 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 		return true, fmt.Errorf("durable issue_comment delivery %s run cancelled during %s command: %w", event.DeliveryID, result.Action, ctxErr)
 	}
 	return coreRetry, nil
+}
+
+// runDurableCommandCore runs the command core for a claimed delivery, unless
+// an earlier attempt at the delivery recorded the command's terminal answer.
+// That attempt decided the answer and GitHub then failed to take it, so this
+// attempt posts the recorded answer as it is instead of running the command
+// again: a command whose answer depends on state that has changed since, such
+// as an environment-order block once the prior environment is clean, would
+// otherwise go ahead with what it refused.
+func (h *Handler) runDurableCommandCore(ctx context.Context, core issueCommentCommandCore, c durableCommand) (bool, error) {
+	if answer := c.result.Delivery.CommandAnswer; answer != "" {
+		h.logger.Info("posting the answer an earlier attempt at this delivery recorded, instead of running the command again",
+			"repo", c.repo, "pr", c.pr, "command", c.result.Action, "delivery_id", c.result.DeliveryID)
+		return h.postTerminalAnswer(c.repo, c.pr, c.installationID, c.result, answer)
+	}
+	return core(ctx, h, c)
 }
 
 // durableIssueCommentCommand identifies the command and PR destination in a

@@ -199,9 +199,15 @@ func TestWebhookReconcilerAnswersSweptCommandByItsRecordedProgress(t *testing.T)
 	tests := []struct {
 		name     string
 		progress *storage.WebhookCommandProgress
+		answer   string
 		applies  []*storage.Apply
 		want     string
 	}{
+		{
+			name:   "an environment-order block recorded before its post",
+			answer: "Apply Blocked: staging must finish first",
+			want:   "Apply Blocked: staging must finish first",
+		},
 		{
 			name:     "an automatic apply announced on the PR whose apply was never created",
 			progress: &storage.WebhookCommandProgress{WebhookCommandPlan: pin, CommentPostingAt: &at, CommentPostedAt: &at, CommentID: 42, CommentKind: storage.WebhookCommandCommentAutomaticApply},
@@ -242,6 +248,7 @@ func TestWebhookReconcilerAnswersSweptCommandByItsRecordedProgress(t *testing.T)
 			store := newRecordingWebhookEventStore()
 			event := stuckIssueCommentEvent("delivery-swept", "schemabot apply -e staging")
 			event.CommandProgress = tt.progress
+			event.CommandAnswer = tt.answer
 			_, err := store.Create(t.Context(), event)
 			require.NoError(t, err)
 			h, capture := newSweepAnswerHandler(t, store, tt.applies)
@@ -255,9 +262,12 @@ func TestWebhookReconcilerAnswersSweptCommandByItsRecordedProgress(t *testing.T)
 			}
 			require.Len(t, bodies, 1)
 			assert.Contains(t, bodies[0], tt.want)
-			if tt.want == sweptApplyNeverStartedMessage {
+			switch tt.want {
+			case tt.answer:
+				assert.Equal(t, tt.answer, bodies[0], "the recorded answer is posted as it is")
+			case sweptApplyNeverStartedMessage:
 				assert.Contains(t, bodies[0], "Apply Failed")
-			} else {
+			default:
 				assert.Contains(t, bodies[0], "Apply Outcome Unknown")
 			}
 		})
