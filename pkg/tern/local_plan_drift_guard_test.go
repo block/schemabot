@@ -364,6 +364,80 @@ func TestShardDispatchWithADeclaredEmptyNamespaceIsReplanned(t *testing.T) {
 	})
 }
 
+// A shard dispatch's drift re-plan asks the engine for the dispatch's shard
+// alone, on the path that materializes the plan and on the path that attaches
+// to a stored one. A sharded database fans one apply out into a dispatch per
+// shard, so a whole-database re-plan on each would read every shard once per
+// shard while the apply attaches. A whole-deployment dispatch still plans
+// every shard.
+func TestDriftGuard_ShardDispatchReplansOnlyItsShard(t *testing.T) {
+	capturing := func(result *engine.PlanResult, asked *[][]string) fakePlanEngine {
+		return fakePlanEngine{planFn: func(_ context.Context, req *engine.PlanRequest) (*engine.PlanResult, error) {
+			*asked = append(*asked, req.Shards)
+			return result, nil
+		}}
+	}
+
+	t.Run("materialized plan", func(t *testing.T) {
+		var asked [][]string
+		store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 8}
+		c := newPlanMaterializeClientWithPlan(store, nil)
+		c.config.Type = storage.DatabaseTypeVitess
+		c.planetscaleEngine = capturing(alterUsersEmailShardPlan("-80"), &asked)
+
+		_, _, err := c.planForApplyRequest(t.Context(), alterUsersEmailDispatch("plan_shard_scope", "-80"))
+
+		require.NoError(t, err)
+		assert.Equal(t, [][]string{{"-80"}}, asked)
+	})
+
+	t.Run("stored plan", func(t *testing.T) {
+		var asked [][]string
+		c := newPlanMaterializeClientWithPlan(&fakePlanStore{}, nil)
+		c.config.Type = storage.DatabaseTypeVitess
+		c.planetscaleEngine = capturing(alterUsersEmailShardPlan("80-"), &asked)
+		req := alterUsersEmailDispatch("plan_shard_scope_stored", "80-")
+		plan := &storage.Plan{ID: 36, PlanIdentifier: "plan_shard_scope_stored", Namespaces: map[string]*storage.NamespacePlanData{"testapp": {Tables: []storage.TableChange{
+			{Namespace: "testapp", Table: "users", Operation: "alter", DDL: "ALTER TABLE `users` ADD COLUMN `email` varchar(255)"},
+		}}}}
+		scope, err := c.dispatchScopeForApply(plan, req)
+		require.NoError(t, err)
+
+		require.NoError(t, c.verifyShardDispatchAgainstLiveSchema(t.Context(), req, &scope))
+		assert.Equal(t, [][]string{{"80-"}}, asked)
+	})
+
+	t.Run("whole deployment", func(t *testing.T) {
+		var asked [][]string
+		store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 5}
+		c := newPlanMaterializeClientWithPlan(store, nil)
+		c.config.Type = storage.DatabaseTypeVitess
+		c.planetscaleEngine = capturing(alterUsersEmailPlan(), &asked)
+
+		_, _, err := c.planForApplyRequest(t.Context(), alterUsersEmailDispatch("plan_whole_deployment"))
+
+		require.NoError(t, err)
+		require.Len(t, asked, 1)
+		assert.Empty(t, asked[0], "a whole-deployment dispatch plans every shard")
+	})
+}
+
+// A shard dispatch is judged by its own shard even when the engine ignores the
+// shard scope and returns every shard: the comparison still selects the
+// dispatch's shard, so another shard's change neither satisfies nor fails it.
+func TestDriftGuard_ShardScopeIgnoredByTheEngineStillComparesTheShard(t *testing.T) {
+	store := &fakePlanStore{getFn: func(string) (*storage.Plan, error) { return nil, nil }, createID: 8}
+	allShards := alterUsersEmailShardPlan("-80")
+	allShards.Changes = append(allShards.Changes, alterUsersEmailShardPlan("80-").Changes...)
+	c := newPlanMaterializeClientWithPlan(store, allShards)
+
+	got, _, err := c.planForApplyRequest(t.Context(), alterUsersEmailDispatch("plan_shard_scope_ignored", "-80"))
+
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, int64(8), got.ID)
+}
+
 // A shard-scoped apply whose reviewed DDL targets one shard but whose live
 // re-plan only needs the change on a different shard fails closed: the targeted
 // shard has drifted from the reviewed plan.
