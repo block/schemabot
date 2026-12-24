@@ -1107,7 +1107,7 @@ func aggregateLabel(s string) string {
 	case state.Apply.Running:
 		return "running"
 	case state.Apply.RunningDegraded:
-		return "running (degraded)"
+		return "running " + state.DegradedQualifier
 	case state.Apply.CatchingUp:
 		return "catching up"
 	case state.Apply.Checksumming:

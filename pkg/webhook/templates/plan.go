@@ -1119,7 +1119,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	if data.PlanChangedCause != nil {
 		writePausedApplyCause(&sb, data.PlanChangedCause)
 	}
-	writePlanFreezesIfApplyOffered(&sb, data)
+	writeInEffectFreezesIfApplyOffered(&sb, data)
 	// Review-time deployment drift is shown before the change list — and before
 	// the no-changes short-circuit — because a non-primary deployment can drift
 	// even when the primary plan is a clean no-op.
@@ -1258,6 +1258,7 @@ func renderPlanComment(data PlanCommentData, budget *ddlBlockBudget) string {
 	// summarized together, as a sharded keyspace's shards are.
 	writePlanSummary(&sb, summary, summaryStatements, summaryKeyspaceUpdates)
 	writeOptions(&sb, data)
+	writeUpcomingFreezesIfApplyOffered(&sb, data)
 
 	// Footer
 	sb.WriteString("\n---\n\n")
@@ -6318,7 +6319,7 @@ func titleDatabaseType(databaseType string) string {
 // writeEnvironmentPlanSection writes the plan body for a single environment within a multi-env comment.
 func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, budget *ddlBlockBudget) {
 	writeBaseSchema(sb, plan.BaseSchema)
-	writePlanFreezesIfApplyOffered(sb, *plan)
+	writeInEffectFreezesIfApplyOffered(sb, *plan)
 	// Deployment drift is shown before the change list and before the no-changes
 	// short-circuit: a non-primary deployment can drift even when this
 	// environment's primary plan is a clean no-op.
@@ -6343,6 +6344,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 			writeTableSizesSection(sb, summary)
 			writePlanWideLint(sb, *plan, budget)
 			writePlanSummary(sb, summary, summaryStatements, summaryKeyspaceUpdates)
+			writeUpcomingFreezesIfApplyOffered(sb, *plan)
 			if plan.MemberApplyRefusal != "" {
 				writeMemberApplyRefusal(sb, plan.MemberApplyRefusalTarget, plan.MemberApplyRefusal)
 				sb.WriteString("\n")
@@ -6416,6 +6418,7 @@ func writeEnvironmentPlanSection(sb *strings.Builder, plan *PlanCommentData, bud
 	// Summary (after DDL, matching CLI layout). Target plans are summarized
 	// together, as a sharded keyspace's shards are.
 	writePlanSummary(sb, summary, summaryStatements, summaryKeyspaceUpdates)
+	writeUpcomingFreezesIfApplyOffered(sb, *plan)
 
 	// An apply this section's other targets' plans would refuse is not offered
 	// in the footer, so the section says why.

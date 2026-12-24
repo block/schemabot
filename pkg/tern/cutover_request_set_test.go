@@ -141,3 +141,35 @@ func TestSettleCutoverSetLeavesANewerCommandPending(t *testing.T) {
 	require.NoError(t, settleCutoverSet(t.Context(), fx.client.storage, slog.Default(), fx.apply, req, []int64{fx.first.ID, fx.second.ID}, nil))
 	assert.Equal(t, storage.ControlRequestCompleted, req.Status)
 }
+
+// A cutover counts as taken only once the engine reports a task cutting over
+// and no task still waits at the cutover. A task that still waits needs the
+// send, so a drive whose tasks are partly cutting over still sends it.
+func TestCutoverAlreadyTaken(t *testing.T) {
+	tasksIn := func(states ...string) []*storage.Task {
+		tasks := make([]*storage.Task, 0, len(states))
+		for _, s := range states {
+			tasks = append(tasks, &storage.Task{State: s})
+		}
+		return tasks
+	}
+	for _, tc := range []struct {
+		name  string
+		tasks []*storage.Task
+		taken bool
+	}{
+		{name: "no tasks", tasks: nil, taken: false},
+		{name: "waiting at the cutover", tasks: tasksIn(state.Task.WaitingForCutover), taken: false},
+		{name: "cutting over", tasks: tasksIn(state.Task.CuttingOver), taken: true},
+		{name: "cutting over beside a completed task", tasks: tasksIn(state.Task.Completed, state.Task.CuttingOver), taken: true},
+		{name: "cutting over beside a task still waiting", tasks: tasksIn(state.Task.CuttingOver, state.Task.WaitingForCutover), taken: false},
+		{name: "cutting over beside a task still copying", tasks: tasksIn(state.Task.CuttingOver, state.Task.Running), taken: true},
+		{name: "cutting over beside a task not started", tasks: tasksIn(state.Task.CuttingOver, state.Task.Pending), taken: true},
+		{name: "cutting over beside a failed task", tasks: tasksIn(state.Task.CuttingOver, state.Task.Failed), taken: true},
+		{name: "still copying rows", tasks: tasksIn(state.Task.Running), taken: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.taken, cutoverAlreadyTaken(tc.tasks))
+		})
+	}
+}

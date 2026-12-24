@@ -521,7 +521,7 @@ func writeApplyStatusDetail(sb *strings.Builder, data ApplyStatusCommentData) {
 		// apply stays active through the pause, so the retry is only visible
 		// on the task rows. Surface it as the status so the operator sees the
 		// same Retrying view a locally parked apply gets.
-		detail = "Retrying"
+		detail = state.WithDegradedQualifier(data.State, "Retrying")
 	}
 	if data.Rollback && state.IsState(data.State, state.Apply.Completed) {
 		detail = "Rolled Back"
@@ -606,7 +606,10 @@ func applyStatusDetail(applyState string) string {
 	case state.Apply.Pending:
 		return "Queued"
 	case state.Apply.Running, state.Apply.RunningDegraded:
-		return "In Progress"
+		// The PR comment names a running apply "In Progress", because its
+		// other status words are Title Case phrases. The CLI says "Running".
+		// Only the degraded qualifier is shared between the two.
+		return state.WithDegradedQualifier(applyState, "In Progress")
 	case state.Apply.CatchingUp:
 		return "Catching Up"
 	case state.Apply.Checksumming:

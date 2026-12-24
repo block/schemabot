@@ -591,6 +591,12 @@ type capturingTernServer struct {
 	progressNeverStarts bool
 	cutoverReq          *ternv1.CutoverRequest
 	cutoverCalls        int
+
+	// startCommandIDs are the command ids every Start carried, in order.
+	startCommandIDs []string
+	// startRefusal, when set, answers every Start as not accepted with this
+	// reason, as a data plane answers a re-send of a start it already failed.
+	startRefusal string
 }
 
 // dispatchOperationKeyEcho mirrors the data plane's operation key derivation
@@ -668,6 +674,7 @@ func (s *capturingTernServer) Start(_ context.Context, req *ternv1.StartRequest)
 	s.startCalled = true
 	s.startCalls++
 	s.startCaller = req.Caller
+	s.startCommandIDs = append(s.startCommandIDs, req.CommandId)
 	err := s.startErr
 	if s.startHook != nil {
 		err = s.startHook(s.startCalls)
@@ -675,6 +682,10 @@ func (s *capturingTernServer) Start(_ context.Context, req *ternv1.StartRequest)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
+	}
+	if s.startRefusal != "" {
+		s.mu.Unlock()
+		return &ternv1.StartResponse{Accepted: false, ErrorMessage: s.startRefusal}, nil
 	}
 	// After Start succeeds, transition to COMPLETED so the poller exits.
 	s.progressState = ternv1.State_STATE_COMPLETED
@@ -933,6 +944,12 @@ type mockApplyStore struct {
 	laterUpdateErr  error // returned by every Update after the first successful one
 	updates         []*storage.Apply
 	revertSkippedAt *time.Time
+	// revertSkippedErr fails every SetRevertSkipped call while set,
+	// failRevertSkippedWrites fails only that many of the next calls, and
+	// revertSkippedWrites counts every call.
+	revertSkippedErr        error
+	failRevertSkippedWrites int
+	revertSkippedWrites     int
 	// staleRetryableMoves is what MarkStaleApplyRetryable reports, and
 	// staleRetryableErr the error it returns; staleRetryableRequests records
 	// every request it was given.
@@ -961,6 +978,14 @@ func (m *mockApplyStore) MarkStaleApplyRetryable(_ context.Context, req storage.
 }
 
 func (m *mockApplyStore) SetRevertSkipped(_ context.Context, _ int64, at time.Time) error {
+	m.revertSkippedWrites++
+	if m.revertSkippedErr != nil {
+		return m.revertSkippedErr
+	}
+	if m.failRevertSkippedWrites > 0 {
+		m.failRevertSkippedWrites--
+		return errors.New("storage unavailable")
+	}
 	m.revertSkippedAt = &at
 	return nil
 }
@@ -5655,10 +5680,22 @@ func TestApplyStateFromRemoteProgress(t *testing.T) {
 			expected:    state.Apply.Stopped,
 		},
 		{
-			name:        "stored retryable failure blocks active progress",
+			name:        "active progress replaces a pre-claim retryable snapshot",
 			storedState: state.Apply.FailedRetryable,
 			remoteState: state.Apply.Running,
-			expected:    state.Apply.FailedRetryable,
+			expected:    state.Apply.Running,
+		},
+		{
+			name:        "a pre-claim retryable snapshot does not rewind a later active phase",
+			storedState: state.Apply.FailedRetryable,
+			remoteState: state.Apply.Pending,
+			expected:    state.Apply.Running,
+		},
+		{
+			name:        "a pre-claim retryable snapshot advances with the data plane",
+			storedState: state.Apply.FailedRetryable,
+			remoteState: state.Apply.WaitingForCutover,
+			expected:    state.Apply.WaitingForCutover,
 		},
 		{
 			name:        "remote retryable pause keeps stored active state",

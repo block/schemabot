@@ -14,6 +14,7 @@ import (
 
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
+	"github.com/block/schemabot/pkg/routing"
 	"github.com/block/schemabot/pkg/schema"
 	"github.com/block/schemabot/pkg/state"
 )
@@ -1559,6 +1560,11 @@ type Plan struct {
 
 	// CreatedAt is when the plan was generated.
 	CreatedAt time.Time
+}
+
+// MemberID names the rollout member the plan was made for.
+func (p *Plan) MemberID() string {
+	return routing.ExecutionTarget{Deployment: p.Deployment, Target: p.Target}.MemberID()
 }
 
 // HasWork reports whether applying the plan would change anything: a table
@@ -4478,6 +4484,23 @@ type WebhookEvent struct {
 	// plan it pinned and the comment that discloses it. Nil means no plan was
 	// recorded for this delivery.
 	CommandProgress *WebhookCommandProgress
+}
+
+// WebhookEventLease names the lease an attempt holds on a durable webhook
+// delivery: the delivery's row ID and the lease token it was claimed under. A
+// write conditional on it applies only while the delivery still carries that
+// token.
+type WebhookEventLease struct {
+	// ID is the webhook_events row ID of the delivery.
+	ID int64
+	// Token is the lease token the attempt claimed the delivery under.
+	Token string
+	// RecordUncertain says the attempt tried to record the pinned plan on the
+	// delivery and cannot tell whether that write committed. A rollback pin's
+	// withdrawal then gives way to a lost lease only when the delivery records
+	// the pinned plan. Otherwise no attempt can find the pin, so it is
+	// withdrawn.
+	RecordUncertain bool
 }
 
 // WebhookCommandPlan identifies the plan a PR comment command pinned on a

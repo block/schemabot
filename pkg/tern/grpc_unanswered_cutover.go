@@ -62,7 +62,7 @@ func (c *GRPCClient) holdUnansweredRemoteCutover(ctx context.Context, send unans
 	if err != nil {
 		return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: %w (and %w)", apply.ApplyIdentifier, send.remoteID, sendErr, err)
 	}
-	settle, err := holdCutoverRequestWithUnknownOutcome(ctx, c.storage, apply, send.request, send.operationID, since, time.Now(), sendErr, c.applyLogger(apply), "remote_apply_id", send.remoteID)
+	settle, err := holdControlRequestWithUnknownOutcome(ctx, c.storage, apply, send.request, send.operationID, since, time.Now(), sendErr, c.applyLogger(apply), "remote_apply_id", send.remoteID)
 	if err != nil {
 		return fmt.Errorf("request remote gRPC cutover for apply %s remote %s: %w (and %w)", apply.ApplyIdentifier, send.remoteID, sendErr, err)
 	}

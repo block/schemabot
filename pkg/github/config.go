@@ -257,7 +257,13 @@ func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath,
 		}
 		return nil, &ConfigReadError{Path: configPath, Err: err}
 	}
+	return parseConfig(configPath, content)
+}
 
+// parseConfig parses and validates the content of the schemabot.yaml at
+// configPath. Content that is not a valid config returns an error matching
+// ErrInvalidConfig.
+func parseConfig(configPath, content string) (*SchemabotConfig, error) {
 	var config SchemabotConfig
 	decoder := yaml.NewDecoder(strings.NewReader(content))
 	decoder.KnownFields(true)
@@ -279,20 +285,26 @@ func (ic *InstallationClient) FetchConfig(ctx context.Context, repo, configPath,
 	default:
 		return nil, &invalidConfigError{path: configPath, cause: fmt.Errorf("unknown type '%s'. Copy the type from this database's server registration (normally 'mysql', 'postgres', or 'vitess')", declaredType)}
 	}
-	if err := schema.ValidateIgnoreNamespaces(config.IgnoreNamespaces); err != nil {
-		return nil, &invalidConfigError{path: configPath, cause: err}
-	}
-	if err := schema.ValidateIgnoreTables(config.IgnoreTables); err != nil {
-		return nil, &invalidConfigError{path: configPath, cause: err}
-	}
-	if _, err := engine.NewDroppedTables(config.DropTables); err != nil {
-		return nil, &invalidConfigError{path: configPath, cause: err}
-	}
-	if err := schema.ValidateAgents(config.Agents); err != nil {
+	if err := validateConfigSettings(&config); err != nil {
 		return nil, &invalidConfigError{path: configPath, cause: err}
 	}
 
 	return &config, nil
+}
+
+// validateConfigSettings checks the exclusion, dropped-table, and agent
+// settings of a config whose identity fields are already valid.
+func validateConfigSettings(config *SchemabotConfig) error {
+	if err := schema.ValidateIgnoreNamespaces(config.IgnoreNamespaces); err != nil {
+		return err
+	}
+	if err := schema.ValidateIgnoreTables(config.IgnoreTables); err != nil {
+		return err
+	}
+	if _, err := engine.NewDroppedTables(config.DropTables); err != nil {
+		return err
+	}
+	return schema.ValidateAgents(config.Agents)
 }
 
 // fetchConfigContent reads the file at configPath on ref. Once a read at a
@@ -443,7 +455,7 @@ func (ic *InstallationClient) collectConfigsFromTree(ctx context.Context, repo, 
 		if entry.Type != "blob" || !isConfigFile(entry.Path) {
 			continue
 		}
-		file, err := ic.readConfigFile(ctx, repo, ref, entry.Path)
+		file, err := ic.readConfigFile(ctx, repo, ref, entry)
 		if err != nil {
 			return nil, err
 		}
@@ -460,15 +472,26 @@ type configFile struct {
 	invalid error
 }
 
-// readConfigFile reads the schemabot.yaml at configPath. A file that was read
+// readConfigFile reads the schemabot.yaml that listed names. A file that was read
 // and failed to parse or validate is an outcome of the read, kept in the
 // result, as is a listed file GitHub answers with not-found. A file GitHub
 // failed to serve with any other error, such as a refused read or a server
 // error, says nothing about the config, so it is returned as an error that
 // wraps the *ConfigReadError: recording it as invalid would let a caller act on
 // a partial list as if the file were known to be bad.
-func (ic *InstallationClient) readConfigFile(ctx context.Context, repo, ref, configPath string) (configFile, error) {
-	config, err := ic.FetchConfig(ctx, repo, configPath, ref)
+//
+// listed.Path is the file's path in the repository. When the installation
+// already holds the blob listed names, the file is not read again: an
+// unchanged config costs no request on a later commit.
+func (ic *InstallationClient) readConfigFile(ctx context.Context, repo, ref string, listed TreeEntry) (configFile, error) {
+	configPath := listed.Path
+	var config *SchemabotConfig
+	var err error
+	if content, ok := ic.listedConfigContent(repo, ref, listed); ok {
+		config, err = parseConfig(configPath, content)
+	} else {
+		config, err = ic.FetchConfig(ctx, repo, configPath, ref)
+	}
 	if readErr, ok := errors.AsType[*ConfigReadError](err); ok {
 		return configFile{}, fmt.Errorf("read schemabot config %s in repo %s ref %s: %w", configPath, repo, ref, readErr)
 	}
@@ -476,6 +499,32 @@ func (ic *InstallationClient) readConfigFile(ctx context.Context, repo, ref, con
 		ic.logger.Warn("failed to parse config", "path", configPath, "error", err)
 	}
 	return configFile{path: configPath, config: config, invalid: err}, nil
+}
+
+// listedConfigContent returns the content of the config a tree listing named,
+// when the installation's blob cache holds the blob the listing reports, and
+// records that blob as the one the path held at ref. A blob never changes,
+// so its cached content is what a read of the path at that commit returns,
+// except for a symbolic link: the listing names a link under its own blob
+// while a read of its path returns the target's content, so a link is always
+// read. Only a full commit SHA is served this way, as for the config index.
+func (ic *InstallationClient) listedConfigContent(repo, ref string, listed TreeEntry) (string, bool) {
+	if !fullObjectSHA.MatchString(ref) {
+		return "", false
+	}
+	if listed.Mode == gitSymlinkMode {
+		ic.logger.Debug("listed config is a symlink, so it is read from GitHub",
+			"repo", repo, "ref", ref, "path", listed.Path)
+		return "", false
+	}
+	content, ok := ic.blobs.get(repo, listed.SHA)
+	if !ok {
+		return "", false
+	}
+	ic.configBlobs.put(repo, ref, listed.Path, listed.SHA)
+	ic.logger.Debug("listed config blob is cached, so the config is not read from GitHub",
+		"repo", repo, "ref", ref, "path", listed.Path, "blob_sha", listed.SHA)
+	return content, true
 }
 
 // addConfig adds a file read by readConfigFile to the result as a valid or an
@@ -637,7 +686,8 @@ func (ic *InstallationClient) scanHintDirsForConfigs(ctx context.Context, repo, 
 			}
 			seen[configPath] = struct{}{}
 
-			file, err := ic.readConfigFile(ctx, repo, ref, configPath)
+			entry.Path = configPath
+			file, err := ic.readConfigFile(ctx, repo, ref, entry)
 			if err != nil {
 				return nil, err
 			}
@@ -1162,8 +1212,14 @@ func sortedConfigs(configsByPath map[string]DiscoveredConfig) []DiscoveredConfig
 	for _, dc := range configsByPath {
 		configs = append(configs, dc)
 	}
+	// Configs that declare the same database tie, so the schema directory
+	// breaks the tie: a list that names only the first few must name the same
+	// ones on every delivery.
 	sort.Slice(configs, func(i, j int) bool {
-		return configs[i].Config.Database < configs[j].Config.Database
+		if configs[i].Config.Database != configs[j].Config.Database {
+			return configs[i].Config.Database < configs[j].Config.Database
+		}
+		return configs[i].SchemaDir < configs[j].SchemaDir
 	})
 	return configs
 }
