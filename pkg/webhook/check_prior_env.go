@@ -184,8 +184,13 @@ func (h *Handler) checkPriorEnvViaLocal(
 // delivery should be re-driven to post it again. The block depends on state
 // that changes: once the prior environment is clean, running the gate again
 // would let the command plan or apply after the author was told it would not
-// (RV-3). So the block goes through postRecordedAnswer, and the re-drive posts
-// the recorded block instead of running the command.
+// (RV-3). So the block goes through postRecordedAnswer, which records it on a
+// durable delivery before posting it, and the re-drive posts the recorded
+// block instead of running the command. When the record cannot be written, the
+// block is posted once and the delivery completes, since a re-drive without
+// the record would run the gate again. When the lease is gone, another driver
+// holds the delivery and is running the command from the top, so this attempt
+// posts nothing: its block could contradict what that driver does.
 func (h *Handler) postPriorEnvBlock(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, body string) error {
 	_, err := h.postRecordedAnswer(ctx, repo, pr, installationID, result, body)
 	return err
