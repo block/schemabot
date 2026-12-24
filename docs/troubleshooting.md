@@ -26,7 +26,7 @@
 | Another PR holds the database lock | [Database locks](locks.md) |
 | The plan reports `schema_refused` or lists lint issues | [Plan refusals](apply-lifecycle.md#refused-at-plan-time) · [Lint severity levels](lint-and-safety-levels.md#lint-severity-levels) |
 | You need to pause, resume or cancel a running change | [Intervene in a running apply](#intervene-in-a-running-apply) |
-| Requests time out or writes are blocked during a change | [Reduce the load now](#if-the-database-is-under-pressure) |
+| Requests time out or writes are blocked during a change | [Check whether to intervene](#if-the-database-is-under-pressure) |
 | The apply is running but the row count stays the same | [Check the engine](#progress-is-flat) |
 | The apply is waiting or you are unsure what its state means | [Read the apply state](#an-apply-is-stuck) |
 | A MySQL copy stopped or its checkpoint expired | [Check the deadline to resume](#stop-and-resume-a-mysql-copy) |
@@ -240,8 +240,10 @@ See the [engine capabilities](engines.md#capability-matrix).
 
 ### Stop and resume a MySQL copy
 
-**Use `stop` if you may want to resume the copy.** The CLI can print
-this message before the copy has stopped.
+**A [throttled copy](mysql.md#throttling) resumes on its own.** If the copy
+is [still affecting application traffic](#if-the-database-is-under-pressure),
+use `stop` to pause it and save a checkpoint. The CLI can print this
+message before the copy has stopped.
 
 ```console
 $ schemabot stop apply-example-81 -e staging
@@ -297,7 +299,7 @@ Add `-d <database>` if the PR changes several databases.
 
 ## An apply is stuck
 
-**If writes are blocked or requests time out, [reduce the load now](#if-the-database-is-under-pressure).**
+**If writes are blocked or requests time out, [check whether to intervene](#if-the-database-is-under-pressure).**
 If `stop` or `cancel` had no effect, [check the request](#check-whether-a-command-took-effect).
 Otherwise, read the current state.
 
@@ -319,12 +321,16 @@ schemabot status <apply-id> -e <environment>
 
 ### If the database is under pressure
 
-Keep the [database lock](locks.md) in place. Run `schemabot status <apply-id> -e <environment>`
-to confirm the database and environment. Identify which requests time out
-or which writes are blocked. Use the steps for your engine.
+Run `schemabot status <apply-id> -e <environment>` to confirm the database
+and environment. Check which requests time out or which writes are blocked.
 
-- **MySQL row copy** — Run `schemabot stop <apply-id> -e <environment>`.
-  Confirm `Stopped` with `schemabot status <apply-id> -e <environment>`.
+- **MySQL row copy** — Leave the copy running by default. On Aurora,
+  Spirit's [adaptive throttling](mysql.md#throttling) slows or pauses the
+  copy as load rises. It resumes automatically when load drops.
+  Run `schemabot stop <apply-id> -e <environment>` only if the copy
+  still causes timeouts or blocks writes. Confirm `Stopped` with
+  `schemabot status <apply-id> -e <environment>` and
+  [check the resume deadline](#stop-and-resume-a-mysql-copy).
 - **Vitess** — [Throttle the deploy request](vitess.md#throttling) in
   PlanetScale. Check the request there even if SchemaBot is down.
 - **PostgreSQL** — To end the apply, run `schemabot cancel <apply-id> -e <environment>`.
@@ -341,9 +347,9 @@ return to normal.
 Read the [engine log](#watch-progress-and-read-logs) for the affected target. One target can
 finish while others are still working.
 
-- **MySQL** — `(throttled)` or `throttled=true` means Spirit has slowed
-  the copy to protect the database. [Check the reason](mysql.md#throttling).
-  The copy resumes on its own.
+- **MySQL** — If you see `(throttled)` or `throttled=true`, leave the
+  change running. Spirit resumes on its own. If the pause lasts,
+  [check the throttle reason](mysql.md#throttling).
 - **Vitess** — Check the [deploy request in PlanetScale](vitess.md#throttling)
   for throttling. SchemaBot does not show the reason.
 - **PostgreSQL** — Check the `progress` output for the session holding the lock. An [index build](postgresql.md#progress-reporting)
@@ -390,7 +396,10 @@ To watch it end:
 
 ### If the apply still won't end
 
-Keep the lock in place. Record the apply ID, environment and last command.
+Don't run `schemabot unlock` while the apply is running or stopped.
+[Releasing the lock](locks.md#what-unlock-does-not-do) won't cancel the apply.
+
+Record the apply ID, environment and last command.
 Run `schemabot logs <apply-id> -e <environment>` and save the output.
 If you have access to the SchemaBot server logs, search for the apply ID.
 
@@ -429,14 +438,15 @@ check the server logs before restarting anything else.
 
 After the fix, verify the outcome on every target. A [Vitess deploy request](vitess.md#failure-and-recovery)
 or [PostgreSQL index build](postgresql.md#if-schemabot-restarts-mid-build)
-can keep running after SchemaBot stops. Keep the lock if the states disagree. Editing
-SchemaBot's internal storage cannot stop work on the target.
+can keep running after SchemaBot stops. If SchemaBot and the target disagree,
+don't unlock or retry until you confirm the work has ended.
+Editing SchemaBot's internal storage cannot stop work on the target.
 
 </details>
 
 ### Once the apply ends
 
-**On the PR** — Keep the lock until the PR merges or closes.
+**On the PR** — SchemaBot releases the lock when the PR merges or closes.
 [Check the latest commit](#find-out-why-a-pr-is-blocked). If the apply failed
 or was cancelled, review a fresh plan before trying again.
 
