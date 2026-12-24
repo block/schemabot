@@ -21,7 +21,7 @@ const webhookEventColumns = `id, provider, delivery_id, event, action, repositor
 	received_at, started_at, completed_at, created_at, updated_at, quota_wait_noted_at, reopens,
 	command_plan_id, command_lock_owner, command_plan_received_at,
 	command_comment_posting_at, command_comment_posted_at, command_comment_id,
-	command_comment_kind, command_handed_over_at, command_answer, command_answer_received_at`
+	command_comment_kind, command_handed_over_at, command_answer, command_answer_received_at, command_answer_reopens`
 
 type webhookEventStore struct {
 	db         *rebindDB
@@ -184,7 +184,7 @@ func (s *webhookEventStore) reopenTerminalWebhookEvent(ctx context.Context, prov
 		SET state = ?, attempts = 0, reopens = reopens + 1, payload = ?, received_at = ?,
 			lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
 			retry_after = NULL, completed_at = NULL, started_at = NULL, quota_wait_noted_at = NULL,
-			`+clearWebhookCommandProgress+`, command_answer = NULL, command_answer_received_at = NULL, updated_at = NOW()
+			`+clearWebhookCommandProgress+`, command_answer = NULL, command_answer_received_at = NULL, command_answer_reopens = NULL, updated_at = NOW()
 		WHERE provider = ? AND delivery_id = ?
 			AND (state IN (`+placeholders(len(storage.WebhookEventStatesTerminal))+`) OR (state = ? AND lease_expires_at <= `+s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond)+`))
 	`, append(append([]any{storage.WebhookEventPending, payload, receivedAt, provider, deliveryID},
@@ -751,18 +751,20 @@ func (s *webhookEventStore) ClearCommandPlan(ctx context.Context, id int64, leas
 }
 
 // RecordCommandAnswer writes the command's answer, stamped with the
-// delivery's received_at like RecordCommandPlan, so an answer recorded before
-// a reopen stops matching even when the reopen ran on a binary that does not
-// know the column. The write is guarded by the lease token, and a repeat that
-// changes no value is told apart from a lost lease by
-// checkWebhookEventLeaseResult.
+// delivery's received_at and reopens, so an answer recorded before a reopen
+// stops matching even when the reopen ran on a binary that does not know the
+// answer columns. received_at alone misses a reopen inside the same stored
+// second, since MySQL keeps whole seconds; every release since reopens was
+// added also counts the reopen, which the second stamp catches. The write is
+// guarded by the lease token, and a repeat that changes no value is told apart
+// from a lost lease by checkWebhookEventLeaseResult.
 func (s *webhookEventStore) RecordCommandAnswer(ctx context.Context, id int64, leaseToken string, answer string) error {
 	if answer == "" {
 		return fmt.Errorf("record command answer for webhook event %d: answer is required", id)
 	}
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE webhook_events
-		SET command_answer = ?, command_answer_received_at = received_at, updated_at = NOW()
+		SET command_answer = ?, command_answer_received_at = received_at, command_answer_reopens = reopens, updated_at = NOW()
 		WHERE id = ? AND lease_token = ?
 	`, answer, id, leaseToken)
 	if err != nil {
@@ -1278,7 +1280,7 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 	var leaseExpiresAt, retryAfter, startedAt, completedAt, quotaWaitNotedAt sql.NullTime
 	var commandPlanID, commandLockOwner, commandCommentKind, commandAnswer sql.NullString
 	var commandPlanReceivedAt, commandCommentPostingAt, commandCommentPostedAt, commandHandedOverAt, commandAnswerReceivedAt sql.NullTime
-	var commandCommentID sql.NullInt64
+	var commandCommentID, commandAnswerReopens sql.NullInt64
 	err := row.Scan(
 		&event.ID, &event.Provider, &event.DeliveryID, &event.Event, &event.Action, &event.Repository, &event.PullRequest,
 		&event.HeadSHA, &event.TenantID, &event.Payload, &event.State, &event.Attempts,
@@ -1286,7 +1288,7 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 		&event.ReceivedAt, &startedAt, &completedAt, &event.CreatedAt, &event.UpdatedAt, &quotaWaitNotedAt, &event.Reopens,
 		&commandPlanID, &commandLockOwner, &commandPlanReceivedAt,
 		&commandCommentPostingAt, &commandCommentPostedAt, &commandCommentID,
-		&commandCommentKind, &commandHandedOverAt, &commandAnswer, &commandAnswerReceivedAt,
+		&commandCommentKind, &commandHandedOverAt, &commandAnswer, &commandAnswerReceivedAt, &commandAnswerReopens,
 	)
 	if err != nil {
 		return nil, err
@@ -1332,16 +1334,17 @@ func scanWebhookEventInto(row scanner) (*storage.WebhookEvent, error) {
 		}
 		event.CommandProgress = progress
 	}
-	event.CommandAnswer = currentCommandAnswer(commandAnswer, commandAnswerReceivedAt, event.ReceivedAt)
+	event.CommandAnswer = currentCommandAnswer(commandAnswer, commandAnswerReceivedAt, commandAnswerReopens, &event)
 	return &event, nil
 }
 
 // currentCommandAnswer returns the recorded command answer when it belongs to
 // the delivery's current receipt. An answer recorded before the delivery was
-// last received is left behind by a reopen that did not clear it, as a plan
-// is, so it is not returned.
-func currentCommandAnswer(answer sql.NullString, answerReceivedAt sql.NullTime, receivedAt time.Time) string {
-	if answer.Valid && answerReceivedAt.Valid && answerReceivedAt.Time.Equal(receivedAt) {
+// last received or last reopened is left behind by a reopen that did not
+// clear it, so it is not returned.
+func currentCommandAnswer(answer sql.NullString, answerReceivedAt sql.NullTime, answerReopens sql.NullInt64, event *storage.WebhookEvent) string {
+	if answer.Valid && answerReceivedAt.Valid && answerReceivedAt.Time.Equal(event.ReceivedAt) &&
+		answerReopens.Valid && answerReopens.Int64 == int64(event.Reopens) {
 		return answer.String
 	}
 	return ""

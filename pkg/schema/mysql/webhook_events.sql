@@ -33,6 +33,7 @@ CREATE TABLE `webhook_events` (
   `command_handed_over_at` datetime DEFAULT NULL,
   `command_answer` mediumtext,
   `command_answer_received_at` datetime DEFAULT NULL,
+  `command_answer_reopens` int unsigned DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `idx_provider_delivery` (`provider`,`delivery_id`),
   KEY `idx_claimable` (`state`,`retry_after`,`lease_expires_at`,`created_at`),

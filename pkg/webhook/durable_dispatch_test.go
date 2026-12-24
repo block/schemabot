@@ -1976,3 +1976,22 @@ func TestDurableWebhookDispatchLifecycleDrainsQueuedEvent(t *testing.T) {
 	// Stop must be idempotent.
 	h.StopDurableWebhookDispatch()
 }
+
+// An answer GitHub refused on every attempt is told to the operator. GitHub's
+// redelivery is the remedy only when nothing was recorded: a recorded answer,
+// such as an environment-order block, is not posted by a redelivery, which runs
+// the command again and could start the apply the answer refused.
+func TestAnswerNotPostedAdvisesRedeliveryOnlyWithoutARecordedAnswer(t *testing.T) {
+	for recorded, want := range map[string]string{
+		"":                                   "redeliver it from GitHub once GitHub is reachable",
+		"Apply Blocked: staging is not done": "runs the command again against current state",
+	} {
+		var logs bytes.Buffer
+		h := &Handler{logger: slog.New(slog.NewTextHandler(&logs, nil))}
+
+		h.postDurableCommandTerminalComment(&storage.WebhookEvent{Event: "issue_comment", CommandAnswer: recorded},
+			fmt.Errorf("post refused: %w", errAnswerNotPosted))
+
+		assert.Contains(t, logs.String(), want, "recorded answer %q", recorded)
+	}
+}
