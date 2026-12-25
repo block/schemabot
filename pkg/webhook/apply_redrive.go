@@ -473,7 +473,7 @@ func (h *Handler) postStoredPendingConfirmation(ctx context.Context, client *ghc
 		// failed answer stays retryable. The operator is told to apply again.
 		h.logger.Warn("apply delivery re-driven, and the pending confirmation comment of its pinned plan cannot be rebuilt from storage; withdrawing the pin, keeping the PR's lock, and answering that the plan is out of date",
 			attrs...)
-		cleared, err := h.service.Storage().Locks().ClearPendingPlanID(ctx, database, dbType, progress.LockOwner, progress.PlanID)
+		cleared, err := h.service.Storage().Locks().ClearPendingPlanID(ctx, &storage.Lock{DatabaseName: database, DatabaseType: dbType, Owner: progress.LockOwner, PendingPlanID: progress.PlanID}, nil)
 		if err != nil {
 			h.logger.Error("failed to withdraw the pin of a pending confirmation that cannot be rebuilt; the delivery stays retryable", append(attrs, "error", err)...)
 			return true, fmt.Errorf("apply command withdraw recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
