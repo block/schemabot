@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 362 functions over the limit, 4480 branches over it in total. Both should only go down.
+# Progress: 362 functions over the limit, 4471 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -21,7 +21,7 @@ pkg/api/control_handlers.go Service.cutoverRequestReadiness 20
 pkg/api/control_handlers.go Service.cutoverTurnForRequest 20
 pkg/api/control_handlers.go Service.executeCutoverForApply 37
 pkg/api/control_handlers.go Service.executeReleaseForApply 27
-pkg/api/control_handlers.go Service.executeRevertWindowControl 20
+pkg/api/control_handlers.go Service.executeRevertWindowControl 19
 pkg/api/control_handlers.go Service.executeStartForApply 36
 pkg/api/control_handlers.go Service.queueStopForApplyOwner 19
 pkg/api/ensure_schema.go ensureMySQLSchema 22
@@ -250,7 +250,7 @@ pkg/tern/local_apply.go LocalClient.tryResolveStaleTask 24
 pkg/tern/local_apply.go deriveOverallState 34
 pkg/tern/local_apply_failure.go LocalClient.markApplyRetryableWithTasks 16
 pkg/tern/local_apply_grouped.go LocalClient.executeGroupedApply 35
-pkg/tern/local_apply_grouped.go LocalClient.handleAtomicProgressTick 135
+pkg/tern/local_apply_grouped.go LocalClient.handleAtomicProgressTick 127
 pkg/tern/local_apply_sequential.go LocalClient.executeApplySequential 24
 pkg/tern/local_apply_sequential.go LocalClient.finalizeSequentialApply 23
 pkg/tern/local_apply_sequential.go LocalClient.pollTaskToCompletion 55

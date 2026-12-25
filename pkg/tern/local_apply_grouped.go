@@ -821,6 +821,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		return true
 	}
 	c.retryUnstoredRevertSkip(ctx, logger, apply, ps)
+	c.reconcileRevertSkipAcceptedElsewhere(ctx, logger, apply, ps)
 	// A run of failed reads ends only at the read after the progress sync,
 	// the one revert handling and settlement act on. Ending it here would
 	// let a tick whose later read fails every time keep the run from ever
@@ -1015,6 +1016,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 			msg, ps.lastTaskState, newState)
 		ps.lastTaskState = newState
 		ps.stateEnteredAt = now
+		ps.timeoutStop.reset()
 	}
 
 	// Surface once, at Warn, when a sharded engine reached an active state but
@@ -1114,15 +1116,9 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 	}
 
 	// Timeout: cancel the apply if waiting for manual deploy too long.
-	if result.State == engine.StateWaitingForDeploy && opts.DeferDeploy &&
-		!ps.stateEnteredAt.IsZero() && time.Since(ps.stateEnteredAt) > waitingForManualActionTimeout {
-		logger.Info("waiting-for-deploy timed out, cancelling apply",
-			"timeout", waitingForManualActionTimeout)
-		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
-			fmt.Sprintf("Waiting for deploy timed out after %s, cancelling", waitingForManualActionTimeout), "", "")
-		if _, err := eng.Stop(ctx, controlReq); err != nil {
-			logger.Error("timeout stop failed", append(apply.MutableLogAttrs(), "error", err)...)
-		}
+	heldForDeploy := result.State == engine.StateWaitingForDeploy && opts.DeferDeploy
+	if heldForDeploy && ps.waitedPastManualActionTimeout() {
+		c.stopForManualActionTimeout(ctx, eng, controlReq, manualWaitTimeout{logger: logger, apply: apply, record: &ps.timeoutStop, waitingFor: "deploy", now: now})
 	}
 
 	// Timeout: cancel the apply if waiting for manual cutover too long. An
@@ -1130,7 +1126,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 	// it releases the copy drive below for the deployment-ordered cutover claim
 	// to pick up later, so it must not be cancelled for "inaction".
 	heldForCutover := result.State == engine.StateWaitingForCutover && opts.DeferCutover && !releaseAtCutoverBarrier
-	cutoverTimedOut := heldForCutover && !ps.stateEnteredAt.IsZero() && time.Since(ps.stateEnteredAt) > waitingForManualActionTimeout
+	cutoverTimedOut := heldForCutover && ps.waitedPastManualActionTimeout()
 
 	// The progress sync above recorded every task waiting for its cutover, so
 	// a deferred cutover slows its poll until an operator acts. A barrier park
@@ -1142,13 +1138,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 	}
 
 	if cutoverTimedOut {
-		logger.Info("waiting-for-cutover timed out, cancelling apply",
-			"timeout", waitingForManualActionTimeout)
-		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
-			fmt.Sprintf("Waiting for cutover timed out after %s, cancelling", waitingForManualActionTimeout), "", "")
-		if _, err := eng.Stop(ctx, controlReq); err != nil {
-			logger.Error("timeout stop failed", append(apply.MutableLogAttrs(), "error", err)...)
-		}
+		c.stopForManualActionTimeout(ctx, eng, controlReq, manualWaitTimeout{logger: logger, apply: apply, record: &ps.timeoutStop, waitingFor: "cutover", now: now})
 	}
 
 	// If --skip-revert was set, auto-skip the revert window immediately. Only an
@@ -1275,22 +1265,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		return false
 	}
 
-	// Update apply state from persisted task state so recovery guards can keep
-	// storage ahead of stale engine progress until Spirit reaches the cutover wait again.
-	if len(tasks) == 0 {
-		apply.State = state.DeriveApplyState([]string{newState})
-	} else if derived, ok := c.deriveAggregateApplyState(ctx, apply, tasks); ok {
-		apply.State = derived
-	}
-	// Once skip-revert has been accepted, PlanetScale keeps reporting
-	// complete_pending_revert (which derives to revert_window) until it finishes
-	// discarding the staged revert. Surface that finalization as skipping_revert so
-	// the comment and CLI stop offering a resumable revert window and show that the
-	// change is being made permanent. It clears on its own: when the engine reports
-	// complete the aggregate derives completed and this override no longer applies.
-	if ps.revertSkipped && state.IsState(apply.State, state.Apply.RevertWindow) {
-		apply.State = state.Apply.SkippingRevert
-	}
+	c.projectAtomicApplyState(ctx, logger, apply, tasks, newState, ps)
 	apply.UpdatedAt = now
 	freshApply, err := c.storage.Applies().Get(ctx, apply.ID)
 	if err != nil {
@@ -1621,6 +1596,132 @@ func startRefusalLeftNothingRunning(s engine.State) bool {
 	}
 }
 
+// timeoutStopState is what the drive has told the operator about stopping an
+// apply whose wait for a manual deploy or cutover timed out. The stop itself
+// goes out at every progress tick until the engine stops, so each record here
+// is written once per timeout instead of once per tick.
+type timeoutStopState struct {
+	// announced is set once the timeline records that the wait timed out.
+	announced bool
+	// refusalRecorded is set once the timeline records the engine's refusal.
+	refusalRecorded bool
+	// failingSince is when the stop first failed with an error in this
+	// timeout, so the failure escalates after timeoutStopEscalationAfter.
+	failingSince time.Time
+	// escalated is set once the timeline records a failure that outlived
+	// timeoutStopEscalationAfter.
+	escalated bool
+	// acceptanceLogged is set once the server log says the engine accepted
+	// the stop, so a stop the engine takes several ticks to carry out is not
+	// logged at Info on every tick.
+	acceptanceLogged bool
+}
+
+// reset forgets everything recorded, for when the apply leaves the state whose
+// wait timed out.
+func (s *timeoutStopState) reset() {
+	*s = timeoutStopState{}
+}
+
+// waitedPastManualActionTimeout reports whether the apply has been in its
+// current waiting state longer than waitingForManualActionTimeout.
+func (ps *atomicPollState) waitedPastManualActionTimeout() bool {
+	return !ps.stateEnteredAt.IsZero() && time.Since(ps.stateEnteredAt) > waitingForManualActionTimeout
+}
+
+// manualWaitTimeout is the timed-out wait of one tick that the drive stops the
+// apply for: which wait it is (deploy or cutover), what the drive has recorded
+// about stopping it so far, and the logger carrying the apply's identity.
+type manualWaitTimeout struct {
+	logger     *slog.Logger
+	apply      *storage.Apply
+	record     *timeoutStopState
+	waitingFor string
+	now        time.Time
+}
+
+// logAttrs returns the apply's log attributes, which name the wait, followed by
+// extra key/value pairs.
+func (w manualWaitTimeout) logAttrs(extra ...any) []any {
+	return append(append(w.apply.MutableLogAttrs(), "waiting_for", w.waitingFor), extra...)
+}
+
+// stopForManualActionTimeout stops an apply that waited past
+// waitingForManualActionTimeout for an operator to deploy or cut over. The
+// timeout is recorded on the apply timeline once. The stop is sent again at
+// every progress tick until the engine stops, since the apply stays in the
+// waiting state until it does. An error is logged at Warn while it is recent
+// and escalates to Error logging plus a one-time timeline event once it has
+// outlived timeoutStopEscalationAfter. An engine answer that is not an
+// acceptance is logged with the engine's reason at every tick and recorded on
+// the timeline once.
+func (c *LocalClient) stopForManualActionTimeout(ctx context.Context, eng engine.Engine, controlReq *engine.ControlRequest, w manualWaitTimeout) {
+	if w.record.announced {
+		w.logger.Debug("the wait for a manual action is still timed out; the stop is sent again", w.logAttrs()...)
+	} else {
+		w.logger.Info(fmt.Sprintf("waiting-for-%s timed out, cancelling apply", w.waitingFor),
+			"timeout", waitingForManualActionTimeout)
+		w.record.announced = c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelWarn, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
+			fmt.Sprintf("Waiting for %s timed out after %s, cancelling", w.waitingFor, waitingForManualActionTimeout), "", "")
+	}
+	result, err := eng.Stop(ctx, controlReq)
+	refusal, refused := controlResultRefusal("stop", result)
+	switch {
+	case err != nil:
+		c.reportTimeoutStopFailure(ctx, w, err)
+	case refused:
+		c.reportTimeoutStopRefusal(ctx, w, refusal)
+	default:
+		reportTimeoutStopAccepted(w)
+	}
+}
+
+// reportTimeoutStopAccepted ends the stop's failure streak and logs the
+// engine's acceptance, at Info the first time and at Debug while the engine
+// is still carrying the stop out.
+func reportTimeoutStopAccepted(w manualWaitTimeout) {
+	w.record.failingSince = time.Time{}
+	if w.record.acceptanceLogged {
+		w.logger.Debug("the engine accepted the stop for the timed-out wait again; it has not stopped yet", w.logAttrs()...)
+		return
+	}
+	w.logger.Info("the engine accepted the stop for the timed-out wait", w.logAttrs()...)
+	w.record.acceptanceLogged = true
+}
+
+// reportTimeoutStopFailure logs a stop of a timed-out wait that failed with an
+// error and that the drive sends again at the next progress tick.
+func (c *LocalClient) reportTimeoutStopFailure(ctx context.Context, w manualWaitTimeout, stopErr error) {
+	if w.record.failingSince.IsZero() {
+		w.record.failingSince = w.now
+	}
+	failingFor := w.now.Sub(w.record.failingSince)
+	if failingFor < timeoutStopEscalationAfter {
+		w.logger.Warn("stopping the apply after its wait timed out failed; the drive sends the stop again at the next progress tick",
+			w.logAttrs("failing_for", failingFor, "error", stopErr)...)
+		return
+	}
+	if !w.record.escalated {
+		w.record.escalated = c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
+			fmt.Sprintf("Stopping the apply after its wait for %s timed out has failed for %s. SchemaBot keeps retrying every progress tick. See server logs", w.waitingFor, ui.FormatHumanDuration(failingFor.Round(time.Second))), "", "")
+	}
+	w.logger.Error("stopping the apply after its wait timed out has been failing beyond the escalation window; the apply keeps waiting and the drive keeps retrying",
+		w.logAttrs("failing_for", failingFor, "error", stopErr)...)
+}
+
+// reportTimeoutStopRefusal logs a stop of a timed-out wait that the engine
+// answered without accepting, and records the engine's reason on the timeline
+// once. The drive sends the stop again at the next progress tick.
+func (c *LocalClient) reportTimeoutStopRefusal(ctx context.Context, w manualWaitTimeout, refusal string) {
+	w.logger.Error("the engine did not accept the stop after the wait timed out; the apply keeps waiting and the drive sends the stop again at the next progress tick",
+		w.logAttrs("refusal", refusal)...)
+	if w.record.refusalRecorded {
+		return
+	}
+	w.record.refusalRecorded = c.logApplyEvent(ctx, w.apply.ID, nil, storage.LogLevelError, storage.LogEventError, storage.LogSourceSchemaBot,
+		fmt.Sprintf("The engine did not stop the apply after its wait for %s timed out: %s. SchemaBot keeps retrying every progress tick", w.waitingFor, refusal), "", "")
+}
+
 // autoTriggerCutover fires the engine cutover for a drive that is not
 // deferring cutover, pacing the operator-visible signal around the backend's
 // staging window: the trigger event is recorded once per drive so retries do
@@ -1791,6 +1892,78 @@ func (c *LocalClient) retryUnstoredRevertSkip(ctx context.Context, logger *slog.
 	}
 	logger.Info("recorded the accepted skip-revert on the apply", apply.MutableLogAttrs()...)
 	ps.unstoredRevertSkipAt = time.Time{}
+}
+
+// reconcileRevertSkipAcceptedElsewhere records a skip-revert the engine accepted
+// through the API rather than through this drive. The API completes the request
+// when the engine accepts it, and when its own revert_skipped_at write fails the
+// drive is the only one left to record it. This drive has not seen the
+// acceptance itself, so it takes it as accepted from here on, as it does for a
+// skip a previous driver recorded. A drive that accepted the skip itself keeps
+// its own retry (retryUnstoredRevertSkip) and reads nothing here. When the
+// write fails the skip is still accepted, so the drive takes it as accepted
+// at once, which keeps this tick from sending it again, and hands the write to
+// the same retry, which escalates a failure that persists.
+func (c *LocalClient) reconcileRevertSkipAcceptedElsewhere(ctx context.Context, logger *slog.Logger, apply *storage.Apply, ps *atomicPollState) {
+	if ps.revertSkipped {
+		return
+	}
+	acceptedAt, err := reconcileAcceptedRevertSkip(ctx, c.storage, logger, apply)
+	if acceptedAt == nil {
+		if err != nil {
+			logger.Warn("checking for a skip-revert accepted through the API failed; the drive checks again at the next progress tick",
+				append(apply.MutableLogAttrs(), "error", err)...)
+		}
+		return
+	}
+	ps.revertSkipped = true
+	if err != nil {
+		ps.unstoredRevertSkipAt = *acceptedAt
+		logger.Warn("the engine accepted a skip-revert through the API but recording it on the apply failed; the drive retries the write at every progress tick",
+			append(apply.MutableLogAttrs(), "error", err)...)
+	}
+}
+
+// projectAtomicApplyState sets the apply's state from its persisted task
+// state, so recovery guards can keep storage ahead of stale engine progress
+// until Spirit reaches the cutover wait again. Before a projection that settles
+// the apply, it makes the drive's last attempt to record an accepted
+// skip-revert, while the apply still shows its revert phase.
+func (c *LocalClient) projectAtomicApplyState(ctx context.Context, logger *slog.Logger, apply *storage.Apply, tasks []*storage.Task, newState string, ps *atomicPollState) {
+	projected := apply.State
+	if len(tasks) == 0 {
+		projected = state.DeriveApplyState([]string{newState})
+	} else if derived, ok := c.deriveAggregateApplyState(ctx, apply, tasks); ok {
+		projected = derived
+	}
+	if state.IsTerminalApplyState(projected) {
+		c.recordRevertSkipBeforeSettling(ctx, logger, apply, ps)
+	}
+	apply.State = projected
+	// Once skip-revert has been accepted, PlanetScale keeps reporting
+	// complete_pending_revert (which derives to revert_window) until it finishes
+	// discarding the staged revert. Surface that finalization as skipping_revert so
+	// the comment and CLI stop offering a resumable revert window and show that the
+	// change is being made permanent. It clears on its own: when the engine reports
+	// complete the aggregate derives completed and this override no longer applies.
+	if ps.revertSkipped && state.IsState(apply.State, state.Apply.RevertWindow) {
+		apply.State = state.Apply.SkippingRevert
+	}
+}
+
+// recordRevertSkipBeforeSettling makes a last attempt to record an accepted
+// skip-revert before the drive stores the apply's terminal state. No tick runs
+// after that, so this is the drive's last chance to record it. A write that
+// still fails is logged as an error: the apply settles without a record that
+// its revert was skipped, which changes what its progress shows and nothing
+// else.
+func (c *LocalClient) recordRevertSkipBeforeSettling(ctx context.Context, logger *slog.Logger, apply *storage.Apply, ps *atomicPollState) {
+	c.retryUnstoredRevertSkip(ctx, logger, apply, ps)
+	c.reconcileRevertSkipAcceptedElsewhere(ctx, logger, apply, ps)
+	if !ps.unstoredRevertSkipAt.IsZero() {
+		logger.Error("the apply is settling without a record of the skip-revert the engine accepted; its progress will not show the revert as skipped",
+			apply.MutableLogAttrs()...)
+	}
 }
 
 // revertAccepted reports whether the engine has accepted an operator revert for

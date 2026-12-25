@@ -151,6 +151,13 @@ func TestPostgresStorageParity(t *testing.T) {
 			return NewPostgres(h.db)
 		}, postgresLockWaiter(h.db))
 	})
+	t.Run("RollbackPinWithdrawalWaitsForDeliveryClaim", func(t *testing.T) {
+		testRollbackPinWithdrawalWaitsForDeliveryClaim(t, func(t *testing.T) *Storage {
+			t.Helper()
+			clearPostgresTables(t, h.db)
+			return NewPostgres(h.db)
+		}, postgresLockWaiter(h.db))
+	})
 	t.Run("ApplyCreateWaitsForRollbackPinWithdrawal", func(t *testing.T) {
 		testApplyCreateWaitsForRollbackPinWithdrawal(t, func(t *testing.T) *Storage {
 			t.Helper()
