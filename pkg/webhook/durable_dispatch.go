@@ -891,8 +891,15 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 	if errors.Is(processErr, errAnswerNotPosted) {
 		// The command already reached its answer; GitHub is what refused it on
 		// every attempt. A generic failure comment would claim the command
-		// failed and would be refused the same way.
-		h.logger.Error("durable issue_comment delivery ended because GitHub refused the command's answer on every attempt; the PR got no answer, so redeliver it from GitHub once GitHub is reachable",
+		// failed and would be refused the same way. A redelivery runs the
+		// command afresh, so it is only advised when nothing was recorded: a
+		// recorded answer, such as an environment-order block, could turn
+		// into an apply when the command runs against today's state.
+		message := "durable issue_comment delivery ended because GitHub refused the command's answer on every attempt. The PR got no answer, so redeliver it from GitHub once GitHub is reachable"
+		if event.CommandAnswer != "" {
+			message = "durable issue_comment delivery ended because GitHub refused the command's recorded answer on every attempt. The PR got no answer. A redelivery from GitHub runs the command again against current state instead of posting this answer, and that run can start the apply the answer refused. Post the answer from the delivery's command_answer column instead"
+		}
+		h.logger.Error(message,
 			"delivery_id", event.DeliveryID, "event", event.Event, "action", event.Action,
 			"repo", event.Repository, "pr", event.PullRequest, "attempts", event.Attempts, "error", processErr)
 		return
