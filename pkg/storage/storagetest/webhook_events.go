@@ -2,6 +2,7 @@ package storagetest
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1030,6 +1031,47 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		require.ErrorIs(t, events.ClearCommandPlan(ctx, next.ID+1000, next.LeaseToken), storage.ErrWebhookEventNotFound)
 	})
 
+	// A command records its terminal answer before posting it, and a later
+	// claim of the same delivery reads that answer back, so a re-drive after
+	// a failed post can post the same answer instead of running the command
+	// again. Only the current claimant can record it, a later record replaces
+	// it, and a Redeliver reopen clears it.
+	t.Run("CommandAnswer_RoundTripsAcrossClaims", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		events := store.WebhookEvents()
+
+		createEvent(t, store, newEvent("delivery-command-answer"))
+		displaced, current := claimDisplaced(t, events)
+		assert.Empty(t, displaced.CommandAnswer, "a fresh delivery has recorded no answer")
+
+		require.Error(t, events.RecordCommandAnswer(ctx, current.ID, current.LeaseToken, ""), "an answer is required")
+		require.NoError(t, events.RecordCommandAnswer(ctx, current.ID, current.LeaseToken, "staging must finish first"))
+		require.NoError(t, events.RecordCommandAnswer(ctx, current.ID, current.LeaseToken, "staging must finish first"),
+			"repeating the write under the same claim is a no-op, not a lost lease")
+		require.ErrorIs(t, events.RecordCommandAnswer(ctx, displaced.ID, displaced.LeaseToken, "a displaced answer"), storage.ErrWebhookEventLeaseLost)
+		require.ErrorIs(t, events.RecordCommandAnswer(ctx, current.ID+1000, current.LeaseToken, "no row"), storage.ErrWebhookEventNotFound)
+		loaded, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-answer")
+		require.NoError(t, err)
+		assert.Equal(t, "staging must finish first", loaded.CommandAnswer, "the stale token changed nothing")
+		assert.Nil(t, loaded.CommandProgress, "an answer is not a plan")
+
+		long := strings.Repeat("x", 65536)
+		require.NoError(t, events.RecordCommandAnswer(ctx, current.ID, current.LeaseToken, long), "an answer as long as GitHub's comment limit fits")
+
+		past := time.Now().UTC().Add(-time.Hour)
+		require.NoError(t, events.MarkFailed(ctx, current.ID, current.LeaseToken, "re-drive", &past))
+		next := claimExpecting(t, store, "delivery-command-answer")
+		assert.Equal(t, long, next.CommandAnswer, "the next claim carries the latest recorded answer")
+
+		require.NoError(t, events.MarkCompleted(ctx, next.ID, next.LeaseToken))
+		inserted, err := events.Create(ctx, newEvent("delivery-command-answer"))
+		require.NoError(t, err)
+		require.True(t, inserted, "Redeliver reopens the completed delivery")
+		reopened := claimExpecting(t, store, "delivery-command-answer")
+		assert.Empty(t, reopened.CommandAnswer, "the reopen clears the recorded answer")
+	})
+
 	// The command progress lives on the delivery's row, so the retention
 	// purge that deletes a finished row deletes its progress with it and
 	// leaves nothing behind for a later delivery to read.
@@ -1801,6 +1843,11 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		require.Error(t, store.WebhookEvents().RecordCommandPlan(t.Context(), 1, "token", rollbackPlan))
 	})
 
+	t.Run("RecordCommandAnswer_DBError", func(t *testing.T) {
+		store := h.NewUnreachableStorage(t)
+		require.Error(t, store.WebhookEvents().RecordCommandAnswer(t.Context(), 1, "token", "answer"))
+	})
+
 	t.Run("ClearCommandPlan_DBError", func(t *testing.T) {
 		store := h.NewUnreachableStorage(t)
 		require.Error(t, store.WebhookEvents().ClearCommandPlan(t.Context(), 1, "token"))
@@ -1866,4 +1913,25 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		_, err := store.WebhookEvents().TerminateStuckProcessing(t.Context(), "sweep")
 		require.Error(t, err)
 	})
+}
+
+// claimDisplaced claims the one pending delivery with a lease that expires at
+// once, then claims it again under a second driver, and returns both claims:
+// the first is a displaced attempt whose lease token is stale, the second the
+// current claimant.
+func claimDisplaced(t *testing.T, events storage.WebhookEventStore) (displaced, current *storage.WebhookEvent) {
+	t.Helper()
+	displaced, err := events.FindNext(t.Context(), "driver-a", time.Millisecond)
+	require.NoError(t, err)
+	require.NotNil(t, displaced)
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		current, err = events.FindNext(t.Context(), "driver-b", time.Minute)
+		if !assert.NoError(collect, err) {
+			return
+		}
+		assert.NotNil(collect, current)
+	}, pollDeadline, pollInterval)
+	require.Equal(t, displaced.ID, current.ID)
+	require.NotEqual(t, displaced.LeaseToken, current.LeaseToken)
+	return displaced, current
 }

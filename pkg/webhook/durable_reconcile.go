@@ -512,6 +512,9 @@ const (
 	sweptAnswerOutcomeUnknown
 	// sweptAnswerApplyNeverStarted says the apply was never created.
 	sweptAnswerApplyNeverStarted
+	// sweptAnswerRecorded posts the answer the command recorded before posting
+	// it, such as an environment-order block.
+	sweptAnswerRecorded
 )
 
 // terminateStuckWebhookEvents marks failed every inbox row parked in processing
@@ -556,6 +559,8 @@ func (h *Handler) terminateStuckWebhookEvents(ctx context.Context, store storage
 			h.postSweptCommandAnswer(event, sweptApplyNeverStartedMessage, true)
 		case sweptAnswerOutcomeUnknown:
 			h.postSweptCommandAnswer(event, sweptCommandOutcomeUnknownMessage, false)
+		case sweptAnswerRecorded:
+			h.postSweptRecordedAnswer(event)
 		}
 	}
 }
@@ -563,6 +568,8 @@ func (h *Handler) terminateStuckWebhookEvents(ctx context.Context, store storage
 // sweptCommandAnswerFor decides what to tell the PR about a swept command from
 // the progress it recorded:
 //
+//   - A recorded answer is the command's answer, decided before its post
+//     was attempted, so it is posted as it is.
 //   - A pending confirmation recorded as posted, with no hand-over, is the
 //     command's answer: it asks for a confirm, and nothing ran.
 //   - A command handed over to an apply, or one whose comment announces an
@@ -572,6 +579,9 @@ func (h *Handler) terminateStuckWebhookEvents(ctx context.Context, store storage
 //   - Anything else, including a command that recorded no progress, may have
 //     finished, so the PR is told the outcome is unknown.
 func (h *Handler) sweptCommandAnswerFor(ctx context.Context, event *storage.WebhookEvent) sweptCommandAnswer {
+	if event.CommandAnswer != "" {
+		return sweptAnswerRecorded
+	}
 	progress := event.CommandProgress
 	if progress == nil || progress.PlanID == "" {
 		return sweptAnswerOutcomeUnknown
@@ -619,6 +629,19 @@ func (h *Handler) sweptCommandApplyStored(ctx context.Context, progress *storage
 		return false, fmt.Errorf("read applies of plan %s: %w", progress.PlanID, err)
 	}
 	return len(applies) > 0, nil
+}
+
+// postSweptRecordedAnswer posts the answer a swept command recorded. The
+// driver may have posted it before it stopped, so the PR can show it twice,
+// which is safer than telling the PR the outcome is unknown.
+func (h *Handler) postSweptRecordedAnswer(event *storage.WebhookEvent) {
+	_, repo, pr, installationID, _, err := durableIssueCommentCommand(event)
+	if err != nil {
+		h.logger.Warn("webhook reconciler could not prepare the swept command's recorded answer; the PR gets no answer",
+			"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest, "error", err)
+		return
+	}
+	h.postCommentBestEffortID(repo, pr, installationID, event.CommandAnswer)
 }
 
 // postSweptCommandAnswer posts message as the answer to a swept command,
