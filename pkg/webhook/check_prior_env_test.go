@@ -58,7 +58,7 @@ func TestCheckPriorEnvViaLocalReturnsStorageError(t *testing.T) {
 		priorEnvCheckRetryInterval: time.Nanosecond,
 	}
 
-	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, false, testApplyRetry)
+	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 	require.Error(t, err)
 	assert.False(t, blocked)
 
@@ -110,7 +110,7 @@ func TestCheckPriorEnvViaLocalDurableAttemptSuppressesErrorComment(t *testing.T)
 		priorEnvCheckRetryInterval: time.Nanosecond,
 	}
 
-	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, true, testApplyRetry)
+	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, CommandResult{SuppressRetryComments: true}, testApplyRetry)
 	require.Error(t, err)
 	assert.False(t, blocked)
 
@@ -157,7 +157,7 @@ func TestCheckPriorEnvViaLocalMissingCheckBlocksWithActionableGuidance(t *testin
 		priorEnvCheckRetryInterval: time.Nanosecond,
 	}
 
-	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, false, testApplyRetry)
+	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 	require.NoError(t, err)
 	assert.True(t, blocked, "missing prior check should block apply")
 
@@ -213,7 +213,7 @@ func TestCheckPriorEnvViaLocalRetriesBeforeFailClosed(t *testing.T) {
 		priorEnvCheckRetryInterval: time.Nanosecond,
 	}
 
-	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, false, testApplyRetry)
+	blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, headSHA, "orders", "mysql", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 	require.NoError(t, err)
 	assert.False(t, blocked, "retry should observe the prior environment success and allow apply")
 	assert.Equal(t, 2, checks.calls)
@@ -291,7 +291,7 @@ func TestCheckPriorEnvViaLocalRequiresCheckOnPRHead(t *testing.T) {
 	t.Run("success on an earlier commit blocks", func(t *testing.T) {
 		h, checks, comments := setup(t, repeat(successOn(commitA)))
 
-		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.True(t, blocked, "a staging success recorded on an earlier commit must not allow a production apply")
 		assert.Equal(t, attempts, checks.calls, "a row for another commit is retried before blocking")
@@ -322,7 +322,7 @@ func TestCheckPriorEnvViaLocalRequiresCheckOnPRHead(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, checks, comments := setup(t, repeat(rowOn(commitA, checkStatusCompleted, tc.conclusion)))
 
-			blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false, testApplyRetry)
+			blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 			require.NoError(t, err)
 			assert.True(t, blocked)
 			assert.Equal(t, attempts, checks.calls, "a completed row for another commit is retried before blocking")
@@ -345,7 +345,7 @@ func TestCheckPriorEnvViaLocalRequiresCheckOnPRHead(t *testing.T) {
 	t.Run("in_progress on an earlier commit reports the check as running", func(t *testing.T) {
 		h, checks, comments := setup(t, repeat(rowOn(commitA, checkStatusInProgress, "")))
 
-		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.True(t, blocked)
 		assert.Equal(t, attempts, checks.calls, "a running row is retried before blocking")
@@ -365,7 +365,7 @@ func TestCheckPriorEnvViaLocalRequiresCheckOnPRHead(t *testing.T) {
 	t.Run("failure on the head commit reports the failure", func(t *testing.T) {
 		h, checks, comments := setup(t, []*storage.Check{rowOn(commitB, checkStatusCompleted, checkConclusionFailure)})
 
-		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.True(t, blocked)
 		assert.Equal(t, 1, checks.calls, "a completed row on the head is not retried")
@@ -382,7 +382,7 @@ func TestCheckPriorEnvViaLocalRequiresCheckOnPRHead(t *testing.T) {
 	t.Run("success on the head commit allows", func(t *testing.T) {
 		h, checks, comments := setup(t, []*storage.Check{successOn(commitB)})
 
-		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.False(t, blocked, "a staging success recorded on the PR head must allow a production apply")
 		assert.Equal(t, 1, checks.calls, "a success on the head commit needs no retry")
@@ -397,7 +397,7 @@ func TestCheckPriorEnvViaLocalRequiresCheckOnPRHead(t *testing.T) {
 	t.Run("row moving to the head commit during retries allows", func(t *testing.T) {
 		h, checks, comments := setup(t, []*storage.Check{successOn(commitA), successOn(commitB)})
 
-		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, commitB, stagingDB, "mysql", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.False(t, blocked, "the plan for the new head landing within the retry window must allow the apply")
 		assert.Equal(t, 2, checks.calls)
@@ -412,7 +412,7 @@ func TestCheckPriorEnvViaLocalRequiresCheckOnPRHead(t *testing.T) {
 	t.Run("unknown head commit stops the apply", func(t *testing.T) {
 		h, checks, comments := setup(t, []*storage.Check{successOn(commitA)})
 
-		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, "", stagingDB, "mysql", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, "", stagingDB, "mysql", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "head commit is empty")
 		assert.False(t, blocked)
@@ -432,7 +432,7 @@ func TestCheckPriorEnvViaLocalRequiresCheckOnPRHead(t *testing.T) {
 	t.Run("unknown head commit on a durable attempt posts no comment", func(t *testing.T) {
 		h, checks, comments := setup(t, []*storage.Check{successOn(commitA)})
 
-		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, "", stagingDB, "mysql", "production", "staging", 12345, true, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaLocal(t.Context(), repo, pr, "", stagingDB, "mysql", "production", "staging", 12345, CommandResult{SuppressRetryComments: true}, testApplyRetry)
 		require.ErrorContains(t, err, "head commit is empty")
 		assert.False(t, blocked)
 		assert.Equal(t, 0, checks.calls)
@@ -506,7 +506,7 @@ func TestCheckPriorEnvironmentsWithProductionOnlyServerConfigChecksStaging(t *te
 	}
 
 	blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
-		"orders", "mysql", "production", []string{"staging", "production"}, 12345, false, testApplyRetry)
+		"orders", "mysql", "production", []string{"staging", "production"}, 12345, CommandResult{}, testApplyRetry)
 	require.NoError(t, err)
 	assert.True(t, blocked, "production blocks when the environment list includes staging before production")
 
@@ -527,7 +527,7 @@ func TestCheckPriorEnvironmentsWithProductionOnlyServerConfigChecksStaging(t *te
 	assert.Equal(t, []string{"production"}, schemaResult.Environments)
 
 	blocked, err = h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
-		"orders", "mysql", "production", schemaResult.Environments, 12345, false, testApplyRetry)
+		"orders", "mysql", "production", schemaResult.Environments, 12345, CommandResult{}, testApplyRetry)
 	require.NoError(t, err)
 	assert.True(t, blocked, "production blocks on staging even when this server only has a production target for the database")
 
@@ -627,7 +627,7 @@ func TestCheckPriorEnvironmentsWithDatabaseOverrideGatesOnOverrideOrder(t *testi
 	// sandbox blocks — the server order's green staging check must not
 	// satisfy the gate.
 	blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
-		"bureau", "mysql", "production", []string{"production"}, 12345, false, testApplyRetry)
+		"bureau", "mysql", "production", []string{"production"}, 12345, CommandResult{}, testApplyRetry)
 	require.NoError(t, err)
 	assert.True(t, blocked, "sandbox action_required must block production despite a green staging check")
 
@@ -651,7 +651,7 @@ func TestCheckPriorEnvironmentsWithDatabaseOverrideGatesOnOverrideOrder(t *testi
 	// An apply targeting an environment absent from the override fails closed
 	// with the database's effective order rendered in the comment.
 	blocked, err = h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
-		"bureau", "mysql", "staging", []string{"production"}, 12345, false, testApplyRetry)
+		"bureau", "mysql", "staging", []string{"production"}, 12345, CommandResult{}, testApplyRetry)
 	require.NoError(t, err)
 	assert.True(t, blocked, "environment absent from the database override must fail closed")
 
@@ -752,7 +752,7 @@ func TestCheckPriorEnvironmentsCrossDeploymentAppTrust(t *testing.T) {
 		registerGitHubEndpoints(t, mux, comments)
 
 		blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
-			"orders", "mysql", "production", []string{"production"}, 12345, false, testApplyRetry)
+			"orders", "mysql", "production", []string{"production"}, 12345, CommandResult{}, testApplyRetry)
 
 		require.NoError(t, err)
 		assert.False(t, blocked, "a passing staging aggregate check from the trusted staging deployment App must allow production apply")
@@ -770,7 +770,7 @@ func TestCheckPriorEnvironmentsCrossDeploymentAppTrust(t *testing.T) {
 		registerGitHubEndpoints(t, mux, comments)
 
 		blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
-			"orders", "mysql", "production", []string{"production"}, 12345, false, testApplyRetry)
+			"orders", "mysql", "production", []string{"production"}, 12345, CommandResult{}, testApplyRetry)
 
 		require.NoError(t, err)
 		assert.True(t, blocked, "a staging aggregate check from an unconfigured App must not satisfy the promotion gate")
@@ -847,7 +847,7 @@ func TestCheckPriorEnvironmentsScopedTargetMissingFromOrderFailsClosed(t *testin
 	}
 
 	blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
-		"orders", "mysql", "canary", []string{"canary"}, 12345, false, testApplyRetry)
+		"orders", "mysql", "canary", []string{"canary"}, 12345, CommandResult{}, testApplyRetry)
 	require.NoError(t, err)
 	assert.True(t, blocked, "scoped instance must fail closed when an allowed target environment is absent from the promotion order")
 
@@ -965,7 +965,7 @@ func TestCheckPriorEnvironmentsScopedTargetInOrderAllowsApply(t *testing.T) {
 	}
 
 	blocked, err := h.checkPriorEnvironments(t.Context(), repo, pr, headSHA,
-		"orders", "mysql", "production", []string{"production"}, 12345, false, testApplyRetry)
+		"orders", "mysql", "production", []string{"production"}, 12345, CommandResult{}, testApplyRetry)
 	require.NoError(t, err)
 	assert.False(t, blocked, "in-order target with a passing prior environment check should be allowed")
 
@@ -1082,7 +1082,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			{"id": 1, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "schemabot"}},
 		})
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.False(t, blocked)
 
@@ -1098,7 +1098,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			{"id": 1, "name": "SchemaBot X (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "schemabot"}},
 		}, &api.ServerConfig{GitHub: api.GitHubConfig{CheckName: "SchemaBot X"}})
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.False(t, blocked)
 
@@ -1123,7 +1123,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			TrustedCheckAppSlugs: []string{"schemabot"},
 		}})
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.False(t, blocked)
 
@@ -1146,7 +1146,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			TrustedCheckAppSlugs: []string{"schemabot"},
 		}})
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.True(t, blocked, "the gate must query only the overridden check name")
 	})
@@ -1173,7 +1173,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 				"id": 1, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "action_required",
 				"output": map[string]any{"title": title, "summary": summary}, "app": map[string]any{"slug": "schemabot"},
 			}})
-			blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+			blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 			require.NoError(t, err)
 			require.True(t, blocked)
 			require.Len(t, comments, 1)
@@ -1191,7 +1191,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			{"id": 1, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "action_required", "app": map[string]any{"slug": "schemabot"}},
 		})
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.True(t, blocked)
 		assert.Contains(t, requireComment(t, comments, "legacy aggregate"), "[Open the staging check](https://github.com/octocat/hello-world/runs/1)")
@@ -1224,7 +1224,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 					"output": map[string]any{"title": tc.title}, "app": map[string]any{"slug": "schemabot"}},
 			})
 
-			blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+			blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 			require.NoError(t, err)
 			assert.True(t, blocked, "an action_required staging aggregate blocks production whatever holds it")
 
@@ -1243,7 +1243,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 	t.Run("no staging check blocks apply", func(t *testing.T) {
 		h, comments := setupCheckRunServer(t, []map[string]any{})
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.True(t, blocked)
 
@@ -1270,7 +1270,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 		})
 
 		scoped := templates.ApplyRetry("production", "orders", templates.ApplyCommandOptions{Target: "us-east-1"})
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, scoped)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, scoped)
 		require.NoError(t, err)
 		assert.True(t, blocked, "a staging check on an earlier commit must not satisfy the gate for the head")
 		assert.Equal(t, int32(1), earlierReads.Load(), "the gate stops at the newest earlier commit that has a staging check")
@@ -1297,7 +1297,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			"c1": {{"id": 7, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "schemabot"}}},
 		})
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.True(t, blocked)
 		assert.Equal(t, int32(maxEarlierCommitsForPriorEnvCheck), earlierReads.Load())
@@ -1320,7 +1320,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			"prev222": {{"id": 7, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "github-actions"}}},
 		})
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.True(t, blocked)
 
@@ -1342,7 +1342,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			"prev222": {{"id": 7, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "schemabot"}}},
 		})
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.True(t, blocked)
 		assert.Zero(t, earlierReads.Load())
@@ -1360,7 +1360,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			{"id": 1, "name": "SchemaBot (staging)", "status": "in_progress", "conclusion": "", "app": map[string]any{"slug": "schemabot"}},
 		})
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.True(t, blocked)
 	})
@@ -1376,7 +1376,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			{"id": 1, "name": "SchemaBot (staging)", "status": "completed", "conclusion": "success", "app": map[string]any{"slug": "github-actions"}},
 		})
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.True(t, blocked, "a foreign-app check run must not satisfy the promotion gate")
 
@@ -1435,7 +1435,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			priorEnvCheckRetryInterval: time.Nanosecond,
 		}
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.Error(t, err)
 		assert.False(t, blocked)
 
@@ -1497,7 +1497,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			priorEnvCheckRetryInterval: time.Nanosecond,
 		}
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.NoError(t, err)
 		assert.False(t, blocked, "retry should observe the prior environment success and allow apply")
 		assert.Equal(t, 2, checkCalls)
@@ -1547,7 +1547,7 @@ func TestCheckPriorEnvViaGitHub(t *testing.T) {
 			priorEnvCheckRetryInterval: time.Nanosecond,
 		}
 
-		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, false, testApplyRetry)
+		blocked, err := h.checkPriorEnvViaGitHub(t.Context(), repo, pr, "orders", "production", "staging", 12345, CommandResult{}, testApplyRetry)
 		require.Error(t, err)
 		assert.False(t, blocked)
 

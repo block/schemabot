@@ -1001,6 +1001,19 @@ type WebhookEventStore interface {
 	// RecordCommandPlan and returns the same errors.
 	ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error
 
+	// RecordCommandAnswer records the terminal answer a PR comment command
+	// decided on while driving this delivery. The caller records it before
+	// posting the answer, so an attempt that follows a failed post can post
+	// the recorded answer instead of running the command again, which could
+	// reach a different answer once the state the command read has changed.
+	// FindNext and GetByDeliveryID return it as the event's CommandAnswer. A
+	// later call replaces it, and an empty answer is refused. The write is
+	// guarded by the lease token like RecordCommandPlan and returns the same
+	// errors. The answer belongs to the delivery's current receipt: after a
+	// Redeliver reopen it is no longer returned, since the reopened delivery
+	// runs afresh.
+	RecordCommandAnswer(ctx context.Context, id int64, leaseToken string, answer string) error
+
 	// MarkCommandCommentPosting records that the command is about to post
 	// its plan comment. The caller posts only after it returns nil. The
 	// lease token guard stops an attempt from posting once another driver has

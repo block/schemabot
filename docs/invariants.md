@@ -337,7 +337,10 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsumedRollbackPin`,
 `pkg/storage/internal/sqlstore/locks.go`; `resumeApplyCommand`,
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
-`ApplyStore.GetByLockAndPendingPlan`).
+`ApplyStore.GetByLockAndPendingPlan`). An environment-order block is recorded on its row before
+it is posted (`postPriorEnvBlock`, `pkg/webhook/check_prior_env.go`), and a retry posts the
+recorded answer instead of running the command again (`runDurableCommandCore`,
+`pkg/webhook/issue_comment.go`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
 
@@ -1943,8 +1946,16 @@ nothing, so the stopped apply does not hold the database against that new apply.
 resumes every member. *Breaks if violated:* a start the operator sent to resume a change quietly
 copies the table again from the beginning, at the full cost of a new apply, under an apply that
 reads as resumed. *Enforced:* `ExecuteStart` in `pkg/api/control_handlers.go`, which checks the
-stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and
-`TestStartAfterCheckpointExpiredIsRefused` in `pkg/api`.
+stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and the claim
+checkpoint in the same file, which checks them again when a driver claims a start that waited past
+the deadline, fails the start with the same reply, and leaves the operation stopped. A claim the
+checkpoint cannot decide, and a rollout member whose shared start another member's driver failed,
+goes back to stopped undriven. A driver that dies between its claim and the check leaves the
+operation resuming, and the next claim recovers it as started work without the check.
+`TestStartAfterCheckpointExpiredIsRefused`,
+`TestClaimedStartIsRefusedWhenTheResumeWindowClosedWhileItWaited`,
+`TestClaimCheckpointThatCannotDecideReturnsTheClaimToStopped` and
+`TestSecondClaimOfAFailedStartIsNotDriven` in `pkg/api`.
 
 ## Operator surfaces (UX)
 

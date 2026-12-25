@@ -752,7 +752,9 @@ var errAnswerNotPosted = errors.New("the command's answer was not posted to the 
 // the post can finish it while another pod re-drives; either way the PR shows
 // the answer twice. The re-drive also runs the command again rather than
 // replaying the first answer, so it answers with what the command decides on
-// that attempt.
+// that attempt, unless the command recorded its answer on the delivery with
+// RecordCommandAnswer before posting it: runDurableCommandCore then posts the
+// recorded answer without running the command.
 func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, result CommandResult, body string) (retry bool, err error) {
 	postErr := h.postCommentReportingError(repo, pr, installationID, body)
 	if postErr == nil {
@@ -760,6 +762,7 @@ func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, 
 	}
 	attrs := []any{
 		"repo", repo, "pr", pr, "installation_id", installationID, "command", result.Action,
+		"apply_id", result.ApplyID, "environment", result.Environment,
 		"delivery_id", result.DeliveryID, "command_comment_id", result.CommentID,
 	}
 	switch {
@@ -779,6 +782,51 @@ func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, 
 			append(attrs, "error", postErr)...)
 		return false, nil
 	}
+}
+
+// postRecordedAnswer is postTerminalAnswer for an answer that depends on state
+// that can change, such as a refusal the service did not record: running the
+// command again on a re-drive could act on what the author was told it would
+// not do. So a durable delivery records the answer with RecordCommandAnswer
+// before posting it, and runDurableCommandCore posts the recorded answer
+// instead of running the command again. When the record cannot be written, the
+// answer is posted once and the delivery completes, since a re-drive without
+// the record would decide the command again. When the lease is gone, another
+// driver holds the delivery and is running the command from the top, so this
+// attempt posts nothing: its answer could contradict what that driver does.
+func (h *Handler) postRecordedAnswer(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, body string) (bool, error) {
+	if delivery := result.Delivery; delivery != nil {
+		events := h.webhookEventStore()
+		if events == nil {
+			return h.answerNotRecorded(repo, pr, installationID, result, body, errNoWebhookEventStore)
+		}
+		if err := events.RecordCommandAnswer(ctx, delivery.ID, delivery.LeaseToken, body); err != nil {
+			return h.answerNotRecorded(repo, pr, installationID, result, body, err)
+		}
+		delivery.CommandAnswer = body
+	}
+	return h.postTerminalAnswer(repo, pr, installationID, result, body)
+}
+
+// errNoWebhookEventStore is why an answer is not recorded when SchemaBot has
+// no storage to record it in, as for the answer that says so.
+var errNoWebhookEventStore = errors.New("SchemaBot has no webhook event storage to record the answer in")
+
+// answerNotRecorded handles an answer whose record could not be written. A
+// lost lease returns its error and posts nothing. Any other failure posts the
+// answer once and completes the delivery.
+func (h *Handler) answerNotRecorded(repo string, pr int, installationID int64, result CommandResult, body string, err error) (bool, error) {
+	attrs := []any{"repo", repo, "pr", pr, "command", result.Action, "apply_id", result.ApplyID, "environment", result.Environment,
+		"database", result.Database, "delivery_id", result.Delivery.DeliveryID, "error", err}
+	if isWebhookEventLeaseGone(err) {
+		h.logger.Warn("command answer not posted: another driver now holds the delivery and runs the command again, so this attempt's answer could contradict it",
+			attrs...)
+		return true, err
+	}
+	h.logger.Error("failed to record the command's answer on the delivery. SchemaBot posts it once, with no re-drive if the post fails, so a later attempt cannot decide the command again",
+		attrs...)
+	h.postComment(repo, pr, installationID, body)
+	return false, nil
 }
 
 // answerPostMayClear reports whether GitHub refused a comment post for a
@@ -1257,7 +1305,7 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 		// have drifted apart; fail the delivery rather than call a nil core.
 		return false, fmt.Errorf("durable issue_comment delivery %s has no command core for %q", event.DeliveryID, result.Action)
 	}
-	coreRetry, coreErr := core(ctx, h, durableCommand{
+	coreRetry, coreErr := h.runDurableCommandCore(ctx, core, durableCommand{
 		receivedAt:     event.ReceivedAt,
 		repo:           repo,
 		pr:             pr,
@@ -1276,6 +1324,22 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 		return true, fmt.Errorf("durable issue_comment delivery %s run cancelled during %s command: %w", event.DeliveryID, result.Action, ctxErr)
 	}
 	return coreRetry, nil
+}
+
+// runDurableCommandCore runs the command core for a claimed delivery, unless
+// an earlier attempt at the delivery recorded the command's terminal answer.
+// That attempt decided the answer and GitHub then failed to take it, so this
+// attempt posts the recorded answer as it is instead of running the command
+// again: a command whose answer depends on state that has changed since, such
+// as an environment-order block once the prior environment is clean, would
+// otherwise go ahead with what it refused.
+func (h *Handler) runDurableCommandCore(ctx context.Context, core issueCommentCommandCore, c durableCommand) (bool, error) {
+	if answer := c.result.Delivery.CommandAnswer; answer != "" {
+		h.logger.Info("posting the answer an earlier attempt at this delivery recorded, instead of running the command again",
+			"repo", c.repo, "pr", c.pr, "command", c.result.Action, "delivery_id", c.result.DeliveryID)
+		return h.postTerminalAnswer(c.repo, c.pr, c.installationID, c.result, answer)
+	}
+	return core(ctx, h, c)
 }
 
 // durableIssueCommentCommand identifies the command and PR destination in a
