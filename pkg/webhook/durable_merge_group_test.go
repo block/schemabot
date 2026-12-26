@@ -22,7 +22,7 @@ import (
 func durableMergeGroupEvent() *storage.WebhookEvent {
 	payload := []byte(`{
 		"action": "checks_requested",
-		"merge_group": {"head_sha": "mergesha123"},
+		"merge_group": {"head_sha": "mergesha123", "head_ref": "refs/heads/gh-readonly-queue/main/pr-1-mergesha123"},
 		"repository": {"full_name": "octocat/hello-world"},
 		"installation": {"id": 12345}
 	}`)
