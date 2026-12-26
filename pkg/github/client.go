@@ -1521,6 +1521,17 @@ func mergeQueueHeadFrom(ref, sha string) MergeQueueHead {
 	return head
 }
 
+// MergeQueuePRFromRef returns the pull request number a merge group's full ref
+// (refs/heads/gh-readonly-queue/<base>/pr-<n>-<sha>) names. It returns 0 when the
+// ref is not a merge queue branch or carries no pull request number.
+func MergeQueuePRFromRef(ref string) int {
+	ref = strings.TrimPrefix(ref, "refs/")
+	if !strings.HasPrefix(ref, mergeQueueRefPrefix) {
+		return 0
+	}
+	return max(mergeQueueHeadFrom(ref, "").PR, 0)
+}
+
 func openPullRequestFrom(pr *gh.PullRequest) OpenPullRequest {
 	info := OpenPullRequest{
 		DefaultBranch: pr.GetBase().GetRepo().GetDefaultBranch(),

@@ -76,7 +76,7 @@ func listenOnlyCheckTestHandler(t *testing.T, headSHA string) (*Handler, chan st
 		w.WriteHeader(http.StatusCreated)
 	})
 
-	service := api.New(nil, &api.ServerConfig{
+	service := api.New(&foldStorage{checks: &mergeGroupCheckStore{rows: passingStoredAggregates()}}, &api.ServerConfig{
 		AllowedEnvironments: []string{"staging", "production"},
 		Repos:               map[string]api.RepoConfig{"octocat/hello-world": {ListenOnly: true}},
 	}, nil, testLogger())

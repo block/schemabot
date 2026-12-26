@@ -21,6 +21,10 @@ type mergeGroupPayload struct {
 	Action     string `json:"action"`
 	MergeGroup struct {
 		HeadSHA string `json:"head_sha"`
+		// HeadRef is the merge group's full ref,
+		// refs/heads/gh-readonly-queue/<base>/pr-<n>-<sha>, which names the
+		// queued pull request the group was built for.
+		HeadRef string `json:"head_ref"`
 	} `json:"merge_group"`
 	Repository struct {
 		FullName string `json:"full_name"`
@@ -40,11 +44,13 @@ type mergeGroupPayload struct {
 // required SchemaBot check would never appear on the merge-group commit and the
 // queue entry would block indefinitely.
 //
-// Posting a passing check is correct: SchemaBot applies schema changes before a
-// PR merges, and branch protection already required the PR-head check to pass
-// before the PR could enter the queue. The merge group sits strictly downstream
-// of an already-completed, already-gated apply, so there is nothing left to
-// verify on the combined commit.
+// SchemaBot applies schema changes before a PR merges, and branch protection
+// required the PR-head check to pass when the PR entered the queue. That held at
+// enqueue time only: another PR's apply, or a started apply on this one, can
+// block the PR's stored check state afterwards, and the queue tests only the
+// merge-group commit. So the check posted here is the outcome the PR-head
+// aggregate fold gives the queued PR from its stored check state (see
+// postMergeGroupChecks), never an unconditional pass.
 func (h *Handler) handleMergeGroup(ctx context.Context, metricApp string, w http.ResponseWriter, body []byte, deliveryID string) {
 	var payload mergeGroupPayload
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -145,7 +151,7 @@ func (h *Handler) handleMergeGroup(ctx context.Context, metricApp string, w http
 		return
 	}
 
-	if err := h.postPassingAggregateChecks(postCtx, client, repo, headSHA, mergeGroupCheckContent()); err != nil {
+	if err := h.postMergeGroupChecks(postCtx, client, mergeGroup{repo: repo, headSHA: headSHA, headRef: payload.MergeGroup.HeadRef}); err != nil {
 		// Return 500 so the delivery is recorded as failed and shows up in the
 		// App's delivery log for redelivery. The merge queue blocks until the
 		// check is posted, so the failure must be visible for retry, not
@@ -196,7 +202,7 @@ func (h *Handler) enqueueDurableMergeGroup(ctx context.Context, payload mergeGro
 	})
 }
 
-// processDurableMergeGroup posts the passing merge-queue check for a claimed
+// processDurableMergeGroup posts the merge-queue check for a claimed
 // merge_group delivery. It re-validates every enqueue-time guard fail-closed —
 // config can change between enqueue and drive, and rows can arrive via replay —
 // so a now-ignored delivery completes as a no-op rather than posting a check
@@ -245,7 +251,7 @@ func (h *Handler) processDurableMergeGroup(ctx context.Context, event *storage.W
 		return true, fmt.Errorf("create GitHub client for durable merge_group %s@%s: %w", repo, headSHA, err)
 	}
 
-	if err := h.postPassingAggregateChecks(ctx, client, repo, headSHA, mergeGroupCheckContent()); err != nil {
+	if err := h.postMergeGroupChecks(ctx, client, mergeGroup{repo: repo, headSHA: headSHA, headRef: payload.MergeGroup.HeadRef}); err != nil {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
 			Operation:  "merge_group_check",
 			Repository: repo,
@@ -423,52 +429,77 @@ func (h *Handler) postPassingAggregateChecks(ctx context.Context, client *ghclie
 	if err != nil {
 		return err
 	}
-	listenOnly := h.isRepoListenOnly(repo)
 	for _, target := range targets {
-		opts := passingAggregateCheckRunOptions(target, content)
-		// Reuse an existing run for this name on the SHA so a webhook
-		// redelivery updates it rather than creating a duplicate Check Run.
-		// The lookup errors when the App slug is unknown; on any lookup error
-		// fall back to creating a new run — a duplicate Check Run is the safe
-		// outcome, a missing one is not.
-		existing, _, findErr := client.FindCheckRunByName(ctx, repo, headSHA, target.name)
-		if findErr != nil {
-			h.logger.Warn("could not look up existing check; creating a new one",
-				"repo", repo, "head_sha", headSHA, "check_name", target.name,
-				"operation", content.operation, "error", findErr)
+		write := aggregateHeadWrite{
+			repo: repo, headSHA: headSHA, operation: content.operation,
+			target: target, opts: passingAggregateCheckRunOptions(target, content),
 		}
-		// The coverage and lookup reads above run as for any repository, so a
-		// listen-only repository still shows what this path costs; only the
-		// write is skipped.
-		if listenOnly {
-			h.logger.Info("skipping passing aggregate Check Run on listen-only repository",
-				"repo", repo, "head_sha", headSHA, "check_name", target.name,
-				"environment", target.environment, "operation", content.operation)
-			continue
+		if err := h.publishAggregateOnHead(ctx, client, write); err != nil {
+			return err
 		}
-		action := "created"
-		switch {
-		case findErr == nil && existing != nil:
-			if err := client.UpdateCheckRun(ctx, repo, existing.ID, opts); err != nil {
-				return fmt.Errorf("update %s check %q on %s@%s: %w", content.operation, target.name, repo, headSHA, err)
-			}
-			action = "updated"
-		default:
-			if _, err := client.CreateCheckRun(ctx, repo, headSHA, opts); err != nil {
-				return fmt.Errorf("create %s check %q on %s@%s: %w", content.operation, target.name, repo, headSHA, err)
-			}
-		}
-		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
-			Operation:   content.operation,
-			Repository:  repo,
-			Environment: target.environment,
-			Status:      "success",
-		})
-		h.logger.Info("posted passing aggregate",
-			"repo", repo, "head_sha", headSHA, "check_name", target.name,
-			"environment", target.environment, "action", action,
-			"operation", content.operation)
 	}
+	return nil
+}
+
+// aggregateHeadWrite is one aggregate Check Run to write on a commit that is
+// not a PR head: opts is the run for target on headSHA, and operation names
+// the path writing it in logs and metrics.
+type aggregateHeadWrite struct {
+	repo, headSHA, operation string
+	target                   aggregateCheckTarget
+	opts                     ghclient.CheckRunOptions
+}
+
+// publishAggregateOnHead writes the Check Run, updating the run SchemaBot
+// already published on the commit and creating one otherwise.
+func (h *Handler) publishAggregateOnHead(ctx context.Context, client *ghclient.InstallationClient, write aggregateHeadWrite) error {
+	repo, headSHA, operation, target, opts := write.repo, write.headSHA, write.operation, write.target, write.opts
+	// Reuse an existing run for this name on the SHA so a webhook
+	// redelivery updates it rather than creating a duplicate Check Run.
+	// The lookup errors when the App slug is unknown; on any lookup error
+	// fall back to creating a new run — a duplicate Check Run is the safe
+	// outcome, a missing one is not.
+	existing, _, findErr := client.FindCheckRunByName(ctx, repo, headSHA, target.name)
+	if findErr != nil {
+		h.logger.Warn("could not look up existing check; creating a new one",
+			"repo", repo, "head_sha", headSHA, "check_name", target.name,
+			"operation", operation, "error", findErr)
+	}
+	// The coverage and lookup reads run as for any repository, so a
+	// listen-only repository still shows what this path costs; only the
+	// write is skipped.
+	if h.isRepoListenOnly(repo) {
+		h.logger.Info("skipping aggregate Check Run on listen-only repository",
+			"repo", repo, "head_sha", headSHA, "check_name", target.name,
+			"environment", target.environment, "operation", operation)
+		return nil
+	}
+	action := "created"
+	switch {
+	case findErr == nil && existing != nil:
+		if err := client.UpdateCheckRun(ctx, repo, existing.ID, opts); err != nil {
+			return fmt.Errorf("update %s check %q on %s@%s: %w", operation, target.name, repo, headSHA, err)
+		}
+		action = "updated"
+	default:
+		if _, err := client.CreateCheckRun(ctx, repo, headSHA, opts); err != nil {
+			return fmt.Errorf("create %s check %q on %s@%s: %w", operation, target.name, repo, headSHA, err)
+		}
+	}
+	status := "success"
+	if opts.Conclusion != checkConclusionSuccess {
+		status = "blocked"
+	}
+	metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+		Operation:   operation,
+		Repository:  repo,
+		Environment: target.environment,
+		Status:      status,
+	})
+	h.logger.Info("posted aggregate on head",
+		"repo", repo, "head_sha", headSHA, "check_name", target.name,
+		"environment", target.environment, "action", action,
+		"conclusion", opts.Conclusion, "operation", operation)
 	return nil
 }
 
