@@ -333,9 +333,17 @@ terminated visibly rather than retried forever or dropped in silence. *Enforced:
 webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` and
 `pkg/webhook/durable_reconcile.go`, backed by the `webhook_events` table
 (`pkg/storage/internal/sqlstore/webhook_events.go`), and for a re-driven command, its row's record
-(`resumeRollbackCommand`, `pkg/webhook/rollback.go`; `resumeApplyCommand`,
+(`resumeRollbackCommand`, `pkg/webhook/rollback.go`, and the delivery lease that a rollback pin's
+withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsumedRollbackPin`,
+`pkg/storage/internal/sqlstore/locks.go`; `resumeApplyCommand`,
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
-`ApplyStore.GetByLockAndPendingPlan`).
+`ApplyStore.GetByLockAndPendingPlan`). A refusal that depends on state that can change, such as
+an environment-order block, an actor authorization refusal or a control command the service
+declined, is recorded on its row before it is posted (`postRecordedAnswer`,
+`pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
+`enforcePRCommandActorAuthorization` and the control command answers), and a retry posts the
+recorded answer instead of running the command again (`runDurableCommandCore`,
+`pkg/webhook/issue_comment.go`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
 
@@ -588,6 +596,8 @@ repository; and `TestE2EGitHubRequestsDoNotGrowWithNonSchemaFiles`
 one-line edits outside its schema directory and requires the same GitHub requests, with the diff
 served, refused as too large, and naming pure renames. It covers an auto-plan when the PR opens and
 when a push lands, a plan command, and a plan command in a repository whose tree GitHub truncates.
+It also covers the aggregate fold's discovery of the databases the head changes, with every
+environment allowed and scoped by `allowed_environments`.
 The merge gate's re-plan of another open PR decides from stored plans whether to post a plan
 comment (`replanChangedShownPlan` in `pkg/webhook/merge_gate_plan_comment.go`);
 `pkg/webhook/merge_gate_plan_comment_integration_test.go` pins the requests a comment adds and
@@ -1328,6 +1338,23 @@ dialects by the storage parity suite (`pkg/storage/storagetest/ended_operation_a
 drive tail leaves SchemaBot's stop pending for the settle (`completeLandedStopForHeldOpenApply`,
 `pkg/api/operator.go`).
 
+### ST-12: Paused for retry means no driver is driving it
+
+`failed_retryable` is stored on an apply or an operation only while no driver drives it. A drive
+that re-claims paused work moves it out of the pause before the work runs again, and a drive that
+polls an active data plane never writes the pause back from the copy it claimed. A pause the data
+plane reports during the drive shows on the task rows, and the apply or operation returns to
+`failed_retryable` only when the drive stops for a retry. *Breaks if violated:* the
+apply reads as retrying for as long as its drive runs, and a leased row reads as claimable.
+*Enforced:* the apply claim (`transitionClaimToState`, `pkg/storage/internal/sqlstore/applies.go`),
+the redispatch claim (`moveRedispatchToRunning`, `pkg/storage/internal/sqlstore/apply_operations.go`),
+the operator's move of every other re-claimed operation as its drive begins (`resumeRetryClaim`,
+`pkg/api/operator.go`), and the remote progress resolver, which reads a claimed pause as running
+(`applyStateFromRemoteProgress`, `pkg/tern/grpc_client.go`). Pinned across the claim paths by
+`TestOperator_ReclaimedRetryableWorkIsRunningWhenItsDriveBegins`, and per engine by
+`TestGRPCClient_ReclaimedRetryableApplyShowsRunningAfterOnePoll` and
+`TestResumeApplyWithTasks_ReclaimedRetryStaysRunningWhileTheEngineRuns`.
+
 ## Ownership and leases (OW)
 
 ### OW-1: Every drive runs under a claim
@@ -1362,7 +1389,8 @@ check on every lease-scoped storage write
 (`pkg/storage/internal/sqlstore/applies.go`, `pkg/storage/internal/sqlstore/apply_operations.go`,
 `pkg/storage/internal/sqlstore/tasks.go`, `pkg/storage/internal/sqlstore/apply_comments.go`,
 `pkg/storage/internal/sqlstore/apply_logs.go`, `pkg/storage/internal/sqlstore/checks.go`,
-`pkg/storage/internal/sqlstore/control_requests.go`), and the lease-token match in
+`pkg/storage/internal/sqlstore/control_requests.go`), the delivery lease a rollback pin's
+withdrawal holds (`pkg/storage/internal/sqlstore/locks.go`), and the lease-token match in
 `outcomeWriteLanded` (`pkg/tern/local_apply_failure.go`) before a drive adopts an outcome write
 that returned an error.
 
@@ -1929,8 +1957,16 @@ nothing, so the stopped apply does not hold the database against that new apply.
 resumes every member. *Breaks if violated:* a start the operator sent to resume a change quietly
 copies the table again from the beginning, at the full cost of a new apply, under an apply that
 reads as resumed. *Enforced:* `ExecuteStart` in `pkg/api/control_handlers.go`, which checks the
-stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and
-`TestStartAfterCheckpointExpiredIsRefused` in `pkg/api`.
+stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and the claim
+checkpoint in the same file, which checks them again when a driver claims a start that waited past
+the deadline, fails the start with the same reply, and leaves the operation stopped. A claim the
+checkpoint cannot decide, and a rollout member whose shared start another member's driver failed,
+goes back to stopped undriven. A driver that dies between its claim and the check leaves the
+operation resuming, and the next claim recovers it as started work without the check.
+`TestStartAfterCheckpointExpiredIsRefused`,
+`TestClaimedStartIsRefusedWhenTheResumeWindowClosedWhileItWaited`,
+`TestClaimCheckpointThatCannotDecideReturnsTheClaimToStopped` and
+`TestSecondClaimOfAFailedStartIsNotDriven` in `pkg/api`.
 
 ## Operator surfaces (UX)
 
@@ -3099,9 +3135,10 @@ The strongest invariants are enforced by structure, so regressions fail CI inste
 
 - **GitHub request cost.** An integration test plans the same pull request with one and with
   hundreds of edits outside its schema directory and fails on any GitHub request the second makes
-  that the first does not. It drives the auto-plan on open and on push, the plan command, and the
-  plan command in a repository whose tree GitHub truncates, so a lookup per changed file on those
-  paths fails CI instead of exhausting the rate limit in production (AV-15).
+  that the first does not. It drives the auto-plan on open and on push, the plan command, the
+  plan command in a repository whose tree GitHub truncates, and the aggregate fold, so a lookup
+  per changed file on those paths fails CI instead of exhausting the rate limit in production
+  (AV-15).
 
 - **GitHub App permissions.** A test reads the setup guide's permission tables and fails on any
   permission that existing installs do not already grant unless it is marked optional and names

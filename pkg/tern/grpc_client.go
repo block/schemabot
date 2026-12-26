@@ -1715,9 +1715,10 @@ func (c *GRPCClient) settleUndispatchedControlRequest(ctx context.Context, apply
 }
 
 // controlPathProgress polls remote progress on behalf of a control-request path
-// and mirrors any control rejections the response carries. A cancel or stop that
-// reconciles a terminal remote ends the drive, so the regular poll loop never
-// runs again: a rejection the data plane settled after the last regular poll
+// and mirrors any control rejections and the resume window the response
+// carries. A cancel or stop that reconciles a terminal remote ends the drive,
+// so the regular poll loop never runs again: a rejection the data plane
+// settled after the last regular poll, or the window a stopped remote reports,
 // reaches the operator only if it is mirrored from here.
 //
 // A progress read that proves the data plane no longer has the remote apply
@@ -1750,6 +1751,20 @@ func (c *GRPCClient) controlPathProgress(ctx context.Context, apply *storage.App
 		return nil, err
 	}
 	c.mirrorRemoteControlRejections(ctx, apply, remoteID, progress.SettledControlRequests)
+	// A stop that reconciles a stopped remote completes its request and ends the
+	// drive before the poll loop reads that response, so the window to resume
+	// has to be stored here, ahead of the completion that tells the operator the
+	// stop landed. No later poll runs once the drive stands down, so a failed
+	// write fails the read: the control request stays pending and the next drive
+	// stores the window before completing it (CO-12). A write that keeps
+	// failing, such as metadata the column refuses, keeps the request pending
+	// on every claim, and each claim logs the save error. That is deliberate: a
+	// stop reported complete without its window would let a start through after
+	// the window closed.
+	var resumeWindow remoteResumeWindowMirror
+	if err := c.mirrorRemoteResumeWindow(ctx, apply, scope, progress, &resumeWindow); err != nil {
+		return nil, fmt.Errorf("store the resume window remote apply %s reports: %w", remoteID, err)
+	}
 	return progress, nil
 }
 
@@ -2996,25 +3011,30 @@ type remoteResumeWindowMirror struct {
 // the PR comment and the CLI read it. The data plane records the window when
 // its engine stops the change, so the control plane never sees it otherwise.
 // A remote change that is not stopped has no window, so any the control plane
-// stored for an earlier stop is removed. Best-effort: a failure is logged and
-// the next poll writes it again.
-func (c *GRPCClient) mirrorRemoteResumeWindow(ctx context.Context, apply *storage.Apply, scope applyTaskScope, resp *ternv1.ProgressResponse, last *remoteResumeWindowMirror) {
+// stored for an earlier stop is removed. A storage failure loading the
+// operation or saving the window is returned, so the caller decides whether to
+// retry on the next poll or to hold back the answer that depends on the window.
+// A drive with no operation row to store it on is logged and skipped, since no
+// retry would ever find one.
+func (c *GRPCClient) mirrorRemoteResumeWindow(ctx context.Context, apply *storage.Apply, scope applyTaskScope, resp *ternv1.ProgressResponse, last *remoteResumeWindowMirror) error {
 	if c.storage == nil || apply == nil || resp == nil {
-		return
+		return nil
 	}
 	window := map[string]string{}
 	if state.IsState(ProtoStateToStorage(resp.State), state.Apply.Stopped) {
 		window = resumeWindowMetadata(resp.Metadata)
 	}
 	if last.written && maps.Equal(last.window, window) {
-		return
+		return nil
 	}
 	logger := c.applyLogger(apply)
 	op, err := c.operationForDisplayMirror(ctx, apply, scope)
+	if errors.Is(err, errNoOperationToMirror) {
+		logNoOperationForResumeWindow(ctx, logger, apply, window, err)
+		return nil
+	}
 	if err != nil {
-		logger.WarnContext(ctx, "cannot mirror the remote schema change's resume window: loading the control-plane operation failed; the next poll retries",
-			"error", err)
-		return
+		return fmt.Errorf("load the control-plane operation for apply %s to store its resume window: %w", apply.ApplyIdentifier, err)
 	}
 	stored, err := op.ParseProgressMetadata()
 	if err != nil {
@@ -3025,15 +3045,38 @@ func (c *GRPCClient) mirrorRemoteResumeWindow(ctx context.Context, apply *storag
 	updated := withStopMetadata(stored, window)
 	if !maps.Equal(stored, updated) {
 		if err := c.storage.ApplyOperations().SaveProgressMetadata(ctx, op.ID, updated); err != nil {
-			logger.WarnContext(ctx, "cannot mirror the remote schema change's resume window: saving it failed; the next poll retries",
-				append(op.LogAttrs(), "error", err)...)
-			return
+			return fmt.Errorf("save the resume window on operation %d (deployment %s) of apply %s: %w", op.ID, op.Deployment, apply.ApplyIdentifier, err)
 		}
 		logger.InfoContext(ctx, "mirrored the remote schema change's resume window onto the control-plane operation",
 			append(op.LogAttrs(), "resume_window", window[apitypes.ResumeWindowMetadataKey], "resume_by", window[apitypes.ResumeByMetadataKey])...)
 	}
 	last.written = true
 	last.window = window
+	return nil
+}
+
+// logNoOperationForResumeWindow logs a drive with no operation row to store a
+// remote window on. Nothing is marked written, so a later poll that finds the
+// row stores the window. Only a window that is actually dropped is a warning:
+// a stop that reaches a stopped remote completes on that read, so it is logged
+// once, while the reads before the remote stops have no window to lose.
+func logNoOperationForResumeWindow(ctx context.Context, logger *slog.Logger, apply *storage.Apply, window map[string]string, err error) {
+	attrs := append(apply.MutableLogAttrs(), "resume_window", window[apitypes.ResumeWindowMetadataKey], "error", err)
+	if len(window) == 0 {
+		logger.DebugContext(ctx, "no control-plane operation row to store a remote schema change's resume window on. The remote reports no window", attrs...)
+		return
+	}
+	logger.WarnContext(ctx, "cannot store the remote schema change's resume window: there is no control-plane operation row to store it on, so a start on it is decided without the window", attrs...)
+}
+
+// mirrorPolledResumeWindow stores the resume window a regular poll read. The
+// poll loop keeps running, so a failure is logged and the next poll writes
+// the window again.
+func (c *GRPCClient) mirrorPolledResumeWindow(ctx context.Context, apply *storage.Apply, scope applyTaskScope, resp *ternv1.ProgressResponse, last *remoteResumeWindowMirror) {
+	if err := c.mirrorRemoteResumeWindow(ctx, apply, scope, resp, last); err != nil {
+		c.applyLogger(apply).WarnContext(ctx, "cannot store the remote schema change's resume window on the control plane; the next poll retries",
+			append(apply.MutableLogAttrs(), "error", err)...)
+	}
 }
 
 // mirrorRemoteControlRejections records, on the control plane, the control
@@ -3180,17 +3223,33 @@ func remoteControlOperationLabel(operation storage.ControlOperation) string {
 // carries the current engine_resume_context the mirror must preserve.
 func (c *GRPCClient) operationForDisplayMirror(ctx context.Context, apply *storage.Apply, scope applyTaskScope) (*storage.ApplyOperation, error) {
 	if scope.applyOperationID > 0 {
-		return c.storage.ApplyOperations().Get(ctx, scope.applyOperationID)
+		op, err := c.storage.ApplyOperations().Get(ctx, scope.applyOperationID)
+		if errors.Is(err, storage.ErrApplyOperationNotFound) {
+			return nil, fmt.Errorf("apply_operation %d of apply %s: %w: %w", scope.applyOperationID, apply.ApplyIdentifier, errNoOperationToMirror, err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("load apply_operation %d of apply %s: %w", scope.applyOperationID, apply.ApplyIdentifier, err)
+		}
+		if op == nil {
+			return nil, fmt.Errorf("apply_operation %d of apply %s is missing: %w", scope.applyOperationID, apply.ApplyIdentifier, errNoOperationToMirror)
+		}
+		return op, nil
 	}
 	ops, err := c.storage.ApplyOperations().ListByApply(ctx, apply.ID)
 	if err != nil {
 		return nil, fmt.Errorf("list apply operations for apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	if len(ops) != 1 {
-		return nil, fmt.Errorf("apply %s has %d operations, so mirroring display metadata needs an operation scope", apply.ApplyIdentifier, len(ops))
+		return nil, fmt.Errorf("apply %s has %d operations, so mirroring display metadata needs an operation scope: %w", apply.ApplyIdentifier, len(ops), errNoOperationToMirror)
 	}
 	return ops[0], nil
 }
+
+// errNoOperationToMirror marks a drive with no apply_operation row to copy
+// remote metadata onto: its scoped operation is missing, or a whole-apply
+// drive's apply does not have exactly one operation. Retrying never changes
+// that, unlike a storage read failure.
+var errNoOperationToMirror = errors.New("no apply_operation row to mirror onto")
 
 // loadApplyTasks loads the task rows the remote drive operates on, scoped either
 // to the whole apply or to a single apply_operation. It never widens an
@@ -3302,9 +3361,8 @@ func (c *GRPCClient) ResumeApplyOperation(ctx context.Context, apply *storage.Ap
 // is the rollout projection, so it reads failed_retryable while any sibling, or
 // this operation before its redispatch claim, is paused for a retry. The drive
 // never writes that parent, but it does compare remote progress against the
-// in-memory state, and the no-backward rule holds a stored failed_retryable
-// against any active report: left in place, the drive would never see its own
-// operation reach the cutover barrier, never park, and hold the lease forever.
+// in-memory state, so it starts from the state of the operation it drives, not
+// from a projection that describes its siblings.
 func (c *GRPCClient) seedOperationDriveStateFromOperation(ctx context.Context, apply *storage.Apply, scope applyTaskScope) {
 	if !scope.usesOperationRemoteResume() {
 		return
@@ -5828,19 +5886,24 @@ func applyStateFromRemoteProgress(storedApplyState, remoteApplyState string, rem
 	if state.IsTerminalApplyState(remoteApplyState) {
 		return remoteApplyState
 	}
+	// Only a drive polls, and a drive holds the lease its claim took by moving
+	// the row from failed_retryable to running. The claim hands the driver the
+	// apply as it was before, so a failed_retryable here is that pre-claim
+	// copy, not the row. Read it as the running state the claim wrote: writing
+	// it back would show the apply as retrying while the data plane runs it,
+	// and would put an immediately claimable state on a leased row.
+	if state.IsState(storedApplyState, state.Apply.FailedRetryable) {
+		storedApplyState = state.Apply.Running
+	}
 	// A remote retryable pause parks the apply between data-plane recovery
 	// attempts. The stored apply must not adopt it while a live drive holds
 	// the row: failed_retryable is immediately claimable (no stale-lease
 	// requirement), so persisting it mid-drive would invite a second driver
 	// onto the same apply. The task rows carry the pause for operator
-	// surfaces; the drive keeps polling until the data plane settles.
+	// surfaces; the drive keeps polling until the data plane settles. A
+	// pre-claim pending copy reads as the running state the claim wrote.
 	if state.IsState(remoteApplyState, state.Apply.FailedRetryable) {
-		// The in-memory apply can still carry its pre-claim snapshot: the
-		// claim moves the row to running but hands the driver the pre-claim
-		// state. Echoing a parked snapshot back would persist an immediately
-		// claimable state onto a leased row, so normalize it to the running
-		// state the claim already wrote.
-		if state.IsState(storedApplyState, state.Apply.FailedRetryable, state.Apply.Pending) {
+		if state.IsState(storedApplyState, state.Apply.Pending) {
 			return state.Apply.Running
 		}
 		return storedApplyState
@@ -5849,9 +5912,6 @@ func applyStateFromRemoteProgress(storedApplyState, remoteApplyState string, rem
 		return remoteApplyState
 	}
 	if state.IsTerminalApplyState(storedApplyState) {
-		return storedApplyState
-	}
-	if state.IsState(storedApplyState, state.Apply.FailedRetryable) {
 		return storedApplyState
 	}
 	if storedCutoverContradictedByEarlierActiveWork(storedApplyState, remoteTasks) {
@@ -6109,7 +6169,7 @@ func (c *GRPCClient) pollRemoteUntilDone(ctx context.Context, apply *storage.App
 			// metadata runs in the data plane, so the control plane never sees it
 			// otherwise.
 			lastDisplayBlob = c.mirrorRemoteDisplayMetadata(ctx, apply, scope, resp.Metadata, lastDisplayBlob)
-			c.mirrorRemoteResumeWindow(ctx, apply, scope, resp, &resumeWindow)
+			c.mirrorPolledResumeWindow(ctx, apply, scope, resp, &resumeWindow)
 
 			// Update apply state from the remote response. An exact apply-id poll
 			// must return a concrete state; unknown states are unsafe to reconcile.

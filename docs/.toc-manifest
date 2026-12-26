@@ -29,5 +29,6 @@ docs/schema-intelligence.md
 docs/storage-outage-behavior.md
 docs/storage-schema.md
 docs/strata-engine.md
+docs/troubleshooting.md
 docs/vitess.md
 docs/webhook-recovery.md

@@ -88,7 +88,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	lockOwner := fmt.Sprintf("%s#%d", repo, pr)
 
 	// Environment ordering enforcement: prior server-configured environments must be clean before applying.
-	if blocked, gateErr := h.checkPriorEnvironments(ctx, repo, pr, prInfo.HeadSHA, database, dbType, environment, schemaResult.Environments, installationID, result.SuppressRetryComments,
+	if blocked, gateErr := h.checkPriorEnvironments(ctx, repo, pr, prInfo.HeadSHA, database, dbType, environment, schemaResult.Environments, installationID, result,
 		templates.ApplyRetry(environment, result.Database, applyCommandOptionsOf(result))); gateErr != nil {
 		return true, fmt.Errorf("apply command prior environment gate %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
@@ -1045,7 +1045,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	// gates are: a prior environment can stop being clean between the plan and
 	// its confirmation without the PR HEAD moving. A block keeps the pending
 	// confirmation pinned, since the plan itself is not known to be wrong.
-	if blocked, gateErr := h.checkPriorEnvironments(ctx, repo, pr, confirmPRInfo.HeadSHA, database, dbType, environment, schemaResult.Environments, installationID, result.SuppressRetryComments,
+	if blocked, gateErr := h.checkPriorEnvironments(ctx, repo, pr, confirmPRInfo.HeadSHA, database, dbType, environment, schemaResult.Environments, installationID, result,
 		templates.ApplyConfirmRetry(environment, result.Database, applyCommandOptionsOf(result))); gateErr != nil {
 		return true, fmt.Errorf("apply-confirm command prior environment gate %s#%d: %w", repo, pr, gateErr)
 	} else if blocked {
@@ -1382,7 +1382,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 		return true, fmt.Errorf("unlock command actor authorization client %s#%d: %w", repo, pr, err)
 	}
 	for _, lock := range locks {
-		blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, lock.DatabaseName, lock.DatabaseType, "", action.Unlock, result.SuppressRetryComments)
+		blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, lock.DatabaseName, lock.DatabaseType, "", action.Unlock, result)
 		if authErr != nil {
 			return true, fmt.Errorf("unlock command actor authorization gate %s#%d database %s: %w", repo, pr, lock.DatabaseName, authErr)
 		}
