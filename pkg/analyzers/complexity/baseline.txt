@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 362 functions over the limit, 4471 branches over it in total. Both should only go down.
+# Progress: 362 functions over the limit, 4452 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -262,7 +262,7 @@ pkg/tern/local_client.go LocalClient.attachDispatchOperation 21
 pkg/tern/local_client.go LocalClient.namespacesFromApplyRequest 16
 pkg/tern/local_client.go LocalClient.namespacesFromEngineChanges 26
 pkg/tern/local_client.go LocalClient.planWithEngine 20
-pkg/tern/local_client.go LocalClient.progressFromReads 66
+pkg/tern/local_client.go LocalClient.progressFromReads 47
 pkg/tern/local_client.go LocalClient.pullSchemaFromEngine 16
 pkg/tern/local_client.go NewLocalClient 16
 pkg/tern/local_control.go LocalClient.cancelEngineForTasks 17
