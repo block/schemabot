@@ -757,6 +757,28 @@ func (r *TargetRouter) RetryArtifactRelease(ctx context.Context, release *storag
 	return retrier.RetryArtifactRelease(ctx, release)
 }
 
+// ReleaseExpiredOperationArtifacts releases what one operation of an expired
+// apply left, on the client that executes against the apply's stored target,
+// as RetryArtifactRelease does. A target whose client runs the schema change
+// elsewhere has nothing here to release, which is logged and not an error.
+func (r *TargetRouter) ReleaseExpiredOperationArtifacts(ctx context.Context, apply *storage.Apply, operationID int64) error {
+	if apply == nil {
+		return fmt.Errorf("release expired apply artifacts: apply is required")
+	}
+	gen, err := r.clientForStoredApply(ctx, apply)
+	if err != nil {
+		return fmt.Errorf("route %s's expired artifact release: %w", apply.ApplyIdentifier, err)
+	}
+	defer r.release(gen)
+	releaser, ok := gen.client.(ExpiredApplyReleaser)
+	if !ok {
+		r.logger.Debug("the target's client does not execute against the target, so its plane releases an expired apply's artifacts",
+			apply.LogAttrs()...)
+		return nil
+	}
+	return releaser.ReleaseExpiredOperationArtifacts(ctx, apply, operationID)
+}
+
 // resumeOnOwner routes a resume to the generation that already drives the
 // apply, or to the current generation when none does, and records that
 // generation as the apply's driving owner before handing it the drive. A

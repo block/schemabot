@@ -1656,7 +1656,13 @@ release the elected retry pass claimed, records its outcome only while that
 claim is still the release's, and drops the constraint under the apply-target
 lock (`ClaimNext`, `RecordRetry` and `Settle`,
 `pkg/storage/internal/sqlstore/artifact_releases.go`; `RetryArtifactRelease`,
-`pkg/tern/local_artifact_release_retry.go`).
+`pkg/tern/local_artifact_release_retry.go`); and the release of the constraints
+an expired apply kept for a resume that never came, which the instance that won
+the expiry pass runs after it settles the apply or one deployment of a degraded
+rollout, for each operation on its own deployment's client, under the
+apply-target lock and only while no later apply exists on that deployment
+(`ReleaseExpiredOperationArtifacts`, `pkg/tern/local_expired_artifacts.go`;
+`releaseExpiredApplyArtifacts`, `pkg/api/reaper.go`).
 
 ### OW-11: An apply records only a lock that is held when it is stored
 
