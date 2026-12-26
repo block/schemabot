@@ -693,6 +693,9 @@ func (h *Handler) executeApply(
 		ExpectedPendingPlanID: expectedPendingPlanID,
 		ConfirmedMemberWork:   confirmedMemberWork,
 		Target:                result.Target,
+		PlanCommentID: h.planCommentAppliedFrom(ctx, planCommentDatabase{
+			planCommentPR: planCommentPR{repo: repo, pr: pr}, database: database, databaseType: dbType,
+		}, environment),
 	}
 	// The commenter is who the gate admits on an approved override, so it
 	// rides on every apply, not only one asking for an override. The author
