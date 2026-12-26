@@ -106,8 +106,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 
 	if existingLock != nil {
 		if existingLock.Owner != lockOwner {
-			h.postApplyLockConflict(ctx, cmd, existingLock, dbType)
-			return false, nil
+			return h.answerApplyLockConflict(ctx, cmd, existingLock, dbType)
 		}
 
 		// Lock held by this PR — check for active applies
@@ -974,8 +973,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	}
 
 	if existingLock.Owner != lockOwner {
-		h.postApplyLockConflict(ctx, cmd, existingLock, dbType)
-		return false, nil
+		return h.answerApplyLockConflict(ctx, cmd, existingLock, dbType)
 	}
 	h.acknowledgeCommandActPoint(repo, pr, installationID, result)
 

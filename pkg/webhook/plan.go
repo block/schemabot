@@ -37,7 +37,8 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	}
 	defer cancel()
 
-	if h.answerUnregisteredDatabase(repo, pr, installationID, environment, databaseName, tenant, requestedBy, action.Plan, false) {
+	// A plan comment is never suppressed, so the answer's error is always nil.
+	if answered, _ := h.answerUnregisteredDatabase(repo, pr, installationID, environment, databaseName, tenant, requestedBy, action.Plan, false); answered {
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "database not configured handled"})
 		return
 	}
@@ -94,12 +95,12 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		if !ackedEarly {
 			h.acknowledgeCommandActPoint(repo, pr, installationID, CommandResult{Tenant: tenant, CommentID: commentID})
 		}
-		h.handleSchemaRequestError(repo, pr, installationID, environment, databaseName, requestedBy, action.Plan, err, false)
+		h.answerPlanSchemaRequestError(repo, pr, installationID, environment, databaseName, requestedBy, err)
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "schema request error handled"})
 		return
 	}
 	if err := h.attachServerEnvironments(schemaResult, environment); err != nil {
-		h.handleSchemaRequestError(repo, pr, installationID, environment, databaseName, requestedBy, action.Plan, err, false)
+		h.answerPlanSchemaRequestError(repo, pr, installationID, environment, databaseName, requestedBy, err)
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "schema request error handled"})
 		return
 	}
@@ -618,7 +619,12 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 	// answer for an unconfigured database is the failing aggregate the
 	// multi-environment setup below posts, which is what tells branch
 	// protection the plan cannot succeed.
-	if !isAutoPlan && h.answerUnregisteredDatabase(repo, pr, installationID, "", databaseName, tenant, requestedBy, action.Plan, false) {
+	// A plan comment is never suppressed, so the answer's error is always nil.
+	var answered bool
+	if !isAutoPlan {
+		answered, _ = h.answerUnregisteredDatabase(repo, pr, installationID, "", databaseName, tenant, requestedBy, action.Plan, false)
+	}
+	if answered {
 		return
 	}
 
@@ -677,7 +683,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 				return
 			}
 			h.acknowledgeCommandActPoint(repo, pr, installationID, CommandResult{Tenant: tenant, CommentID: commentID})
-			h.handleSchemaRequestError(repo, pr, installationID, "", databaseName, requestedBy, action.Plan, findErr, false)
+			h.answerPlanSchemaRequestError(repo, pr, installationID, "", databaseName, requestedBy, findErr)
 			return
 		}
 		if !h.configPathManagedByRepo(ctx, repo, pr, "", config, configDir, action.Plan) {
@@ -688,7 +694,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 				return
 			}
 			h.acknowledgeCommandActPoint(repo, pr, installationID, CommandResult{Tenant: tenant, CommentID: commentID})
-			h.handleSchemaRequestError(repo, pr, installationID, "", databaseName, requestedBy, action.Plan, unownedErr, false)
+			h.answerPlanSchemaRequestError(repo, pr, installationID, "", databaseName, requestedBy, unownedErr)
 			return
 		}
 		schemaDatabase = config.Database
@@ -704,7 +710,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 			// Answering the failure is acting on the command: the deployment
 			// that posts the answer is the one that acknowledges.
 			h.acknowledgeCommandActPoint(repo, pr, installationID, CommandResult{Tenant: tenant, CommentID: commentID})
-			h.handleSchemaRequestError(repo, pr, installationID, "", databaseName, requestedBy, action.Plan, findErr, false)
+			h.answerPlanSchemaRequestError(repo, pr, installationID, "", databaseName, requestedBy, findErr)
 			return
 		}
 		schemaDatabase = config.Database
@@ -731,7 +737,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 		if isAutoPlan {
 			h.postFailingAggregateForMultiEnvSetupError(ctx, client, repo, pr, schemaDatabase, envErr)
 		}
-		h.handleSchemaRequestError(repo, pr, installationID, "", databaseName, requestedBy, action.Plan, envErr, false)
+		h.answerPlanSchemaRequestError(repo, pr, installationID, "", databaseName, requestedBy, envErr)
 		return
 	}
 	environments, envErr := h.allowedDatabaseEnvironments(schemaDatabase)
@@ -739,7 +745,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 		if isAutoPlan {
 			h.postFailingAggregateForMultiEnvSetupError(ctx, client, repo, pr, schemaDatabase, envErr)
 		}
-		h.handleSchemaRequestError(repo, pr, installationID, "", databaseName, requestedBy, action.Plan, envErr, false)
+		h.answerPlanSchemaRequestError(repo, pr, installationID, "", databaseName, requestedBy, envErr)
 		return
 	}
 	// Ownership is only fully decided once the discovered database resolves in
@@ -1217,8 +1223,11 @@ func (h *Handler) postFailingAggregateForMultiEnvSetupError(ctx context.Context,
 // comes from userFacingError, as on every other PR error comment: a recognized
 // data plane failure renders a fixed line and its raw error goes only to the
 // server log, and any other error text passes through the renderer's
-// redaction (AV-8).
-func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID int64, environment, databaseName, requestedBy, commandName string, err error, suppressRetryComments bool) bool {
+// redaction (AV-8). A recognized rejection whose comment GitHub failed to take,
+// on a durable attempt, is returned with an error wrapping errAnswerNotPosted,
+// so the caller keeps the command retryable and the re-drive posts it again
+// (AV-7). On a synchronous run the error is always nil.
+func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID int64, environment, databaseName, requestedBy, commandName string, err error, suppressRetryComments bool) (handled bool, answerErr error) {
 	data := templates.SchemaErrorData{
 		RequestedBy:  requestedBy,
 		Timestamp:    time.Now().UTC().Format("2006-01-02 15:04:05"),
@@ -1239,6 +1248,13 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 
 	ctx := context.Background()
 
+	// answer posts a recognized rejection as the command's answer. Its error
+	// wraps errAnswerNotPosted when the post failed in a way a re-drive may clear.
+	answer := func(body string) (bool, error) {
+		_, postErr := h.postTerminalAnswer(repo, pr, installationID, CommandResult{Action: commandName, SuppressRetryComments: suppressRetryComments}, body)
+		return true, postErr
+	}
+
 	var dbNotFoundErr *ghclient.DatabaseNotFoundError
 	if errors.As(err, &dbNotFoundErr) {
 		// A configured database that accepts no changes from this repository
@@ -1248,14 +1264,12 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 		if dbNotFoundErr.RepositoryNotAccepted() {
 			h.logger.Warn("schema request: database accepts no schema changes from this repository", logFields...)
 			metrics.RecordSchemaRequestError(ctx, repo, commandName, databaseName, environment, "database_repo_not_allowed")
-			h.postComment(repo, pr, installationID, templates.RenderDatabaseRepoNotAllowed(data))
-			return true
+			return answer(templates.RenderDatabaseRepoNotAllowed(data))
 		}
 		data.SearchedDirs = dbNotFoundErr.SearchedDirs
 		h.logger.Warn("schema request: database not found", append(logFields, "searched_dirs", dbNotFoundErr.SearchedDirs)...)
 		metrics.RecordSchemaRequestError(ctx, repo, commandName, databaseName, environment, "database_not_found")
-		h.postComment(repo, pr, installationID, templates.RenderDatabaseNotFound(data))
-		return true
+		return answer(templates.RenderDatabaseNotFound(data))
 	}
 
 	var configNotAuthorizedErr *schemaConfigOutsideAllowedDirsError
@@ -1270,22 +1284,19 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 			"database", data.DatabaseName, "database_type", configNotAuthorizedErr.DatabaseType,
 			"schema_path", data.SchemaPath, "action", commandName, "error", err)
 		metrics.RecordSchemaRequestError(ctx, repo, commandName, data.DatabaseName, environment, "config_not_authorized")
-		h.postComment(repo, pr, installationID, templates.RenderConfigNotAuthorized(data))
-		return true
+		return answer(templates.RenderConfigNotAuthorized(data))
 	}
 
 	if errors.Is(err, ghclient.ErrInvalidConfig) {
 		h.logger.Warn("schema request: invalid config", logFields...)
 		metrics.RecordSchemaRequestError(ctx, repo, commandName, databaseName, environment, "invalid_config")
-		h.postComment(repo, pr, installationID, templates.RenderInvalidConfig(data))
-		return true
+		return answer(templates.RenderInvalidConfig(data))
 	}
 
 	if errors.Is(err, ghclient.ErrNoConfig) {
 		h.logger.Warn("schema request: no config found", logFields...)
 		metrics.RecordSchemaRequestError(ctx, repo, commandName, databaseName, environment, "no_config")
-		h.postComment(repo, pr, installationID, templates.RenderNoConfig(data))
-		return true
+		return answer(templates.RenderNoConfig(data))
 	}
 
 	if errors.Is(err, ghclient.ErrMultipleConfigs) {
@@ -1303,8 +1314,7 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 			h.logger.Warn("schema request: multiple configs found without candidate details; the comment lists no databases", logFields...)
 		}
 		metrics.RecordSchemaRequestError(ctx, repo, commandName, databaseName, environment, "multiple_configs")
-		h.postComment(repo, pr, installationID, templates.RenderMultipleConfigs(data))
-		return true
+		return answer(templates.RenderMultipleConfigs(data))
 	}
 
 	var notRegisteredErr *databaseNotRegisteredError
@@ -1330,8 +1340,7 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 			"databases", notRegisteredErr.Databases(), "schema_paths", notRegisteredErr.SchemaPaths(),
 			"action", commandName, "error", err)
 		metrics.RecordSchemaRequestError(ctx, repo, commandName, metricDatabase, environment, "database_not_registered")
-		h.postComment(repo, pr, installationID, templates.RenderDatabaseNotRegistered(data))
-		return true
+		return answer(templates.RenderDatabaseNotRegistered(data))
 	}
 
 	var dbNotConfiguredErr *api.DatabaseNotConfiguredError
@@ -1345,8 +1354,7 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 			"repo", repo, "pr", pr, "environment", environment,
 			"database", data.DatabaseName, "action", commandName, "error", err)
 		metrics.RecordSchemaRequestError(ctx, repo, commandName, data.DatabaseName, environment, "database_not_configured")
-		h.postComment(repo, pr, installationID, templates.RenderDatabaseNotConfigured(data))
-		return true
+		return answer(templates.RenderDatabaseNotConfigured(data))
 	}
 
 	// Config discovery on a truncated repository tree is incomplete discovery,
@@ -1361,7 +1369,7 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 		if !suppressRetryComments {
 			h.postComment(repo, pr, installationID, templates.RenderRepositoryTreeTruncated(data))
 		}
-		return false
+		return false, nil
 	}
 
 	var envNotConfiguredErr *environmentNotConfiguredError
@@ -1369,8 +1377,7 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 		h.logger.Warn("schema request: environment not configured on this server", logFields...)
 		metrics.RecordSchemaRequestError(ctx, repo, commandName, databaseName, environment, "environment_not_configured")
 		data.ErrorDetail = userFacingError(err)
-		h.postComment(repo, pr, installationID, templates.RenderGenericError(data))
-		return true
+		return answer(templates.RenderGenericError(data))
 	}
 
 	h.logger.Error("schema request failed", logFields...)
@@ -1379,7 +1386,21 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 		data.ErrorDetail = userFacingError(err)
 		h.postComment(repo, pr, installationID, templates.RenderGenericError(data))
 	}
-	return false
+	return false, nil
+}
+
+// answerPlanSchemaRequestError answers a schema request failure for a plan or an
+// auto-plan and reports whether it was answered. A plan runs synchronously and
+// nothing re-drives it, and postTerminalAnswer returns an error only for a
+// durable attempt, so an error here means that contract changed: it is logged
+// rather than returned.
+func (h *Handler) answerPlanSchemaRequestError(repo string, pr int, installationID int64, environment, databaseName, requestedBy string, err error) bool {
+	handled, answerErr := h.handleSchemaRequestError(repo, pr, installationID, environment, databaseName, requestedBy, action.Plan, err, false)
+	if answerErr != nil {
+		h.logger.Error("plan: the schema request answer reported a failure only a durable command can retry; nothing retries a plan",
+			"repo", repo, "pr", pr, "environment", environment, "database", databaseName, "error", answerErr)
+	}
+	return handled
 }
 
 // shardedUnsafeChanges collects unsafe per-shard changes, grouped by (table,

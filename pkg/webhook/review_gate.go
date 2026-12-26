@@ -59,7 +59,10 @@ type ReviewGateResult struct {
 // are bounded by the driver's retry budget, so the gate does not maintain a
 // separate taxonomy for them. suppressRetryComments silences the
 // evaluation-failure comment on durable attempts, where the driver retries
-// and posts the single terminal answer instead; blocks always comment.
+// and posts the single terminal answer instead; blocks always comment. A block
+// whose comment GitHub failed to take, on a durable attempt, is returned as an
+// error wrapping errAnswerNotPosted so the driver re-drives the command to
+// post it again (AV-7).
 func (h *Handler) enforceReviewGate(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, environment, requestedBy, commandName string, suppressRetryComments bool) (blocked bool, err error) {
 	gateResult, err := h.checkReviewGate(ctx, client, repo, pr, environment, schemaResult)
 	if err != nil {
@@ -90,10 +93,12 @@ func (h *Handler) enforceReviewGate(ctx context.Context, client *ghclient.Instal
 			BaseRef:                      gateResult.BaseRef,
 			DefaultBranch:                gateResult.DefaultBranch,
 		}
+		body := templates.RenderReviewRequired(data)
 		if len(gateResult.UncomparedApprovers) > 0 {
-			h.postComment(repo, pr, installationID, templates.RenderReviewGateError(data))
-		} else {
-			h.postComment(repo, pr, installationID, templates.RenderReviewRequired(data))
+			body = templates.RenderReviewGateError(data)
+		}
+		if retry, answerErr := h.postTerminalAnswer(repo, pr, installationID, CommandResult{Action: commandName, SuppressRetryComments: suppressRetryComments}, body); retry {
+			return false, fmt.Errorf("review gate refusal %s#%d: %w", repo, pr, answerErr)
 		}
 		return true, nil
 	}
