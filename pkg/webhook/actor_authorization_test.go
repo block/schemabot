@@ -832,9 +832,14 @@ func actorAuthRollbackApply() *storage.Apply {
 // commands have no lock side effects.
 type actorAuthStorage struct {
 	emptyStorage
-	apply *storage.Apply
-	plan  *storage.Plan
-	locks *actorAuthLockStore
+	apply  *storage.Apply
+	plan   *storage.Plan
+	locks  *actorAuthLockStore
+	events storage.WebhookEventStore
+}
+
+func (s *actorAuthStorage) WebhookEvents() storage.WebhookEventStore {
+	return s.events
 }
 
 func (s *actorAuthStorage) Applies() storage.ApplyStore {

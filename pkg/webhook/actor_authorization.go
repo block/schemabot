@@ -86,10 +86,14 @@ func (h *Handler) renderPRCommandNotAuthorized(repo, reason string, data templat
 // being run, so a durable attempt can tell the gate to withhold its
 // retryable-failure comment and to report a refusal GitHub would not take.
 //
-// A refusal on the merits is the command's terminal answer, so it posts
-// through postTerminalAnswer: blocked is true, and err wraps errAnswerNotPosted
-// when a durable attempt could not post it and a later attempt may. A caller
-// that sees a non-nil err returns it as retryable whatever blocked says.
+// A refusal on the merits is the command's terminal answer. It depends on team
+// membership, which can change before a re-drive, so it goes through
+// postRecordedAnswer: a durable attempt records the refusal on the delivery
+// before posting it, and the re-drive posts that refusal instead of deciding
+// the command again (RV-3, AZ-4). blocked is true, and err wraps
+// errAnswerNotPosted when a durable attempt could not post it and a later
+// attempt may. A caller that sees a non-nil err returns it as retryable
+// whatever blocked says.
 func (h *Handler) enforcePRCommandActorAuthorization(
 	ctx context.Context,
 	client *ghclient.InstallationClient,
@@ -142,7 +146,7 @@ func (h *Handler) enforcePRCommandActorAuthorization(
 				"database_type", databaseType, "environment", environment,
 				"command", commandName, "requested_by", requestedBy,
 				"reason", result.Reason)
-			_, postErr := h.postTerminalAnswer(repo, pr, installationID, cmd, templates.RenderPRCommandDatabaseNotConfigured(templates.ActorAuthorizationCommentData{
+			_, postErr := h.postRecordedAnswer(ctx, repo, pr, installationID, cmd, templates.RenderPRCommandDatabaseNotConfigured(templates.ActorAuthorizationCommentData{
 				RequestedBy: requestedBy,
 				CommandName: commandName,
 				Database:    database,
@@ -155,7 +159,7 @@ func (h *Handler) enforcePRCommandActorAuthorization(
 			"database_type", databaseType, "environment", environment,
 			"command", commandName, "requested_by", requestedBy,
 			"reason", result.Reason)
-		_, postErr := h.postTerminalAnswer(repo, pr, installationID, cmd, h.renderPRCommandNotAuthorized(repo, result.Reason, templates.ActorAuthorizationCommentData{
+		_, postErr := h.postRecordedAnswer(ctx, repo, pr, installationID, cmd, h.renderPRCommandNotAuthorized(repo, result.Reason, templates.ActorAuthorizationCommentData{
 			RequestedBy: requestedBy,
 			CommandName: commandName,
 			Database:    database,

@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"context"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
@@ -107,30 +109,127 @@ func TestEnforcePRCommandActorAuthorizationAnswerContract(t *testing.T) {
 	}
 }
 
-// A durable unlock by a denied actor, whose refusal GitHub fails to take with
-// a 503, returns retry=true with the error naming the unposted answer, so the
-// delivery is re-driven instead of completing with nothing on the PR. The
-// re-driven attempt, where the post lands, answers once and completes, and
-// releases no lock.
-func TestUnlockCommandCoreReDrivesAGateRefusalGitHubRefused(t *testing.T) {
-	locks := &actorAuthLockStore{locks: []*storage.Lock{{
-		DatabaseName: "orders",
-		DatabaseType: storage.DatabaseTypeMySQL,
-		Owner:        "cli:dev@workstation",
-	}}}
-	h, comments, posts := actorGateAnswerHandler(t, &actorAuthStorage{locks: locks}, 1, false)
-	cmd := CommandResult{Action: action.Unlock, Force: true, Database: "orders", SuppressRetryComments: true}
+// Every durable command the actor gate guards settles on the refusal its first
+// attempt decided. mona is refused and GitHub answers the refusal with a 503.
+// She is made an admin before the driver re-drives the delivery, so a re-drive
+// that asked the gate again would now run the command. The re-drive posts the
+// refusal the first attempt recorded on the delivery instead, and the command
+// never runs (RV-3): a refusal ends the command, and a later comment is what
+// runs it once she may.
+func TestActorGateRefusalIsPostedNotDecidedAgainOnReDrive(t *testing.T) {
+	cases := map[string]struct {
+		store  func() *actorAuthStorage
+		mux    func(*testing.T, *http.ServeMux)
+		result CommandResult
+		core   issueCommentCommandCore
+		// unchanged checks that the command changed nothing.
+		unchanged func(*testing.T, *actorAuthStorage)
+	}{
+		action.Apply: {
+			store:  func() *actorAuthStorage { return &actorAuthStorage{locks: &actorAuthLockStore{}} },
+			mux:    func(t *testing.T, mux *http.ServeMux) { registerApplyDiscoveryEndpoints(t, mux, "orders") },
+			result: CommandResult{Action: action.Apply, Environment: "staging"},
+			core: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+				return h.applyCommandCore(ctx, c.repo, c.pr, "staging", "", c.installationID, c.requestedBy, c.result)
+			},
+			unchanged: func(t *testing.T, st *actorAuthStorage) {
+				assert.Empty(t, st.locks.acquired, "a refused apply takes no lock")
+			},
+		},
+		action.Cutover: {
+			store: func() *actorAuthStorage {
+				apply := actorAuthRollbackApply()
+				apply.State = state.Apply.WaitingForCutover
+				apply.CompletedAt = nil
+				return &actorAuthStorage{apply: apply, locks: &actorAuthLockStore{}}
+			},
+			result: CommandResult{Action: action.Cutover, ApplyID: "apply_abcd1234", Environment: "staging"},
+			core: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+				return h.cutoverCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+			},
+		},
+		action.Rollback: {
+			store: func() *actorAuthStorage {
+				return &actorAuthStorage{apply: actorAuthRollbackApply(), locks: &actorAuthLockStore{}}
+			},
+			result: CommandResult{Action: action.Rollback, ApplyID: "apply_abcd1234", Environment: "staging"},
+			core: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+				return h.rollbackCommandCore(ctx, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+			},
+			unchanged: func(t *testing.T, st *actorAuthStorage) {
+				assert.Empty(t, st.locks.acquired, "a refused rollback takes no lock")
+			},
+		},
+		action.RollbackConfirm: {
+			store: func() *actorAuthStorage {
+				return &actorAuthStorage{plan: rollbackAuthPlan(), locks: &actorAuthLockStore{locks: []*storage.Lock{{
+					DatabaseName: "orders", DatabaseType: storage.DatabaseTypeMySQL, Owner: "octocat/hello-world#1",
+					Repository: "octocat/hello-world", PullRequest: 1, PendingPlanID: rollbackPendingPlanID("rollback-plan-auth"),
+				}}}}
+			},
+			result: CommandResult{Action: action.RollbackConfirm, Environment: "staging"},
+			core: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+				return h.rollbackConfirmCommandCore(ctx, c.repo, c.pr, "staging", c.installationID, c.requestedBy, c.result)
+			},
+			unchanged: func(t *testing.T, st *actorAuthStorage) {
+				assert.Empty(t, st.locks.releasedIfPending, "a refused rollback-confirm runs nothing and keeps the pinned lock")
+			},
+		},
+		action.Unlock: {
+			store: func() *actorAuthStorage {
+				return &actorAuthStorage{locks: &actorAuthLockStore{locks: []*storage.Lock{{
+					DatabaseName: "orders", DatabaseType: storage.DatabaseTypeMySQL, Owner: "cli:dev@workstation",
+				}}}}
+			},
+			result: CommandResult{Action: action.Unlock, Force: true, Database: "orders"},
+			core: func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+				return h.unlockCommandCore(ctx, time.Now(), c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+			},
+			unchanged: func(t *testing.T, st *actorAuthStorage) {
+				assert.Empty(t, st.locks.releasedByID, "a refused unlock releases no lock")
+			},
+		},
+	}
+	for command, tc := range cases {
+		t.Run(command, func(t *testing.T) {
+			cfg := actorAuthTestConfig(true, func(cfg *api.ServerConfig) {
+				cfg.PRCommandAuthorization.AdminUsers = []string{"hubot"}
+			})
+			client, mux := setupGitHubServer(t)
+			posts := &atomic.Int32{}
+			comments := make(chan string, 4)
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", failingCommentPoster(t, comments, posts, http.StatusServiceUnavailable, 1))
+			if tc.mux != nil {
+				tc.mux(t, mux)
+			}
+			events := &answerRecordingEvents{}
+			st := tc.store()
+			st.events = events
+			h := actorAuthStorageTestHandler(cfg, st, ghclient.NewInstallationClient(client, testLogger()))
+			result := tc.result
+			result.SuppressRetryComments = true
+			result.Delivery = &storage.WebhookEvent{ID: 7, DeliveryID: "delivery-1", LeaseToken: "token-7"}
+			result.DeliveryID = result.Delivery.DeliveryID
+			c := durableCommand{repo: "octocat/hello-world", pr: 1, installationID: 12345, requestedBy: "mona", result: result}
 
-	retry, err := h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "mona", cmd)
-	require.ErrorIs(t, err, errAnswerNotPosted)
-	assert.True(t, retry, "the refusal did not reach the PR, so the delivery must be retried")
-	assert.Empty(t, comments)
+			retry, err := h.runDurableCommandCore(t.Context(), tc.core, c)
+			require.ErrorIs(t, err, errAnswerNotPosted)
+			require.True(t, retry, "a refusal GitHub did not take is re-driven")
+			require.Len(t, events.recorded, 1, "the refusal is recorded before its first post")
 
-	retry, err = h.unlockCommandCore(t.Context(), time.Now(), "octocat/hello-world", 1, 12345, "mona", cmd)
-	require.NoError(t, err)
-	assert.False(t, retry)
-	assert.Contains(t, requireComment(t, comments, "unlock refusal"), "@mona is not authorized")
-	assert.Empty(t, comments, "the refusal posts once")
-	assert.EqualValues(t, 2, posts.Load())
-	assert.Empty(t, locks.releasedByID, "a refused unlock must not release any lock")
+			cfg.PRCommandAuthorization.AdminUsers = append(cfg.PRCommandAuthorization.AdminUsers, "mona")
+			retry, err = h.runDurableCommandCore(t.Context(), tc.core, c)
+
+			require.NoError(t, err)
+			assert.False(t, retry)
+			body := requireComment(t, comments, command+" re-driven refusal")
+			assert.Contains(t, body, "@mona is not authorized")
+			assert.Equal(t, events.recorded[0], body, "the re-drive posts the refusal the first attempt decided")
+			assert.Empty(t, comments, "the refusal posts once")
+			assert.EqualValues(t, 2, posts.Load())
+			if tc.unchanged != nil {
+				tc.unchanged(t, st)
+			}
+		})
+	}
 }
