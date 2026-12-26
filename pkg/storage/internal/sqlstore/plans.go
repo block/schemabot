@@ -4,13 +4,19 @@ package sqlstore
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/block/schemabot/pkg/namedlock"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/spirit/pkg/utils"
 )
@@ -27,12 +33,19 @@ const planColumns = `id, plan_identifier, database_name, database_type,
 const planListColumns = `id, plan_identifier, database_name, database_type,
 	deployment, target, repository, pull_request, schema_path, environment, NULL AS schema_files, plan_data, head_sha, primary_plan_identifier, direct_execution, narrowed_to, narrowed_to_shards, posting_at, shown_at, created_at`
 
+// planPostingScopeLockWait bounds how long recording a comment as posting
+// waits for another comment of the same scope to finish recording its own. A
+// holder keeps the lock for a few statements, so the wait elapses only when
+// storage is stuck, and the comment is then not posted.
+const planPostingScopeLockWait = 10 * time.Second
+
 // planStore implements storage.PlanStore using MySQL.
 type planStore struct {
 	db         *rebindDB
 	identity   identityInserter
 	classifier ErrorClassifier
 	dialect    Dialect
+	locker     namedlock.Locker
 }
 
 // Create stores a new plan and returns its ID.
@@ -100,45 +113,86 @@ func (s *planStore) UpdateRoute(ctx context.Context, planIdentifier, deployment,
 
 // MarkPosting stamps posting_at on the plans a PR comment is about to render,
 // before the comment is posted. A plan already shown keeps its record, so
-// posting_at orders the plans by when the PR first showed each one.
+// posting_at orders the plans by when the PR first showed each one. It holds
+// the posting lock of every scope the plans belong to (see
+// withPostingScopesHeld), so a comment recorded while
+// MarkPostingUnlessNewerPosting holds one of those scopes waits for that
+// claim and is stamped after it.
 func (s *planStore) MarkPosting(ctx context.Context, planIdentifiers []string) error {
-	return s.stampUnshownPlans(ctx, s.db, planIdentifiers, "posting_at = "+s.dialect.CurrentTimestamp(TimestampPrecisionMicrosecond), "posting")
+	if len(planIdentifiers) == 0 {
+		return nil
+	}
+	return s.withPostingScopesHeld(ctx, planIdentifiers, func(conn *rebindConn) error {
+		return s.stampUnshownPlans(ctx, conn, planIdentifiers, s.postingStamp(), "posting")
+	})
 }
 
 // MarkPostingUnlessNewerPosting is MarkPosting that stamps only while no
-// newer plan of plan's scope has begun posting. The scope is read FOR UPDATE
-// and the stamp is written in the same transaction, so a newer plan cannot
-// begin posting between the check and the stamp. The read does not filter on
-// posting_at: a locking read waits for a concurrent MarkPosting of a newer
-// plan to commit and then returns that row as committed, on MySQL at any
-// isolation level and on PostgreSQL at READ COMMITTED, where a filter in the
-// WHERE clause would instead be tested against the row's snapshot version. A
-// newer plan whose MarkPosting arrives after the read waits on these row locks
-// until the stamp commits, so its comment is the later claim. A subquery in
-// the UPDATE would not do: MySQL rejects one on the table being updated, and
-// PostgreSQL reads it from the statement's snapshot without waiting for an
-// uncommitted stamp.
+// newer plan of plan's scope has begun posting. It holds the posting lock of
+// plan's scope and of every scope the plans belong to (see
+// withPostingScopesHeld) while it reads the scope and stamps, so a newer plan
+// recorded as posting either finished before the read, which then sees it,
+// or waits until this claim's stamp commits and is stamped after it.
+//
+// The scope is also read FOR UPDATE, and the stamp is written in the same
+// transaction, for a writer that does not take the posting lock, such as an
+// older SchemaBot during a rolling upgrade. The read does not filter on
+// posting_at: a locking read waits for a concurrent stamp of a newer plan to
+// commit and then returns that row as committed, on MySQL at any isolation
+// level and on PostgreSQL at READ COMMITTED, where a filter in the WHERE
+// clause would instead be tested against the row's snapshot version. A
+// subquery in the UPDATE would not do: MySQL rejects one on the table being
+// updated, and PostgreSQL reads it from the statement's snapshot without
+// waiting for an uncommitted stamp.
 //
 // The read also locks plan's own row, which it skips when deciding, since a
 // posting_at left by an earlier attempt at the same comment is no newer plan.
 // Locking it there means the claim holds plan's row from the moment it
 // decides, so the stamp writes a row it already holds rather than taking a
 // new lock after the decision.
-//
-// Only rows that exist when the read runs are locked. A plan of the scope
-// stored after the read, whose MarkPosting commits before this claim does, is
-// not seen, so the claim stamps anyway. Its comment and this one then post in
-// whatever order GitHub publishes them.
 func (s *planStore) MarkPostingUnlessNewerPosting(ctx context.Context, planIdentifiers []string, plan *storage.Plan) (string, error) {
 	if len(planIdentifiers) == 0 {
 		return "", nil
 	}
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	var newerPosting string
+	err := s.withPostingScopesHeld(ctx, append(slices.Clone(planIdentifiers), plan.PlanIdentifier), func(conn *rebindConn) error {
+		var err error
+		newerPosting, err = s.claimPosting(ctx, conn, planIdentifiers, plan)
+		return err
+	})
+	return newerPosting, err
+}
+
+// claimPosting is MarkPostingUnlessNewerPosting's read and stamp, run on conn
+// while it holds the posting locks.
+func (s *planStore) claimPosting(ctx context.Context, conn *rebindConn, planIdentifiers []string, plan *storage.Plan) (string, error) {
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return "", fmt.Errorf("begin claim of plans %v as posting: %w", planIdentifiers, err)
 	}
 	defer rollbackTx(ctx, tx, "claim plans as posting")
 
+	newerPosting, err := newestPlanPostingAfter(ctx, tx, plan)
+	if err != nil {
+		return "", err
+	}
+	if newerPosting != "" {
+		// The caller logs the refusal with the comment it refused.
+		return newerPosting, nil
+	}
+	if err := s.stampUnshownPlans(ctx, tx, planIdentifiers, s.postingStamp(), "posting"); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("commit claim of plans %v as posting: %w", planIdentifiers, err)
+	}
+	return "", nil
+}
+
+// newestPlanPostingAfter locks plan's row and the primary plans of its scope
+// stored after it, and returns the newest of those that has begun posting, or
+// an empty identifier when none has.
+func newestPlanPostingAfter(ctx context.Context, tx *rebindTx, plan *storage.Plan) (string, error) {
 	// ORDER BY only makes the plan reported to the caller the newest one that
 	// is posting; it does not decide the order the rows are locked in.
 	rows, err := tx.QueryContext(ctx, `
@@ -170,17 +224,125 @@ func (s *planStore) MarkPostingUnlessNewerPosting(ctx context.Context, planIdent
 	if rowsErr != nil {
 		return "", fmt.Errorf("read the plans stored after plan %s: %w", plan.PlanIdentifier, rowsErr)
 	}
-	if newerPosting != "" {
-		return newerPosting, nil
-	}
+	return newerPosting, nil
+}
 
-	if err := s.stampUnshownPlans(ctx, tx, planIdentifiers, "posting_at = "+s.dialect.StatementTimestamp(TimestampPrecisionMicrosecond), "posting"); err != nil {
-		return "", err
+// postingStamp is the assignment that records a plan as posting. It reads the
+// clock when the stamping statement runs, which is after the statement that
+// took the posting lock returned, so a stamp written under the lock is later
+// than every stamp written by an earlier holder of it. now() on PostgreSQL is
+// the time the transaction began, which would hold only while no transaction
+// around the stamp begins before the lock is taken.
+func (s *planStore) postingStamp() string {
+	return "posting_at = " + s.dialect.StatementTimestamp(TimestampPrecisionMicrosecond)
+}
+
+// withPostingScopesHeld runs write on a pinned connection that holds the
+// posting lock of every scope the plans belong to. A scope is the plans of one
+// repository, pull request, database, database type and environment, the
+// plans that replace one another's comment. Both ways of recording a comment
+// as posting run under these locks, so within a scope one finishes its read
+// and stamp before the next begins, and posting_at orders them as they ran.
+//
+// The lock is a named advisory lock (namedlock.Locker), held on the pinned
+// session. A scope has no row of its own to lock, and locking one of its plan
+// rows would not stop a plan stored after the lock was taken; a table of
+// scope rows would need a new table on every storage engine. PostgreSQL could
+// take a transaction-scoped advisory lock, but MySQL has none, so both
+// engines use the session-scoped lock that apply targets already use, and
+// write runs on the same session so the holder never waits for a second
+// connection from the pool.
+//
+// The locks are taken in name order, so two comments whose plans span the
+// same scopes never each hold a lock the other is waiting for.
+func (s *planStore) withPostingScopesHeld(ctx context.Context, planIdentifiers []string, write func(conn *rebindConn) error) error {
+	if s.locker == nil {
+		return fmt.Errorf("record plans %v as posting: an advisory locker is required to serialize posting records across instances", planIdentifiers)
 	}
-	if err := tx.Commit(); err != nil {
-		return "", fmt.Errorf("commit claim of plans %v as posting: %w", planIdentifiers, err)
+	lockNames, err := s.postingScopeLockNames(ctx, planIdentifiers)
+	if err != nil {
+		return err
 	}
-	return "", nil
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("get a connection to record plans %v as posting: %w", planIdentifiers, err)
+	}
+	held, err := s.acquirePostingScopeLocks(ctx, conn, lockNames)
+	defer s.releasePostingScopeLocks(ctx, conn, held)
+	if err != nil {
+		return fmt.Errorf("lock the scopes of plans %v to record them as posting: %w", planIdentifiers, err)
+	}
+	return write(conn)
+}
+
+// acquirePostingScopeLocks takes each named lock on conn in order and returns
+// the ones it holds, which on an error are the ones taken before it.
+func (s *planStore) acquirePostingScopeLocks(ctx context.Context, conn *rebindConn, lockNames []string) ([]string, error) {
+	for i, name := range lockNames {
+		acquired, err := s.locker.Acquire(ctx, conn.lockerConn(), name, planPostingScopeLockWait)
+		if err != nil {
+			return lockNames[:i], err
+		}
+		if !acquired {
+			return lockNames[:i], fmt.Errorf("timed out after %s waiting for posting lock %s", planPostingScopeLockWait, name)
+		}
+	}
+	return lockNames, nil
+}
+
+// releasePostingScopeLocks releases the held locks and hands conn back. It is
+// releaseLockConn for several locks: a session whose release failed, or that
+// no longer held a lock, may still hold the rest, so it is discarded rather
+// than returned to the pool, and its locks end with it.
+func (s *planStore) releasePostingScopeLocks(ctx context.Context, conn *rebindConn, lockNames []string) {
+	const label = "plan posting scope lock"
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockReleaseTimeout)
+	defer cancel()
+	defer closeLockConn(releaseCtx, conn, label, "locks", lockNames)
+	for _, name := range slices.Backward(lockNames) {
+		released, err := s.locker.Release(releaseCtx, conn.lockerConn(), name)
+		if err != nil {
+			slog.WarnContext(releaseCtx, "failed to release "+label+"; discarding connection", "lock", name, "error", err)
+			discardLockConn(releaseCtx, conn, label, "lock", name)
+			return
+		}
+		if !released {
+			slog.WarnContext(releaseCtx, label+" was not held by this session; discarding connection", "lock", name)
+			discardLockConn(releaseCtx, conn, label, "lock", name)
+			return
+		}
+	}
+}
+
+// postingScopeLockNames returns the names of the posting locks of the scopes
+// the plans belong to, sorted and without repeats. An identifier no plan
+// carries adds no scope. The scope's columns are hashed so the name stays
+// within MySQL's limit on lock name length.
+func (s *planStore) postingScopeLockNames(ctx context.Context, planIdentifiers []string) ([]string, error) {
+	placeholders, args := identifierList(planIdentifiers)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT repository, pull_request, database_name, database_type, environment
+		FROM plans
+		WHERE plan_identifier IN (`+placeholders+`)
+	`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read the scopes of plans %v: %w", planIdentifiers, err)
+	}
+	defer utils.CloseAndLog(rows)
+	names, err := scanRows(rows, func(row scanner) (string, error) {
+		var repository, database, databaseType, environment string
+		var pullRequest int
+		if err := row.Scan(&repository, &pullRequest, &database, &databaseType, &environment); err != nil {
+			return "", err
+		}
+		sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d\x00%s\x00%s\x00%s", repository, pullRequest, database, databaseType, environment))
+		return "schemabot_plan_posting_" + hex.EncodeToString(sum[:16]), nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read the scopes of plans %v: %w", planIdentifiers, err)
+	}
+	slices.Sort(names)
+	return slices.Compact(names), nil
 }
 
 // ClearPosting removes posting_at from the plans whose comment failed to post.
@@ -201,11 +363,7 @@ func (s *planStore) stampUnshownPlans(ctx context.Context, db queryExecer, planI
 	if len(planIdentifiers) == 0 {
 		return nil
 	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(planIdentifiers)), ", ")
-	args := make([]any, len(planIdentifiers))
-	for i, id := range planIdentifiers {
-		args[i] = id
-	}
+	placeholders, args := identifierList(planIdentifiers)
 	if _, err := db.ExecContext(ctx, `
 		UPDATE plans SET `+assignment+`
 		WHERE shown_at IS NULL AND plan_identifier IN (`+placeholders+`)
@@ -213,6 +371,17 @@ func (s *planStore) stampUnshownPlans(ctx context.Context, db queryExecer, planI
 		return fmt.Errorf("mark plans %v %s: %w", planIdentifiers, marked, err)
 	}
 	return nil
+}
+
+// identifierList returns the placeholders and arguments of an IN list of the
+// plan identifiers.
+func identifierList(planIdentifiers []string) (string, []any) {
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(planIdentifiers)), ", ")
+	args := make([]any, len(planIdentifiers))
+	for i, id := range planIdentifiers {
+		args[i] = id
+	}
+	return placeholders, args
 }
 
 // Get returns a plan by plan_identifier (external identifier), or nil if not found.

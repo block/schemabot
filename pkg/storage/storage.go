@@ -1344,7 +1344,10 @@ type PlanStore interface {
 	// MarkPosting records that a PR comment rendering each of the plans is
 	// about to be posted, stamping PostingAt on those not yet shown. It runs
 	// before the post, so a comment that posts without ShownAt being recorded
-	// still leaves a record that it may have posted.
+	// still leaves a record that it may have posted. Records of plans of one
+	// repository, pull request, database, database type and environment, by
+	// this and by MarkPostingUnlessNewerPosting, run one at a time, so
+	// PostingAt orders them as they ran.
 	MarkPosting(ctx context.Context, planIdentifiers []string) error
 
 	// MarkPostingUnlessNewerPosting is MarkPosting for the comment of plan,
