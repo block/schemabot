@@ -72,7 +72,7 @@ func newPushBurstFixture(t *testing.T, dbName, liveHead string) *pushBurstFixtur
 	registerFreshBaseComparison(t, mux, liveHead)
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	installClient := ghclient.NewInstallationClient(client, logger)
+	installClient := ghclient.NewInstallationClientWithSlug(client, logger, "schemabot")
 	h := NewHandler(svc, &fakeClientFactory{client: installClient}, nil, logger,
 		WithDurableWebhookDispatch(), WithSynchronizeQuietPeriod(pushBurstQuietPeriod), WithInsecureSkipSignatureVerification())
 	return &pushBurstFixture{h: h, store: svc.Storage().WebhookEvents(), requests: requests, result: result}
