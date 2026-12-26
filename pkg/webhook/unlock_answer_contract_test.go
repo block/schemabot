@@ -1,8 +1,13 @@
 package webhook
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -153,12 +158,20 @@ func (t commentWriteRefusingTransport) RoundTrip(req *http.Request) (*http.Respo
 // lock storage and the comments GitHub took.
 type unlockAnswerRun struct {
 	h         *Handler
+	storage   *unlockTestStorage
 	lockStore *unlockTestLockStore
+	events    *answerRecordingEvents
 	comments  chan string
 	posts     *atomic.Int32
 	issuedAt  time.Time
 	command   CommandResult
+	// commentRoute, when set, answers comment posts in place of the
+	// mode's failing poster.
+	commentRoute *atomic.Pointer[commentHandler]
 }
+
+// commentHandler answers one comment post, given its body.
+type commentHandler = func(w http.ResponseWriter, req *http.Request, body string)
 
 // unlockAnswerMode is how the unlock runs: by the durable driver or
 // synchronously, how many comment posts GitHub answers with a 503 before it
@@ -177,23 +190,48 @@ func (tc unlockAnswerCase) run(t *testing.T, mode unlockAnswerMode) *unlockAnswe
 	}
 	comments := make(chan string, 2)
 	posts := &atomic.Int32{}
-	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", failingCommentPoster(t, comments, posts, http.StatusServiceUnavailable, mode.failures))
+	route := &atomic.Pointer[commentHandler]{}
+	poster := failingCommentPoster(t, comments, posts, http.StatusServiceUnavailable, mode.failures)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", func(w http.ResponseWriter, r *http.Request) {
+		handle := route.Load()
+		if handle == nil {
+			poster(w, r)
+			return
+		}
+		raw, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		var body struct {
+			Body string `json:"body"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &body))
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		(*handle)(w, r, body.Body)
+	})
 	if mode.listenOnly {
 		err := fmt.Errorf("POST create_issue_comment for octocat/hello-world: %w", ghclient.ErrListenOnlyRepository)
 		client = newFakeGitHubClient(t, client.BaseURL(), gh.WithTransport(commentWriteRefusingTransport{err: err}))
 	}
 	issuedAt := time.Now()
 	lockStore := tc.locks(issuedAt)
+	events := &answerRecordingEvents{}
 	st := &unlockTestStorage{locks: lockStore, applies: tc.applies}
 	command := tc.command
 	command.SuppressRetryComments = mode.durable
+	if mode.durable {
+		st.events = events
+		command.Delivery = &storage.WebhookEvent{ID: 7, DeliveryID: "delivery-1", LeaseToken: "token-7"}
+		command.DeliveryID = command.Delivery.DeliveryID
+	}
 	return &unlockAnswerRun{
-		h:         unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger())),
-		lockStore: lockStore,
-		comments:  comments,
-		posts:     posts,
-		issuedAt:  issuedAt,
-		command:   command,
+		h:            unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger())),
+		storage:      st,
+		lockStore:    lockStore,
+		events:       events,
+		comments:     comments,
+		posts:        posts,
+		issuedAt:     issuedAt,
+		command:      command,
+		commentRoute: route,
 	}
 }
 
@@ -202,12 +240,35 @@ func (r *unlockAnswerRun) unlock(t *testing.T) (bool, error) {
 	return r.h.unlockCommandCore(t.Context(), r.issuedAt, "octocat/hello-world", 1, 12345, "testuser", r.command)
 }
 
+// reDrive runs the unlock as the durable driver runs the next attempt at the
+// same delivery: through runDurableCommandCore, which posts an answer the
+// earlier attempt recorded instead of running the command again.
+func (r *unlockAnswerRun) reDrive(t *testing.T) (bool, error) {
+	t.Helper()
+	core := func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
+		return h.unlockCommandCore(ctx, r.issuedAt, c.repo, c.pr, c.installationID, c.requestedBy, c.result)
+	}
+	return r.h.runDurableCommandCore(t.Context(), core, durableCommand{repo: "octocat/hello-world", pr: 1, installationID: 12345, requestedBy: "testuser", result: r.command})
+}
+
+// freeEveryLock changes the state the unlock decided against, as happens
+// between attempts: the PR now holds one lock nothing protects, which an unlock
+// run again would release.
+func (r *unlockAnswerRun) freeEveryLock() {
+	r.storage.applies = &noActiveAppliesStore{}
+	r.lockStore.locks = []*storage.Lock{prOwnedOrdersLock()}
+	r.lockStore.releaseErrs = nil
+}
+
 // An unlock that ends by refusing to release a lock posts its refusal as the
 // command's answer. When GitHub fails to take that answer with a 503, the
 // durable core asks for a re-drive instead of completing the delivery with
-// nothing on the PR. The re-drive reads the same state, releases nothing again
-// and posts the answer once. Run synchronously, or on a listen-only repository,
-// nothing re-drives the command, so it ends after the one post.
+// nothing on the PR. The refusal was recorded on the delivery before its post,
+// so the re-drive posts it once and does not run the unlock again, even though
+// by then the PR holds a lock nothing protects: the operator was told no, and
+// the lock must not be released on its own minutes later. Run synchronously,
+// or on a listen-only repository, nothing re-drives the command, so it ends
+// after the one post.
 func TestUnlockCommandCoreAnswerIsRedrivenWhenGitHubRefusesIt(t *testing.T) {
 	for _, tc := range unlockAnswerCases() {
 		t.Run(tc.name+"/durable 503 then lands", func(t *testing.T) {
@@ -220,16 +281,19 @@ func TestUnlockCommandCoreAnswerIsRedrivenWhenGitHubRefusesIt(t *testing.T) {
 			require.ErrorIs(t, err, errAnswerNotPosted)
 			assert.True(t, ghclient.IsUnavailableError(err), "the cause must stay in the error chain")
 			assert.Empty(t, run.comments)
-			assert.Empty(t, run.lockStore.released, "the refusal releases nothing, so a re-drive is safe")
+			assert.Empty(t, run.lockStore.released, "the refusal releases nothing")
+			run.freeEveryLock()
 
-			retry, err = run.unlock(t)
+			retry, err = run.reDrive(t)
 
 			require.NoError(t, err)
 			assert.False(t, retry, "the answer landed, so the delivery is done")
-			assert.Contains(t, requireComment(t, run.comments, "re-driven unlock answer"), tc.want)
+			body := requireComment(t, run.comments, "re-driven unlock answer")
+			assert.Contains(t, body, tc.want)
 			assert.Empty(t, run.comments, "the answer is posted once")
 			assert.EqualValues(t, 2, run.posts.Load())
-			assert.Empty(t, run.lockStore.released, "the refusal releases nothing")
+			assert.Empty(t, run.lockStore.released, "the re-drive posts the refusal and does not run the unlock again")
+			assert.Equal(t, []string{body}, run.events.recorded, "the refusal is recorded once, before its first post, and the re-drive posts it")
 		})
 
 		t.Run(tc.name+"/synchronous 503", func(t *testing.T) {
@@ -265,4 +329,98 @@ func TestUnlockCommandCoreAnswerIsRedrivenWhenGitHubRefusesIt(t *testing.T) {
 			assert.Empty(t, run.comments, "the command is answered once")
 		})
 	}
+}
+
+// The PR holds two locks. The unlock releases orders, whose success comment
+// lands, and keeps payments for a stopped apply, whose refusal GitHub refuses
+// once with a 503. Before the re-drive the stopped apply is cancelled and
+// payments is released elsewhere, so an unlock run again would find no locks
+// and answer No Locks Found below "Unlocked orders". The re-drive instead posts
+// the refusal the first attempt recorded, and touches neither lock.
+func TestUnlockCommandCoreReDrivesTheRefusalOfAMixedPassAsRecorded(t *testing.T) {
+	payments := prOwnedOrdersLock()
+	payments.DatabaseName = "payments"
+	tc := unlockAnswerCase{
+		command: CommandResult{Action: action.Unlock},
+		locks: func(time.Time) *unlockTestLockStore {
+			return &unlockTestLockStore{
+				locks: []*storage.Lock{prOwnedOrdersLock(), payments},
+				releaseErrs: map[string]error{"payments": &storage.LockInUseError{
+					LockID: 2,
+					Apply:  &storage.Apply{ApplyIdentifier: "apply-456", Environment: "staging", State: state.Apply.Stopped},
+				}},
+			}
+		},
+		applies: &noActiveAppliesStore{},
+	}
+	run := tc.run(t, unlockAnswerMode{durable: true})
+	refused := &atomic.Int32{}
+	record := commentRecorder(t, run.comments)
+	run.serveComments(func(w http.ResponseWriter, r *http.Request, body string) {
+		if strings.Contains(body, "Cannot Unlock") && refused.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		record(w, r)
+	})
+
+	retry, err := run.unlock(t)
+
+	require.ErrorIs(t, err, errAnswerNotPosted)
+	assert.True(t, retry)
+	assert.Contains(t, requireComment(t, run.comments, "the released lock's success"), "orders")
+	assert.Equal(t, []string{"orders"}, run.lockStore.released)
+	run.lockStore.locks = nil
+
+	retry, err = run.reDrive(t)
+
+	require.NoError(t, err)
+	assert.False(t, retry)
+	body := requireComment(t, run.comments, "the re-driven refusal")
+	assert.Contains(t, body, "Apply `apply-456` is stopped and still holds this lock")
+	assert.NotContains(t, body, "No Locks Found")
+	assert.Empty(t, run.comments, "orders' success is not posted again")
+	assert.Equal(t, []string{"orders"}, run.lockStore.released, "the re-drive releases nothing")
+	assert.Equal(t, []string{body}, run.events.recorded)
+}
+
+// Two locks kept for stopped applies end the unlock with two refusals. They go
+// out as one comment, recorded once, so a re-drive cannot post the first one
+// again after GitHub took it and refused the second.
+func TestUnlockCommandCoreRefusesSeveralKeptLocksInOneComment(t *testing.T) {
+	payments := prOwnedOrdersLock()
+	payments.DatabaseName = "payments"
+	stopped := func(id string) error {
+		return &storage.LockInUseError{Apply: &storage.Apply{ApplyIdentifier: id, Environment: "staging", State: state.Apply.Stopped}}
+	}
+	tc := unlockAnswerCase{
+		command: CommandResult{Action: action.Unlock},
+		locks: func(time.Time) *unlockTestLockStore {
+			return &unlockTestLockStore{
+				locks:       []*storage.Lock{prOwnedOrdersLock(), payments},
+				releaseErrs: map[string]error{"orders": stopped("apply-1"), "payments": stopped("apply-2")},
+			}
+		},
+		applies: &noActiveAppliesStore{},
+	}
+	run := tc.run(t, unlockAnswerMode{durable: true, failures: 1})
+
+	retry, err := run.unlock(t)
+	require.ErrorIs(t, err, errAnswerNotPosted)
+	require.True(t, retry)
+	retry, err = run.reDrive(t)
+
+	require.NoError(t, err)
+	assert.False(t, retry)
+	body := requireComment(t, run.comments, "the refusals")
+	assert.Contains(t, body, "Apply `apply-1` is stopped")
+	assert.Contains(t, body, "Apply `apply-2` is stopped")
+	assert.Empty(t, run.comments, "both refusals are one comment")
+	assert.EqualValues(t, 2, run.posts.Load(), "one failed post and one that landed")
+}
+
+// serveComments replaces the fake GitHub's comment route with handle, which
+// gets each post's body.
+func (r *unlockAnswerRun) serveComments(handle commentHandler) {
+	r.commentRoute.Store(&handle)
 }

@@ -1218,9 +1218,12 @@ func isUnlockRejection(err error) bool {
 //     locks that remain. The same disposition covers a refusal to release
 //     a lock (a rejection, no locks, a stale command, a lock kept for an
 //     active apply, a lock already released) whose answer GitHub failed to
-//     take under the durable driver (errAnswerNotPosted, see
-//     postTerminalAnswer). The re-drive reads the same state and answers
-//     again, at least once.
+//     take under the durable driver (errAnswerNotPosted). The refusal is
+//     recorded on the delivery before it is posted (postRecordedAnswer), so
+//     the re-drive posts that answer and does not run the unlock again: a
+//     config pushed, an apply settled, or a lock released in between would
+//     otherwise turn the refusal into a release nobody asked for, or into a
+//     different answer.
 //   - retry=false, err=nil — a terminal outcome that is the command's answer
 //     (a completed release, a deterministic inference or lookup rejection, no
 //     locks found, an authorization block on the merits, an active apply
@@ -1280,7 +1283,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 		if err != nil {
 			h.logger.Error("failed to infer database for force unlock", "repo", repo, "pr", pr, "error", err)
 			if isUnlockRejection(err) {
-				return h.postTerminalAnswer(repo, pr, installationID, result, h.unlockErrorBody(requestedBy, "Failed to infer database for force unlock: "+userFacingError(err)))
+				return h.postRecordedAnswer(ctx, repo, pr, installationID, result, h.unlockErrorBody(requestedBy, "Failed to infer database for force unlock: "+userFacingError(err)))
 			}
 			// A GitHub App resolution failure is deterministic per deployment
 			// config, so a re-drive reproduces it; recovery is an operator
@@ -1303,7 +1306,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 	if err != nil {
 		h.logger.Error("failed to look up unlock targets", "repo", repo, "pr", pr, "database", result.Database, "force", result.Force, "error", err)
 		if isUnlockRejection(err) {
-			return h.postTerminalAnswer(repo, pr, installationID, result, h.unlockErrorBody(requestedBy, "Failed to look up locks: "+userFacingError(err)))
+			return h.postRecordedAnswer(ctx, repo, pr, installationID, result, h.unlockErrorBody(requestedBy, "Failed to look up locks: "+userFacingError(err)))
 		}
 		if !result.SuppressRetryComments {
 			h.postCommandError(repo, pr, installationID, action.Unlock, "", requestedBy, unlockLookupFailedMessage(result.Database))
@@ -1346,7 +1349,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 	locks = fresh
 	if len(locks) == 0 && skippedNewer > 0 {
 		h.logger.Info("unlock released nothing because every matched lock postdates the command", "repo", repo, "pr", pr)
-		return h.postTerminalAnswer(repo, pr, installationID, result, h.unlockErrorBody(requestedBy, unlockStaleCommandMessage))
+		return h.postRecordedAnswer(ctx, repo, pr, installationID, result, h.unlockErrorBody(requestedBy, unlockStaleCommandMessage))
 	}
 
 	if len(locks) == 0 {
@@ -1359,7 +1362,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 			return false, nil
 		}
 		h.logger.Info("unlock: no locks found", "repo", repo, "pr", pr)
-		return h.postTerminalAnswer(repo, pr, installationID, result, templates.RenderNoLocksFound())
+		return h.postRecordedAnswer(ctx, repo, pr, installationID, result, templates.RenderNoLocksFound())
 	}
 	h.acknowledgeCommandActPoint(repo, pr, installationID, result)
 
@@ -1409,7 +1412,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 			return true, fmt.Errorf("unlock command verify active applies %s#%d database %s: %w", repo, pr, lock.DatabaseName, err)
 		}
 		if running != nil {
-			return h.postTerminalAnswer(repo, pr, installationID, result, templates.RenderCannotUnlock(
+			return h.postRecordedAnswer(ctx, repo, pr, installationID, result, templates.RenderCannotUnlock(
 				lock.DatabaseName, running.Environment, running.ApplyIdentifier, running.State))
 		}
 	}
@@ -1493,9 +1496,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 		}
 		return true, fmt.Errorf("unlock command release locks %s#%d: %w", repo, pr, errors.Join(releaseErrs...))
 	}
-	// The answers that follow refuse to release a lock. A re-drive of one that
-	// GitHub failed to take only sees the locks still held, so it reaches the
-	// same refusals again; the locks released in this pass stay released.
+	// The answers that follow refuse to release a lock.
 	if released == 0 && reacquired > 0 {
 		h.logger.Info("unlock released nothing because at least one current lock was acquired again after the command",
 			"repo", repo, "pr", pr, "reacquired", reacquired, "already_gone", alreadyGone)
@@ -1510,29 +1511,25 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 			"repo", repo, "pr", pr, "already_gone", alreadyGone)
 		refusals = append(refusals, templates.RenderLocksAlreadyReleased())
 	}
-	return postAnswersInOrder(refusals, func(body string) (bool, error) {
-		return h.postTerminalAnswer(repo, pr, installationID, result, body)
-	})
+	return h.postUnlockRefusals(ctx, repo, pr, installationID, result, refusals)
+}
+
+// postUnlockRefusals answers the locks an unlock's release pass refused to
+// release, if any. The refusals go out as one comment, recorded before it is
+// posted, so a re-drive posts exactly what this pass decided. Deciding again
+// could post a different answer, such as No Locks Found once a kept lock was
+// released elsewhere, below the success comment of a lock this pass released.
+func (h *Handler) postUnlockRefusals(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, refusals []string) (bool, error) {
+	if len(refusals) == 0 {
+		return false, nil
+	}
+	return h.postRecordedAnswer(ctx, repo, pr, installationID, result, strings.Join(refusals, "\n---\n\n"))
 }
 
 // unlockErrorBody renders the comment that answers an unlock the command
-// refused or could not carry out, for postTerminalAnswer.
+// refused or could not carry out, for postRecordedAnswer.
 func (h *Handler) unlockErrorBody(requestedBy, detail string) string {
 	return h.commandErrorBody(action.Unlock, "", requestedBy, detail)
-}
-
-// postAnswersInOrder posts the answers that end a command, in order, each
-// through post (postTerminalAnswer for the command), and stops at the first one
-// that must be posted again, returning its disposition. A re-drive runs the
-// command again and reaches every answer, so one that already landed can show
-// twice.
-func postAnswersInOrder(answers []string, post func(body string) (bool, error)) (bool, error) {
-	for _, answer := range answers {
-		if retry, err := post(answer); err != nil {
-			return retry, err
-		}
-	}
-	return false, nil
 }
 
 // unlockStaleCommandMessage answers an unlock when at least one current lock
