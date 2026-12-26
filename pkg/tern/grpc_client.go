@@ -1756,7 +1756,11 @@ func (c *GRPCClient) controlPathProgress(ctx context.Context, apply *storage.App
 	// has to be stored here, ahead of the completion that tells the operator the
 	// stop landed. No later poll runs once the drive stands down, so a failed
 	// write fails the read: the control request stays pending and the next drive
-	// stores the window before completing it (CO-12).
+	// stores the window before completing it (CO-12). A write that keeps
+	// failing, such as metadata the column refuses, keeps the request pending
+	// on every claim, and each claim logs the save error. That is deliberate: a
+	// stop reported complete without its window would let a start through after
+	// the window closed.
 	var resumeWindow remoteResumeWindowMirror
 	if err := c.mirrorRemoteResumeWindow(ctx, apply, scope, progress, &resumeWindow); err != nil {
 		return nil, fmt.Errorf("store the resume window remote apply %s reports: %w", remoteID, err)
@@ -3026,10 +3030,7 @@ func (c *GRPCClient) mirrorRemoteResumeWindow(ctx context.Context, apply *storag
 	logger := c.applyLogger(apply)
 	op, err := c.operationForDisplayMirror(ctx, apply, scope)
 	if errors.Is(err, errNoOperationToMirror) {
-		logger.WarnContext(ctx, "cannot store the remote schema change's resume window: there is no control-plane operation row to store it on, so a start on it is decided without the window",
-			append(apply.MutableLogAttrs(), "resume_window", window[apitypes.ResumeWindowMetadataKey], "error", err)...)
-		last.written = true
-		last.window = window
+		logNoOperationForResumeWindow(ctx, logger, apply, window, err)
 		return nil
 	}
 	if err != nil {
@@ -3052,6 +3053,20 @@ func (c *GRPCClient) mirrorRemoteResumeWindow(ctx context.Context, apply *storag
 	last.written = true
 	last.window = window
 	return nil
+}
+
+// logNoOperationForResumeWindow logs a drive with no operation row to store a
+// remote window on. Nothing is marked written, so a later poll that finds the
+// row stores the window. Only a window that is actually dropped is a warning:
+// a stop that reaches a stopped remote completes on that read, so it is logged
+// once, while the reads before the remote stops have no window to lose.
+func logNoOperationForResumeWindow(ctx context.Context, logger *slog.Logger, apply *storage.Apply, window map[string]string, err error) {
+	attrs := append(apply.MutableLogAttrs(), "resume_window", window[apitypes.ResumeWindowMetadataKey], "error", err)
+	if len(window) == 0 {
+		logger.DebugContext(ctx, "no control-plane operation row to store a remote schema change's resume window on. The remote reports no window", attrs...)
+		return
+	}
+	logger.WarnContext(ctx, "cannot store the remote schema change's resume window: there is no control-plane operation row to store it on, so a start on it is decided without the window", attrs...)
 }
 
 // mirrorPolledResumeWindow stores the resume window a regular poll read. The
