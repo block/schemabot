@@ -892,6 +892,16 @@ paused after a failed deployment go on to its remaining deployments, which
 applies the reviewed DDL to more targets. `skip-revert` gives up the revert
 window for good. Grant `control_groups` to a team you trust with both.
 
+A control grant does not carry the freeze override. Under the default `reason`
+override policy, a `start` or `cutover` with `--override` goes past a freeze on
+the caller's own reason, so SchemaBot refuses it with a `403` unless the caller
+is in a write group, or in an operator group of the database with the
+environment in `operator_environments`. Control group members can still run
+`stop`, `start` and `cutover` without an override, and an active freeze refuses
+those as it refuses everyone. To let them override a freeze, add them to a write
+group or to the database's `operator_groups`. Under the `approval` policy a
+second person approves the override, so control group members may ask for one.
+
 A group can be in both `operator_groups` and `control_groups`. It then plans
 and applies only in the `operator_environments`, and runs the control commands
 on the database's changes in every environment:

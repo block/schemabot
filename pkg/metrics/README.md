@@ -609,6 +609,7 @@ Reason values:
 | `scoped_allow` | Allowed via the target database's `operator_groups` grant. |
 | `control_allow` | A control command allowed via the target database's `control_groups` grant. |
 | `control_identity_unverified` | A control command denied: the caller matched the database's `control_groups`, but the trusted proxy did not verify their identity (the loopback break-glass lane). |
+| `control_override_refused` | A `start` or `cutover` that carried a freeze override denied: the caller matched only the database's `control_groups`, and no write group or operator group admits them in that environment. |
 | `missing_identity` | No authenticated user in the request context. |
 | `not_admin` | Caller is not in `write_groups` (and, for admin-only operations, has no other path). |
 | `not_database_operator` | Caller's groups do not match the target database's `operator_groups`. |

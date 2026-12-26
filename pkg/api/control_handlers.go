@@ -1070,6 +1070,9 @@ func (s *Service) handleCutover(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if override != "" && !s.authorizeControlOverride(w, r, "cutover", apply) {
+		return
+	}
 
 	resp, httpStatus, err := s.executeCutoverForApply(r.Context(), client, apply, ternApplyID, req.Caller, override, "")
 	if err != nil {
@@ -2860,6 +2863,9 @@ func (s *Service) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	override, ok := s.overrideReasonFromRequest(w, r, req.Override)
 	if !ok {
+		return
+	}
+	if override != "" && !s.authorizeControlOverride(w, r, "start", apply) {
 		return
 	}
 	resp, httpStatus, err := s.executeStartForApply(r.Context(), client, apply, req.Caller, "", override, time.Time{})

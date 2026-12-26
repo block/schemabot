@@ -2919,7 +2919,9 @@ wrote, and an approval comes from the identity domain the request was asked in: 
 subject approves a request from the CLI, and a GitHub team member approves a request from the pull
 request it names, which no other pull request shares. With no approver configured, nobody overrides
 alone, admins included. Which of the two kinds a server records is its override policy
-([freeze.md](freeze.md#choose-the-override-policy)).
+([freeze.md](freeze.md#choose-the-override-policy)). Under the reason policy only a caller allowed
+to apply in that environment may give a reason on a start or cutover, so a control grant never
+carries an override.
 A PR rollback is known by a `pinned_rollback` option the server records when it creates the apply.
 A rollback created by an earlier version has none, so a freeze holds its later start or cutover;
 lifting the freeze lets it through.
@@ -2950,7 +2952,9 @@ is stored by `overrideOnReason` through `CreateOnReason`, and the work it starts
 through `approvedOverridesForApply`; the policy is `FreezeConfig.OverrideOnReason`. Under approval,
 `requestOverride` records the request, and the approver rules are `AuthorizeFreezeApprove`
 (`pkg/api/freeze_authorization.go`), `handleFreezeOverrideApprove`, `ApprovePullRequestOverride`
-and `Approve` (`pkg/storage/internal/sqlstore/freeze_overrides.go`). A test
+and `Approve` (`pkg/storage/internal/sqlstore/freeze_overrides.go`). The control-group refusal is
+`AuthorizeControlOverride` (`pkg/api/direct_write_authorization.go`), called by `handleStart` and
+`handleCutover`. A test
 (`TestRestorePendingDropGoesThroughAFreeze`, `pkg/api/pending_drops_restore_test.go`) fails if a
 freeze ever holds a pending drop restore.
 
