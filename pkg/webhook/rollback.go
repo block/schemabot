@@ -718,6 +718,9 @@ func (h *Handler) storedRollbackPlanComment(ctx context.Context, apply *storage.
 // says the attempt could not tell whether it recorded the pin. A lost lease
 // then keeps the pin only when the delivery records it, since otherwise no
 // attempt can find the pin.
+//
+// Once the pin is withdrawn the delivery's record of the plan is cleared, so
+// the retry plans the rollback again. A pin that was kept leaves the record.
 func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *storage.Lock, acquiredByCommand bool, delivery *storage.WebhookEvent, recordUncertain bool) error {
 	withdrawCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackLockReleaseTimeout)
 	defer cancel()
@@ -752,7 +755,34 @@ func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *st
 		return nil
 	}
 	h.logger.Info("withdrew the rollback pin after a failed plan comment, so rollback-confirm cannot run a plan that was never shown", attrs...)
-	return nil
+	return h.clearWithdrawnRollbackPlan(withdrawCtx, delivery, attrs)
+}
+
+// clearWithdrawnRollbackPlan clears the plan a durable delivery recorded for a
+// rollback pin that was just withdrawn, so the retry plans the rollback again
+// instead of finding a recorded plan whose pin is gone and answering that the
+// plan is out of date. A delivery whose lease another driver took since the
+// withdrawal is left alone: the write is lease-guarded and changes nothing, and
+// that driver reads the delivery as it stands. Any other failure is returned,
+// so the retryable disposition names it.
+func (h *Handler) clearWithdrawnRollbackPlan(ctx context.Context, delivery *storage.WebhookEvent, attrs []any) error {
+	if delivery == nil {
+		return nil
+	}
+	err := h.webhookEventStore().ClearCommandPlan(ctx, delivery.ID, delivery.LeaseToken)
+	if err == nil {
+		h.logger.Info("cleared the withdrawn rollback plan from the delivery, so a re-drive plans the rollback again",
+			append(attrs, "delivery_id", delivery.DeliveryID)...)
+		return nil
+	}
+	if isWebhookEventLeaseGone(err) {
+		h.logger.Warn("left the delivery's recorded rollback plan as it is because this attempt lost the delivery since it withdrew the pin",
+			append(attrs, "delivery_id", delivery.DeliveryID, "error", err)...)
+		return nil
+	}
+	h.logger.Error("failed to clear the withdrawn rollback plan from the delivery; a re-drive answers that the plan is out of date instead of planning again",
+		append(attrs, "delivery_id", delivery.DeliveryID, "error", err)...)
+	return fmt.Errorf("clear withdrawn rollback plan from delivery %s: %w", delivery.DeliveryID, err)
 }
 
 // rollbackPlanNotShownOutcome is the disposition for a rollback plan comment
