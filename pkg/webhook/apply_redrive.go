@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/block/schemabot/pkg/api"
@@ -482,6 +483,11 @@ func (h *Handler) postStoredPendingConfirmation(ctx context.Context, client *ghc
 			h.logger.Warn("pin of a pending confirmation that cannot be rebuilt was not withdrawn: the lock no longer pins this plan; the delivery stays retryable", attrs...)
 			return true, fmt.Errorf("apply command recorded plan %s %s#%d: its pending confirmation comment cannot be rebuilt from storage, and the lock no longer pins it", progress.PlanID, repo, pr)
 		}
+		// Folded before the answer, since nothing after the withdrawal
+		// returns to this path: a retry of a failed answer finds the pin
+		// gone and only answers again.
+		h.foldInterruptedAnnouncement(ctx, client, repo, interruptedAnnouncementID(progress), templates.RenderWithdrawnAutomaticApplyComment,
+			"under a headline that says to apply again", attrs)
 		return h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, environment, database, result)
 	}
 	// The announcement's ID comes from the record this attempt was claimed
@@ -492,16 +498,27 @@ func (h *Handler) postStoredPendingConfirmation(ctx context.Context, client *ghc
 	if err != nil {
 		return retry, fmt.Errorf("apply command post recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
 	}
-	h.foldInterruptedAnnouncement(ctx, client, announcementID, templates.SupersededProgressData{Repo: repo, PR: pr, NewCommentID: confirmationID})
+	foldAttrs := append(slices.Clip(attrs), "confirmation_comment_id", confirmationID)
+	if confirmationID == 0 {
+		h.logger.Info("the re-drive posted no pending confirmation, so the automatic apply announcement is left as it was posted",
+			append(foldAttrs, "announcement_comment_id", announcementID)...)
+		return retry, nil
+	}
+	h.foldInterruptedAnnouncement(ctx, client, repo, announcementID, func(previousBody string) string {
+		return templates.RenderInterruptedAutomaticApplyComment(templates.SupersededProgressData{Repo: repo, PR: pr, NewCommentID: confirmationID, PreviousBody: previousBody})
+	}, "under a pointer to its pending confirmation", foldAttrs)
 	return retry, nil
 }
 
 // interruptedAnnouncementID returns the GitHub ID of the comment that
 // announced the automatic apply a re-drive asks to confirm instead, or zero
 // when the delivery's record names no posted announcement. A retry after the
-// re-drive's posting mark succeeded and its post then failed finds zero: the
-// mark cleared the ID, which the record keeps only for the comment of its
-// current kind, so that retry leaves the announcement as it was posted.
+// re-drive's posting mark succeeded finds zero when that attempt then stopped
+// before posting, whether its post failed or its read of the lock just before
+// the post did: the mark cleared the ID, which the record keeps only for the
+// comment of its current kind, so that retry leaves the announcement as it was
+// posted. Keeping it would take a record field the mark does not clear, which
+// a best-effort edit does not justify.
 func interruptedAnnouncementID(progress *storage.WebhookCommandProgress) int64 {
 	if progress.CommentKind != storage.WebhookCommandCommentAutomaticApply || progress.CommentPostedAt == nil {
 		return 0
@@ -511,36 +528,31 @@ func interruptedAnnouncementID(progress *storage.WebhookCommandProgress) int64 {
 
 // foldInterruptedAnnouncement edits the comment that announced an automatic
 // apply the re-drive found never started, so it stops saying the apply is
-// running: the announcement folds into a details block under a pointer to the
-// pending confirmation, successor, posted below it, as a rotated progress
-// comment does. The edit is best effort. The confirmation is already posted
-// and recorded, so a failure is logged and changes nothing else.
-func (h *Handler) foldInterruptedAnnouncement(ctx context.Context, client *ghclient.InstallationClient, announcementID int64, successor templates.SupersededProgressData) {
-	fields := []any{"repo", successor.Repo, "pr", successor.PR, "announcement_comment_id", announcementID, "confirmation_comment_id", successor.NewCommentID}
+// running: render folds the announcement's body into a details block under a
+// headline that says what happened instead, as a rotated progress comment
+// does, and folded names that headline in the log. The edit is best effort.
+// The re-drive's answer does not depend on it, so a failure is logged with the
+// caller's attrs and changes nothing else.
+func (h *Handler) foldInterruptedAnnouncement(ctx context.Context, client *ghclient.InstallationClient, repo string, announcementID int64, render func(previousBody string) string, folded string, attrs []any) {
+	fields := append(slices.Clip(attrs), "announcement_comment_id", announcementID)
 	if announcementID == 0 {
 		h.logger.Debug("no automatic apply announcement is recorded as posted for this re-drive; no comment to fold", fields...)
 		return
 	}
-	if successor.NewCommentID == 0 {
-		h.logger.Info("the re-drive posted no pending confirmation, so the automatic apply announcement is left as it was posted", fields...)
-		return
-	}
 	editCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	announcement, err := client.GetIssueComment(editCtx, successor.Repo, announcementID)
+	announcement, err := client.GetIssueComment(editCtx, repo, announcementID)
 	if err != nil {
-		h.logger.Error("failed to read the automatic apply announcement to fold it; it still says the apply is running, above the pending confirmation",
+		h.logger.Error("failed to read the automatic apply announcement to fold it; it still says the apply is running",
 			append(fields, "error", err)...)
 		return
 	}
-	successor.PreviousBody = announcement
-	folded := templates.RenderInterruptedAutomaticApplyComment(successor)
-	if _, err := client.EditIssueComment(editCtx, successor.Repo, announcementID, folded); err != nil {
-		h.logger.Error("failed to fold the automatic apply announcement; it still says the apply is running, above the pending confirmation",
+	if _, err := client.EditIssueComment(editCtx, repo, announcementID, render(announcement)); err != nil {
+		h.logger.Error("failed to fold the automatic apply announcement; it still says the apply is running",
 			append(fields, "error", err)...)
 		return
 	}
-	h.logger.Info("folded the automatic apply announcement under a pointer to its pending confirmation", fields...)
+	h.logger.Info("folded the automatic apply announcement "+folded, fields...)
 }
 
 // answerApplyOutOfDate answers an apply whose plan is no longer the pending

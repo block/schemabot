@@ -610,6 +610,19 @@ func RenderInterruptedAutomaticApplyComment(data SupersededProgressData) string 
 		"a new comment", "Automatic apply announcement", data)
 }
 
+// RenderWithdrawnAutomaticApplyComment renders the frozen body written over
+// the comment that announced an automatic apply, once a re-drive finds the
+// apply never started and cannot post its plan again, so it withdraws the plan
+// and answers that it is out of date. The announcement stays on the PR as a
+// record, collapsed into a details block, under a headline that says to apply
+// again.
+func RenderWithdrawnAutomaticApplyComment(previousBody string) string {
+	return fmt.Sprintf(
+		"Automatic apply announcement. The apply was interrupted before it started and did not run, and its plan can no longer be confirmed, so comment the apply command again for a fresh plan.\n\n"+
+			"<details>\n<summary>Automatic apply announcement</summary>\n\n%s\n\n</details>\n",
+		previousBody)
+}
+
 // Every rotation's headline describes the period the frozen comment covered
 // first, and names the event that ended it in the sentence after. The frozen comment
 // sits above the operator command that caused the rotation, so a headline that

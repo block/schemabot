@@ -3211,6 +3211,14 @@ func PreviewCommentApplyPlanInterruptedAutomaticApply() string {
 	})
 }
 
+// PreviewCommentApplyPlanWithdrawnAutomaticApply renders the comment that
+// announced an automatic apply after a re-drive found the apply never started
+// and could not post its plan again: the announcement collapses into a details
+// block under a headline that says to apply again.
+func PreviewCommentApplyPlanWithdrawnAutomaticApply() string {
+	return RenderWithdrawnAutomaticApplyComment(PreviewCommentApplyPlan())
+}
+
 // =============================================================================
 // Vitess Plan Comment Previews
 // =============================================================================

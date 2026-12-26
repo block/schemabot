@@ -927,9 +927,12 @@ func TestE2EAutomaticApplyRedriveAfterTheApplyIsStoredCompletesSilently(t *testi
 // tell whether the PR held it before the command, and tells the PR the plan
 // is out of date, so the operator applies again. GitHub refuses that answer the first
 // time, and the record outlives the failure, so the next attempt answers out
-// of date again rather than planning from the top.
+// of date again rather than planning from the top. The attempt that withdraws
+// the pin folds the announcement under a headline that says to apply again,
+// and the retry does not fold it a second time.
 func TestE2EAutomaticApplyRedriveThatCannotRebuildItsConfirmationAnswersOutOfDate(t *testing.T) {
 	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_unrebuildable")
+	edits := f.serveCommentEdits(http.StatusOK)
 	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
 	progress := f.progress(t)
 	require.NoError(t, f.svc.Storage().Locks().AcquireIfPendingPlanID(t.Context(), &storage.Lock{
@@ -960,6 +963,12 @@ func TestE2EAutomaticApplyRedriveThatCannotRebuildItsConfirmationAnswersOutOfDat
 	assert.Zero(t, f.pendingConfirmations(), "the re-drive posts no confirmation")
 	assert.Equal(t, 1, f.automaticApplyComments(), "the re-drive does not announce the apply again")
 	assert.Equal(t, plans, f.storedPlans(t), "the re-drive plans nothing")
+
+	edit := f.requireAnnouncementEdited(t, edits, progress.CommentID)
+	assert.True(t, strings.HasPrefix(edit.Body, "Automatic apply announcement. The apply was interrupted before it started and did not run, and its plan can no longer be confirmed"),
+		"the announcement no longer reads as a running apply: %s", edit.Body)
+	assert.NotContains(t, edit.Body, "#issuecomment-", "no confirmation was posted, so the headline links to none")
+	assert.Contains(t, edit.Body, automaticApplyFooter, "the folded announcement keeps its original text")
 }
 
 // A newer command on the same PR pins its own plan after an automatic apply
