@@ -227,6 +227,10 @@ func (f *applyRedriveFixture) claim(t *testing.T) *storage.WebhookEvent {
 	t.Helper()
 	event := durableIssueCommentEvent("schemabot apply -e staging")
 	event.DeliveryID = f.deliveryID
+	// The delivery names the fixture's PR, so the durable driver runs the
+	// command on the same PR the attempts called directly do.
+	event.PullRequest = 1
+	event.Payload = durableIssueCommentPayloadOnPR("schemabot apply -e staging", 1)
 	inserted, err := f.events.Create(t.Context(), event)
 	require.NoError(t, err)
 	require.True(t, inserted)
@@ -622,6 +626,72 @@ func TestE2EAutomaticApplyRedriveWhoseConfirmationPostFailsAsksAgain(t *testing.
 	f.requireConvertedConfirmation(t, progress.PlanID)
 	assert.Equal(t, 1, f.automaticApplyComments(), "the apply is not announced again")
 	assert.Equal(t, plans, f.storedPlans(t), "no attempt plans again")
+}
+
+// A re-drive of an interrupted automatic apply fails to post its pending
+// confirmation on every attempt, until the durable driver spends the
+// delivery's last attempt and marks it failed. The pin and the record stay for
+// `schemabot unlock`, no apply runs, no attempt plans again, and the PR gets the
+// command's terminal answer instead of silence.
+func TestE2EAutomaticApplyRedriveWhoseConfirmationNeverPostsKeepsThePinOnceRetriesRunOut(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_auto_exhausted")
+	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
+	progress := f.progress(t)
+	plans := f.storedPlans(t)
+	comments := f.postedCommentCount()
+	// drive runs one attempt through the durable driver. The posting mark's
+	// failure is one-shot, so it is set again before each attempt: every
+	// attempt makes one posting mark, before the confirmation it would post.
+	drive := func(claimed *storage.WebhookEvent) *storage.WebhookEvent {
+		t.Helper()
+		f.events.postingMarkErr = errors.New("transient storage failure")
+		f.h.driveClaimedDurableWebhook(t.Context(), 0, f.events, claimed)
+		event, err := f.events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, f.deliveryID)
+		require.NoError(t, err)
+		require.NotNil(t, event)
+		return event
+	}
+
+	retrying := drive(f.redrive(t, first))
+	assert.Equal(t, storage.WebhookEventFailedRetryable, retrying.State, "an attempt with attempts left is retried")
+	assert.Equal(t, comments, f.postedCommentCount(), "a retryable attempt posts nothing")
+
+	// Spend every attempt but the last, and make the delivery claimable now.
+	// The store has no call that sets the attempt count, and driving four more
+	// attempts would wait out each backoff, so the test writes the row.
+	_, err := f.schemabot.ExecContext(t.Context(), "UPDATE webhook_events SET attempts = ?, retry_after = NULL WHERE delivery_id = ?",
+		storage.MaxWebhookEventAttempts-1, f.deliveryID)
+	require.NoError(t, err)
+	exhausted := drive(f.claimNext(t))
+	assert.Equal(t, storage.WebhookEventFailed, exhausted.State, "the last attempt marks the delivery failed")
+
+	assert.Zero(t, f.pendingConfirmations(), "no confirmation ever posted")
+	requireNoApplies(t, f.svc, f.dbName)
+	assert.Equal(t, plans, f.storedPlans(t), "no attempt plans again")
+	lock := f.lock(t)
+	require.NotNil(t, lock, "the pin stays for unlock")
+	assert.Equal(t, progress.PlanID, lock.PendingPlanID)
+	require.NotNil(t, f.progress(t), "the record stays")
+	assert.Equal(t, progress.PlanID, f.progress(t).PlanID)
+	require.Equal(t, comments+1, f.postedCommentCount(), "the exhausted delivery posts the command's terminal answer")
+	answer := f.lastPostedComment()
+	assert.Contains(t, answer, "Apply Failed", "the answer names the command")
+	assert.Contains(t, answer, "`staging`")
+	assert.NotContains(t, answer, "transient storage failure", "the answer keeps the storage error out of the PR")
+}
+
+// postedCommentCount counts the comments GitHub accepted.
+func (f *applyRedriveFixture) postedCommentCount() int {
+	f.result.postedMu.Lock()
+	defer f.result.postedMu.Unlock()
+	return len(f.result.postedComments)
+}
+
+// lastPostedComment is the body of the last comment GitHub accepted.
+func (f *applyRedriveFixture) lastPostedComment() string {
+	f.result.postedMu.Lock()
+	defer f.result.postedMu.Unlock()
+	return f.result.postedComments[len(f.result.postedComments)-1].Body
 }
 
 // The operator confirms the pending confirmation a re-drive posted in place
