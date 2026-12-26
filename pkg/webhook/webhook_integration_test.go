@@ -507,6 +507,12 @@ type planFlowResult struct {
 	// read and the aggregate Check Run update's head verification fail.
 	FailAllPRReads atomic.Bool
 
+	// FailPRReadsWhile, when set, makes every /pulls/1 request answer with a
+	// 403 while it returns true. A test sets it to a condition on stored state,
+	// so reads fail only from the moment a flow has stored a result, such as the
+	// aggregate fold's head verification that follows the plan storing a row.
+	FailPRReadsWhile atomic.Pointer[func() bool]
+
 	// RefuseCheckRunWrites is how many Check Run creates or updates still answer
 	// with a 403 before the fake accepts them again. It models GitHub refusing
 	// the aggregate fold's write while every read keeps working. A refused write
@@ -959,6 +965,12 @@ func setupFakeGitHubForPlanInRepository(t *testing.T, mux *http.ServeMux, schema
 			return
 		}
 		if result.FailAllPRReads.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
+			return
+		}
+		if failWhile := result.FailPRReadsWhile.Load(); failWhile != nil && (*failWhile)() {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
