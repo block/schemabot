@@ -54,9 +54,12 @@ func (s *planControlApplyStore) GetByApplyIdentifier(context.Context, string) (*
 type planControlStorage struct {
 	emptyStorage
 	applies storage.ApplyStore
+	events  storage.WebhookEventStore
 }
 
 func (s *planControlStorage) Applies() storage.ApplyStore { return s.applies }
+
+func (s *planControlStorage) WebhookEvents() storage.WebhookEventStore { return s.events }
 
 func planControlCommandResult() CommandResult {
 	return CommandResult{ApplyID: "apply-123", Environment: "staging"}
