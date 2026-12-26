@@ -641,18 +641,67 @@ func TestRunRetryableExpiryPassReleasesTheExpiredApplysArtifacts(t *testing.T) {
 	svc.runRetryableExpiryPass(t.Context())
 
 	require.Len(t, releasing.released, 1)
-	assert.Equal(t, "apply-42", releasing.released[0].ApplyIdentifier)
+	assert.Equal(t, expiredRelease{apply: "apply-42", operationID: 0}, releasing.released[0],
+		"an apply with no operations is released once, on its own deployment")
+}
+
+// An expired apply ran on two deployments, region-a (operation 7) and
+// region-b (operation 9). Each operation's release runs on the client for its
+// own deployment, so region-b's helper is dropped on region-b's target, and
+// neither client is handed the other's operation. The apply's own deployment
+// is region-a, which a release routed by the apply alone would have used for
+// both.
+func TestRunRetryableExpiryPassReleasesEachOperationOnItsOwnDeployment(t *testing.T) {
+	regionA, regionB := &releasingTernClient{}, &releasingTernClient{}
+	svc := New(&mockStorageWithApplyStores{
+		applies: &expiringApplyStore{expirations: budgetExpiration()}, tasks: &terminalSummaryTaskStore{}, applyLogs: &capturingApplyLogStore{},
+		operations: &staticApplyOperationStore{operations: []*storage.ApplyOperation{
+			{ID: 7, ApplyID: 42, Deployment: "region-a"}, {ID: 9, ApplyID: 42, Deployment: "region-b"},
+		}},
+	}, &ServerConfig{}, map[string]tern.Client{"region-a/staging": regionA, "region-b/staging": regionB}, slog.New(slog.DiscardHandler))
+
+	svc.runRetryableExpiryPass(t.Context())
+
+	assert.Equal(t, []expiredRelease{{apply: "apply-42", operationID: 7}}, regionA.released, "region-a releases only its own operation")
+	assert.Equal(t, []expiredRelease{{apply: "apply-42", operationID: 9}}, regionB.released, "region-b releases only its own operation")
+}
+
+// A degraded rollout's paused retry on region-b expires while the rollout
+// stays open for its other deployments. No pass selects the settled row
+// again, so the expiry releases what region-b's operation left, on region-b's
+// client, and touches no other deployment.
+func TestExpireDegradedRetriesReleasesTheExpiredOperationsArtifacts(t *testing.T) {
+	regionA, regionB := &releasingTernClient{}, &releasingTernClient{}
+	rollout := expiredApply()
+	rollout.State = state.Apply.RunningDegraded
+	svc := New(&mockStorageWithApplyStores{
+		applies: &expiringApplyStore{operationExpirations: []*storage.RetryableOperationExpiration{{
+			Apply: rollout, Operation: &storage.ApplyOperation{ID: 9, ApplyID: 42, Deployment: "region-b"}, Reason: storage.RetryableExpirationAttemptBudget,
+		}}},
+		applyLogs: &capturingApplyLogStore{},
+	}, &ServerConfig{}, map[string]tern.Client{"region-a/staging": regionA, "region-b/staging": regionB}, slog.New(slog.DiscardHandler))
+
+	svc.expireDegradedRetries(t.Context())
+
+	assert.Equal(t, []expiredRelease{{apply: "apply-42", operationID: 9}}, regionB.released)
+	assert.Empty(t, regionA.released, "a sibling deployment's target is not touched")
+}
+
+// expiredRelease is one release an expired apply's client was asked to run.
+type expiredRelease struct {
+	apply       string
+	operationID int64
 }
 
 // releasingTernClient is a client that executes against its target and
-// records each expired apply it was asked to release.
+// records each expired operation it was asked to release.
 type releasingTernClient struct {
 	mockTernClient
-	released []*storage.Apply
+	released []expiredRelease
 }
 
-func (c *releasingTernClient) ReleaseExpiredApplyArtifacts(_ context.Context, apply *storage.Apply) error {
-	c.released = append(c.released, apply)
+func (c *releasingTernClient) ReleaseExpiredOperationArtifacts(_ context.Context, apply *storage.Apply, operationID int64) error {
+	c.released = append(c.released, expiredRelease{apply: apply.ApplyIdentifier, operationID: operationID})
 	return nil
 }
 
