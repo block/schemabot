@@ -230,7 +230,7 @@ func (f *applyRedriveFixture) claim(t *testing.T) *storage.WebhookEvent {
 	// The delivery names the fixture's PR, so the durable driver runs the
 	// command on the same PR the attempts called directly do.
 	event.PullRequest = 1
-	event.Payload = []byte(strings.NewReplacer(`"number": 7`, `"number": 1`, "pulls/7", "pulls/1").Replace(string(event.Payload)))
+	event.Payload = durableIssueCommentPayloadOnPR("schemabot apply -e staging", 1)
 	inserted, err := f.events.Create(t.Context(), event)
 	require.NoError(t, err)
 	require.True(t, inserted)
@@ -639,6 +639,9 @@ func TestE2EAutomaticApplyRedriveWhoseConfirmationNeverPostsKeepsThePinOnceRetri
 	progress := f.progress(t)
 	plans := f.storedPlans(t)
 	comments := f.postedCommentCount()
+	// drive runs one attempt through the durable driver. The posting mark's
+	// failure is one-shot, so it is set again before each attempt: every
+	// attempt makes one posting mark, before the confirmation it would post.
 	drive := func(claimed *storage.WebhookEvent) *storage.WebhookEvent {
 		t.Helper()
 		f.events.postingMarkErr = errors.New("transient storage failure")
@@ -654,6 +657,8 @@ func TestE2EAutomaticApplyRedriveWhoseConfirmationNeverPostsKeepsThePinOnceRetri
 	assert.Equal(t, comments, f.postedCommentCount(), "a retryable attempt posts nothing")
 
 	// Spend every attempt but the last, and make the delivery claimable now.
+	// The store has no call that sets the attempt count, and driving four more
+	// attempts would wait out each backoff, so the test writes the row.
 	_, err := f.schemabot.ExecContext(t.Context(), "UPDATE webhook_events SET attempts = ?, retry_after = NULL WHERE delivery_id = ?",
 		storage.MaxWebhookEventAttempts-1, f.deliveryID)
 	require.NoError(t, err)
