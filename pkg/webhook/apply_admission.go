@@ -70,7 +70,7 @@ func (h *Handler) admitApplySchema(ctx context.Context, client *ghclient.Install
 	// Apply-confirm runs these gates again because the PR can be closed or
 	// turned back to a draft, and an author's or commenter's access removed,
 	// between apply and apply-confirm.
-	if blocked, gateErr := h.enforcePRMayApply(ctx, client, a.repo, a.pr, a.installationID, a.action, a.environment, schema.Database, schema.Type, a.requestedBy, a.result.SuppressRetryComments); gateErr != nil {
+	if blocked, gateErr := h.enforcePRMayApply(ctx, client, a.repo, a.pr, a.installationID, a.action, a.environment, schema.Database, schema.Type, a.requestedBy, a.result); gateErr != nil {
 		return nil, true, fmt.Errorf("%s command admission gates %s#%d: %w", a.action, a.repo, a.pr, gateErr)
 	} else if blocked {
 		return nil, false, nil

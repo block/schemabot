@@ -337,8 +337,11 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsumedRollbackPin`,
 `pkg/storage/internal/sqlstore/locks.go`; `resumeApplyCommand`,
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
-`ApplyStore.GetByLockAndPendingPlan`). An environment-order block is recorded on its row before
-it is posted (`postPriorEnvBlock`, `pkg/webhook/check_prior_env.go`), and a retry posts the
+`ApplyStore.GetByLockAndPendingPlan`). A refusal that depends on state that can change, such as
+an environment-order block, an actor authorization refusal or a control command the service
+declined, is recorded on its row before it is posted (`postRecordedAnswer`,
+`pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
+`enforcePRCommandActorAuthorization` and the control command answers), and a retry posts the
 recorded answer instead of running the command again (`runDurableCommandCore`,
 `pkg/webhook/issue_comment.go`).
 
