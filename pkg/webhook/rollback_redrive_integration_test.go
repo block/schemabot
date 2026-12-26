@@ -569,27 +569,52 @@ func TestE2ERollbackPinReplacedBeforeThePostAnswersOutOfDate(t *testing.T) {
 	assert.Equal(t, newerPin, lock.PendingPlanID)
 }
 
-// The plan comment fails to post while the attempt still holds the delivery.
-// Nobody was shown the plan, so the pin is withdrawn, and the retry answers
-// that the plan is out of date, naming the failed post among the causes.
-func TestE2ERollbackFailedPostWithTheDeliveryHeldWithdrawsThePin(t *testing.T) {
-	f := newRollbackRedriveFixture(t, "webhook_rb_post_failed_held")
-	planHeading := "## Schema Rollback Plan"
-	f.result.FailCommentPostContaining.Store(&planHeading)
-	first := f.claim(t)
+// The rollback plan comment is not shown while the attempt still holds the
+// delivery: either GitHub refuses the comment, or the delivery's posting mark
+// cannot be written. Nobody was shown the plan, so the pin is withdrawn and the
+// delivery's record of the plan is cleared with it. The retry then plans the
+// rollback again and posts the new plan, instead of answering that a plan
+// nobody saw is out of date.
+func TestE2ERollbackPlanNotShownWithTheDeliveryHeldWithdrawsThePinAndTheRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		dbName string
+		inject func(f *rollbackRedriveFixture)
+	}{
+		{name: "the post fails", dbName: "webhook_rb_post_failed_held", inject: func(f *rollbackRedriveFixture) {
+			planHeading := "## Schema Rollback Plan"
+			f.result.FailCommentPostContaining.Store(&planHeading)
+		}},
+		{name: "the posting mark fails", dbName: "webhook_rb_mark_failed_held", inject: func(f *rollbackRedriveFixture) {
+			f.events.postingMarkErr = errors.New("storage unavailable")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRollbackRedriveFixture(t, tc.dbName)
+			tc.inject(f)
+			first := f.claim(t)
 
-	retry, err := f.rollback(t, first)
-	require.Error(t, err)
-	assert.True(t, retry)
-	assert.Nil(t, f.lock(t), "the pin whose comment failed is withdrawn with the lock the command took")
+			retry, err := f.rollback(t, first)
+			require.Error(t, err)
+			assert.True(t, retry)
+			assert.Nil(t, f.lock(t), "the pin whose comment was not shown is withdrawn with the lock the command took")
+			assert.Nil(t, f.progress(t), "the delivery no longer records a plan whose pin is gone")
+			assert.Zero(t, f.postedPlanComments())
 
-	f.result.FailCommentPostContaining.Store(nil)
-	retry, err = f.rollback(t, f.redrive(t, first))
-	require.NoError(t, err)
-	assert.False(t, retry)
-	body := awaitCommentContaining(t, f.result, "no longer the pending rollback")
-	assert.Contains(t, body, "or its plan comment could not be posted")
-	assert.Zero(t, f.postedPlanComments())
+			f.result.FailCommentPostContaining.Store(nil)
+			retry, err = f.rollback(t, f.redrive(t, first))
+			require.NoError(t, err)
+			assert.False(t, retry)
+			awaitCommentContaining(t, f.result, "## Schema Rollback Plan")
+			assert.Equal(t, 1, f.postedPlanComments(), "the retry plans the rollback again and posts it")
+			assert.Zero(t, f.postedCommentsContaining("no longer the pending rollback"), "the retry does not answer from the withdrawn plan")
+			lock := f.lock(t)
+			require.NotNil(t, lock)
+			progress := f.progress(t)
+			require.NotNil(t, progress)
+			assert.Equal(t, rollbackPendingPlanID(progress.PlanID), lock.PendingPlanID, "the new plan is pinned and recorded")
+		})
+	}
 }
 
 // The plan comment fails to post after another driver claimed the delivery.
