@@ -551,6 +551,7 @@ func (h *Handler) terminateStuckWebhookEvents(ctx context.Context, store storage
 				"delivery_id", event.DeliveryID, "event", event.Event, "repo", event.Repository, "pr", event.PullRequest)
 			continue
 		}
+		h.withdrawEndedRollbackPin(ctx, store, event)
 		switch h.sweptCommandAnswerFor(ctx, event) {
 		case sweptAnswerNone:
 			h.logger.Info("webhook reconciler posted no comment for the swept command because the PR already shows its answer",

@@ -2566,7 +2566,10 @@ those changes: when that comment cannot be posted, `rollback` withdraws its pin 
 unless a `rollback-confirm` already started an apply from the plan, which keeps the pin for that
 apply (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
 `LockStore.ClearPendingPlanID`, or `LockStore.ReleaseUnconsumedRollbackPin` when the command took
-the lock). A pending apply confirmation lasts only as long as its comment in
+the lock). A rollback delivery that ends at its attempt cap or in the stuck-processing sweep
+before its plan comment is recorded as posted withdraws the pin too, and keeps the lock
+(`withdrawEndedRollbackPin` in `pkg/webhook/rollback_ended_delivery.go`). A pending apply
+confirmation lasts only as long as its comment in
 the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
 posts that comment again from storage only when storage holds every statement and unsafe change
 apply-confirm would run, releasing the pin and answering that the plan is out of date otherwise
