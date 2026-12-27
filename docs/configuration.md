@@ -3275,9 +3275,10 @@ superseded comment an apply acted on is minimized (collapsed as
 on the PR. An apply acts on a comment when it runs from the comment's commit,
 or when it runs at a later commit while that comment was still the plan the
 PR showed for the apply's environment, as happens after a push that changes
-no schema file. An apply made from a PR comment records the plan comment
-the PR showed when it was made, so clean-up reads which comment that was.
-For an apply made before SchemaBot recorded it, clean-up works it out from
+no schema file. An `apply` or `apply-confirm` records the newest visible
+plan comment covering its environment when it is made, so clean-up reads
+which comment that was. For an apply with no record, such as one made before
+SchemaBot recorded it or by `rollback-confirm`, clean-up works it out from
 when the comments and the apply were recorded.
 
 A server can opt out to a minimize-based policy instead, which applies to

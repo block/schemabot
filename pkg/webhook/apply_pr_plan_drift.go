@@ -112,6 +112,9 @@ func (h *Handler) planCommentAppliedFrom(ctx context.Context, slot planCommentDa
 		return 0
 	}
 	if comment == nil {
+		h.logger.Debug("the PR shows no plan comment covering this apply's environment, so the apply records none and plan comment clean-up falls back to recorded times for it",
+			"repo", slot.repo, "pr", slot.pr, "database", slot.database,
+			"database_type", slot.databaseType, "environment", environment)
 		return 0
 	}
 	return comment.ID

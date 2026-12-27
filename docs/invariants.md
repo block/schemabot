@@ -2236,14 +2236,16 @@ callout through both surfaces and fails when one lands inside the SQL
 A superseded plan comment is deleted only when no apply acted on it. An apply acts on a plan
 comment when it is made from the comment's own commit, or at a later commit while that comment was
 still the plan the PR showed for the apply's environment: the newest comment of the database,
-neither collapsed nor deleted at the time, whose environments include it. A pull request apply
-records that comment when it is made (`planCommentAppliedFrom`, the same lookup the apply's plan
-comparison uses), and the record decides which comment it acted on. An apply with no record, such
-as one an older release made, is judged by recorded times instead. A comment an apply acted
+neither collapsed nor deleted at the time, whose environments include it. An `apply` or
+`apply-confirm` records the newest visible plan comment covering its environment when it is made,
+and that record decides which comment it acted on. An apply with no record, such as one an older
+release or `rollback-confirm` made, is judged by recorded times instead. A comment an apply acted
 on is collapsed at most, so the PR keeps the plan its author saw before the apply ran. Doubt
 resolves toward keeping the comment: when a record SchemaBot needs cannot be read, it leaves the
 comment as it is, and when recorded times cannot order the comment, the apply and a newer comment,
-it counts the apply as acting on the comment. *Enforced:* `planCommentIsActioned`, called
+it counts the apply as acting on the comment. *Enforced:* the record is written by
+`planCommentAppliedFrom` (`pkg/webhook/apply_pr_plan_drift.go`), which `executeApply`
+(`pkg/webhook/apply_execute.go`) calls for every `apply` and `apply-confirm`. It is read by `planCommentIsActioned`, called
 from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through, and called
 again by `deleteUnactionedPlanComment` after it marks the comment deleted and before it deletes
 it, so an apply stored since the sweep first read the PR's applies is found
