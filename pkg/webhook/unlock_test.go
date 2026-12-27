@@ -23,7 +23,12 @@ type unlockTestStorage struct {
 	emptyStorage
 	locks   storage.LockStore
 	applies storage.ApplyStore
+	// events, when set, is the webhook event store a durable answer is
+	// recorded in.
+	events storage.WebhookEventStore
 }
+
+func (s *unlockTestStorage) WebhookEvents() storage.WebhookEventStore { return s.events }
 
 func (s *unlockTestStorage) Locks() storage.LockStore { return s.locks }
 

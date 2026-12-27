@@ -85,15 +85,15 @@ func (h *Handler) refusePRNotReadyToApply(repo string, pr int, installationID in
 //
 // A failure to verify any gate stops the command and is returned as an error,
 // not a block, so a durable driver may re-drive it. blocked is true only when
-// a gate refused and answered the command. suppressRetryComments silences the
-// verification-failure comments on durable attempts; refusals always comment
-// because they are the command's answer.
-func (h *Handler) enforcePRMayApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, database, dbType, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
-	prInfo, blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, commandName, environment, requestedBy, suppressRetryComments)
+// a gate refused and answered the command. result.SuppressRetryComments
+// silences the verification-failure comments on durable attempts; refusals
+// always comment because they are the command's answer.
+func (h *Handler) enforcePRMayApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, database, dbType, requestedBy string, result CommandResult) (blocked bool, err error) {
+	prInfo, blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, commandName, environment, requestedBy, result.SuppressRetryComments)
 	if err != nil || blocked {
 		return blocked, err
 	}
-	blocked, err = h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, commandName, suppressRetryComments)
+	blocked, err = h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, commandName, result)
 	if err != nil {
 		return false, fmt.Errorf("actor authorization gate: %w", err)
 	}

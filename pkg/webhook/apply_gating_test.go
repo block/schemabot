@@ -906,7 +906,7 @@ func TestEnforcePRReadyToApply(t *testing.T) {
 			h, installClient, mux, comments := newReadyGateHandler(t)
 			registerPRStateEndpoint(mux, "open", false, false)
 
-			blocked, err := h.enforcePRMayApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "orders", "mysql", actor, false)
+			blocked, err := h.enforcePRMayApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "orders", "mysql", actor, CommandResult{})
 			require.NoError(t, err)
 			assert.True(t, blocked)
 			require.Len(t, comments, 1, "one refusal answers the command")
