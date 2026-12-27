@@ -216,15 +216,70 @@ func (h *Handler) queuePlanFoldCatchUp(ctx context.Context, client *ghclient.Ins
 			return
 		}
 	}
-	guid := synthesizedDeliveryGUID(repo, fold.pr, fold.headSHA, planFoldCatchUpIdentity(fold.path))
-	inserted, err := h.enqueueSynthesizedHeadDelivery(ctx, guid, repo, fold.pr, fold.headSHA, installationID, nil)
-	if err != nil {
+	next, err := h.nextPlanFoldCatchUp(ctx, repo, fold)
+	if err == nil && next.guid != "" && !next.covered {
+		_, err = h.enqueueSynthesizedHeadDelivery(ctx, next.guid, repo, fold.pr, fold.headSHA, installationID, next.notBefore)
+	}
+	switch {
+	case err != nil:
 		h.logger.Error("a plan stored check state, but the aggregate fold that publishes it failed and no re-plan could be queued; the Check Run keeps its old result until the PR is pushed or its SchemaBot check is re-run",
 			append(fold.logAttrs(), "fold_error", foldErr, "error", err)...)
-		return
+	case next.guid == "":
+		h.logger.Error("a plan stored check state, but the aggregate fold that publishes it failed after every re-plan the catch-up budget allows, so the Check Run keeps its old result until the PR is pushed or its SchemaBot check is re-run",
+			append(fold.logAttrs(), "catch_ups", maxPlanFoldCatchUps, "error", foldErr)...)
+	default:
+		h.logger.Warn("a plan stored check state, but the aggregate fold that publishes it failed; a durable re-plan of the PR head is queued to correct the Check Run",
+			append(fold.logAttrs(), "delivery_id", next.guid, "already_queued", next.covered, "not_before", next.notBefore, "error", foldErr)...)
 	}
-	h.logger.Error("a plan stored check state, but the aggregate fold that publishes it failed; a durable re-plan of the PR head is queued to correct the Check Run",
-		append(fold.logAttrs(), "delivery_id", guid, "newly_queued", inserted, "error", foldErr)...)
+}
+
+// planFoldCatchUp is the catch-up delivery queuePlanFoldCatchUp queues: its
+// GUID, when it may first run, and whether a queued delivery that has not yet
+// run already covers the head. An empty guid means the budget is spent.
+type planFoldCatchUp struct {
+	guid      string
+	notBefore *time.Time
+	covered   bool
+}
+
+// nextPlanFoldCatchUp picks the catch-up for a failed fold. Each catch-up of a
+// head and path is a numbered delivery, and a fold failure queues the first
+// number with no delivery yet. So a catch-up whose own re-plan fails its fold
+// queues the next one, rather than deduplicating against itself while it runs
+// or reopening itself at once after it completes. A delivery that is queued and
+// has not run yet will plan and fold again, so it covers the failure. Every
+// catch-up after the first waits a doubling backoff, and after
+// maxPlanFoldCatchUps catch-ups no more are queued.
+func (h *Handler) nextPlanFoldCatchUp(ctx context.Context, repo string, fold planFold) (planFoldCatchUp, error) {
+	store := h.webhookEventStore()
+	if store == nil {
+		return planFoldCatchUp{}, fmt.Errorf("webhook event storage is unavailable")
+	}
+	for generation := range maxPlanFoldCatchUps {
+		guid := synthesizedDeliveryGUID(repo, fold.pr, fold.headSHA, planFoldCatchUpIdentity(fold.path, generation))
+		prior, err := store.GetByDeliveryID(ctx, storage.ProviderGitHub, guid)
+		if err != nil {
+			return planFoldCatchUp{}, fmt.Errorf("read plan fold catch-up %s for %s#%d: %w", guid, repo, fold.pr, err)
+		}
+		switch {
+		case prior == nil:
+			return planFoldCatchUp{guid: guid, notBefore: planFoldCatchUpNotBefore(generation)}, nil
+		case prior.State == storage.WebhookEventPending || prior.State == storage.WebhookEventFailedRetryable:
+			return planFoldCatchUp{guid: guid, covered: true}, nil
+		}
+	}
+	return planFoldCatchUp{}, nil
+}
+
+// planFoldCatchUpNotBefore is when the catch-up of generation may first run.
+// The first runs at once, and each later one waits twice as long as the one
+// before it.
+func planFoldCatchUpNotBefore(generation int) *time.Time {
+	if generation == 0 {
+		return nil
+	}
+	at := time.Now().Add(planFoldCatchUpBackoff << (generation - 1))
+	return &at
 }
 
 // The plan paths that fold the aggregate through foldAggregateWithCatchUp.
@@ -235,11 +290,22 @@ const (
 	planFoldPathPausedApply        = "paused-apply"
 )
 
-// planFoldCatchUpIdentity scopes a plan path's catch-up delivery to that path,
-// so a failed fold on one path does not share a dedup key with another path's
-// on the same head.
-func planFoldCatchUpIdentity(path string) string {
-	return "plan-fold\x00" + path
+const (
+	// maxPlanFoldCatchUps bounds how many catch-up re-plans one head and plan
+	// path get for failed aggregate folds. With planFoldCatchUpBackoff they
+	// span about 15 minutes, which outlasts a short GitHub outage without
+	// re-planning the head for as long as a Check Run write keeps failing.
+	maxPlanFoldCatchUps = 5
+	// planFoldCatchUpBackoff is how long the second catch-up waits. Each later
+	// one waits twice as long.
+	planFoldCatchUpBackoff = time.Minute
+)
+
+// planFoldCatchUpIdentity scopes a plan path's catch-up delivery to that path
+// and its generation, so a failed fold on one path does not share a dedup key
+// with another path's on the same head, and each catch-up has its own row.
+func planFoldCatchUpIdentity(path string, generation int) string {
+	return fmt.Sprintf("plan-fold\x00%s\x00%d", path, generation)
 }
 
 // applyAggregateFoldFollowUp applies the in-memory post-fold side effect
