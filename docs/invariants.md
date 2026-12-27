@@ -1320,18 +1320,27 @@ projection builds its children, with `RolloutHeldByResumableChild` (`pkg/state/a
 (`pkg/tern/control_requests.go`, reached from `pkg/api/control_handlers.go` and `pkg/tern/local_control.go`, through `RequestPendingSuperseding` in
 `pkg/storage/internal/sqlstore/control_requests.go`).
 
-### ST-11: An apply whose cutover can never run is ended, not left waiting
+### ST-11: An ended operation's waiting siblings are stopped, not left holding their targets
 
 When an apply holds its operations for a cutover that runs for all of them, and one operation ends
 before it gets there, by failing under a policy that halts the rollout or by waiting on a retry that
 will never come, SchemaBot ends the apply rather than leaving the rest holding their targets until
-the wait times out. It stops the others so each one saves its work, then settles the apply failed
-once nothing drives it, and each stopped operation records the operation it failed for. It does
-this only where a stop pauses the work: where a stop would end the change, the apply waits as
-before. An apply an operator already stopped or cancelled is left to that request.
+the wait times out. It does this only when every operation a stop still has to reach has an ended
+operation on its own deployment and target. Operations already stopped or waiting on a retry are
+not counted, and two targets that each have their own ended operation qualify together. It stops
+those operations so each one saves its work, then settles the apply failed once nothing drives
+it. Each stopped operation records the operation that ended its own deployment and target, or the
+one that ended the apply where its own has none. When an operation a stop still has to reach has
+no ended operation on its deployment and target, SchemaBot stops nothing, and the apply stays open
+until an operator cancels it. It stops operations only where a stop pauses the work: where a stop
+would end the change, the apply waits as before. An apply an operator already stopped or
+cancelled is left to that request.
 *Enforced:* the reaper's ended-operation pass and the stoppable types it passes
-(`runEndedOperationPass`, `endedOperationStoppableDatabaseTypes`, `pkg/api/reaper.go`), its two
-sweeps (`ListAppliesHeldByEndedOperation`, `SettleAppliesStoppedForEndedOperation`,
+(`runEndedOperationPass`, `endedOperationStoppableDatabaseTypes`, `pkg/api/reaper.go`), its list
+sweep, which matches only an apply where every operation a stop still has to reach has an ended
+operation on its own deployment and target (`ListAppliesHeldByEndedOperation`), its settle sweep,
+which takes only an apply carrying SchemaBot's own stop and names each stopped operation's ended
+operation (`SettleAppliesStoppedForEndedOperation`, `failStoppedForMemberFailure`, both in
 `pkg/storage/internal/sqlstore/ended_operation_applies.go`), and retry expiry leaving such an apply
 to the settle (`expireRetryable`, `pkg/storage/internal/sqlstore/applies.go`), pinned on both
 dialects by the storage parity suite (`pkg/storage/storagetest/ended_operation_applies.go`). The
