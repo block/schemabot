@@ -484,14 +484,17 @@ which is a storage read and sends no GitHub request, and publishes the outcome
 the PR-head aggregate would give. For each environment the check passes only
 when the PR's stored aggregate is a completed success with no guard block and
 its per-database rows still fold to a success on the commit that aggregate was
-published for.
+published for. The fold is the one the PR-head check makes, so a later
+environment also waits on the earlier environments' rows it depends on: a
+production check fails while a staging row it waits on does not pass, even when
+the stored production aggregate has not been folded again since.
 
 | Stored state of the queued PR | Merge-group check |
 | --- | --- |
 | Aggregate and per-database rows pass | Completed, success. |
-| A row blocks, is in progress (a started apply), needs action, or was recorded for another commit | Completed, failure. The summary names what holds the PR and how to clear it. |
-| A guard block holds the aggregate, or the aggregate is not passing | Completed, failure, with the same reading `schemabot checks show` gives. |
-| No stored state for the PR | Completed, failure. The summary says to push a commit or run `schemabot checks backfill <repo> --pr <n>`, then queue the PR again. |
+| A row blocks, is in progress (a started apply), needs action, or was recorded for another commit, or an earlier environment's row it waits on does not pass | Completed, failure. The summary names what holds the PR and how to clear it. |
+| A guard block holds the aggregate, or the aggregate is not passing | Completed, failure. The summary gives the same reading `schemabot checks show` gives and links to the PR's own SchemaBot check, which shows what failed and how to fix it. |
+| No stored state for the PR | Completed, failure. The summary says to push a commit, then queue the PR again. `checks backfill` cannot repair this: it skips a PR whose head already has its Check Run, even when storing the state failed. |
 | `head_ref` names no PR | Completed, failure. The summary says to remove the PR from the queue and add it again. The ref is in the server log. |
 | The stored state cannot be read | Nothing is published and the delivery fails, so it is retried (MG-1). |
 

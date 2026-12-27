@@ -307,9 +307,11 @@ func (h *Handler) mergeGroupCheckSkipReason(ctx context.Context, repo string, at
 // each target in scope that the head is still missing, as the merge_group
 // delivery for that merge group would have. A check already on the head is
 // left as it is, so the backfill only fills gaps. The caller must have
-// verified that headSHA is a merge group the queue is still testing: the
-// check passes unconditionally, which is right only for a commit the queue
-// built from PRs whose own checks already passed.
+// verified that headSHA is a merge group the queue is still testing. Unlike
+// the merge_group delivery (postMergeGroupChecks), the backfill does not read
+// the queued pull request's stored check state: its check passes
+// unconditionally, so it can pass a pull request whose state turned blocking
+// after it was queued.
 func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, installationID int64, headSHA string, scope api.MergeQueueCheckScope) (string, error) {
 	repo = storage.CanonicalKey(repo)
 	if skip := h.mergeGroupCheckSkipReason(ctx, repo, "head_sha", headSHA, "installation_id", installationID, "source", "checks.backfill"); skip != "" {

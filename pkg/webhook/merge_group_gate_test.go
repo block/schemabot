@@ -136,7 +136,7 @@ func TestMergeGroupCheckFollowsQueuedPullRequestStoredState(t *testing.T) {
 		"a database row recorded for another commit": {
 			rows:           []*storage.Check{storedAggregate("production", checkStatusCompleted, checkConclusionSuccess), olderCommit},
 			wantConclusion: checkConclusionFailure,
-			wantSummary:    "In progress",
+			wantSummary:    awaitingCurrentCommitTitle,
 		},
 		"a guard block on the aggregate": {
 			rows:           []*storage.Check{guardBlocked, storedDatabaseRow("production", checkStatusCompleted, checkConclusionSuccess)},
@@ -149,11 +149,11 @@ func TestMergeGroupCheckFollowsQueuedPullRequestStoredState(t *testing.T) {
 				storedDatabaseRow("production", checkStatusCompleted, checkConclusionSuccess),
 			},
 			wantConclusion: checkConclusionFailure,
-			wantSummary:    "Then add the pull request to the merge queue again.",
+			wantSummary:    "Open SchemaBot's check on [pull request #7](https://github.com/octocat/hello-world/pull/7/checks)",
 		},
 		"no stored state at all": {
 			wantConclusion: checkConclusionFailure,
-			wantSummary:    "schemabot checks backfill octocat/hello-world --pr 7",
+			wantSummary:    "Push a commit to the pull request so SchemaBot records its check state",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -186,6 +186,42 @@ func TestMergeGroupCheckFoldsEveryEnvironmentWithoutEnvironmentScoping(t *testin
 
 	assert.Equal(t, "SchemaBot", c.Name)
 	assert.Equal(t, checkConclusionFailure, c.Conclusion)
+}
+
+// A later environment's check waits on the earlier environments it depends on,
+// as the pull request's own check does. Here the staging row needs action
+// after a re-plan, while every stored aggregate still says success because
+// none was folded again. The production check fails on the staging
+// prerequisite even though production's own row and aggregate pass.
+func TestMergeGroupCheckWaitsOnAnEarlierEnvironmentsRows(t *testing.T) {
+	store := &mergeGroupCheckStore{rows: []*storage.Check{
+		storedAggregate("staging", checkStatusCompleted, checkConclusionSuccess),
+		storedAggregate("production", checkStatusCompleted, checkConclusionSuccess),
+		storedDatabaseRow("staging", checkStatusCompleted, checkConclusionActionRequired),
+		storedDatabaseRow("production", checkStatusCompleted, checkConclusionSuccess),
+	}}
+	h, created, _ := mergeGroupTestHandlerWithStore(t, []string{"staging", "production"},
+		map[string]api.RepoConfig{"octocat/hello-world": {}}, store)
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, buildMergeGroupWebhookRequestForRef(t, testMergeGroupRef))
+	require.Equal(t, http.StatusOK, rr.Code)
+	got := map[string]checkRunCapture{}
+	for range 2 {
+		select {
+		case c := <-created:
+			got[c.Name] = c
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "timed out waiting for the merge group check runs")
+		}
+	}
+
+	production, ok := got["SchemaBot (production)"]
+	require.True(t, ok, "the production check is published")
+	assert.Equal(t, checkConclusionFailure, production.Conclusion, "a staging row that needs action holds production")
+	require.NotNil(t, production.Output)
+	assert.Contains(t, production.Output.Summary, "Waiting for prerequisite environments")
+	assert.Equal(t, checkConclusionFailure, got["SchemaBot (staging)"].Conclusion)
 }
 
 // A merge group whose head_ref names no pull request fails closed without

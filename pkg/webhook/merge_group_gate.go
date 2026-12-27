@@ -113,21 +113,18 @@ func (h *Handler) mergeGroupVerdictFor(ctx context.Context, queued queuedPullReq
 	aggregate := storedAggregateForEnvironment(queued.rows, target.environment)
 	if aggregate == nil {
 		return blockedMergeGroupVerdict(fmt.Sprintf("SchemaBot has no stored check state for pull request #%d.\n\n"+
-			"Push a commit to the pull request, or run `schemabot checks backfill %s --pr %d`, so SchemaBot records its check state, then add it to the merge queue again.",
-			pr, queued.repo, pr))
+			"Push a commit to the pull request so SchemaBot records its check state, then add it to the merge queue again.", pr))
 	}
 	tenant := h.deploymentTenant()
 	if guardBlockHoldsAggregate(aggregate) {
-		return diagnosedMergeGroupVerdict(pr, checkstate.Diagnose(aggregate, aggregate.HeadSHA, nil, "", tenant))
+		return diagnosedMergeGroupVerdict(queued, checkstate.Diagnose(aggregate, aggregate.HeadSHA, nil, "", tenant))
 	}
-	contributions, _, stopped, conclusion, status := h.aggregateOutcome(ctx, queued.repo, pr, aggregate.HeadSHA, perDatabaseRowsForEnvironment(queued.rows, target.environment))
-	if !isPassingOutcome(status, conclusion) {
-		title, summary := aggregateSummary(contributions, conclusion, stopped, nil, tenant)
+	if passes, title, summary := h.foldQueuedRows(ctx, queued, target.environment, aggregate.HeadSHA); !passes {
 		return blockedMergeGroupVerdict(fmt.Sprintf("SchemaBot's check on pull request #%d is not passing: %s.\n\n%s\n\n"+
 			"Resolve this on the pull request, then add it to the merge queue again.", pr, title, summary))
 	}
 	if !isPassingOutcome(aggregate.Status, aggregate.Conclusion) {
-		return diagnosedMergeGroupVerdict(pr, checkstate.Diagnose(aggregate, aggregate.HeadSHA, nil, "", tenant))
+		return diagnosedMergeGroupVerdict(queued, checkstate.Diagnose(aggregate, aggregate.HeadSHA, nil, "", tenant))
 	}
 	return mergeGroupVerdict{
 		passes:  true,
@@ -136,11 +133,38 @@ func (h *Handler) mergeGroupVerdictFor(ctx context.Context, queued queuedPullReq
 	}
 }
 
-// diagnosedMergeGroupVerdict blocks the merge group with what a stored row's
-// diagnosis says and the way to clear it.
-func diagnosedMergeGroupVerdict(pr int, d checkstate.Disposition) mergeGroupVerdict {
-	return blockedMergeGroupVerdict(fmt.Sprintf("SchemaBot's check on pull request #%d is not passing. %s\n\n%s Then add the pull request to the merge queue again.",
-		pr, d.Summary, d.Remedy))
+// foldQueuedRows folds the queued pull request's stored rows for environment
+// on headSHA as its own SchemaBot check folds them (currentContributions): a
+// real environment also waits on the earlier environments it depends on
+// (withLocalPrerequisites). It returns whether the fold passes, and the title
+// and summary that check would show.
+func (h *Handler) foldQueuedRows(ctx context.Context, queued queuedPullRequest, environment, headSHA string) (passes bool, title, summary string) {
+	rows := perDatabaseRowsForEnvironment(queued.rows, environment)
+	if environment != aggregateSentinel {
+		rows = h.withLocalPrerequisites(rows, perDatabaseRowsForEnvironment(queued.rows, aggregateSentinel), environment, queued.repo, queued.number, headSHA)
+	}
+	contributions, staleCount, stopped, conclusion, status := h.aggregateOutcome(ctx, queued.repo, queued.number, headSHA, rows)
+	render := aggregateRender{
+		Status:             status,
+		Conclusion:         conclusion,
+		Contributions:      ownContributions(contributions),
+		Stopped:            stopped,
+		PrerequisiteNotice: prerequisiteSummary(contributions, h.aggregateCheckNameForRepo(queued.repo), queued.repo, headSHA),
+		Tenant:             h.deploymentTenant(),
+	}
+	render.AwaitingCurrentCommit = staleCount > 0 && status == checkStatusInProgress && !anyInProgressOnCommit(rows, headSHA)
+	title, summary = render.text()
+	return isPassingOutcome(status, conclusion), title, summary
+}
+
+// diagnosedMergeGroupVerdict blocks the merge group with what the stored
+// aggregate's diagnosis says. The diagnosis's remedy can point at rows or a
+// summary only the pull request's own SchemaBot check shows, so the verdict
+// sends the reader to that check instead.
+func diagnosedMergeGroupVerdict(queued queuedPullRequest, d checkstate.Disposition) mergeGroupVerdict {
+	return blockedMergeGroupVerdict(fmt.Sprintf("SchemaBot's check on pull request #%d is not passing. %s\n\n"+
+		"Open SchemaBot's check on [pull request #%d](https://github.com/%s/pull/%d/checks) for what failed and how to fix it. Then add the pull request to the merge queue again.",
+		queued.number, d.Summary, queued.number, queued.repo, queued.number))
 }
 
 // blockedMergeGroupVerdict is a failing merge group check whose summary says
