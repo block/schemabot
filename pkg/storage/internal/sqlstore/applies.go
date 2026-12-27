@@ -28,13 +28,13 @@ const applyColumns = `id, apply_identifier, lock_id, plan_id, database_name, dat
 	repository, pull_request, environment, deployment, caller, installation_id, external_id, idempotency_key, expected_operation_keys, engine,
 	state, error_message, options, attempt,
 	lease_owner, lease_token, lease_acquired_at,
-	created_at, started_at, completed_at, updated_at, revert_skipped_at, superseded_by`
+	created_at, started_at, completed_at, updated_at, revert_skipped_at, superseded_by, plan_comment_id`
 
 const applyColumnsForApplyAlias = `a.id, a.apply_identifier, a.lock_id, a.plan_id, a.database_name, a.database_type,
 	a.repository, a.pull_request, a.environment, a.deployment, a.caller, a.installation_id, a.external_id, a.idempotency_key, a.expected_operation_keys, a.engine,
 	a.state, a.error_message, a.options, a.attempt,
 	a.lease_owner, a.lease_token, a.lease_acquired_at,
-	a.created_at, a.started_at, a.completed_at, a.updated_at, a.revert_skipped_at, a.superseded_by`
+	a.created_at, a.started_at, a.completed_at, a.updated_at, a.revert_skipped_at, a.superseded_by, a.plan_comment_id`
 
 const (
 	// maxRecoveryAttempts is the retry budget for failed_retryable applies,
@@ -959,12 +959,12 @@ func (s *applyStore) Create(ctx context.Context, apply *storage.Apply) (int64, e
 		INSERT INTO applies (
 			apply_identifier, lock_id, plan_id, database_name, database_type,
 			repository, pull_request, environment, deployment, caller, installation_id, external_id, idempotency_key, expected_operation_keys, engine,
-			state, error_message, options, attempt, expected_pending_plan_id, started_at, completed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			state, error_message, options, attempt, expected_pending_plan_id, plan_comment_id, started_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		apply.ApplyIdentifier, apply.LockID, apply.PlanID, apply.Database, apply.DatabaseType,
 		apply.Repository, apply.PullRequest, apply.Environment, apply.Deployment, apply.Caller, apply.InstallationID, apply.ExternalID, nullString(apply.IdempotencyKey), expectedOperationKeys, apply.Engine,
-		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID), nullTimePtr(apply.StartedAt), nullTimePtr(apply.CompletedAt),
+		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID), nullInt64(apply.PlanCommentID), nullTimePtr(apply.StartedAt), nullTimePtr(apply.CompletedAt),
 	)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
@@ -1277,12 +1277,12 @@ func (s *applyStore) createWithRowsOnce(ctx context.Context, apply *storage.Appl
 		INSERT INTO applies (
 			apply_identifier, lock_id, plan_id, database_name, database_type,
 			repository, pull_request, environment, deployment, caller, installation_id, external_id, idempotency_key, expected_operation_keys, engine,
-			state, error_message, options, attempt, expected_pending_plan_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			state, error_message, options, attempt, expected_pending_plan_id, plan_comment_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		apply.ApplyIdentifier, apply.LockID, apply.PlanID, apply.Database, apply.DatabaseType,
 		apply.Repository, apply.PullRequest, apply.Environment, apply.Deployment, apply.Caller, apply.InstallationID, apply.ExternalID, nullString(apply.IdempotencyKey), expectedOperationKeys, apply.Engine,
-		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID),
+		apply.State, storedMessage(ctx, "applies.error_message", apply.ErrorMessage, apply.LogAttrs), string(options), apply.Attempt, nullString(apply.ExpectedPendingPlanID), nullInt64(apply.PlanCommentID),
 	)
 	if err != nil {
 		if s.classifier.IsDuplicateKey(err) {
@@ -4715,6 +4715,7 @@ func scanApplyInto(s scanner) (*storage.Apply, error) {
 	var apply storage.Apply
 	var leaseAcquiredAt, startedAt, completedAt, revertSkippedAt sql.NullTime
 	var idempotencyKey sql.NullString
+	var planCommentID sql.NullInt64
 	var options, expectedOperationKeys []byte
 
 	err := s.Scan(
@@ -4724,13 +4725,14 @@ func scanApplyInto(s scanner) (*storage.Apply, error) {
 		&apply.Caller, &apply.InstallationID, &apply.ExternalID, &idempotencyKey, &expectedOperationKeys, &apply.Engine,
 		&apply.State, &apply.ErrorMessage, &options, &apply.Attempt,
 		&apply.LeaseOwner, &apply.LeaseToken, &leaseAcquiredAt,
-		&apply.CreatedAt, &startedAt, &completedAt, &apply.UpdatedAt, &revertSkippedAt, &apply.SupersededBy,
+		&apply.CreatedAt, &startedAt, &completedAt, &apply.UpdatedAt, &revertSkippedAt, &apply.SupersededBy, &planCommentID,
 	)
 	if err != nil {
 		return nil, err
 	}
 
 	apply.IdempotencyKey = idempotencyKey.String
+	apply.PlanCommentID = planCommentID.Int64
 	apply.Options = options
 	if len(expectedOperationKeys) > 0 {
 		if err := json.Unmarshal(expectedOperationKeys, &apply.ExpectedOperationKeys); err != nil {

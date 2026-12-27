@@ -2869,8 +2869,9 @@ const (
 	// apply was already cutting over.
 	ControlStatusAlreadyInProgress = "already_in_progress"
 	// ControlStatusAlreadyRequested answers a control command that joined an
-	// earlier request for the same operation still pending, so nothing new
-	// was recorded.
+	// earlier request for the same operation still pending, or that repeats a
+	// revert-window control the engine already accepted, so nothing new was
+	// recorded.
 	ControlStatusAlreadyRequested = "already_requested"
 	// ControlStatusStartWithdrawn answers a stop that arrived while the
 	// schema change was stopped with a start queued that had not taken effect:

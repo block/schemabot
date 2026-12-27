@@ -49,6 +49,10 @@ func (s *perPRCheckStore) Upsert(context.Context, *storage.Check) error {
 	return nil
 }
 
+func (s *perPRCheckStore) CompleteForApply(context.Context, *storage.Check, *storage.Apply) (bool, error) {
+	return true, nil
+}
+
 func (s *perPRCheckStore) ClearOutcomePublishToken(_ context.Context, check *storage.Check, _ string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -65,6 +69,20 @@ type streakOutcomeStorage struct {
 
 func (s *streakOutcomeStorage) Checks() storage.CheckStore {
 	return s.checks
+}
+
+// inProgressApplyStore also serves the owed applies as terminal applies whose
+// stored check state is still in progress.
+type inProgressApplyStore struct {
+	*pagedApplyStore
+}
+
+func (s inProgressApplyStore) FindTerminalWithInProgressCheck(_ context.Context, limit int) ([]*storage.Apply, error) {
+	return s.owed[:min(limit, len(s.owed))], nil
+}
+
+func (s *streakOutcomeStorage) Applies() storage.ApplyStore {
+	return inProgressApplyStore{s.applies}
 }
 
 // streakRow is how GitHub treats the read of one owed outcome's pull request.
@@ -161,10 +179,23 @@ func (f *streakFixture) pass(t *testing.T) []int {
 
 func (f *streakFixture) passWith(t *testing.T, ctx context.Context) []int {
 	t.Helper()
+	return f.run(func() { f.handler.reconcileUnpublishedTerminalApplyChecks(ctx) })
+}
+
+// inProgressPass runs one in-progress terminal check pass and returns the pull
+// requests it asked GitHub about, in order.
+func (f *streakFixture) inProgressPass(t *testing.T) []int {
+	t.Helper()
+	return f.run(func() { f.handler.reconcileTerminalApplyChecksInProgress(t.Context()) })
+}
+
+// run runs one pass of a stage and returns the pull requests it asked GitHub
+// about, in order.
+func (f *streakFixture) run(stage func()) []int {
 	f.mu.Lock()
 	f.seen = map[int]bool{}
 	f.mu.Unlock()
-	f.handler.reconcileUnpublishedTerminalApplyChecks(ctx)
+	stage()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Sorted(maps.Keys(f.seen))
@@ -179,7 +210,7 @@ func (f *streakFixture) leftOutWarnings() func() []string {
 	return func() []string {
 		var lines []string
 		for line := range strings.Lines(buf.String()) {
-			if strings.Contains(line, "left out an installation's remaining stored check outcomes") {
+			if strings.Contains(line, "left out an installation's remaining") {
 				lines = append(lines, line)
 			}
 		}
@@ -263,6 +294,125 @@ func TestUnpublishedOutcomePassStreakOnTheLastRowEndsThePassNormally(t *testing.
 	assert.Equal(t, []int{1, 2, 3}, f.pass(t), "a short page resets the cursor, so the next pass starts over")
 	assert.Equal(t, []int64{0, 0}, f.applies.cursors)
 	assert.Empty(t, f.checks.cleared)
+}
+
+// Terminal applies of two installations still hold their stored check state
+// in progress. GitHub never answers for the first installation and refuses the
+// second's reads at once. Once the first installation's refreshes reach the
+// streak limit, the in-progress stage leaves out the publish of its remaining
+// rows and still refreshes the second installation's rows behind them, warning
+// once for the installation it left out. It still completes the stored check
+// state of the rows it left out, so in storage that drops a completed row from
+// the in-progress read, the next pass has no row left to read.
+func TestInProgressCheckPassSkipsOnlyTheInstallationThatStopsAnswering(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowHangs, rowHangs, rowHangs, rowHangs, rowFails, rowHangs, rowFails})
+	for i, installationID := range []int64{1, 1, 1, 1, 2, 1, 2} {
+		f.applies.owed[i].InstallationID = installationID
+	}
+	w := newInProgressWorld(f, nil)
+	leftOut := f.leftOutWarnings()
+
+	assert.Equal(t, []int{1, 2, 3, 5, 7}, f.inProgressPass(t), "the pass asks GitHub nothing for installation 1's rows 4 and 6 and refreshes installation 2's rows 5 and 7")
+	assert.True(t, w.done[4] && w.done[6], "the rows whose publish was left out still have their stored check state completed")
+	warns := leftOut()
+	require.Len(t, warns, 1, "one warning for the one installation left out")
+	assert.Contains(t, warns[0], "remaining Check Run publishes")
+	assert.Contains(t, warns[0], "apply_id=apply-streak-4", "the warning names the first row left out")
+	assert.Contains(t, warns[0], "installation_id=1")
+	assert.Contains(t, warns[0], "skipped=2")
+	assert.Empty(t, f.inProgressPass(t), "every row's stored check state was completed, so the next pass reads none")
+}
+
+// Three rows' stored check writes never land and each waits out the refresh
+// deadline on every pass, so their installation reaches the streak limit every
+// pass. The fourth row's write is healthy. The stage still writes the stored
+// check state of the row whose publish it leaves out, so that row converges
+// (MG-10) rather than waiting behind the three that never do.
+func TestInProgressCheckPassStoredWriteHangDoesNotStarveLaterRows(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowFails, rowFails, rowFails, rowFails})
+	w := newInProgressWorld(f, map[int]bool{1: true, 2: true, 3: true})
+	for range 3 {
+		f.inProgressPass(t)
+	}
+	assert.True(t, w.done[4], "row 4's stored check write is healthy and must land")
+}
+
+// One installation that stops answering owns the 150 newest rows, more than
+// one batch holds, and a second installation owns the row behind them. Rows
+// whose publish the stage leaves out still leave the in-progress read once
+// their stored check state is written, so the second installation's row is
+// reached on the next pass.
+func TestInProgressCheckPassReachesAnotherInstallationBehindTheBatch(t *testing.T) {
+	rows := make([]streakRow, 151)
+	rows[150] = rowFails
+	f := newStreakFixture(t, rows)
+	f.applies.owed[150].InstallationID = 2
+	w := newInProgressWorld(f, nil)
+	passes := 0
+	for !w.done[151] && passes < 40 {
+		f.inProgressPass(t)
+		passes++
+	}
+	assert.Equal(t, 2, passes, "passes before the second installation's row is completed")
+}
+
+// inProgressWorld models real storage: a row leaves the in-progress read once
+// its stored check write lands. Writes for the pull requests in hangWrite never
+// land and return only when the write's context ends.
+type inProgressWorld struct {
+	*perPRCheckStore
+	applies   *pagedApplyStore
+	hangWrite map[int]bool
+	wmu       sync.Mutex
+	done      map[int]bool
+}
+
+func (w *inProgressWorld) CompleteForApply(ctx context.Context, c *storage.Check, _ *storage.Apply) (bool, error) {
+	if w.hangWrite[c.PullRequest] {
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	w.done[c.PullRequest] = true
+	return true, nil
+}
+
+// inProgressWorldApplies reads the in-progress rows whose stored check write
+// has not landed, as the real query's status filter does.
+type inProgressWorldApplies struct {
+	*pagedApplyStore
+	w *inProgressWorld
+}
+
+func (p inProgressWorldApplies) FindTerminalWithInProgressCheck(_ context.Context, limit int) ([]*storage.Apply, error) {
+	p.w.wmu.Lock()
+	defer p.w.wmu.Unlock()
+	var out []*storage.Apply
+	for _, a := range p.owed {
+		if !p.w.done[a.PullRequest] && len(out) < limit {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+type inProgressWorldStorage struct {
+	*streakOutcomeStorage
+	w *inProgressWorld
+}
+
+func (s inProgressWorldStorage) Applies() storage.ApplyStore {
+	return inProgressWorldApplies{s.applies, s.w}
+}
+
+func (s inProgressWorldStorage) Checks() storage.CheckStore { return s.w }
+
+func newInProgressWorld(f *streakFixture, hangWrite map[int]bool) *inProgressWorld {
+	w := &inProgressWorld{perPRCheckStore: f.checks, applies: f.applies, hangWrite: hangWrite, done: map[int]bool{}}
+	base := &streakOutcomeStorage{pagedStorage: pagedStorage{applies: f.applies}, checks: f.checks}
+	f.handler.service = api.New(inProgressWorldStorage{base, w}, nonAggregateConfig(), nil, testLogger())
+	return w
 }
 
 // The caller ends the pass, as a shutdown does. Each row's publish ends

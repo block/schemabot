@@ -15,7 +15,6 @@ import (
 	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
-	"github.com/block/schemabot/pkg/webhook/action"
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
@@ -862,7 +861,7 @@ func (h *Handler) registeredAutoPlanConfigs(ctx context.Context, client *ghclien
 	for _, cfg := range configs {
 		if _, err := h.configuredDatabaseEnvironments(cfg.Config.Database); err != nil {
 			messages = append(messages, fmt.Sprintf("%s: %s", cfg.Path, userFacingError(err)))
-			h.handleSchemaRequestError(repo, pr, installationID, "", cfg.Config.Database, "", action.Plan, err, false)
+			h.answerPlanSchemaRequestError(repo, pr, installationID, "", cfg.Config.Database, "", err)
 			continue
 		}
 		registered = append(registered, cfg)
@@ -1041,6 +1040,11 @@ func (h *Handler) notifyUnmanagedDiscoveredConfigs(repo string, pr int, installa
 	if ok {
 		environments = config.OrderedEnvironments(config.KnownEnvironments())
 	}
+	// The notice names a sample of the configs and counts the rest, so this
+	// line is where an operator finds every directory it left out.
+	h.logger.Info("posting notice for schema configs in PR that no deployment manages",
+		"repo", repo, "pr", pr, "head_sha", headSHA, "source", source,
+		"databases", unmanagedSchemaDatabases(notice), "schema_paths", unmanagedSchemaPaths(notice))
 	h.postComment(repo, pr, installationID, templates.RenderUnmanagedSchemaConfigsNotice(environments, notice))
 	return nil
 }

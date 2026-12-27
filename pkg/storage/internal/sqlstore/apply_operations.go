@@ -2986,8 +2986,9 @@ func (s *applyOperationStore) claimNextApplyOperation(ctx context.Context, owner
 		// paused operation it holds open is the only work its budget bounds.
 		// GREATEST makes concurrent redispatches commute: two operators can claim
 		// different failed_retryable operations of the same apply at once, the
-		// row lock this UPDATE takes serializes them, and the parent ends at the
-		// higher of the two attempts whichever commits first.
+		// parent row lock bumpRedispatchAttempt takes first serializes them, and
+		// the parent ends at the higher of the two attempts whichever commits
+		// first.
 		if ad.State == state.ApplyOperation.FailedRetryable {
 			// Advance the operation's own attempt only on a genuine deliberate
 			// redispatch — the parent apply is in a redispatch state. A
@@ -2995,30 +2996,11 @@ func (s *applyOperationStore) claimNextApplyOperation(ctx context.Context, owner
 			// the parent apply is already active (running) with a stale heartbeat
 			// (its retry was admitted, then the driver crashed); that re-lease
 			// must leave attempt untouched so the count records only deliberate
-			// retries. The dispatch idempotency key does not read it. The parent-state
-			// gate mirrors the budget bump below; the join lets one statement both
-			// test the parent state and write the child row. Unlike the budget
-			// bump this is not gated on the drive mode: attempt is
+			// retries. The dispatch idempotency key does not read it. Unlike the
+			// budget bump this is not gated on the drive mode: attempt is
 			// operation-local and a sibling's retry must never advance it.
-			attemptBump := s.dialect.JoinedUpdate(
-				"apply_operations", "o", "applies", "a", "a.id = o.apply_id",
-				[]JoinedUpdateAssignment{
-					{Column: "attempt", Expr: "o.attempt + 1"},
-					{Column: "updated_at", Expr: "NOW()"},
-				},
-				"o.id = ? AND a.state IN ("+redispatchParentPlaceholders+")",
-			)
-			res, err := tx.ExecContext(ctx, attemptBump, append([]any{ad.ID}, stringArgs(redispatchParents)...)...)
-			if err != nil {
-				return nil, fmt.Errorf("advance attempt for apply_operation %d redispatch: %w", ad.ID, err)
-			}
-			bumped, err := res.RowsAffected()
-			if err != nil {
-				return nil, fmt.Errorf("read attempt bump rows affected for apply_operation %d: %w", ad.ID, err)
-			}
-			if bumped > 0 {
-				ad.Attempt++
-				ad.StartsAttempt = true
+			if err := s.bumpRedispatchAttempt(ctx, tx, ad); err != nil {
+				return nil, err
 			}
 
 			underOperationLease, err := redispatchDrivesUnderOperationLease(ctx, tx, ad)
@@ -3071,6 +3053,50 @@ func (s *applyOperationStore) claimNextApplyOperation(ctx context.Context, owner
 	ad.LeaseAcquiredAt = &leaseAcquiredAt
 
 	return ad, nil
+}
+
+// bumpRedispatchAttempt advances a redispatched operation's own attempt while
+// its parent apply is in a redispatch state (redispatchParentStates). The
+// parent-state gate mirrors the budget bump that follows it; the join lets one
+// statement both test the parent state and write the child row.
+//
+// It first takes the parent apply row's update lock. Two drivers can claim two
+// failed_retryable operations of one apply at once, and each claim later
+// updates the parent row for the retry budget. A claim that held only a share
+// lock on that row until then would wait for the other claim's share lock to
+// upgrade, and the database would abort one claim as a deadlock: PostgreSQL's
+// share-locking fence and InnoDB's join both take one. Taking the update lock
+// first queues the second claim here instead. The state test still goes
+// through JoinedStateFence, so a parent transition such as an expiry sweep
+// that committed while the claim waited is the state the bump reads, on every
+// dialect.
+func (s *applyOperationStore) bumpRedispatchAttempt(ctx context.Context, tx *rebindTx, ad *storage.ApplyOperation) error {
+	if _, err := tx.ExecContext(ctx, `SELECT id FROM applies WHERE id = ? FOR UPDATE`, ad.ApplyID); err != nil {
+		return fmt.Errorf("lock parent apply %d for apply_operation %d redispatch: %w", ad.ApplyID, ad.ID, err)
+	}
+	redispatchParents := redispatchParentStates()
+	redispatchParentPlaceholders := placeholders(len(redispatchParents))
+	attemptBump := s.dialect.JoinedUpdate(
+		"apply_operations", "o", "applies", "a", "a.id = o.apply_id",
+		[]JoinedUpdateAssignment{
+			{Column: "attempt", Expr: "o.attempt + 1"},
+			{Column: "updated_at", Expr: "NOW()"},
+		},
+		"o.id = ? AND "+s.dialect.JoinedStateFence("applies", "a", "state", redispatchParentPlaceholders),
+	)
+	res, err := tx.ExecContext(ctx, attemptBump, append([]any{ad.ID}, stringArgs(redispatchParents)...)...)
+	if err != nil {
+		return fmt.Errorf("advance attempt for apply_operation %d redispatch: %w", ad.ID, err)
+	}
+	bumped, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read attempt bump rows affected for apply_operation %d: %w", ad.ID, err)
+	}
+	if bumped > 0 {
+		ad.Attempt++
+		ad.StartsAttempt = true
+	}
+	return nil
 }
 
 // redispatchDrivesUnderOperationLease reports whether the operator will drive
@@ -3511,6 +3537,27 @@ func (s *applyOperationStore) ReleaseClaim(ctx context.Context, lease storage.Op
 	rows, err := result.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("read release claim rows affected for apply_operation %d: %w", lease.OperationID, err)
+	}
+	return rows > 0, nil
+}
+
+// ResumeRetryClaim moves a re-claimed failed_retryable operation to running
+// under the lease its claim rotated on.
+func (s *applyOperationStore) ResumeRetryClaim(ctx context.Context, lease storage.OperationLease) (bool, error) {
+	if !lease.Valid() {
+		return false, fmt.Errorf("resume retry claim of apply_operation %d: %w", lease.OperationID, storage.ErrApplyLeaseLost)
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE apply_operations
+		SET state = ?, error_message = '', completed_at = NULL, updated_at = NOW()
+		WHERE id = ? AND lease_token = ? AND state = ?
+	`, state.ApplyOperation.Running, lease.OperationID, lease.Token, state.ApplyOperation.FailedRetryable)
+	if err != nil {
+		return false, fmt.Errorf("resume retry claim of apply_operation %d: %w", lease.OperationID, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read resume retry claim rows affected for apply_operation %d: %w", lease.OperationID, err)
 	}
 	return rows > 0, nil
 }
