@@ -17,6 +17,7 @@ import (
 
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/storage"
 )
 
 // buildMergeGroupWebhookRequest constructs a merge_group webhook POST request.
@@ -28,23 +29,37 @@ func buildMergeGroupWebhookRequest(t *testing.T, action, headSHA string, secret 
 	if headSHA == "" {
 		headSHA = "mergesha123"
 	}
+	return signMergeGroupWebhookRequest(t, mergeGroupWebhookBody(t, map[string]any{
+		"action":      action,
+		"merge_group": map[string]any{"head_sha": headSHA, "head_ref": testMergeGroupRef},
+	}), secret)
+}
 
-	payload := map[string]any{
-		"action": action,
-		"merge_group": map[string]any{
-			"head_sha": headSHA,
-		},
-		"repository": map[string]any{
-			"full_name": "octocat/hello-world",
-		},
-		"installation": map[string]any{
-			"id": 12345,
-		},
-	}
+// buildMergeGroupWebhookRequestForRef constructs a checks_requested merge_group
+// request whose merge group has the given head_ref.
+func buildMergeGroupWebhookRequestForRef(t *testing.T, headRef string) *http.Request {
+	t.Helper()
+	return signMergeGroupWebhookRequest(t, mergeGroupWebhookBody(t, map[string]any{
+		"action":      "checks_requested",
+		"merge_group": map[string]any{"head_sha": "mergesha123", "head_ref": headRef},
+	}), nil)
+}
 
+// mergeGroupWebhookBody marshals a merge_group payload for octocat/hello-world
+// around the given action and merge group.
+func mergeGroupWebhookBody(t *testing.T, payload map[string]any) []byte {
+	t.Helper()
+	payload["repository"] = map[string]any{"full_name": "octocat/hello-world"}
+	payload["installation"] = map[string]any{"id": 12345}
 	body, err := json.Marshal(payload)
 	require.NoError(t, err)
+	return body
+}
 
+// signMergeGroupWebhookRequest wraps body in a merge_group webhook POST, signed
+// when a secret is given.
+func signMergeGroupWebhookRequest(t *testing.T, body, secret []byte) *http.Request {
+	t.Helper()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/webhook", strings.NewReader(string(body)))
 	req.Header.Set("X-GitHub-Event", "merge_group")
 
@@ -69,6 +84,13 @@ func mergeGroupTestHandler(t *testing.T, allowedEnvironments []string, repos map
 // check-run lookup can verify which App owns a run.
 func mergeGroupTestHandlerWithMux(t *testing.T, allowedEnvironments []string, repos map[string]api.RepoConfig) (*Handler, chan checkRunCapture, *http.ServeMux) {
 	t.Helper()
+	return mergeGroupTestHandlerWithStore(t, allowedEnvironments, repos, &mergeGroupCheckStore{rows: passingStoredAggregates()})
+}
+
+// mergeGroupTestHandlerWithStore is mergeGroupTestHandlerWithMux with the
+// queued pull request's stored check state supplied by the test.
+func mergeGroupTestHandlerWithStore(t *testing.T, allowedEnvironments []string, repos map[string]api.RepoConfig, checks storage.CheckStore) (*Handler, chan checkRunCapture, *http.ServeMux) {
+	t.Helper()
 	client, mux := setupGitHubServer(t)
 	created := make(chan checkRunCapture, 10)
 	mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
@@ -80,7 +102,7 @@ func mergeGroupTestHandlerWithMux(t *testing.T, allowedEnvironments []string, re
 	})
 
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")
-	service := api.New(nil, &api.ServerConfig{
+	service := api.New(&foldStorage{checks: checks}, &api.ServerConfig{
 		AllowedEnvironments: allowedEnvironments,
 		Repos:               repos,
 	}, nil, testLogger())
@@ -95,11 +117,11 @@ func mergeGroupTestHandlerWithMux(t *testing.T, allowedEnvironments []string, re
 }
 
 // A merge queue evaluates the same required checks against the queue's
-// synthetic merge-group head commit, not the PR head. Because SchemaBot applies
-// and gates schema changes before a PR can enter the queue, it posts a passing
-// aggregate check on the merge-group head SHA — one per gated environment, with
-// the same names as the PR-head aggregates — so a required SchemaBot check does
-// not block the merge queue forever.
+// synthetic merge-group head commit, not the PR head. When the queued pull
+// request's stored check state passes, SchemaBot posts a passing aggregate check
+// on the merge-group head SHA — one per gated environment, with the same names
+// as the PR-head aggregates — so a required SchemaBot check does not block the
+// merge queue forever.
 func TestWebhookMergeGroupPostsPassingChecks(t *testing.T) {
 	h, created := mergeGroupTestHandler(t,
 		[]string{"staging", "production"},
@@ -199,7 +221,7 @@ func TestWebhookMergeGroupUpdatesExistingCheck(t *testing.T) {
 	})
 
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")
-	service := api.New(nil, &api.ServerConfig{
+	service := api.New(&foldStorage{checks: &mergeGroupCheckStore{rows: passingStoredAggregates()}}, &api.ServerConfig{
 		AllowedEnvironments: []string{"production"},
 		Repos:               map[string]api.RepoConfig{"octocat/hello-world": {}},
 	}, nil, testLogger())

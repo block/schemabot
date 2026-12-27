@@ -730,7 +730,10 @@ apply must surface as a blocking or absent check, never a passing one. *Breaks i
 merges while its schema state is unknown. *Enforced:* every check-state write and aggregate
 publish path (`pkg/webhook/check_publisher.go`, `pkg/webhook/check_aggregate.go`), and the
 automatic apply, which dispatches only after its pending changes are stored
-(`applyCommandCore` in `pkg/webhook/apply_handlers.go`). These guards apply to the state a
+(`applyCommandCore` in `pkg/webhook/apply_handlers.go`), and the merge-group check, which passes
+only when the queued pull request's stored check state passes and fails closed when that state is
+missing or the group names no pull request (`postMergeGroupChecks` in
+`pkg/webhook/merge_group_gate.go`). These guards apply to the state a
 fold observes; concurrent publication can leave stale success over a later blocker
 ([publication concurrency](check-runs.md#publication-concurrency)).
 
@@ -877,6 +880,9 @@ it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGu
 blocks it after its apply completed, when the apply completes later, or when someone comments a
 plan on the PR, which settles the row only on a no-op plan and leaves it blocked on any other
 result (`settleRemovedSchemaRows` in `pkg/webhook/removed_schema_plan.go`).
+The same block holds a pull request in a merge queue: its merge-group check folds the stored rows
+and fails while a started apply's row is in progress or blocked
+(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`).
 
 ### MG-7: A completed rollback never shows green
 
@@ -1050,7 +1056,9 @@ read the same discovery an auto-plan uses to pick its databases (`readPRPlanDisc
 when `carryPRSchemaReach` finds the move left every compared path and the PR's merge base as they
 were, checked by `triageMergeGateSiblings` before any re-plan slot
 is assigned or any new deferral is written, and by `refreshPRPlanForTarget` before it re-plans a
-sibling the triage did not read.
+sibling the triage did not read. A pull request the re-plan does block while it waits in a merge
+queue is held there too, because its merge-group check reads the stored state the re-plan wrote
+(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`).
 
 ## Apply state machine (ST)
 
