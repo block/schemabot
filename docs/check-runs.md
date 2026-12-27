@@ -515,20 +515,35 @@ not required there.
 A `checks_requested` delivery lost during a GitHub or SchemaBot outage leaves
 its merge group without the check, and the queue stalls behind it.
 [`checks backfill`](#backfilling-missing-check-runs) reads the merge queue of
-each repository it sweeps and posts a passing check on every merge
-group missing one. Unlike the webhook, the backfill does not read the queued
-PR's stored check state. Before it posts, the server lists the queue again and
-posts only on heads the queue still holds, and it skips the repositories this
-webhook would skip. A `gh-readonly-queue/` branch counts only when GitHub's
-merge queue for its base branch has an entry whose head is that branch's
-commit, so a branch pushed under that name by hand gets nothing. If the queue
-cannot be read, it posts nothing (MG-1).
+each repository it sweeps and posts a check on every merge group missing one.
+The check is the one the webhook would post now. The backfill takes the queued
+PR from the merge group's branch name in the queue listing, which is the ref
+the webhook reads from `head_ref`, and folds that PR's stored check state with
+the same code (`pkg/webhook/merge_group_gate.go`). So
+a group whose PR turned blocking after it was queued gets a failing check, and
+the same table above applies (MG-1, MG-6). The backfill reads the stored state
+with one storage read and sends no GitHub request beyond the ones it always
+made: the queue listing, the open PR head check, the environment coverage
+reads, and the Check Run lookup and write for each check.
+
+When the branch names no PR, the backfill posts a failing check that says to
+remove the PR from the queue and add it again. When the stored state cannot be
+read, it posts nothing and reports the head as failed, so the group stays
+missing its check and a later backfill can post it. The report's outcome says
+whether the checks it posted were passing, failing or both.
+
+Before it posts, the server lists the queue again and posts only on heads the
+queue still holds, and it skips the repositories this webhook would skip. A
+`gh-readonly-queue/` branch counts only when GitHub's merge queue for its base
+branch has an entry whose head is that branch's commit, so a branch pushed
+under that name by hand gets nothing. If the queue cannot be read, it posts
+nothing (MG-1).
 The backfill posts only the checks in the run's `-e` and `--check-name`, and
 only those the merge group does not already carry. It leaves an existing
-check as it is, and posts nothing on a head whose existing checks it cannot
-read. It also refuses a head that is the head of an open PR, because the
-passing check would pass that PR's own required check too, and it posts
-nothing on a head it cannot check against open PRs.
+check as it is, whatever it says, and posts nothing on a head whose existing
+checks it cannot read. It also refuses a head that is the head of an open PR,
+because a passing check there would pass that PR's own required check too, and
+it posts nothing on a head it cannot check against open PRs.
 Listing the queue reads branches, which the App's Contents read permission
 grants, and the merge queue itself, which needs the same Merge queues read
 permission as the `merge_group` webhook.

@@ -339,7 +339,7 @@ func TestBackfillMergeQueueCheckPostsPassingChecks(t *testing.T) {
 	)
 	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412")
 
-	outcome, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{})
+	outcome, err := backfillQueuedGroup(t, h, api.MergeQueueCheckScope{})
 	require.NoError(t, err)
 	assert.Equal(t, "posted passing merge queue check", outcome)
 
@@ -381,7 +381,7 @@ func TestBackfillMergeQueueCheckSkipsWhereTheWebhookWould(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h, created := mergeGroupTestHandler(t, []string{"production"}, tc.repos)
 
-			outcome, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{})
+			outcome, err := backfillQueuedGroup(t, h, api.MergeQueueCheckScope{})
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, outcome)
 
@@ -409,13 +409,13 @@ func TestBackfillMergeQueueCheckPostsOnlyTheMissingChecksInScope(t *testing.T) {
 		assert.Fail(t, "backfill updated an existing merge queue check run")
 	})
 
-	outcome, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412",
+	outcome, err := backfillQueuedGroup(t, h,
 		api.MergeQueueCheckScope{Environment: "production"})
 	require.NoError(t, err)
 	assert.Equal(t, "posted passing merge queue check", outcome)
 	assertCreatedCheckRuns(t, created, "SchemaBot (production)")
 
-	outcome, err = h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412",
+	outcome, err = backfillQueuedGroup(t, h,
 		api.MergeQueueCheckScope{Environment: "staging"})
 	require.NoError(t, err)
 	assert.Equal(t, mergeQueueChecksAlreadyPresent, outcome)
@@ -432,7 +432,7 @@ func TestBackfillMergeQueueCheckRefusesAScopeWithNoCheck(t *testing.T) {
 	)
 	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412")
 
-	_, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412",
+	_, err := backfillQueuedGroup(t, h,
 		api.MergeQueueCheckScope{CheckName: "SchemaBot (sandbox)"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `posts no merge queue check matching environment "" and check name "SchemaBot (sandbox)"`)
@@ -451,7 +451,7 @@ func TestBackfillMergeQueueCheckPostsNothingWhenTheLookupFails(t *testing.T) {
 		w.WriteHeader(http.StatusUnprocessableEntity)
 	})
 
-	_, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, "group-412", api.MergeQueueCheckScope{})
+	_, err := backfillQueuedGroup(t, h, api.MergeQueueCheckScope{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `look up merge_group_check check "SchemaBot (production)"`)
 	assertCreatedCheckRuns(t, created)

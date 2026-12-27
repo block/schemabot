@@ -41,10 +41,9 @@ type pushPayload struct {
 // the aggregate on default-branch pushes keeps the App selectable as a pinned
 // check source.
 //
-// Posting a passing check is correct for the same reason as the merge-queue
-// check: SchemaBot gates schema changes on pull requests before they reach the
-// default branch, so a commit already on the default branch has nothing left to
-// verify. Rulesets evaluate required checks on PR and merge-queue commits, never
+// Posting a passing check is correct because SchemaBot gates schema changes on
+// pull requests and merge-queue commits before they reach the default branch,
+// so a commit already on the default branch has nothing left to verify. Rulesets evaluate required checks on PR and merge-queue commits, never
 // on commits already landed, so this check can never satisfy a merge gate.
 func (h *Handler) handlePush(ctx context.Context, metricApp string, w http.ResponseWriter, body []byte, deliveryID string) {
 	var payload pushPayload

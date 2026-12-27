@@ -214,10 +214,12 @@ type IncompleteCheckRun = apitypes.IncompleteCheckRun
 // operator endpoints can reach the webhook pipeline.
 type CheckRunBackfiller interface {
 	BackfillPRCheckRuns(ctx context.Context, repo string, pr int, installationID int64, opts CheckRunBackfillOptions) (CheckRunBackfillResult, error)
-	// BackfillMergeQueueCheck posts the passing merge-queue checks in scope
-	// that a merge group head is still missing, on a head the caller has
-	// verified the queue is still testing.
-	BackfillMergeQueueCheck(ctx context.Context, repo string, installationID int64, headSHA string, scope MergeQueueCheckScope) (string, error)
+	// BackfillMergeQueueCheck posts the merge-queue checks in scope that a
+	// merge group head is still missing, on a head the caller has verified the
+	// queue is still testing. Each check reports the stored check state of the
+	// pull request the head's branch names, as the merge_group delivery's does,
+	// so it fails when that pull request is not ready to merge.
+	BackfillMergeQueueCheck(ctx context.Context, repo string, installationID int64, head ghclient.MergeQueueHead, scope MergeQueueCheckScope) (string, error)
 }
 
 // MergeQueueCheckScope limits a merge queue check backfill to the checks an
@@ -438,21 +440,21 @@ type mergeQueueSynthesizeClient interface {
 	OpenPullRequestHeadedAt(ctx context.Context, repo, sha string) (int, error)
 }
 
-// backfillMergeQueueWithinBudget posts the passing merge-queue check on each
-// requested head the queue is still testing, under the same budget floor as
-// the PRs.
+// backfillMergeQueueWithinBudget posts the merge-queue check on each requested
+// head the queue is still testing, under the same budget floor as the PRs.
 //
-// The check passes unconditionally, which is right only on a commit the queue
-// built from PRs whose own checks already passed. A head sent by the caller
-// proves nothing about that, so the queue is listed again here and a head it
-// no longer holds gets nothing. If the queue cannot be listed, nothing is
-// posted (MG-1).
+// The check reports the stored check state of the pull request the head's
+// branch names, so it passes only for a pull request that is ready to merge.
+// A head sent by the caller proves nothing about which pull request that is,
+// so the queue is listed again here, a head it no longer holds gets nothing,
+// and the backfiller receives the listed head with the branch name the queue
+// gave it. If the queue cannot be listed, nothing is posted (MG-1).
 //
 // The listing returns only heads GitHub's merge queue itself reports as an
 // entry's head commit, so a gh-readonly-queue/ branch the queue did not make
 // gets nothing. As a second guard, a head that is also an open PR's head is
-// refused, because the passing check would pass that PR's own required check
-// too. If that cannot be checked, nothing is posted on it.
+// refused, because a passing check there would pass that PR's own required
+// check too. If that cannot be checked, nothing is posted on it.
 func backfillMergeQueueWithinBudget(ctx context.Context, client mergeQueueSynthesizeClient, backfiller CheckRunBackfiller, req ChecksSynthesizeRequest, installationID int64, logger *slog.Logger) []ChecksMergeQueueResult {
 	if len(req.MergeQueueHeads) == 0 {
 		return nil
@@ -467,12 +469,13 @@ func backfillMergeQueueWithinBudget(ctx context.Context, client mergeQueueSynthe
 		}
 		return results
 	}
-	live := make(map[string]bool, len(heads))
+	live := make(map[string]ghclient.MergeQueueHead, len(heads))
 	for _, head := range heads {
-		live[head.HeadSHA] = true
+		live[head.HeadSHA] = head
 	}
 	for i, head := range req.MergeQueueHeads {
-		if !live[head] {
+		listed, isLive := live[head]
+		if !isLive {
 			logger.Info("merge queue check backfill skipping a head the merge queue is no longer testing", "repo", req.Repo, "head_sha", head)
 			results = append(results, ChecksMergeQueueResult{HeadSHA: head, Outcome: mergeQueueHeadGoneOutcome})
 			continue
@@ -494,7 +497,7 @@ func backfillMergeQueueWithinBudget(ctx context.Context, client mergeQueueSynthe
 			results = append(results, ChecksMergeQueueResult{HeadSHA: head, Error: refusal})
 			continue
 		}
-		outcome, err := backfiller.BackfillMergeQueueCheck(ctx, req.Repo, installationID, head, MergeQueueCheckScope{Environment: req.Environment, CheckName: req.CheckName})
+		outcome, err := backfiller.BackfillMergeQueueCheck(ctx, req.Repo, installationID, listed, MergeQueueCheckScope{Environment: req.Environment, CheckName: req.CheckName})
 		result := ChecksMergeQueueResult{HeadSHA: head, Outcome: outcome}
 		if err != nil {
 			// Each merge group is independent; report the failure and keep
