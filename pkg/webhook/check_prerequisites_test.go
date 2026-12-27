@@ -232,7 +232,7 @@ func TestMergeGroupPublishesOnlyApplicableEnvironmentNames(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"id": 555}))
 	})
-	require.NoError(t, h.postPassingAggregateChecks(t.Context(), client, "octocat/hello-world", "abc123", mergeGroupCheckContent()))
+	require.NoError(t, h.postPassingAggregateChecks(t.Context(), client, "octocat/hello-world", "abc123", defaultBranchCheckContent()))
 	assert.Equal(t, []string{"SchemaBot (production)"}, names)
 }
 
