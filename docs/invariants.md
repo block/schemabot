@@ -338,11 +338,12 @@ withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsum
 `pkg/storage/internal/sqlstore/locks.go`; `resumeApplyCommand`,
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
 `ApplyStore.GetByLockAndPendingPlan`). A refusal that depends on state that can change, such as
-an environment-order block, an actor authorization refusal or a control command the service
-declined, is recorded on its row before it is posted (`postRecordedAnswer`,
-`pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
-`enforcePRCommandActorAuthorization` and the control command answers), and a retry posts the
-recorded answer instead of running the command again (`runDurableCommandCore`,
+an environment-order block, an actor authorization refusal, the refusal of an apply from a draft,
+closed or fork pull request, or a control command the service declined, is recorded on its row
+before it is posted (`postRecordedAnswer`, `pkg/webhook/issue_comment.go`, called from
+`postPriorEnvBlock`, `enforcePRCommandActorAuthorization`, `answerPRNotReadyToApply` and
+`answerForkPRApply` in `pkg/webhook/apply_gating.go`, and the control command answers), and a
+retry posts the recorded answer instead of running the command again (`runDurableCommandCore`,
 `pkg/webhook/issue_comment.go`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
