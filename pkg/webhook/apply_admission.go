@@ -54,7 +54,13 @@ func (h *Handler) admitApplyCommand(ctx context.Context, client *ghclient.Instal
 // its schema, and checks that the PR may apply it. A nil schema means the
 // command was answered or failed.
 func (h *Handler) admitApplySchema(ctx context.Context, client *ghclient.InstallationClient, a applyAdmission) (*ghclient.SchemaRequestResult, bool, error) {
-	if handled, err := h.handleNoManagedSchemaChangesForCommand(ctx, client, a.repo, a.pr, a.installationID, a.action, a.environment, a.database, a.requestedBy); err != nil {
+	cmd := a.result
+	cmd.Action = a.action
+	if handled, err := h.handleNoManagedSchemaChangesForCommand(ctx, client, a.repo, a.pr, a.installationID, a.environment, a.database, a.requestedBy, cmd); errors.Is(err, errAnswerNotPosted) {
+		// The reconciliation refusal is recorded, and postTerminalAnswer
+		// already logged the failed post. The re-drive posts the refusal.
+		return nil, true, fmt.Errorf("%s command reconciliation refusal %s#%d: %w", a.action, a.repo, a.pr, err)
+	} else if err != nil {
 		h.logger.Error(fmt.Sprintf("failed to check whether %s command needs schema change reconciliation", a.action), "repo", a.repo, "pr", a.pr, "environment", a.environment, "database", a.database, "error", err)
 		h.postApplyCommandError(a, applyPRChangesCheckFailedMessage(err, a.environment))
 		return nil, true, fmt.Errorf("%s command managed-schema check %s#%d: %w", a.action, a.repo, a.pr, err)
