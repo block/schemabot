@@ -294,8 +294,11 @@ func TestLocalClientPostgresLeavesTheHelperOfAnExpiredApplyALaterApplyWasPlanned
 	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the release leaves what the later apply may expect")
 	logs, err := rig.stor.ApplyLogs().GetByApply(t.Context(), rig.apply.ID)
 	require.NoError(t, err)
-	assert.Equal(t, 1, countLogMessagesContaining(logs, `What the failed schema change left on the target was not reclaimed because`),
-		"the apply log says the release left the helper")
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
+		`What the failed schema change left on the target was not reclaimed because `+later.ApplyId+` was created on the same target`),
+		"the apply log names the later apply, whether or not it still holds the target")
+	assert.Zero(t, countLogMessagesContaining(logs, `another schema change is running against the same target`),
+		"the check before the hold names the later apply, so the log does not fall back to the hold's refusal")
 }
 
 // The same expired apply, released through a client bound to another
