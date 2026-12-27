@@ -410,7 +410,9 @@ func (h *Handler) withPullRequestOverrideRequester(ctx context.Context, client *
 //     failed to take under a durable driver. The answers the service did not
 //     record are recorded on the delivery first, so the re-drive posts the
 //     recorded answer instead of running the command again
-//     (postRecordedAnswer, runDurableCommandCore).
+//     (postRecordedAnswer, runDurableCommandCore). The acknowledgement of an
+//     accepted operation is recorded the same way once its post has failed
+//     (postAcceptedAnswer), since the operation has already been carried out.
 //   - retry=false, err!=nil — a GitHub App resolution failure for the
 //     authorization client: a re-drive reproduces it and no PR comment could
 //     be posted, so the error is recorded on the delivery as its only triage
@@ -448,7 +450,7 @@ func (h *Handler) stopCommandCore(parent context.Context, repo string, pr int, i
 		"apply_status", resp.Status,
 		"stopped_count", resp.StoppedCount,
 		"skipped_count", resp.SkippedCount)
-	h.postComment(repo, pr, installationID, templates.RenderStopCommandAccepted(templates.StopCommandAcceptedData{
+	_, retry, err := h.postAcceptedAnswer(ctx, repo, pr, installationID, result, templates.RenderStopCommandAccepted(templates.StopCommandAcceptedData{
 		ApplyID:      result.ApplyID,
 		Environment:  result.Environment,
 		RequestedBy:  requestedBy,
@@ -456,7 +458,7 @@ func (h *Handler) stopCommandCore(parent context.Context, repo string, pr int, i
 		StoppedCount: resp.StoppedCount,
 		SkippedCount: resp.SkippedCount,
 	}))
-	return false, nil
+	return retry, err
 }
 
 // cancelCommandCore runs a cancel command and returns its disposition for a
@@ -483,7 +485,7 @@ func (h *Handler) cancelCommandCore(parent context.Context, repo string, pr int,
 		"apply_status", resp.Status,
 		"cancelled_count", resp.CancelledCount,
 		"skipped_count", resp.SkippedCount)
-	h.postComment(repo, pr, installationID, templates.RenderCancelCommandAccepted(templates.CancelCommandAcceptedData{
+	_, retry, err := h.postAcceptedAnswer(ctx, repo, pr, installationID, result, templates.RenderCancelCommandAccepted(templates.CancelCommandAcceptedData{
 		ApplyID:        result.ApplyID,
 		Environment:    result.Environment,
 		DatabaseType:   apply.DatabaseType,
@@ -492,7 +494,7 @@ func (h *Handler) cancelCommandCore(parent context.Context, repo string, pr int,
 		CancelledCount: resp.CancelledCount,
 		SkippedCount:   resp.SkippedCount,
 	}))
-	return false, nil
+	return retry, err
 }
 
 // queuedStartWithoutSentTime reports whether a start command the durable
@@ -508,7 +510,9 @@ func queuedStartWithoutSentTime(result CommandResult) bool {
 // startCommandCore runs a start command and returns its disposition for a
 // durable driver, as stopCommandCore describes. Recording the start's
 // acknowledgement is best-effort and logs its own failures, so it never
-// changes the disposition of a start that was accepted.
+// changes the disposition of a start that was accepted. A failed post of the
+// acknowledgement does: it returns the retryable disposition of
+// postAcceptedAnswer.
 func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, installationID int64, requestedBy string, result CommandResult) (bool, error) {
 	ctx, cancel := h.commandContext(parent, commandTimeout)
 	defer cancel()
@@ -557,7 +561,7 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 	if h.controlCommandAlreadyAnswered(ctx, outcome.apply, storage.ControlOperationStart, result) {
 		return false, nil
 	}
-	commentID := h.postCommentBestEffortID(repo, pr, installationID, templates.RenderStartCommandAccepted(templates.StartCommandAcceptedData{
+	commentID, retry, err := h.postAcceptedAnswer(ctx, repo, pr, installationID, result, templates.RenderStartCommandAccepted(templates.StartCommandAcceptedData{
 		ApplyID:      result.ApplyID,
 		Environment:  result.Environment,
 		RequestedBy:  requestedBy,
@@ -565,9 +569,12 @@ func (h *Handler) startCommandCore(parent context.Context, repo string, pr int, 
 		StartedCount: resp.StartedCount,
 		SkippedCount: resp.SkippedCount,
 	}))
+	// The acknowledgement is recorded whether or not the comment landed, so a
+	// stop that withdrew the start is not held back while the answer is
+	// re-driven.
 	h.recordStartAcknowledged(ctx, repo, pr, installationID, result.ApplyID, result.Environment, formatGitHubCaller(requestedBy, repo, pr),
 		answeredCommandID(outcome.apply, result, commentID))
-	return false, nil
+	return retry, err
 }
 
 // controlCommandAlreadyAnswered reports whether the PR already has the answer
@@ -658,18 +665,69 @@ func answeredCommandID(apply *storage.Apply, result CommandResult, commentID int
 // are separate steps, so this holds for runs that follow one another: two
 // runs that overlap, or a run that stops between the post and the record,
 // each answer, which is the side to fail on, since no command goes unanswered.
-func (h *Handler) postControlAcknowledgement(ctx context.Context, repo string, pr int, installationID int64, apply *storage.Apply, operation storage.ControlOperation, result CommandResult, body string) {
+// It returns the disposition of the post, as postAcceptedAnswer describes.
+func (h *Handler) postControlAcknowledgement(ctx context.Context, repo string, pr int, installationID int64, apply *storage.Apply, operation storage.ControlOperation, result CommandResult, body string) (bool, error) {
 	if h.controlCommandAlreadyAnswered(ctx, apply, operation, result) {
-		return
+		return false, nil
 	}
-	commentID := h.postCommentBestEffortID(repo, pr, installationID, body)
+	commentID, retry, err := h.postAcceptedAnswer(ctx, repo, pr, installationID, result, body)
+	if retry {
+		return true, err
+	}
 	commandID := answeredCommandID(apply, result, commentID)
 	if commandID == "" {
 		h.logger.Debug("no PR command answer to record: the comment did not land or carries no command",
 			append(apply.LogAttrs(), "operation", operation, "comment_id", result.CommentID)...)
-		return
+		return false, nil
 	}
 	h.recordControlAcknowledged(ctx, apply, operation, commandID)
+	return false, nil
+}
+
+// postAcceptedAnswer posts the acknowledgement of an accepted control command
+// and returns the posted comment's ID, which is zero when none landed, with the
+// disposition the command core hands its caller, as postTerminalAnswer
+// describes. The service has already acted on the command, so when a durable
+// delivery's post fails in a way a later attempt may clear, the acknowledgement
+// is recorded on the delivery (RecordCommandAnswer) and the re-drive posts it
+// as it is (runDurableCommandCore) rather than running the command again. A run
+// whose post landed records nothing on the delivery, so a re-drive of it still
+// finds the acknowledgement already on the PR (controlCommandAlreadyAnswered).
+// When the record cannot be written, the delivery stays retryable and the
+// re-drive runs the command again, which the commands that carry a command ID
+// answer from the request the first run recorded.
+func (h *Handler) postAcceptedAnswer(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, body string) (int64, bool, error) {
+	commentID, retry, err := h.postTerminalAnswerID(repo, pr, installationID, result, body)
+	if !retry {
+		return commentID, false, nil
+	}
+	if recordErr := h.recordAnswerOnDelivery(ctx, result, body); recordErr != nil {
+		h.logger.Warn("the accepted command's answer could not be recorded on the delivery; the re-drive runs the command again",
+			"repo", repo, "pr", pr, "command", result.Action, "apply_id", result.ApplyID, "environment", result.Environment,
+			"delivery_id", result.DeliveryID, "error", recordErr)
+		return 0, true, fmt.Errorf("%w (recording the answer on the delivery: %w)", err, recordErr)
+	}
+	return 0, true, err
+}
+
+// recordAnswerOnDelivery records body as the command's answer on the delivery
+// the command carries. It fails when the command carries no delivery, when
+// SchemaBot has no storage to record it in, or when the write fails, such as
+// when another driver now holds the delivery's lease.
+func (h *Handler) recordAnswerOnDelivery(ctx context.Context, result CommandResult, body string) error {
+	delivery := result.Delivery
+	if delivery == nil {
+		return errors.New("the command carries no delivery to record the answer on")
+	}
+	events := h.webhookEventStore()
+	if events == nil {
+		return errNoWebhookEventStore
+	}
+	if err := events.RecordCommandAnswer(ctx, delivery.ID, delivery.LeaseToken, body); err != nil {
+		return fmt.Errorf("record the command's answer on delivery %s: %w", delivery.DeliveryID, err)
+	}
+	delivery.CommandAnswer = body
+	return nil
 }
 
 // recordControlAcknowledged records on the apply's request for operation that
@@ -874,8 +932,7 @@ func (h *Handler) runAnsweredControlCommand(parent context.Context, c durableCom
 		"environment", c.result.Environment,
 		"requested_by", c.requestedBy,
 		"apply_status", resp.Status)
-	h.postControlAcknowledgement(ctx, c.repo, c.pr, c.installationID, outcome.apply, cmd.operation, c.result, cmd.acceptedComment(resp))
-	return false, nil
+	return h.postControlAcknowledgement(ctx, c.repo, c.pr, c.installationID, outcome.apply, cmd.operation, c.result, cmd.acceptedComment(resp))
 }
 
 // releaseCommandCore runs a release command, which records a durable release

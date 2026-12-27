@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -238,9 +239,13 @@ func TestRunControlCommandNeverRetriesADecidedOperation(t *testing.T) {
 type pendingControlStore struct {
 	storage.ControlRequestStore
 	request *storage.ApplyControlRequest
+	// requests counts the reads and writes of the request, which is how a test
+	// tells that a command ran again.
+	requests atomic.Int32
 }
 
 func (s *pendingControlStore) GetPending(_ context.Context, _ int64, op storage.ControlOperation) (*storage.ApplyControlRequest, error) {
+	s.requests.Add(1)
 	if op != s.request.Operation {
 		return nil, nil
 	}
@@ -255,6 +260,7 @@ func (s *pendingControlStore) GetByOperation(ctx context.Context, applyID int64,
 // under its row lock, so a caller that reads the request's status inside
 // update sees it pending.
 func (s *pendingControlStore) UpdateMetadata(_ context.Context, _ int64, op storage.ControlOperation, update func(*storage.ApplyControlRequest) ([]byte, error)) (bool, error) {
+	s.requests.Add(1)
 	if op != s.request.Operation {
 		return false, nil
 	}
@@ -292,22 +298,24 @@ func (s *twoOperationListStore) ListByApply(_ context.Context, applyID int64) ([
 	return []*storage.ApplyOperation{{ApplyID: applyID, Deployment: "us"}, {ApplyID: applyID, Deployment: "eu"}}, nil
 }
 
-// Every control command core reports an accepted command as its final answer:
-// it posts the acknowledgement and returns no retry and no error, so a durable
-// driver completes the delivery rather than running the command again. Each
-// operation's fixture is a command whose request is pending, carrying the
-// command, which every operation's intake accepts without a data plane call.
-func TestControlCommandCoreAcceptanceIsTerminal(t *testing.T) {
+// controlAcceptanceFixture is an apply and a pending control request that a
+// control command's intake accepts without a data plane call.
+type controlAcceptanceFixture struct {
+	operation storage.ControlOperation
+	apply     func(*storage.Apply)
+	heading   string
+}
+
+// controlAcceptanceFixtures lists, for every control command, a command whose
+// request is pending and carries the command, which the operation's intake
+// accepts without a data plane call.
+func controlAcceptanceFixtures() map[string]controlAcceptanceFixture {
 	revertWindow := func(apply *storage.Apply) {
 		apply.Engine = storage.EnginePlanetScale
 		apply.DatabaseType = storage.DatabaseTypeVitess
 		apply.State = state.Apply.RevertWindow
 	}
-	fixtures := map[string]struct {
-		operation storage.ControlOperation
-		apply     func(*storage.Apply)
-		heading   string
-	}{
+	return map[string]controlAcceptanceFixture{
 		action.Stop: {
 			operation: storage.ControlOperationStop,
 			apply:     func(apply *storage.Apply) { apply.State = state.Apply.Running },
@@ -344,28 +352,45 @@ func TestControlCommandCoreAcceptanceIsTerminal(t *testing.T) {
 			heading:   "## Revert Request Accepted",
 		},
 	}
+}
+
+// acceptedCommandStorage is the storage a command's accepted fixture runs on:
+// the apply, the command's pending request, and events as the webhook event
+// store.
+func acceptedCommandStorage(t *testing.T, fixture controlAcceptanceFixture, result CommandResult, events storage.WebhookEventStore) *pendingControlStorage {
+	t.Helper()
+	apply := commandIDTestApply()
+	fixture.apply(apply)
+	metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, result.CommentID))
+	require.NoError(t, err)
+	return &pendingControlStorage{
+		planControlStorage: planControlStorage{applies: &planControlApplyStore{apply: apply}, events: events},
+		controls: &pendingControlStore{request: &storage.ApplyControlRequest{
+			ApplyID:     apply.ID,
+			Operation:   fixture.operation,
+			Status:      storage.ControlRequestPending,
+			RequestedBy: "github:testuser@octocat/hello-world#1",
+			Metadata:    metadata,
+		}},
+	}
+}
+
+// Every control command core reports an accepted command as its final answer:
+// it posts the acknowledgement and returns no retry and no error, so a durable
+// driver completes the delivery rather than running the command again. Each
+// operation's fixture is a command whose request is pending, carrying the
+// command, which every operation's intake accepts without a data plane call.
+func TestControlCommandCoreAcceptanceIsTerminal(t *testing.T) {
+	fixtures := controlAcceptanceFixtures()
 	cores := controlCommandCores()
 	require.Len(t, fixtures, len(cores), "every control command core needs an acceptance fixture")
 	for command, run := range cores {
 		t.Run(command, func(t *testing.T) {
 			fixture, ok := fixtures[command]
 			require.True(t, ok, "no acceptance fixture for %s", command)
-			apply := commandIDTestApply()
-			fixture.apply(apply)
 			result := durableControlCommandResult()
 			result.CommentID = 42
-			metadata, err := storage.WithControlCommandID(nil, storage.NewControlCommandID(apply.ID, result.CommentID))
-			require.NoError(t, err)
-			st := &pendingControlStorage{
-				planControlStorage: planControlStorage{applies: &planControlApplyStore{apply: apply}},
-				controls: &pendingControlStore{request: &storage.ApplyControlRequest{
-					ApplyID:     apply.ID,
-					Operation:   fixture.operation,
-					Status:      storage.ControlRequestPending,
-					RequestedBy: "github:testuser@octocat/hello-world#1",
-					Metadata:    metadata,
-				}},
-			}
+			st := acceptedCommandStorage(t, fixture, result, nil)
 			client, mux := setupGitHubServer(t)
 			comments := recordComments(t, mux)
 			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))

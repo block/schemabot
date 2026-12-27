@@ -756,9 +756,16 @@ var errAnswerNotPosted = errors.New("the command's answer was not posted to the 
 // RecordCommandAnswer before posting it: runDurableCommandCore then posts the
 // recorded answer without running the command.
 func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, result CommandResult, body string) (retry bool, err error) {
-	postErr := h.postCommentReportingError(repo, pr, installationID, body)
+	_, retry, err = h.postTerminalAnswerID(repo, pr, installationID, result, body)
+	return retry, err
+}
+
+// postTerminalAnswerID is postTerminalAnswer for a caller that records the
+// posted comment's ID, which is zero when no comment landed.
+func (h *Handler) postTerminalAnswerID(repo string, pr int, installationID int64, result CommandResult, body string) (commentID int64, retry bool, err error) {
+	commentID, postErr := h.postCommentReportingID(repo, pr, installationID, body)
 	if postErr == nil {
-		return false, nil
+		return commentID, false, nil
 	}
 	attrs := []any{
 		"repo", repo, "pr", pr, "installation_id", installationID, "command", result.Action,
@@ -768,19 +775,19 @@ func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, 
 	switch {
 	case errors.Is(postErr, ghclient.ErrListenOnlyRepository):
 		h.logger.Info("answer not posted: repository is listen-only", attrs...)
-		return false, nil
+		return 0, false, nil
 	case !result.SuppressRetryComments:
 		h.logger.Error("failed to post the command's answer; nothing retries a command run synchronously",
 			append(attrs, "error", postErr)...)
-		return false, nil
+		return 0, false, nil
 	case answerPostMayClear(postErr):
 		h.logger.Warn("the command's answer was not posted and will be posted again when the delivery is re-driven",
 			append(attrs, "error", postErr)...)
-		return true, fmt.Errorf("%w: %w", errAnswerNotPosted, postErr)
+		return 0, true, fmt.Errorf("%w: %w", errAnswerNotPosted, postErr)
 	default:
 		h.logger.Error("GitHub rejected the command's answer and would reject it again; the delivery completes with no answer on the PR",
 			append(attrs, "error", postErr)...)
-		return false, nil
+		return 0, false, nil
 	}
 }
 

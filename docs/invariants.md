@@ -344,6 +344,8 @@ declined, is recorded on its row before it is posted (`postRecordedAnswer`,
 `enforcePRCommandActorAuthorization` and the control command answers), and a retry posts the
 recorded answer instead of running the command again (`runDurableCommandCore`,
 `pkg/webhook/issue_comment.go`).
+The acknowledgement of an accepted control command is recorded the same way once its post has
+failed (`postAcceptedAnswer`, `pkg/webhook/control.go`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
 
