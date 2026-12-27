@@ -32,13 +32,18 @@ import (
 // the given PR comment body, mirroring what GitHub delivers for a user comment
 // on a pull request.
 func durableIssueCommentPayload(comment string) []byte {
+	return durableIssueCommentPayloadOnPR(comment, 7)
+}
+
+// durableIssueCommentPayloadOnPR is durableIssueCommentPayload for PR pr.
+func durableIssueCommentPayloadOnPR(comment string, pr int) []byte {
 	return fmt.Appendf(nil, `{
 		"action": "created",
-		"issue": {"number": 7, "pull_request": {"url": "https://api.github.com/repos/octocat/hello-world/pulls/7"}},
+		"issue": {"number": %d, "pull_request": {"url": "https://api.github.com/repos/octocat/hello-world/pulls/%d"}},
 		"comment": {"id": 42, "body": %q, "user": {"login": "testuser", "type": "User"}},
 		"repository": {"full_name": "octocat/hello-world"},
 		"installation": {"id": 12345}
-	}`, comment)
+	}`, pr, pr, comment)
 }
 
 // newDurableIssueCommentEnqueueHandler builds a durable-dispatch handler whose
@@ -1446,6 +1451,63 @@ func TestDurableIssueCommentDriverReDrivesAFreezeApproveAnswerGitHubRefused(t *t
 			assert.Contains(t, body, tc.want)
 			assert.Empty(t, comments, "the answer must be posted exactly once")
 			assert.EqualValues(t, 2, posts.Load())
+		})
+	}
+}
+
+// An earlier attempt at an apply delivery was refused by the environment order,
+// recorded that refusal, and GitHub failed to take it. The re-drive posts the
+// recorded refusal and completes without running the apply command, so a
+// prior environment that has come clean since cannot let the apply go ahead.
+// A 503 on the replayed post keeps the delivery retryable.
+func TestDurableIssueCommentDriverPostsARecordedAnswerWithoutRunningTheCommand(t *testing.T) {
+	const recorded = "⛔ Apply blocked: `staging` must succeed before `production`."
+	for _, tc := range []struct {
+		name      string
+		failures  int
+		wantRetry bool
+	}{
+		{name: "post lands"},
+		{name: "GitHub answers 503", failures: 1, wantRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			redrive := durableIssueCommentEvent("schemabot apply -e production")
+			redrive.Attempts = 1
+			redrive.CommandAnswer = recorded
+			store := newScriptedWebhookEventStore(redrive)
+			var posts, prReads atomic.Int32
+			h, comments := newDurableDriverHarness(t, &durableWebhookTestStorage{webhookEvents: store},
+				&api.ServerConfig{AllowedEnvironments: []string{"staging", "production"}},
+				func(mux *http.ServeMux, comments chan string) {
+					mux.HandleFunc("POST /repos/octocat/hello-world/issues/7/comments",
+						failingCommentPoster(t, comments, &posts, http.StatusServiceUnavailable, tc.failures))
+					mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7", func(w http.ResponseWriter, _ *http.Request) {
+						prReads.Add(1)
+						w.WriteHeader(http.StatusInternalServerError)
+					})
+				})
+
+			h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
+
+			assert.Zero(t, prReads.Load(), "the apply command does not run")
+			assert.EqualValues(t, 1, posts.Load(), "only the recorded answer is posted")
+			if tc.wantRetry {
+				select {
+				case failure := <-store.failed:
+					require.NotNil(t, failure.retryAfter, "a recorded answer GitHub did not take stays retryable")
+					require.Contains(t, failure.errMsg, errAnswerNotPosted.Error())
+				default:
+					require.FailNow(t, "expected the unposted recorded answer to be marked failed for retry")
+				}
+				assert.Empty(t, comments)
+				return
+			}
+			select {
+			case <-store.completed:
+			default:
+				require.FailNow(t, "expected the delivery to complete once the recorded answer posted")
+			}
+			assert.Equal(t, recorded, requireComment(t, comments, "recorded answer"))
 		})
 	}
 }

@@ -1051,9 +1051,10 @@ func operationLeaseAbsenceContext(ctx context.Context, t *storage.Task, op *stor
 	})
 }
 
-// logApplyEvent appends a log entry for an apply operation.
-func (c *LocalClient) logApplyEvent(ctx context.Context, applyID int64, taskID *int64, level, eventType, source, message string, oldState, newState string) {
-	c.appendApplyEvent(ctx, &storage.ApplyLog{
+// logApplyEvent appends a log entry for an apply operation and reports
+// whether it landed.
+func (c *LocalClient) logApplyEvent(ctx context.Context, applyID int64, taskID *int64, level, eventType, source, message string, oldState, newState string) bool {
+	return c.appendApplyEvent(ctx, &storage.ApplyLog{
 		ApplyID:   applyID,
 		TaskID:    taskID,
 		Level:     level,
@@ -1083,10 +1084,15 @@ func (c *LocalClient) logOperationEvent(ctx context.Context, applyID, operationI
 	})
 }
 
-func (c *LocalClient) appendApplyEvent(ctx context.Context, log *storage.ApplyLog) {
+// appendApplyEvent records log on the apply timeline and reports whether it
+// landed. A failed write is logged, so a caller that records an event once
+// can try again on a later tick.
+func (c *LocalClient) appendApplyEvent(ctx context.Context, log *storage.ApplyLog) bool {
 	if err := c.storage.ApplyLogs().Append(ctx, log); err != nil {
 		c.logger.Warn("failed to log apply event", "error", err, "event", log.EventType, "event_message", log.Message)
+		return false
 	}
+	return true
 }
 
 // logEngineResumeOnce records a timeline event the first time a drive claim

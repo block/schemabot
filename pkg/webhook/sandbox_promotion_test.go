@@ -70,7 +70,7 @@ func TestSandboxPromotionWithSharedProductionDeployment(t *testing.T) {
 				ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: ghclient.NewInstallationClientWithSlug(client, testLogger(), "schemabot")}),
 				logger:    testLogger(), priorEnvCheckMaxAttempts: 1, priorEnvCheckRetryInterval: time.Nanosecond,
 			}
-			blocked, err := h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1, "head", tc.database, "mysql", "production", []string{"production"}, 12345, false, testApplyRetry)
+			blocked, err := h.checkPriorEnvironments(t.Context(), "octocat/hello-world", 1, "head", tc.database, "mysql", "production", []string{"production"}, 12345, CommandResult{}, testApplyRetry)
 			require.NoError(t, err)
 			assert.Equal(t, tc.blocked, blocked)
 			assert.Equal(t, tc.localReads, checks.calls)
