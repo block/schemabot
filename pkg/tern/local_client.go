@@ -4779,63 +4779,7 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 		c.logger.Debug("Progress: task", "task_id", t.TaskIdentifier, "state", t.State, "is_terminal", state.IsTerminalTaskState(t.State))
 	}
 
-	// Find the most relevant task to determine overall apply state:
-	// Priority: RUNNING > WAITING_FOR_CUTOVER > CUTTING_OVER > STOPPED > PENDING > terminal states
-	// This ensures we show progress for the task that's actually executing.
-	var activeTask *storage.Task
-	var pendingTask *storage.Task
-	var stoppedTask *storage.Task
-	var latestTask *storage.Task
-	for _, t := range tasks {
-		switch {
-		case t.State == state.Task.Running ||
-			t.State == state.Task.CatchingUp ||
-			t.State == state.Task.Checksumming ||
-			t.State == state.Task.PostChecksum ||
-			t.State == state.Task.WaitingForCutover ||
-			t.State == state.Task.Recovering ||
-			t.State == state.Task.CuttingOver ||
-			t.State == state.Task.RevertWindow:
-			// Prefer actively running/waiting tasks
-			activeTask = t
-		case t.State == state.Task.Stopped:
-			// Stopped tasks are resumable — track them separately
-			if stoppedTask == nil {
-				stoppedTask = t
-			}
-		case t.State == state.Task.Pending:
-			// Track first pending task as fallback
-			if pendingTask == nil {
-				pendingTask = t
-			}
-		case state.IsTerminalTaskState(t.State):
-			// Track most recent terminal task as final fallback
-			if latestTask == nil {
-				latestTask = t
-			}
-		default:
-			// Unknown/new state — still select as fallback to avoid losing engine context
-			c.logger.Warn("unexpected task state in progress", "task_id", t.TaskIdentifier, "state", t.State)
-			if latestTask == nil {
-				latestTask = t
-			}
-		}
-		// Stop searching once we find a running task
-		if activeTask != nil {
-			break
-		}
-	}
-
-	// Use active task if found, otherwise stopped, pending, or latest terminal
-	if activeTask == nil {
-		activeTask = stoppedTask
-	}
-	if activeTask == nil {
-		activeTask = pendingTask
-	}
-	if activeTask == nil {
-		activeTask = latestTask
-	}
+	activeTask := c.selectProgressTask(tasks)
 
 	if activeTask == nil {
 		return &ternv1.ProgressResponse{
@@ -4854,7 +4798,10 @@ func (c *LocalClient) progressFromReads(ctx context.Context, reads *progressRead
 	// engine resume state every tick. Readers never poll the engine — an
 	// instance-local engine has no live result to read, and for an externally-
 	// authoritative engine the drive keeps stored current.
-	engineMetadata := c.loadStoredProgressMetadata(ctx, reads, activeTask)
+	engineMetadata, err := c.loadStoredProgressMetadata(ctx, reads, activeTask)
+	if err != nil {
+		return nil, err
+	}
 	var vitessApplyIsInstant bool
 	if c.config.Type == storage.DatabaseTypeVitess {
 		vitessApplyIsInstant = engineMetadata["is_instant"] == "true"
@@ -5254,23 +5201,92 @@ func (c *LocalClient) settledControlRequests(ctx context.Context, apply *storage
 	return settled, nil
 }
 
+// selectProgressTask picks the task whose state stands for the apply's, so
+// progress shows the task that is actually executing. An active task wins
+// (running, waiting for cutover, cutting over and the like), then a stopped
+// one, then a pending one, then the latest terminal one. It returns nil for
+// no tasks.
+func (c *LocalClient) selectProgressTask(tasks []*storage.Task) *storage.Task {
+	var best *storage.Task
+	bestRank := progressTaskUnranked
+	for _, t := range tasks {
+		rank := c.progressTaskRank(t)
+		if rank == progressTaskActive {
+			return t
+		}
+		if rank < bestRank {
+			best, bestRank = t, rank
+		}
+	}
+	return best
+}
+
+// progressTaskRank orders a task's state for selectProgressTask, best first.
+type progressTaskRank int
+
+const (
+	progressTaskActive progressTaskRank = iota
+	progressTaskStopped
+	progressTaskPending
+	progressTaskLatest
+	progressTaskUnranked
+)
+
+// activeProgressTaskStates are the states of a task that is running or waiting
+// on its own work, which progress prefers over every other task.
+var activeProgressTaskStates = map[string]bool{
+	state.Task.Running:           true,
+	state.Task.CatchingUp:        true,
+	state.Task.Checksumming:      true,
+	state.Task.PostChecksum:      true,
+	state.Task.WaitingForCutover: true,
+	state.Task.Recovering:        true,
+	state.Task.CuttingOver:       true,
+	state.Task.RevertWindow:      true,
+}
+
+// progressTaskRank ranks one task. A stopped task can be resumed, so it ranks
+// above a pending one. A task in a state this release does not know still
+// ranks with the terminal ones, so its engine context is not lost.
+func (c *LocalClient) progressTaskRank(t *storage.Task) progressTaskRank {
+	switch {
+	case activeProgressTaskStates[t.State]:
+		return progressTaskActive
+	case t.State == state.Task.Stopped:
+		return progressTaskStopped
+	case t.State == state.Task.Pending:
+		return progressTaskPending
+	case state.IsTerminalTaskState(t.State):
+		return progressTaskLatest
+	default:
+		c.logger.Warn("unexpected task state in progress", "task_id", t.TaskIdentifier, "state", t.State)
+		return progressTaskLatest
+	}
+}
+
 // loadStoredProgressMetadata reads the operation's durable progress display
 // metadata. Vitess resume metadata is overlaid last because its established
 // display keys remain authoritative when both sources contain the same key.
-func (c *LocalClient) loadStoredProgressMetadata(ctx context.Context, reads *progressReads, task *storage.Task) map[string]string {
+//
+// The metadata carries the window a stopped change can be resumed in, which
+// the control plane copies before it completes a stop (CO-12). A read that
+// fails to load the operation returns its error, so the response is not served
+// as stopped with no window: the control plane would read that as "no window"
+// and clear the one it stored. A task with no operation, or an operation row
+// that does not exist, is served without metadata, as an older plane serves it.
+func (c *LocalClient) loadStoredProgressMetadata(ctx context.Context, reads *progressReads, task *storage.Task) (map[string]string, error) {
 	operationID, err := applyOperationIDForTask(task)
 	if err != nil {
 		c.logger.Debug("progress: no apply operation for display metadata", "task_id", task.TaskIdentifier, "error", err)
-		return nil
+		return nil, nil
 	}
 	op, err := reads.operation(ctx, c, operationID)
 	if err != nil {
-		c.logger.Warn("progress response will omit stored metadata: failed to load apply operation", "task_id", task.TaskIdentifier, "apply_operation_id", operationID, "error", err)
-		return nil
+		return nil, fmt.Errorf("load apply_operation %d for task %s progress metadata: %w", operationID, task.TaskIdentifier, err)
 	}
 	if op == nil {
 		c.logger.Debug("progress: no apply operation for stored metadata", "task_id", task.TaskIdentifier, "apply_operation_id", operationID)
-		return nil
+		return nil, nil
 	}
 	metadata, err := op.ParseProgressMetadata()
 	if err != nil {
@@ -5283,11 +5299,11 @@ func (c *LocalClient) loadStoredProgressMetadata(ctx context.Context, reads *pro
 		if err != nil {
 			c.logger.Warn("progress response will omit Vitess resume display fields: failed to decode engine resume state",
 				"task_id", task.TaskIdentifier, "apply_operation_id", operationID, "error", err)
-			return metadata
+			return metadata, nil
 		}
 		maps.Copy(metadata, display)
 	}
-	return metadata
+	return metadata, nil
 }
 
 // aggregateStoredShards computes a table's headline figures from its persisted

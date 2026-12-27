@@ -1001,6 +1001,19 @@ type WebhookEventStore interface {
 	// RecordCommandPlan and returns the same errors.
 	ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error
 
+	// RecordCommandAnswer records the terminal answer a PR comment command
+	// decided on while driving this delivery. The caller records it before
+	// posting the answer, so an attempt that follows a failed post can post
+	// the recorded answer instead of running the command again, which could
+	// reach a different answer once the state the command read has changed.
+	// FindNext and GetByDeliveryID return it as the event's CommandAnswer. A
+	// later call replaces it, and an empty answer is refused. The write is
+	// guarded by the lease token like RecordCommandPlan and returns the same
+	// errors. The answer belongs to the delivery's current receipt: after a
+	// Redeliver reopen it is no longer returned, since the reopened delivery
+	// runs afresh.
+	RecordCommandAnswer(ctx context.Context, id int64, leaseToken string, answer string) error
+
 	// MarkCommandCommentPosting records that the command is about to post
 	// its plan comment. The caller posts only after it returns nil. The
 	// lease token guard stops an attempt from posting once another driver has
@@ -2740,6 +2753,15 @@ type ApplyOperationStore interface {
 	// write is guarded on the lease token and on the state the claim moved
 	// the row to; it reports false when either no longer matches.
 	ReturnUnstartedClaim(ctx context.Context, lease OperationLease, claimedFrom string) (bool, error)
+
+	// ResumeRetryClaim moves an operation a driver re-claimed out of
+	// failed_retryable to running, as its drive begins. failed_retryable says
+	// no driver is driving the operation, so a row that kept it under a live
+	// drive would show as retrying until the drive ended. The write is a
+	// compare-and-set on failed_retryable and the lease token; it reports
+	// false when either no longer matches, which includes an operation the
+	// claim already moved.
+	ResumeRetryClaim(ctx context.Context, lease OperationLease) (bool, error)
 
 	// ReleaseFinishedClaim hands back the lease on an operation whose drive has
 	// ended. A drive that finishes leaves its lease in place, so the row it

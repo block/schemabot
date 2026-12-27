@@ -2090,6 +2090,16 @@ type Apply struct {
 	ExpectedLockOwner     string
 	ExpectedPendingPlanID string
 
+	// PlanCommentID points to plan_comments.id: the plan comment the PR
+	// showed for the apply's database and environment when the apply was
+	// made, which is the plan the apply acted on. It is written when the apply
+	// is created and never changed. Zero (stored as NULL) means not recorded:
+	// the apply was made by a release that did not record it, by a path that
+	// does not act on a PR's plan comment, or while the PR showed no such
+	// comment. Plan comment clean-up then falls back to recorded times to tell
+	// which comment the apply acted on.
+	PlanCommentID int64
+
 	// PlanID points to plans.id.
 	PlanID int64
 
@@ -4484,6 +4494,11 @@ type WebhookEvent struct {
 	// plan it pinned and the comment that discloses it. Nil means no plan was
 	// recorded for this delivery.
 	CommandProgress *WebhookCommandProgress
+	// CommandAnswer is the terminal answer the PR comment command this
+	// delivery carries recorded through RecordCommandAnswer before posting
+	// it. A later attempt posts it as it is instead of running the command
+	// again. Empty means no answer was recorded for this delivery.
+	CommandAnswer string
 }
 
 // WebhookEventLease names the lease an attempt holds on a durable webhook

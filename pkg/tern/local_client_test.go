@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 
+	"github.com/block/schemabot/pkg/apitypes"
 	"github.com/block/schemabot/pkg/ddl"
 	"github.com/block/schemabot/pkg/engine"
 	postgresengine "github.com/block/schemabot/pkg/engine/postgres"
@@ -1182,7 +1183,8 @@ func TestLoadStoredProgressMetadataMergesVitessResumeFieldsLast(t *testing.T) {
 	}
 	task := &storage.Task{TaskIdentifier: "task-read-progress", ApplyOperationID: &operationID}
 
-	metadata := client.loadStoredProgressMetadata(t.Context(), &progressReads{}, task)
+	metadata, err := client.loadStoredProgressMetadata(t.Context(), &progressReads{}, task)
+	require.NoError(t, err)
 	assert.Equal(t, "copying", metadata["phase"])
 	assert.Equal(t, "resume-branch", metadata["branch_name"])
 	assert.Equal(t, "https://example.com/request", metadata["deploy_request_url"])
@@ -1200,7 +1202,8 @@ func TestLoadStoredProgressMetadataReturnsEmptyMapForNull(t *testing.T) {
 	}
 	task := &storage.Task{TaskIdentifier: "task-read-null-progress", ApplyOperationID: &operationID}
 
-	metadata := client.loadStoredProgressMetadata(t.Context(), &progressReads{}, task)
+	metadata, err := client.loadStoredProgressMetadata(t.Context(), &progressReads{}, task)
+	require.NoError(t, err)
 	assert.NotNil(t, metadata)
 	assert.Empty(t, metadata)
 }
@@ -1633,6 +1636,40 @@ func TestLocalClient_ProgressCarriesStoredProgressMetadata(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "preflight", resp.Metadata["phase"])
 	assert.Equal(t, "2", resp.Metadata["step"])
+}
+
+// A stopped change's window to resume rides in its operation's stored
+// metadata, and the control plane stores that window before it completes a
+// stop. A read that cannot load the operation must fail rather than answer
+// "stopped" with no window, which the control plane would take as "no window"
+// and clear the window it stored (CO-12). An operation row that does not exist
+// still serves the read without metadata, as an older data plane does.
+func TestLocalClient_ProgressOfAStoppedApplyFailsWhenItsOperationCannotBeRead(t *testing.T) {
+	operationID := int64(21)
+	apply := &storage.Apply{ID: 9, ApplyIdentifier: "apply-stopped-window", Engine: storage.EngineSpirit, State: state.Apply.Stopped}
+	progress := func(operations *exactProgressApplyOperationStore) (*ternv1.ProgressResponse, error) {
+		client := &LocalClient{
+			config: LocalConfig{Type: storage.DatabaseTypeMySQL},
+			storage: &exactProgressStorage{
+				applies: &exactProgressApplyStore{apply: apply},
+				tasks: &exactProgressTaskStore{tasks: []*storage.Task{{
+					ApplyID: apply.ID, ApplyOperationID: &operationID, TaskIdentifier: "task-stopped-window", Engine: storage.EngineSpirit, State: state.Task.Stopped,
+				}}},
+				applyOperations: operations,
+			},
+			logger: slog.Default(),
+		}
+		return client.Progress(t.Context(), &ternv1.ProgressRequest{ApplyId: apply.ApplyIdentifier})
+	}
+
+	storageDown := errors.New("dial tcp 10.0.0.1:3306: connect: connection refused")
+	_, err := progress(&exactProgressApplyOperationStore{err: storageDown})
+	require.ErrorIs(t, err, storageDown, "a stopped apply is not served without the window its operation stores")
+
+	resp, err := progress(&exactProgressApplyOperationStore{})
+	require.NoError(t, err)
+	assert.Equal(t, ternv1.State_STATE_STOPPED, resp.State)
+	assert.Empty(t, resp.Metadata[apitypes.ResumeWindowMetadataKey])
 }
 
 func groupedResumeStateClient(databaseType string, applyOperations storage.ApplyOperationStore) *LocalClient {

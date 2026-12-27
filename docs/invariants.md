@@ -337,7 +337,13 @@ webhook inbox: dispatch and reconciliation in `pkg/webhook/durable_dispatch.go` 
 withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsumedRollbackPin`,
 `pkg/storage/internal/sqlstore/locks.go`; `resumeApplyCommand`,
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
-`ApplyStore.GetByLockAndPendingPlan`).
+`ApplyStore.GetByLockAndPendingPlan`). A refusal that depends on state that can change, such as
+an environment-order block, an actor authorization refusal or a control command the service
+declined, is recorded on its row before it is posted (`postRecordedAnswer`,
+`pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
+`enforcePRCommandActorAuthorization` and the control command answers), and a retry posts the
+recorded answer instead of running the command again (`runDurableCommandCore`,
+`pkg/webhook/issue_comment.go`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
 
@@ -724,7 +730,10 @@ apply must surface as a blocking or absent check, never a passing one. *Breaks i
 merges while its schema state is unknown. *Enforced:* every check-state write and aggregate
 publish path (`pkg/webhook/check_publisher.go`, `pkg/webhook/check_aggregate.go`), and the
 automatic apply, which dispatches only after its pending changes are stored
-(`applyCommandCore` in `pkg/webhook/apply_handlers.go`). These guards apply to the state a
+(`applyCommandCore` in `pkg/webhook/apply_handlers.go`), and the merge-group check, which passes
+only when the queued pull request's stored check state passes and fails closed when that state is
+missing or the group names no pull request (`postMergeGroupChecks` in
+`pkg/webhook/merge_group_gate.go`). These guards apply to the state a
 fold observes; concurrent publication can leave stale success over a later blocker
 ([publication concurrency](check-runs.md#publication-concurrency)).
 
@@ -871,6 +880,9 @@ it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGu
 blocks it after its apply completed, when the apply completes later, or when someone comments a
 plan on the PR, which settles the row only on a no-op plan and leaves it blocked on any other
 result (`settleRemovedSchemaRows` in `pkg/webhook/removed_schema_plan.go`).
+The same block holds a pull request in a merge queue: its merge-group check folds the stored rows
+and fails while a started apply's row is in progress or blocked
+(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`).
 
 ### MG-7: A completed rollback never shows green
 
@@ -1044,7 +1056,9 @@ read the same discovery an auto-plan uses to pick its databases (`readPRPlanDisc
 when `carryPRSchemaReach` finds the move left every compared path and the PR's merge base as they
 were, checked by `triageMergeGateSiblings` before any re-plan slot
 is assigned or any new deferral is written, and by `refreshPRPlanForTarget` before it re-plans a
-sibling the triage did not read.
+sibling the triage did not read. A pull request the re-plan does block while it waits in a merge
+queue is held there too, because its merge-group check reads the stored state the re-plan wrote
+(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`).
 
 ## Apply state machine (ST)
 
@@ -1323,6 +1337,23 @@ to the settle (`expireRetryable`, `pkg/storage/internal/sqlstore/applies.go`), p
 dialects by the storage parity suite (`pkg/storage/storagetest/ended_operation_applies.go`). The
 drive tail leaves SchemaBot's stop pending for the settle (`completeLandedStopForHeldOpenApply`,
 `pkg/api/operator.go`).
+
+### ST-12: Paused for retry means no driver is driving it
+
+`failed_retryable` is stored on an apply or an operation only while no driver drives it. A drive
+that re-claims paused work moves it out of the pause before the work runs again, and a drive that
+polls an active data plane never writes the pause back from the copy it claimed. A pause the data
+plane reports during the drive shows on the task rows, and the apply or operation returns to
+`failed_retryable` only when the drive stops for a retry. *Breaks if violated:* the
+apply reads as retrying for as long as its drive runs, and a leased row reads as claimable.
+*Enforced:* the apply claim (`transitionClaimToState`, `pkg/storage/internal/sqlstore/applies.go`),
+the redispatch claim (`moveRedispatchToRunning`, `pkg/storage/internal/sqlstore/apply_operations.go`),
+the operator's move of every other re-claimed operation as its drive begins (`resumeRetryClaim`,
+`pkg/api/operator.go`), and the remote progress resolver, which reads a claimed pause as running
+(`applyStateFromRemoteProgress`, `pkg/tern/grpc_client.go`). Pinned across the claim paths by
+`TestOperator_ReclaimedRetryableWorkIsRunningWhenItsDriveBegins`, and per engine by
+`TestGRPCClient_ReclaimedRetryableApplyShowsRunningAfterOnePoll` and
+`TestResumeApplyWithTasks_ReclaimedRetryStaysRunningWhileTheEngineRuns`.
 
 ## Ownership and leases (OW)
 
@@ -1926,8 +1957,16 @@ nothing, so the stopped apply does not hold the database against that new apply.
 resumes every member. *Breaks if violated:* a start the operator sent to resume a change quietly
 copies the table again from the beginning, at the full cost of a new apply, under an apply that
 reads as resumed. *Enforced:* `ExecuteStart` in `pkg/api/control_handlers.go`, which checks the
-stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and
-`TestStartAfterCheckpointExpiredIsRefused` in `pkg/api`.
+stored windows before the change gates (`pkg/api/start_checkpoint_expired.go`), and the claim
+checkpoint in the same file, which checks them again when a driver claims a start that waited past
+the deadline, fails the start with the same reply, and leaves the operation stopped. A claim the
+checkpoint cannot decide, and a rollout member whose shared start another member's driver failed,
+goes back to stopped undriven. A driver that dies between its claim and the check leaves the
+operation resuming, and the next claim recovers it as started work without the check.
+`TestStartAfterCheckpointExpiredIsRefused`,
+`TestClaimedStartIsRefusedWhenTheResumeWindowClosedWhileItWaited`,
+`TestClaimCheckpointThatCannotDecideReturnsTheClaimToStopped` and
+`TestSecondClaimOfAFailedStartIsNotDriven` in `pkg/api`.
 
 ## Operator surfaces (UX)
 
@@ -2205,11 +2244,16 @@ callout through both surfaces and fails when one lands inside the SQL
 A superseded plan comment is deleted only when no apply acted on it. An apply acts on a plan
 comment when it is made from the comment's own commit, or at a later commit while that comment was
 still the plan the PR showed for the apply's environment: the newest comment of the database,
-neither collapsed nor deleted at the time, whose environments include it. A comment an apply acted
+neither collapsed nor deleted at the time, whose environments include it. An `apply` or
+`apply-confirm` records the newest visible plan comment covering its environment when it is made,
+and that record decides which comment it acted on. An apply with no record, such as one an older
+release or `rollback-confirm` made, is judged by recorded times instead. A comment an apply acted
 on is collapsed at most, so the PR keeps the plan its author saw before the apply ran. Doubt
 resolves toward keeping the comment: when a record SchemaBot needs cannot be read, it leaves the
 comment as it is, and when recorded times cannot order the comment, the apply and a newer comment,
-it counts the apply as acting on the comment. *Enforced:* `planCommentIsActioned`, called
+it counts the apply as acting on the comment. *Enforced:* the record is written by
+`planCommentAppliedFrom` (`pkg/webhook/apply_pr_plan_drift.go`), which `executeApply`
+(`pkg/webhook/apply_execute.go`) calls for every `apply` and `apply-confirm`. It is read by `planCommentIsActioned`, called
 from `retireSupersededPlanCommentRows`, which every plan comment sweep goes through, and called
 again by `deleteUnactionedPlanComment` after it marks the comment deleted and before it deletes
 it, so an apply stored since the sweep first read the PR's applies is found

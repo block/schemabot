@@ -2989,6 +2989,11 @@ func TestApplyOperations(t *testing.T, h Harness) {
 		require.Error(t, err, "a claim of running work started nothing to undo")
 	})
 
+	// ResumeRetryClaim verifies a driver holding the lease on a paused
+	// operation moves it to running, and that the write is fenced on both the
+	// lease token and the pause.
+	t.Run("ResumeRetryClaim", func(t *testing.T) { testResumeRetryClaim(t, h) })
+
 	// SkipOperations verifies a claim passes over the operations it is told to
 	// skip, oldest first, and reaches the next one, and that the skipped one
 	// is claimable again once the claim no longer lists it.

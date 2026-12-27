@@ -23,6 +23,8 @@ import (
 func TestApplies(t *testing.T, h Harness) {
 	t.Run("EndedOperation", func(t *testing.T) { testEndedOperationApplies(t, h) })
 
+	t.Run("PlanCommentID_RoundTrips", func(t *testing.T) { testApplyPlanCommentIDRoundTrips(t, h) })
+
 	// A rollback plan runs once. Rollback `rbplan-1` is pinned on the lock and
 	// its first confirm stored apply_rb1, which has since completed, so the
 	// active-apply gate no longer holds the database. A second confirm with
@@ -3057,4 +3059,51 @@ func registeredApplyStates(t *testing.T) []string {
 		states = append(states, value)
 	}
 	return states
+}
+
+// testApplyPlanCommentIDRoundTrips checks that an apply records the plan
+// comment it acted on, and plan comment clean-up reads it back from the PR's
+// applies. Both create paths store it, and an apply that records none reads
+// back as zero, which clean-up treats as not recorded.
+func testApplyPlanCommentIDRoundTrips(t *testing.T, h Harness) {
+	ctx := t.Context()
+	store := h.NewStorage(t)
+	apply := func(id, environment string, planCommentID int64) *storage.Apply {
+		return &storage.Apply{
+			ApplyIdentifier: id,
+			PlanCommentID:   planCommentID,
+			PlanID:          40,
+			Database:        "plan_comment_orders",
+			DatabaseType:    storage.DatabaseTypeMySQL,
+			Repository:      "org/plan-comment-record",
+			PullRequest:     125,
+			Environment:     environment,
+			Deployment:      "default",
+			Engine:          storage.EngineSpirit,
+			State:           state.Apply.Completed,
+		}
+	}
+	createdID, err := store.Applies().Create(ctx, apply("apply_records_comment", "staging", 7001))
+	require.NoError(t, err)
+	_, err = store.Applies().CreateWithTasks(ctx, apply("apply_records_comment_with_tasks", "production", 7002), nil)
+	require.NoError(t, err)
+	_, err = store.Applies().Create(ctx, apply("apply_records_no_comment", "sandbox", 0))
+	require.NoError(t, err)
+
+	created, err := store.Applies().Get(ctx, createdID)
+	require.NoError(t, err)
+	require.NotNil(t, created)
+	assert.Equal(t, int64(7001), created.PlanCommentID)
+
+	byPR, err := store.Applies().GetByPR(ctx, "org/plan-comment-record", 125)
+	require.NoError(t, err)
+	recorded := map[string]int64{}
+	for _, a := range byPR {
+		recorded[a.ApplyIdentifier] = a.PlanCommentID
+	}
+	assert.Equal(t, map[string]int64{
+		"apply_records_comment":            7001,
+		"apply_records_comment_with_tasks": 7002,
+		"apply_records_no_comment":         0,
+	}, recorded)
 }
