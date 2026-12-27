@@ -37,8 +37,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 	}
 	defer cancel()
 
-	// A plan comment is never suppressed, so the answer's error is always nil.
-	if answered, _ := h.answerUnregisteredDatabase(repo, pr, installationID, environment, databaseName, tenant, requestedBy, action.Plan, false); answered {
+	if h.answerPlanUnregisteredDatabase(repo, pr, installationID, environment, databaseName, tenant, requestedBy) {
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "database not configured handled"})
 		return
 	}
@@ -619,12 +618,7 @@ func (h *Handler) handleMultiEnvPlan(repo string, pr int, databaseName, tenant s
 	// answer for an unconfigured database is the failing aggregate the
 	// multi-environment setup below posts, which is what tells branch
 	// protection the plan cannot succeed.
-	// A plan comment is never suppressed, so the answer's error is always nil.
-	var answered bool
-	if !isAutoPlan {
-		answered, _ = h.answerUnregisteredDatabase(repo, pr, installationID, "", databaseName, tenant, requestedBy, action.Plan, false)
-	}
-	if answered {
+	if !isAutoPlan && h.answerPlanUnregisteredDatabase(repo, pr, installationID, "", databaseName, tenant, requestedBy) {
 		return
 	}
 
@@ -1401,6 +1395,19 @@ func (h *Handler) answerPlanSchemaRequestError(repo string, pr int, installation
 			"repo", repo, "pr", pr, "environment", environment, "database", databaseName, "error", answerErr)
 	}
 	return handled
+}
+
+// answerPlanUnregisteredDatabase answers a plan or an auto-plan that names a
+// database this deployment does not serve, and reports whether it was
+// answered. As with answerPlanSchemaRequestError, nothing re-drives a plan, so
+// an answer error is logged rather than returned.
+func (h *Handler) answerPlanUnregisteredDatabase(repo string, pr int, installationID int64, environment, databaseName, tenant, requestedBy string) bool {
+	answered, answerErr := h.answerUnregisteredDatabase(repo, pr, installationID, environment, databaseName, tenant, requestedBy, action.Plan, false)
+	if answerErr != nil {
+		h.logger.Error("plan: the unregistered database answer reported a failure that only a durable command can retry, and nothing retries a plan",
+			"repo", repo, "pr", pr, "environment", environment, "database", databaseName, "error", answerErr)
+	}
+	return answered
 }
 
 // shardedUnsafeChanges collects unsafe per-shard changes, grouped by (table,

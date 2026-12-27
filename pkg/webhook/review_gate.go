@@ -62,7 +62,10 @@ type ReviewGateResult struct {
 // and posts the single terminal answer instead; blocks always comment. A block
 // whose comment GitHub failed to take, on a durable attempt, is returned as an
 // error wrapping errAnswerNotPosted so the driver re-drives the command to
-// post it again (AV-7).
+// post it again (AV-7). The re-drive evaluates the gate afresh, so an approval
+// given before it lands lets the command through without anyone having seen
+// the refusal. That is the answer the gate gives at that moment, and the
+// driver's short retry window bounds how late it can come.
 func (h *Handler) enforceReviewGate(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, environment, requestedBy, commandName string, suppressRetryComments bool) (blocked bool, err error) {
 	gateResult, err := h.checkReviewGate(ctx, client, repo, pr, environment, schemaResult)
 	if err != nil {

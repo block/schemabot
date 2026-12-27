@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"encoding/json"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -34,9 +35,37 @@ func runApplyCore(database string) func(*testing.T, *Handler, CommandResult) (bo
 	}
 }
 
-func runApplyConfirmCore(t *testing.T, h *Handler, result CommandResult) (bool, error) {
-	result.Action = action.ApplyConfirm
-	return h.applyConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "", 12345, "hubot", result)
+func runApplyConfirmCore(database string) func(*testing.T, *Handler, CommandResult) (bool, error) {
+	return func(t *testing.T, h *Handler, result CommandResult) (bool, error) {
+		result.Action = action.ApplyConfirm
+		return h.applyConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", database, 12345, "hubot", result)
+	}
+}
+
+// serveTargetChangedBeforeConfirmChecks serves a PR whose first read targets
+// the default branch and whose every later read targets parent, a branch that
+// requires no SchemaBot checks. apply-confirm admits the PR, then its re-check
+// of the target against the uncached read it runs the checks gate on refuses.
+func serveTargetChangedBeforeConfirmChecks(t *testing.T, mux *http.ServeMux) {
+	t.Helper()
+	discovery := http.NewServeMux()
+	registerApplyDiscoveryEndpoints(t, discovery, "orders")
+	registerCheckStatusRESTHandlers(discovery, nil)
+	serveUnrequiredTarget(t, discovery)
+	mux.Handle("/", discovery)
+	var reads atomic.Int32
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		base := "parent"
+		if reads.Add(1) == 1 {
+			base = "main"
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"state": "open",
+			"head":  map[string]any{"sha": "abc123", "ref": "feature-branch"},
+			"base":  map[string]any{"sha": "def456", "ref": base, "repo": map[string]any{"default_branch": "main"}},
+			"user":  map[string]any{"login": "testuser"}, "author_association": "MEMBER",
+		}))
+	})
 }
 
 // applyAdmissionAnswerCases lists every refusal admission answers for a
@@ -56,12 +85,40 @@ func applyAdmissionAnswerCases() []applyAdmissionAnswerCase {
 			comment: "Database Not Configured",
 		},
 		{
-			name:    "a schema request the PR's config fails",
+			name:    "an apply-confirm for a database this deployment does not serve",
+			cfg:     nonAggregateConfig(),
+			store:   &emptyStorage{},
+			serve:   func(*testing.T, *http.ServeMux) {},
+			run:     runApplyConfirmCore("orders"),
+			comment: "Database Not Configured",
+		},
+		{
+			name:    "a database the PR's config declares that this deployment does not serve",
 			cfg:     nonAggregateConfig(),
 			store:   &emptyStorage{},
 			serve:   func(t *testing.T, mux *http.ServeMux) { serveSchemaConfigForDatabase(t, mux, "orders") },
 			run:     runApplyCore(""),
 			comment: "Database Not Configured",
+		},
+		{
+			name: "an environment this deployment does not serve for the PR's database",
+			cfg: actorAuthTestConfig(false, func(cfg *api.ServerConfig) {
+				db := cfg.Databases["orders"]
+				db.Environments = map[string]api.EnvironmentConfig{"production": {DSN: "root@tcp(localhost)/orders"}}
+				cfg.Databases["orders"] = db
+			}),
+			store:   &emptyStorage{},
+			serve:   serveGateDiscovery,
+			run:     runApplyCore(""),
+			comment: "`staging`",
+		},
+		{
+			name:    "an apply-confirm whose PR was retargeted before its checks gate",
+			cfg:     actorAuthTestConfig(false, func(cfg *api.ServerConfig) { cfg.SkipUnrequiredBranches = true }),
+			store:   &emptyStorage{},
+			serve:   serveTargetChangedBeforeConfirmChecks,
+			run:     runApplyConfirmCore(""),
+			comment: "This PR targets `parent`",
 		},
 		{
 			name:  "a PR whose target is excluded",
@@ -92,6 +149,21 @@ func applyAdmissionAnswerCases() []applyAdmissionAnswerCase {
 			comment: "Review Required",
 		},
 		{
+			name: "an apply-confirm without the approval the review gate needs",
+			cfg: reviewGateTestConfig(func(cfg *api.ServerConfig) {
+				db := cfg.Databases["orders"]
+				db.OperatorUsers = []string{"bob"}
+				cfg.Databases["orders"] = db
+			}),
+			store: &emptyStorage{},
+			serve: func(t *testing.T, mux *http.ServeMux) {
+				serveGateDiscovery(t, mux)
+				registerReviewsEndpoint(mux, nil)
+			},
+			run:     runApplyConfirmCore(""),
+			comment: "Review Required",
+		},
+		{
 			name: "a lock another PR holds",
 			cfg:  actorAuthTestConfig(false),
 			store: &actorAuthStorage{locks: &actorAuthLockStore{locks: []*storage.Lock{
@@ -105,7 +177,7 @@ func applyAdmissionAnswerCases() []applyAdmissionAnswerCase {
 				serveGateDiscovery(t, mux)
 				registerCurrentBaseSchema(t, mux)
 			},
-			run:     runApplyConfirmCore,
+			run:     runApplyConfirmCore(""),
 			comment: "**Locked by**: [octocat/hello-world#2]",
 		},
 	}
