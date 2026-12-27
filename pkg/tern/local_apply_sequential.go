@@ -852,6 +852,14 @@ const (
 	// the revert window is not closing and an operator needs to investigate.
 	autoSkipRevertEscalationAfter = 2 * time.Minute
 
+	// timeoutStopEscalationAfter is how long a failing stop of an apply whose
+	// wait for a manual deploy or cutover timed out stays at Warn before the
+	// drive escalates to Error logging and records a timeline event. The engine
+	// normally accepts the stop on the first attempt or after a transient
+	// failure clears within seconds; a failure persisting this long means the
+	// apply is not stopping and an operator needs to investigate.
+	timeoutStopEscalationAfter = 2 * time.Minute
+
 	// maxConsecutiveCutoverFailures is how many consecutive hard cutover
 	// rejections the drive tolerates before settling the apply. The drive is
 	// the sole cutover actor, so an unbounded retry would hold the database's
@@ -891,6 +899,11 @@ type atomicPollState struct {
 	// stateEnteredAt tracks when the current waiting state was entered,
 	// used for timeout enforcement on deferred cutover and revert window.
 	stateEnteredAt time.Time
+
+	// timeoutStop remembers what the drive has already told the operator about
+	// stopping an apply whose wait for a manual deploy or cutover timed out. It
+	// resets whenever the apply's task state changes.
+	timeoutStop timeoutStopState
 
 	// revertSkipped is set once the engine accepts SkipRevert, so the drive
 	// stops re-attempting it and surfaces skipping_revert while the engine

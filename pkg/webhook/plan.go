@@ -588,7 +588,7 @@ func (h *Handler) planForResolvedDatabaseBlocked(ctx context.Context, client *gh
 	// The plan handler is not a durable core, so an authorization evaluation
 	// failure blocks the plan the same as a merit denial (fail closed); the
 	// gate has already logged and posted the distinction.
-	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, authzClient, repo, pr, installationID, requestedBy, databaseName, dbConfig.Type, environment, action.Plan, false)
+	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, authzClient, repo, pr, installationID, requestedBy, databaseName, dbConfig.Type, environment, action.Plan, CommandResult{Action: action.Plan})
 	return authErr != nil || blocked
 }
 
