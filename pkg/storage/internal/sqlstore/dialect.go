@@ -115,6 +115,19 @@ type Dialect interface {
 	// that read those rows without locks must lock the row explicitly. The
 	// joined table may be the table the statement modifies.
 	LeaseTokenFence(joinTable, joinAlias, idColumn, tokenColumn string) string
+	// JoinedStateFence returns a predicate fragment, for use inside a
+	// JoinedUpdate predicate, that passes only while the joined row — reached
+	// through joinAlias over joinTable and identified by its id primary key —
+	// is in one of the states listed by statePlaceholders, the
+	// comma-separated placeholder list of an IN clause the fragment owns. A
+	// transition of the joined row that is in flight when the statement runs
+	// must settle first: the fence waits for it and then tests the committed
+	// state, rather than the state the statement's snapshot holds. Dialects
+	// whose joined statement locks the rows it reads from the joined table need
+	// no more than the state test; dialects that read those rows without locks
+	// must lock the row explicitly. The joined table must not be the table the
+	// statement modifies.
+	JoinedStateFence(joinTable, joinAlias, stateColumn, statePlaceholders string) string
 	// LeaseSourceFence is LeaseTokenFence for the WHERE clause of an
 	// INSERT … SELECT whose source is the lease row, or of a subquery that reads
 	// the lease row inside a statement that writes another table, reached
@@ -359,6 +372,13 @@ func (MySQLDialect) JoinedDelete(targetTable, targetAlias, joinTable, joinAlias,
 // statement modifies.
 func (MySQLDialect) LeaseTokenFence(_, joinAlias, _, tokenColumn string) string {
 	return joinAlias + "." + tokenColumn + " = ?"
+}
+
+// JoinedStateFence renders a plain state test. InnoDB share-locks the rows a
+// multi-table UPDATE reads from the joined table, so a transition of the joined
+// row that is still uncommitted holds the statement until it settles.
+func (MySQLDialect) JoinedStateFence(_, joinAlias, stateColumn, statePlaceholders string) string {
+	return joinAlias + "." + stateColumn + " IN (" + statePlaceholders + ")"
 }
 
 // LeaseSourceFence locks the source row while checking its token. The SELECT
@@ -621,6 +641,25 @@ func (PostgresDialect) JoinedDelete(targetTable, targetAlias, joinTable, joinAli
 // each other; only a steal or the lease heartbeat's own UPDATE waits on them.
 func (PostgresDialect) LeaseTokenFence(joinTable, joinAlias, idColumn, tokenColumn string) string {
 	return correlatedLeaseFence(joinTable, joinAlias, idColumn, tokenColumn, "FOR SHARE")
+}
+
+// JoinedStateFence locks the joined row while testing its state. UPDATE … FROM
+// reads other tables from the MVCC snapshot without locking them, so a plain
+// state test passes against a state a concurrent transition has already
+// replaced but not yet committed. The correlated FOR SHARE subquery row-locks
+// the joined row instead, and under READ COMMITTED a lock wait re-evaluates the
+// subquery's state test against the latest committed row version, so the
+// statement gives the same answer MySQL's row locking does. A share lock is
+// enough for the fence itself, because it only reads the row and the
+// transition it must wait for is an UPDATE of it. A caller that writes the
+// joined row later in the same transaction must take that row's update lock
+// before the fence, as bumpRedispatchAttempt does: two such callers that each
+// hold only the share lock would deadlock upgrading it.
+func (PostgresDialect) JoinedStateFence(joinTable, joinAlias, stateColumn, statePlaceholders string) string {
+	return joinAlias + ".id = (SELECT fence.id" +
+		" FROM " + joinTable + " fence" +
+		" WHERE fence.id = " + joinAlias + ".id" +
+		" AND fence." + stateColumn + " IN (" + statePlaceholders + ") FOR SHARE)"
 }
 
 // LeaseSourceFence renders the same locking fence as LeaseTokenFence: the

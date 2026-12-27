@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -69,6 +70,15 @@ func (s *foldStorage) Checks() storage.CheckStore {
 func newFoldHandler(t *testing.T, cfg *api.ServerConfig, checks storage.CheckStore) (*Handler, *http.ServeMux, *ghclient.InstallationClient) {
 	t.Helper()
 	client, mux := setupGitHubServer(t)
+	h, installClient := newFoldHandlerOnClient(t, cfg, checks, client)
+	return h, mux, installClient
+}
+
+// newFoldHandlerOnClient builds the handler newFoldHandler returns over a
+// GitHub client the test built, so a test can put its own server, such as one
+// that counts requests, in front of the fake GitHub.
+func newFoldHandlerOnClient(t *testing.T, cfg *api.ServerConfig, checks storage.CheckStore, client *gh.Client) (*Handler, *ghclient.InstallationClient) {
+	t.Helper()
 	// Resolve the App slug so a participant Check Run read that finds no run
 	// classifies as a clean "not reported" (retriable, no error) rather than an
 	// ownership-unverifiable read error — letting a test exercise the genuine
@@ -79,7 +89,7 @@ func newFoldHandler(t *testing.T, cfg *api.ServerConfig, checks storage.CheckSto
 		ghClients: ghclient.NewSingleClientSet(defaultAppName, &fakeClientFactory{client: installClient}),
 		logger:    testLogger(),
 	}
-	return h, mux, installClient
+	return h, installClient
 }
 
 // serveHeadSHA registers the PR lookup FetchPullRequest performs, reporting the

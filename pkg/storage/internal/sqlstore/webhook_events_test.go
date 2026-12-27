@@ -187,6 +187,7 @@ func assertCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T, store stor
 	require.NoError(t, events.MarkCommandCommentPosting(ctx, first.ID, first.LeaseToken, storage.WebhookCommandCommentPendingConfirmation))
 	require.NoError(t, events.MarkCommandCommentPosted(ctx, first.ID, first.LeaseToken, 4242))
 	require.NoError(t, events.MarkCommandHandedOver(ctx, first.ID, first.LeaseToken))
+	require.NoError(t, events.RecordCommandAnswer(ctx, first.ID, first.LeaseToken, "the earlier run's answer"))
 	require.NoError(t, events.MarkCompleted(ctx, first.ID, first.LeaseToken))
 
 	_, err = db.ExecContext(ctx, rebind(`UPDATE webhook_events
@@ -202,6 +203,7 @@ func assertCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T, store stor
 	require.NoError(t, err)
 	require.NotNil(t, reopened)
 	assert.Nil(t, reopened.CommandProgress, "the claim reads no plan from before the reopen")
+	assert.Empty(t, reopened.CommandAnswer, "the claim reads no answer from before the reopen")
 	require.ErrorIs(t, events.MarkCommandCommentPosting(ctx, reopened.ID, reopened.LeaseToken, storage.WebhookCommandCommentAutomaticApply), storage.ErrWebhookCommandPlanNotRecorded,
 		"the earlier plan does not let the reopened delivery mark a comment")
 	require.ErrorIs(t, events.MarkCommandCommentPosted(ctx, reopened.ID, reopened.LeaseToken, 5151), storage.ErrWebhookCommandPlanNotRecorded)
@@ -220,6 +222,22 @@ func assertCommandProgressIgnoresAPlanFromBeforeAReopen(t *testing.T, store stor
 	assert.Empty(t, loaded.CommandProgress.CommentKind, "the earlier run's comment kind does not carry over to the fresh plan")
 	assert.Nil(t, loaded.CommandProgress.HandedOverAt, "the earlier run's hand-over does not carry over to the fresh plan")
 	require.NoError(t, events.MarkCommandCommentPosting(ctx, reopened.ID, reopened.LeaseToken, storage.WebhookCommandCommentAutomaticApply))
+
+	// A release that counts reopens but predates the answer columns reopens the
+	// row again inside the same stored second, so received_at does not change.
+	require.NoError(t, events.RecordCommandAnswer(ctx, reopened.ID, reopened.LeaseToken, "the second run's answer"))
+	require.NoError(t, events.MarkCompleted(ctx, reopened.ID, reopened.LeaseToken))
+	_, err = db.ExecContext(ctx, rebind(`UPDATE webhook_events
+		SET state = ?, attempts = 0, reopens = reopens + 1, lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
+			retry_after = NULL, completed_at = NULL, started_at = NULL, quota_wait_noted_at = NULL,
+			`+clearWebhookCommandProgress+`
+		WHERE delivery_id = ?`), storage.WebhookEventPending, deliveryID)
+	require.NoError(t, err)
+	sameSecond, err := events.FindNext(ctx, "driver-c", time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, sameSecond)
+	require.Equal(t, reopened.ReceivedAt, sameSecond.ReceivedAt, "the reopen kept the stored received_at")
+	assert.Empty(t, sameSecond.CommandAnswer, "the claim reads no answer from before a reopen in the same second")
 }
 
 func TestWebhookEventStore_StuckSweepReadsEachRowUnderItsLock(t *testing.T) {

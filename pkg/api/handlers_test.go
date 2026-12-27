@@ -395,6 +395,8 @@ type staticApplyStore struct {
 	err     error
 	// revertSkipped records the apply IDs SetRevertSkipped was called for.
 	revertSkipped []int64
+	// revertSkippedErr fails SetRevertSkipped while set.
+	revertSkippedErr error
 }
 
 // GetInProgress returns the store's applies, as the SQL store returns the
@@ -473,6 +475,9 @@ func (s *finishedAfterReadApplyStore) Update(_ context.Context, apply *storage.A
 	return nil
 }
 func (s *staticApplyStore) SetRevertSkipped(_ context.Context, id int64, _ time.Time) error {
+	if s.revertSkippedErr != nil {
+		return s.revertSkippedErr
+	}
 	s.revertSkipped = append(s.revertSkipped, id)
 	return nil
 }

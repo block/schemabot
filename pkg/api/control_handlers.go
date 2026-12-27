@@ -3955,8 +3955,10 @@ type revertWindowControl struct {
 	// when the data plane answered without a response.
 	callEngine func(ctx context.Context, client tern.Client, ternApplyID, environment string) (*revertWindowEngineResult, error)
 	// recordAccepted runs after the data plane accepts the control and before the
-	// durable request is completed. It is nil when there is nothing to record.
-	recordAccepted func(ctx context.Context, s *Service, apply *storage.Apply)
+	// durable request is completed. It is nil when there is nothing to record. A
+	// failure does not stop the request from completing, because the data plane
+	// has accepted the control and cannot be asked again.
+	recordAccepted func(ctx context.Context, s *Service, apply *storage.Apply) error
 }
 
 // revertWindowEngineResult is the part of a data plane response that revert and
@@ -4014,14 +4016,14 @@ var skipRevertControl = revertWindowControl{
 		}
 		return &revertWindowEngineResult{accepted: resp.Accepted, errorMessage: resp.ErrorMessage}, nil
 	},
-	recordAccepted: func(ctx context.Context, s *Service, apply *storage.Apply) {
-		if apply.Engine == storage.EnginePlanetScale {
-			if err := s.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
-				s.logger.Error("failed to record skip-revert on apply",
-					append(apply.LogAttrs(),
-						"error", err)...)
-			}
+	recordAccepted: func(ctx context.Context, s *Service, apply *storage.Apply) error {
+		if apply.Engine != storage.EnginePlanetScale {
+			return nil
 		}
+		if err := s.storage.Applies().SetRevertSkipped(ctx, apply.ID, time.Now()); err != nil {
+			return fmt.Errorf("record skip-revert on apply %s: %w", apply.ApplyIdentifier, err)
+		}
+		return nil
 	},
 }
 
@@ -4055,22 +4057,8 @@ func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Cl
 		recordMetric("error")
 		return nil, 0, fmt.Errorf("control request store is not available")
 	}
-	if commandID != "" {
-		resp, httpStatus, err := s.repeatedRevertWindowCommandResponse(ctx, controlStore, apply, caller, commandID, control)
-		if err != nil {
-			recordMetric("error")
-			return nil, 0, err
-		}
-		if resp != nil {
-			return resp, httpStatus, nil
-		}
-	}
-	// Both controls are only meaningful while the apply is in its revert window;
-	// gating here keeps a non-revert-window apply from accumulating a
-	// permanently-pending request.
-	if !state.IsState(apply.State, state.Apply.RevertWindow) {
-		recordMetric("rejected")
-		return nil, 0, controlConflictf("schema change is not in its revert window (current state: %s)", apply.State)
+	if resp, httpStatus, err := s.revertWindowControlAlreadyAnswered(ctx, controlStore, apply, caller, commandID, control); err != nil || resp != nil {
+		return resp, httpStatus, err
 	}
 
 	// Revert and skip-revert are mutually exclusive intents: one undoes the
@@ -4139,7 +4127,10 @@ func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Cl
 
 	if result.accepted {
 		if control.recordAccepted != nil {
-			control.recordAccepted(ctx, s, apply)
+			if err := control.recordAccepted(ctx, s, apply); err != nil {
+				s.logger.Error("the data plane accepted "+control.name+" but recording it on the apply failed; the apply owner's drive records it from the completed request",
+					append(apply.LogAttrs(), "error", err)...)
+			}
 		}
 		// The engine accepted the control; the durable request's work is done.
 		if err := controlStore.CompletePending(ctx, apply.ID, control.operation); err != nil {
@@ -4157,6 +4148,54 @@ func (s *Service) executeRevertWindowControl(ctx context.Context, client tern.Cl
 	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
 
 	return &apitypes.ControlResponse{Accepted: result.accepted, ErrorMessage: apply.OperatorFacingMessage(result.errorMessage)}, http.StatusOK, nil
+}
+
+// revertWindowControlAlreadyAnswered answers a revert-window control that needs
+// no new request, or returns a nil response when the control should be
+// recorded and sent. It records the control's metric for every answer it gives.
+//
+// A re-send of commandID is answered first, before the revert window check,
+// since the apply having left its window can be the command's own effect.
+// Outside the window the control is refused. Inside it, a control the engine
+// already accepted is answered as already requested: progress can lag the
+// acceptance, and re-arming the completed request would replace the record of
+// the acceptance with the answer to a repeat the engine may refuse.
+func (s *Service) revertWindowControlAlreadyAnswered(ctx context.Context, controlStore storage.ControlRequestStore, apply *storage.Apply, caller, commandID string, control revertWindowControl) (*apitypes.ControlResponse, int, error) {
+	recordMetric := func(status string) {
+		metrics.RecordControlOperation(ctx, control.metricOperation, apply.Database, apply.Deployment, apply.Environment, status)
+	}
+	if commandID != "" {
+		resp, httpStatus, err := s.repeatedRevertWindowCommandResponse(ctx, controlStore, apply, caller, commandID, control)
+		if err != nil {
+			recordMetric("error")
+			return nil, 0, err
+		}
+		if resp != nil {
+			return resp, httpStatus, nil
+		}
+	}
+	// Both controls are only meaningful while the apply is in its revert window;
+	// gating here keeps a non-revert-window apply from accumulating a
+	// permanently-pending request.
+	if !state.IsState(apply.State, state.Apply.RevertWindow) {
+		recordMetric("rejected")
+		return nil, 0, controlConflictf("schema change is not in its revert window (current state: %s)", apply.State)
+	}
+	existing, err := controlStore.GetByOperation(ctx, apply.ID, control.operation)
+	if err != nil {
+		recordMetric("error")
+		return nil, 0, fmt.Errorf("load %s control request for apply %s: %w", control.name, apply.ApplyIdentifier, err)
+	}
+	if existing == nil || existing.Status != storage.ControlRequestCompleted {
+		return nil, 0, nil
+	}
+	recordMetric("success")
+	s.logger.Info(control.name+" requested again after the engine accepted it; answering as already requested",
+		append(apply.LogAttrs(), "requested_by", caller, "original_requested_by", existing.RequestedBy)...)
+	// The apply owner's drive records an accepted skip the API could not, so
+	// wake it rather than wait for its next poll.
+	s.wakeOperator(apply.ApplyIdentifier, apply.Database, apply.Environment)
+	return &apitypes.ControlResponse{Accepted: true, Status: apitypes.ControlStatusAlreadyRequested}, http.StatusAccepted, nil
 }
 
 // repeatedRevertWindowCommandResponse answers a re-send of the revert-window
