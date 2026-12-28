@@ -22,16 +22,20 @@ import (
 )
 
 // answerRecordingEvents records the answers a command writes on its delivery.
-// recordErr, when set, is returned in place of the write.
+// recordErr, when set, is returned in place of the write. A write on a context
+// that has ended fails, as it would against storage.
 type answerRecordingEvents struct {
 	storage.WebhookEventStore
 	recordErr error
 	recorded  []string
 }
 
-func (s *answerRecordingEvents) RecordCommandAnswer(_ context.Context, _ int64, _ string, answer string) error {
+func (s *answerRecordingEvents) RecordCommandAnswer(ctx context.Context, _ int64, _ string, answer string) error {
 	if s.recordErr != nil {
 		return s.recordErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	s.recorded = append(s.recorded, answer)
 	return nil
