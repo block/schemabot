@@ -287,7 +287,8 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		h.failClosedOnUnstoredRollout(ctx, client, repo, pr, schemaResult.HeadSHA, environment, drift)
 	case headSHA != "":
 		h.settleLeftBehindChecksBeforeFold(ctx, client, repo, pr, headSHA, schemaResult.Database, schemaResult.Type)
-		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
+		h.foldAggregateWithCatchUp(ctx, client, planFold{repo: repo, pr: pr, headSHA: headSHA, path: planFoldPathManualPlan,
+			environment: environment, database: schemaResult.Database})
 	}
 
 	h.writeJSON(w, http.StatusOK, map[string]string{
@@ -371,7 +372,8 @@ func (h *Handler) failClosedOnNamespacePlacement(ctx context.Context, client *gh
 		return
 	}
 	h.settleLeftBehindChecksBeforeFold(ctx, client, repo, pr, headSHA, schemaResult.Database, schemaResult.Type)
-	h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
+	h.foldAggregateWithCatchUp(ctx, client, planFold{repo: repo, pr: pr, headSHA: headSHA, path: planFoldPathNamespacePlacement,
+		environment: environment, database: schemaResult.Database})
 }
 
 // planRefusedBySourcePolicy reports whether server-side source policy refused
@@ -534,7 +536,8 @@ func (h *Handler) recordPlanFailuresAndFold(ctx context.Context, client *ghclien
 	}
 	h.settleLeftBehindChecksBeforeFold(ctx, client, repo, pr, headSHA, schema.Database, schema.Type)
 	if foldSeesEveryFailure {
-		h.updateAggregateCheck(ctx, client, repo, pr, headSHA)
+		h.foldAggregateWithCatchUp(ctx, client, planFold{repo: repo, pr: pr, headSHA: headSHA, path: planFoldPathPlanFailures,
+			environment: strings.Join(planFailedEnvironments, ","), database: schema.Database})
 	} else {
 		h.logger.Error("aggregate not folded: an environment's plan failure is recorded neither on its check row nor as an aggregate block, so a fold could pass without it; the aggregate check keeps its prior state until the check is re-run or a commit is pushed",
 			"repo", repo, "pr", pr, "head_sha", headSHA, "database_type", schema.Type,
