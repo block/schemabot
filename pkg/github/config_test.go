@@ -2018,3 +2018,27 @@ func TestFindConfigByDatabaseNameInRepoReadsOnlyFilesNamedSchemabotYAML(t *testi
 	assert.True(t, notFound.Conclusive())
 	assert.Equal(t, []string{"widgets"}, notFound.AvailableDatabases)
 }
+
+// Lists of unmanaged configs name only the first few, so configs that declare
+// the same database must come out in one order on every delivery, or two
+// deliveries for the same commit would name different directories.
+func TestSortedConfigsBreaksDatabaseTiesBySchemaDir(t *testing.T) {
+	configsByPath := map[string]DiscoveredConfig{
+		"a/schemabot.yaml": {Config: &SchemabotConfig{Database: "orders"}, SchemaDir: "a"},
+	}
+	var want []string
+	for i := range 25 {
+		dir := fmt.Sprintf("regions/r%02d/schema", i)
+		configsByPath[dir+"/schemabot.yaml"] = DiscoveredConfig{Config: &SchemabotConfig{Database: "payments"}, SchemaDir: dir}
+		want = append(want, dir)
+	}
+
+	sorted := sortedConfigs(configsByPath)
+
+	got := make([]string, 0, len(sorted)-1)
+	for _, dc := range sorted[1:] {
+		got = append(got, dc.SchemaDir)
+	}
+	assert.Equal(t, "orders", sorted[0].Config.Database, "the database still decides the order first")
+	assert.Equal(t, want, got)
+}

@@ -82,7 +82,7 @@ func newOutcomeTokenFixture(t *testing.T, cfg *api.ServerConfig, environment str
 
 func (h *Handler) publishOutcomeForTest(t *testing.T, a *storage.Apply) {
 	t.Helper()
-	_, _, published := h.publishApplyAggregate(t.Context(), a, applyCheckLogFields(a, "test outcome publish token"), false)
+	_, _, published, _ := h.publishApplyAggregate(t.Context(), a, applyCheckLogFields(a, "test outcome publish token"), false)
 	require.True(t, published, "the fold ran")
 }
 

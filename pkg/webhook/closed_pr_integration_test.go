@@ -108,7 +108,7 @@ func TestApplyOutcomePublishesWhenPRMergesDuringPublication(t *testing.T) {
 	f.openReadsLeft.Store(1)
 	f.mergeArmed.Store(true)
 
-	_, prInfo, published := f.handler.publishApplyAggregate(t.Context(), f.apply, applyCheckLogFields(f.apply, "merged during publication"), false)
+	_, prInfo, published, _ := f.handler.publishApplyAggregate(t.Context(), f.apply, applyCheckLogFields(f.apply, "merged during publication"), false)
 
 	require.True(t, published)
 	require.NotNil(t, prInfo)

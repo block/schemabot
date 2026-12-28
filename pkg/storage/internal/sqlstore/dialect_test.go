@@ -473,6 +473,21 @@ func TestPostgresDialectLeaseSourceFence(t *testing.T) {
 		PostgresDialect{}.LeaseSourceFence("applies", "a", "id", "lease_token"))
 }
 
+// The state fence consumes exactly the placeholders it is given, in the same
+// order in both renderings. MySQL's joined UPDATE already locks the joined row,
+// so a plain state test suffices; PostgreSQL locks the row through the
+// correlated FOR SHARE subquery.
+func TestMySQLDialectJoinedStateFence(t *testing.T) {
+	assert.Equal(t, "a.state IN (?,?)",
+		MySQLDialect{}.JoinedStateFence("applies", "a", "state", "?,?"))
+}
+
+func TestPostgresDialectJoinedStateFence(t *testing.T) {
+	assert.Equal(t,
+		"a.id = (SELECT fence.id FROM applies fence WHERE fence.id = a.id AND fence.state IN (?,?) FOR SHARE)",
+		PostgresDialect{}.JoinedStateFence("applies", "a", "state", "?,?"))
+}
+
 func TestPostgresDialectLeaseTokenFence(t *testing.T) {
 	assert.Equal(t,
 		"a.id = (SELECT fence.id FROM applies fence WHERE fence.id = a.id AND fence.lease_token = ? FOR SHARE)",
