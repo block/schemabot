@@ -186,6 +186,21 @@ var (
 // dropping, is recorded as the operation's pending release, which the
 // operator retries until the constraint is gone, as it does after a cancel.
 func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, failedTask *storage.Task) {
+	c.releaseFailedApply(ctx, failedApplyRelease{apply: apply, tasks: tasks, failedTask: failedTask, kind: failedRelease})
+}
+
+// failedApplyRelease is one failed task's release of its table's artifacts.
+// kind is the release to run, so a caller can add a check that runs under the
+// hold on the target.
+type failedApplyRelease struct {
+	apply      *storage.Apply
+	tasks      []*storage.Task
+	failedTask *storage.Task
+	kind       artifactRelease
+}
+
+func (c *LocalClient) releaseFailedApply(ctx context.Context, release failedApplyRelease) {
+	apply, tasks, failedTask, kind := release.apply, release.tasks, release.failedTask, release.kind
 	if failedTask == nil || !state.IsState(failedTask.State, state.Task.Failed) {
 		return
 	}
@@ -203,7 +218,7 @@ func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *st
 		// proof is a completed step a resumed drive may not carry. Without the
 		// stored steps the release cannot tell the apply's constraints from the
 		// table's own, so it keeps every one.
-		c.logSkippedArtifactRelease(ctx, apply, failedRelease, err)
+		c.logSkippedArtifactRelease(ctx, apply, kind, err)
 		return
 	}
 	var sameTable []*storage.Task
@@ -212,12 +227,12 @@ func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *st
 			sameTable = append(sameTable, task)
 		}
 	}
-	remaining, err := c.releaseArtifacts(ctx, eng, apply, sameTable, failedRelease)
+	remaining, err := c.releaseArtifacts(ctx, eng, apply, sameTable, kind)
 	if len(remaining) > 0 {
-		c.recordPendingRelease(ctx, apply, taskOperationID(failedTask), failedRelease, remaining, err)
+		c.recordPendingRelease(ctx, apply, taskOperationID(failedTask), kind, remaining, err)
 	}
 	if err != nil {
-		c.logSkippedArtifactRelease(ctx, apply, failedRelease, err)
+		c.logSkippedArtifactRelease(ctx, apply, kind, err)
 	}
 }
 
@@ -938,7 +953,10 @@ func (c *LocalClient) logSkippedArtifactRelease(ctx context.Context, apply *stor
 // skippedArtifactReleaseReason states why a release left artifacts behind, in
 // the terms an operator acts on.
 func skippedArtifactReleaseReason(err error) string {
+	var superseded *releaseSupersededError
 	switch {
+	case errors.As(err, &superseded):
+		return superseded.Error() + ", and it was planned against the table with the constraint on it"
 	case errors.Is(err, storage.ErrActiveApplyExists):
 		return "another schema change is running against the same target and may own the copy"
 	case errors.Is(err, errTaskHistoryUnread):
