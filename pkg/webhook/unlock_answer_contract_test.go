@@ -331,12 +331,12 @@ func TestUnlockCommandCoreAnswerIsRedrivenWhenGitHubRefusesIt(t *testing.T) {
 	}
 }
 
-// The PR holds two locks. The unlock releases orders, whose success comment
-// lands, and keeps payments for a stopped apply, whose refusal GitHub refuses
-// once with a 503. Before the re-drive the stopped apply is cancelled and
-// payments is released elsewhere, so an unlock run again would find no locks
-// and answer No Locks Found below "Unlocked orders". The re-drive instead posts
-// the refusal the first attempt recorded, and touches neither lock.
+// The PR holds two locks. The unlock releases orders and keeps payments for a
+// stopped apply. The success and the refusal are one recorded answer, which
+// GitHub refuses once with a 503. Before the re-drive the stopped apply is
+// cancelled and payments is released elsewhere, so an unlock run again would
+// find no locks and answer No Locks Found. The re-drive instead posts the
+// answer the first attempt recorded, and touches neither lock.
 func TestUnlockCommandCoreReDrivesTheRefusalOfAMixedPassAsRecorded(t *testing.T) {
 	payments := prOwnedOrdersLock()
 	payments.DatabaseName = "payments"
@@ -368,7 +368,7 @@ func TestUnlockCommandCoreReDrivesTheRefusalOfAMixedPassAsRecorded(t *testing.T)
 
 	require.ErrorIs(t, err, errAnswerNotPosted)
 	assert.True(t, retry)
-	assert.Contains(t, requireComment(t, run.comments, "the released lock's success"), "orders")
+	assert.Empty(t, run.comments)
 	assert.Equal(t, []string{"orders"}, run.lockStore.released)
 	run.lockStore.locks = nil
 
@@ -376,10 +376,12 @@ func TestUnlockCommandCoreReDrivesTheRefusalOfAMixedPassAsRecorded(t *testing.T)
 
 	require.NoError(t, err)
 	assert.False(t, retry)
-	body := requireComment(t, run.comments, "the re-driven refusal")
+	body := requireComment(t, run.comments, "the re-driven answer")
+	assert.Contains(t, body, "Lock Released")
+	assert.Contains(t, body, "orders")
 	assert.Contains(t, body, "Apply `apply-456` is stopped and still holds this lock")
 	assert.NotContains(t, body, "No Locks Found")
-	assert.Empty(t, run.comments, "orders' success is not posted again")
+	assert.Empty(t, run.comments, "the success and the refusal are one comment")
 	assert.Equal(t, []string{"orders"}, run.lockStore.released, "the re-drive releases nothing")
 	assert.Equal(t, []string{body}, run.events.recorded)
 }

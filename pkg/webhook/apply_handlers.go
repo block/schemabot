@@ -1221,7 +1221,11 @@ func isUnlockRejection(err error) bool {
 //     the re-drive posts that answer and does not run the unlock again: a
 //     config pushed, an apply settled, or a lock released in between would
 //     otherwise turn the refusal into a release nobody asked for, or into a
-//     different answer.
+//     different answer. The success answer of each released lock is part of
+//     that recorded answer (postUnlockAnswers), since a re-drive no longer
+//     finds the lock it released. When a release fails in a pass that
+//     released other locks, their answers are posted before the retry
+//     (postUnlockAnswersBeforeRetry).
 //   - retry=false, err=nil — a terminal outcome that is the command's answer
 //     (a completed release, a deterministic inference or lookup rejection, no
 //     locks found, an authorization block on the merits, an active apply
@@ -1430,7 +1434,11 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 	// not strand the remaining locks; the collected errors make the delivery
 	// retryable, and a re-drive only sees the locks that are still held.
 	var releaseErrs []error
-	var released, alreadyGone, reacquired, inUse int
+	var alreadyGone, reacquired, inUse int
+	// A released lock is gone from a retried delivery's lookup, so the answer
+	// for it is collected here and posted before the pass ends, never decided
+	// again.
+	var successes []string
 	// The answers that refuse to release a lock wait until the pass is known
 	// not to retry: a retried delivery sees the kept lock again and would
 	// answer it again.
@@ -1483,18 +1491,15 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 			continue
 		}
 
-		released++
-		h.postComment(repo, pr, installationID, templates.RenderUnlockSuccess(
+		successes = append(successes, templates.RenderUnlockSuccess(
 			lock.DatabaseName, "", requestedBy, h.unlockedAppliedChange(ctx, repo, pr, installationID, lock)))
 	}
+	answers := unlockAnswers{repo: repo, pr: pr, installationID: installationID, requestedBy: requestedBy, result: result, successes: successes, refusals: refusals}
 	if len(releaseErrs) > 0 {
-		if len(refusals) > 0 {
-			h.logger.Info("unlock is retrying a failed release; the answer for each kept lock waits for the retry",
-				"repo", repo, "pr", pr, "in_use", inUse)
-		}
-		return true, fmt.Errorf("unlock command release locks %s#%d: %w", repo, pr, errors.Join(releaseErrs...))
+		return h.postUnlockAnswersBeforeRetry(ctx, answers, releaseErrs)
 	}
 	// The answers that follow refuse to release a lock.
+	released := len(successes)
 	if released == 0 && reacquired > 0 {
 		h.logger.Info("unlock released nothing because at least one current lock was acquired again after the command",
 			"repo", repo, "pr", pr, "reacquired", reacquired, "already_gone", alreadyGone)
@@ -1509,19 +1514,8 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 			"repo", repo, "pr", pr, "already_gone", alreadyGone)
 		refusals = append(refusals, templates.RenderLocksAlreadyReleased())
 	}
-	return h.postUnlockRefusals(ctx, repo, pr, installationID, result, refusals)
-}
-
-// postUnlockRefusals answers the locks an unlock's release pass refused to
-// release, if any. The refusals go out as one comment, recorded before it is
-// posted, so a re-drive posts exactly what this pass decided. Deciding again
-// could post a different answer, such as No Locks Found once a kept lock was
-// released elsewhere, below the success comment of a lock this pass released.
-func (h *Handler) postUnlockRefusals(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, refusals []string) (bool, error) {
-	if len(refusals) == 0 {
-		return false, nil
-	}
-	return h.postRecordedAnswer(ctx, repo, pr, installationID, result, strings.Join(refusals, "\n---\n\n"))
+	answers.refusals = refusals
+	return h.postUnlockAnswers(ctx, answers)
 }
 
 // unlockErrorBody renders the comment that answers an unlock the command
