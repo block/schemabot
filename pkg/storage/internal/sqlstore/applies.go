@@ -3904,7 +3904,7 @@ func (s *applyStore) expireRetryable(ctx context.Context, endedOperationStopType
 	if err != nil {
 		return nil, fmt.Errorf("expire retryable applies: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitOwingReleases(ctx, tx, settledTasks{dialect: s.dialect, scopeColumn: "t.apply_id", ids: applyIDs}); err != nil {
 		return nil, fmt.Errorf("commit expire retryable applies: %w", err)
 	}
 	now := time.Now()
@@ -4133,7 +4133,7 @@ func (s *applyStore) expireRetryableOperations(ctx context.Context, limit int) (
 	if err != nil {
 		return nil, fmt.Errorf("expire retryable operations: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitOwingReleases(ctx, tx, settledTasks{dialect: s.dialect, scopeColumn: "t.apply_operation_id", ids: operationIDs}); err != nil {
 		return nil, fmt.Errorf("commit expire retryable operations: %w", err)
 	}
 	now := time.Now()

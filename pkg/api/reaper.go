@@ -357,49 +357,25 @@ func (s *Service) runRetryableExpiryPass(ctx context.Context) {
 	s.expireDegradedRetries(ctx)
 }
 
-// releaseExpiredApplyArtifacts reclaims what an expired apply left on its
-// targets, such as a helper constraint a retryable failure kept for the resume
-// that never came. Each operation is released on the client for its own
-// deployment, as the artifact release retry does, so a deployment's helper is
-// dropped on that deployment's target. An apply with no operations is
-// released on its own deployment. A failure is logged and leaves the apply's
-// expiry as it was.
+// releaseExpiredApplyArtifacts runs the releases an expired apply owes, such
+// as for a helper constraint a retryable failure kept for the resume that never
+// came. The expiry recorded one per operation in the transaction that settled
+// the apply (an apply with no operations has one for itself), so the release
+// survives this instance: it runs here at once, so the summary reads its
+// result, and the artifact release retry pass runs any that this pass could not.
 func (s *Service) releaseExpiredApplyArtifacts(ctx context.Context, apply *storage.Apply) {
-	ops, err := s.storage.ApplyOperations().ListByApply(ctx, apply.ID)
-	if err != nil {
-		s.logger.Error("operator: cannot list an expired apply's operations to release their artifacts; whatever the apply left on its targets stays there",
-			append(apply.LogAttrs(), "error", err)...)
-		return
-	}
-	if len(ops) == 0 {
-		s.releaseExpiredOperationArtifacts(ctx, apply, apply.Deployment, 0)
-		return
-	}
-	for _, op := range ops {
-		s.releaseExpiredOperationArtifacts(ctx, apply, op.Deployment, op.ID)
+	for _, owed := range s.owedReleases(ctx, apply) {
+		s.runOwedRelease(ctx, apply, owed)
 	}
 }
 
-// releaseExpiredOperationArtifacts reclaims what one operation of an expired
-// apply left on deployment's target. Only a client that executes against the
-// target can: with a remote data plane, that plane settles its own apply and
-// releases there.
-func (s *Service) releaseExpiredOperationArtifacts(ctx context.Context, apply *storage.Apply, deployment string, operationID int64) {
-	attrs := append(apply.LogAttrs(), "apply_operation_id", operationID, "operation_deployment", deployment)
-	client, err := s.TernClient(deployment, apply.Environment)
-	if err != nil {
-		s.logger.Warn("operator: cannot resolve the client to release an expired apply's artifacts; whatever the apply left on the target stays there",
-			append(attrs, "error", err)...)
-		return
-	}
-	releaser, ok := client.(tern.ExpiredApplyReleaser)
-	if !ok {
-		s.logger.Debug("operator: the expired apply's client does not execute against the target; its plane releases the artifacts", attrs...)
-		return
-	}
-	if err := releaser.ReleaseExpiredOperationArtifacts(ctx, apply, operationID); err != nil {
-		s.logger.Error("operator: cannot release an expired apply's artifacts; whatever the apply left on the target stays there",
-			append(attrs, "error", err)...)
+// releaseExpiredOperationArtifacts runs the release an expired operation of a
+// degraded rollout owes, as releaseExpiredApplyArtifacts does for an apply.
+func (s *Service) releaseExpiredOperationArtifacts(ctx context.Context, apply *storage.Apply, operationID int64) {
+	for _, owed := range s.owedReleases(ctx, apply) {
+		if owed.ApplyOperationID == operationID {
+			s.runOwedRelease(ctx, apply, owed)
+		}
 	}
 }
 
@@ -410,9 +386,9 @@ func (s *Service) releaseExpiredOperationArtifacts(ctx context.Context, apply *s
 // publishes the terminal summary once its last row settles, as it would had a
 // drive settled that row. So unlike an expired apply, an expired operation
 // gets its log line, its metric, its durable apply log entry, and the release
-// of what it left on its own deployment's target here, and nothing else. No
-// pass selects the row again once it settles, so the release runs now or not
-// at all.
+// of what it left on its own deployment's target here, and nothing else. The
+// expiry recorded that release as owed when it settled the row, so it survives
+// this instance as well.
 func (s *Service) expireDegradedRetries(ctx context.Context) {
 	expired, err := s.storage.Applies().ExpireRetryableOperations(ctx, retryableExpiryBatch)
 
@@ -426,7 +402,7 @@ func (s *Service) expireDegradedRetries(ctx context.Context) {
 				"reason", expiration.Reason)...)
 		metrics.RecordOperatorResumeFailure(ctx, apply.Database, op.Deployment, apply.Environment, string(expiration.Reason))
 		s.logOperationExpiration(ctx, apply, op, expiration.Reason)
-		s.releaseExpiredOperationArtifacts(ctx, apply, op.Deployment, op.ID)
+		s.releaseExpiredOperationArtifacts(ctx, apply, op.ID)
 	}
 
 	s.recordSweepOutcome(ctx, degradedRetryExpirySweep, len(expired), err)
