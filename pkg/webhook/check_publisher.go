@@ -1019,6 +1019,19 @@ func (h *Handler) aggregateOutcome(ctx context.Context, repo string, pr int, hea
 	return contributions, staleCount, stopped, conclusion, status
 }
 
+// ownContributions returns the fold contributions that are the environment's
+// own rows, leaving out the earlier environments' rows it waits on, which its
+// prerequisite notice names instead.
+func ownContributions(contributions []*storage.Check) []*storage.Check {
+	var own []*storage.Check
+	for _, contribution := range contributions {
+		if contribution.BlockingReason != prerequisiteContribution {
+			own = append(own, contribution)
+		}
+	}
+	return own
+}
+
 // guardBlockHoldsAggregate reports whether stored aggregate state carries a
 // PR-level guard block, which keeps a recompute from publishing over it.
 func guardBlockHoldsAggregate(existing *storage.Check) bool {
@@ -1116,19 +1129,14 @@ func (h *Handler) foldAggregateCheckRun(
 	}
 
 	contributions, staleCount, stopped, conclusion, status := h.aggregateOutcome(ctx, repo, pr, headSHA, dbChecks)
-	var ownContributions []*storage.Check
-	for _, contribution := range contributions {
-		if contribution.BlockingReason != prerequisiteContribution {
-			ownContributions = append(ownContributions, contribution)
-		}
-	}
+	own := ownContributions(contributions)
 	render := aggregateRender{
 		HeadSHA:            headSHA,
 		Status:             status,
 		Conclusion:         conclusion,
-		Contributions:      ownContributions,
+		Contributions:      own,
 		Stopped:            stopped,
-		Progress:           h.rolloutProgressForPR(ctx, repo, pr, ownContributions),
+		Progress:           h.rolloutProgressForPR(ctx, repo, pr, own),
 		PrerequisiteNotice: prerequisiteSummary(contributions, h.aggregateCheckNameForRepo(repo), repo, headSHA),
 		Inputs:             renderInputsOf(dbChecks),
 		Tenant:             h.deploymentTenant(),

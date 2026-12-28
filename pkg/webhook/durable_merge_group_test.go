@@ -22,7 +22,7 @@ import (
 func durableMergeGroupEvent() *storage.WebhookEvent {
 	payload := []byte(`{
 		"action": "checks_requested",
-		"merge_group": {"head_sha": "mergesha123"},
+		"merge_group": {"head_sha": "mergesha123", "head_ref": "refs/heads/gh-readonly-queue/main/pr-7-0a1b2c3d"},
 		"repository": {"full_name": "octocat/hello-world"},
 		"installation": {"id": 12345}
 	}`)
@@ -146,7 +146,8 @@ func TestDurableMergeGroupDriverPostsChecks(t *testing.T) {
 		AllowedEnvironments: []string{"production"},
 		Repos:               map[string]api.RepoConfig{"octocat/hello-world": {}},
 	}
-	h := newDurableDriverHandler(t, store, config, &fakeClientFactory{client: installClient})
+	st := &durableWebhookTestStorage{webhookEvents: store, checks: &mergeGroupCheckStore{rows: passingStoredAggregates()}}
+	h := newDurableMergeGroupHandler(t, st, config, &fakeClientFactory{client: installClient})
 
 	h.driveNextDurableWebhook(t.Context(), 0, "test-host/1/webhook-driver-0")
 

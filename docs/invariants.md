@@ -730,7 +730,10 @@ apply must surface as a blocking or absent check, never a passing one. *Breaks i
 merges while its schema state is unknown. *Enforced:* every check-state write and aggregate
 publish path (`pkg/webhook/check_publisher.go`, `pkg/webhook/check_aggregate.go`), and the
 automatic apply, which dispatches only after its pending changes are stored
-(`applyCommandCore` in `pkg/webhook/apply_handlers.go`). These guards apply to the state a
+(`applyCommandCore` in `pkg/webhook/apply_handlers.go`), and the merge-group check, which passes
+only when the queued pull request's stored check state passes and fails closed when that state is
+missing or the group names no pull request (`postMergeGroupChecks` in
+`pkg/webhook/merge_group_gate.go`). These guards apply to the state a
 fold observes; concurrent publication can leave stale success over a later blocker
 ([publication concurrency](check-runs.md#publication-concurrency)).
 
@@ -877,6 +880,9 @@ it (`storeNarrowedApplyCheck` in `pkg/webhook/apply_check_records.go`, `UpsertGu
 blocks it after its apply completed, when the apply completes later, or when someone comments a
 plan on the PR, which settles the row only on a no-op plan and leaves it blocked on any other
 result (`settleRemovedSchemaRows` in `pkg/webhook/removed_schema_plan.go`).
+The same block holds a pull request in a merge queue: its merge-group check folds the stored rows
+and fails while a started apply's row is in progress or blocked
+(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`).
 
 ### MG-7: A completed rollback never shows green
 
@@ -1050,7 +1056,9 @@ read the same discovery an auto-plan uses to pick its databases (`readPRPlanDisc
 when `carryPRSchemaReach` finds the move left every compared path and the PR's merge base as they
 were, checked by `triageMergeGateSiblings` before any re-plan slot
 is assigned or any new deferral is written, and by `refreshPRPlanForTarget` before it re-plans a
-sibling the triage did not read.
+sibling the triage did not read. A pull request the re-plan does block while it waits in a merge
+queue is held there too, because its merge-group check reads the stored state the re-plan wrote
+(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`).
 
 ## Apply state machine (ST)
 
@@ -1312,18 +1320,27 @@ projection builds its children, with `RolloutHeldByResumableChild` (`pkg/state/a
 (`pkg/tern/control_requests.go`, reached from `pkg/api/control_handlers.go` and `pkg/tern/local_control.go`, through `RequestPendingSuperseding` in
 `pkg/storage/internal/sqlstore/control_requests.go`).
 
-### ST-11: An apply whose cutover can never run is ended, not left waiting
+### ST-11: An ended operation's waiting siblings are stopped, not left holding their targets
 
 When an apply holds its operations for a cutover that runs for all of them, and one operation ends
 before it gets there, by failing under a policy that halts the rollout or by waiting on a retry that
 will never come, SchemaBot ends the apply rather than leaving the rest holding their targets until
-the wait times out. It stops the others so each one saves its work, then settles the apply failed
-once nothing drives it, and each stopped operation records the operation it failed for. It does
-this only where a stop pauses the work: where a stop would end the change, the apply waits as
-before. An apply an operator already stopped or cancelled is left to that request.
+the wait times out. It does this only when every operation a stop still has to reach has an ended
+operation on its own deployment and target. Operations already stopped or waiting on a retry are
+not counted, and two targets that each have their own ended operation qualify together. It stops
+those operations so each one saves its work, then settles the apply failed once nothing drives
+it. Each stopped operation records the operation that ended its own deployment and target, or the
+one that ended the apply where its own has none. When an operation a stop still has to reach has
+no ended operation on its deployment and target, SchemaBot stops nothing, and the apply stays open
+until an operator cancels it. It stops operations only where a stop pauses the work: where a stop
+would end the change, the apply waits as before. An apply an operator already stopped or
+cancelled is left to that request.
 *Enforced:* the reaper's ended-operation pass and the stoppable types it passes
-(`runEndedOperationPass`, `endedOperationStoppableDatabaseTypes`, `pkg/api/reaper.go`), its two
-sweeps (`ListAppliesHeldByEndedOperation`, `SettleAppliesStoppedForEndedOperation`,
+(`runEndedOperationPass`, `endedOperationStoppableDatabaseTypes`, `pkg/api/reaper.go`), its list
+sweep, which matches only an apply where every operation a stop still has to reach has an ended
+operation on its own deployment and target (`ListAppliesHeldByEndedOperation`), its settle sweep,
+which takes only an apply carrying SchemaBot's own stop and names each stopped operation's ended
+operation (`SettleAppliesStoppedForEndedOperation`, `failStoppedForMemberFailure`, both in
 `pkg/storage/internal/sqlstore/ended_operation_applies.go`), and retry expiry leaving such an apply
 to the settle (`expireRetryable`, `pkg/storage/internal/sqlstore/applies.go`), pinned on both
 dialects by the storage parity suite (`pkg/storage/storagetest/ended_operation_applies.go`). The
@@ -1656,7 +1673,13 @@ release the elected retry pass claimed, records its outcome only while that
 claim is still the release's, and drops the constraint under the apply-target
 lock (`ClaimNext`, `RecordRetry` and `Settle`,
 `pkg/storage/internal/sqlstore/artifact_releases.go`; `RetryArtifactRelease`,
-`pkg/tern/local_artifact_release_retry.go`).
+`pkg/tern/local_artifact_release_retry.go`); and the release of the constraints
+an expired apply kept for a resume that never came, which the instance that won
+the expiry pass runs after it settles the apply or one deployment of a degraded
+rollout, for each operation on its own deployment's client, under the
+apply-target lock and only while no later apply exists on that deployment
+(`ReleaseExpiredOperationArtifacts`, `pkg/tern/local_expired_artifacts.go`;
+`releaseExpiredApplyArtifacts`, `pkg/api/reaper.go`).
 
 ### OW-11: An apply records only a lock that is held when it is stored
 
