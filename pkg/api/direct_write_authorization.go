@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -414,7 +415,10 @@ func (s *Service) authorizeControlOverride(w http.ResponseWriter, r *http.Reques
 	if result.Allowed {
 		return true
 	}
-	metrics.RecordDirectWriteAuthorization(r.Context(), operation,
+	// The override has its own operation label: the control decision for
+	// the same request was already recorded as allowed under the command's
+	// own name, and one label for both would count the request twice.
+	metrics.RecordDirectWriteAuthorization(r.Context(), operation+"_override",
 		s.config.metricDatabaseAttribute(apply.Database), s.config.metricEnvironmentAttribute(apply.Environment),
 		directWriteMetricStatus(result), result.Reason)
 	subject := ""
@@ -427,15 +431,43 @@ func (s *Service) authorizeControlOverride(w http.ResponseWriter, r *http.Reques
 	return false
 }
 
-// controlOverrideRefusedMessage names the groups that admit a freeze override
-// on a start or cutover, and the command the caller can still run.
-func (s *Service) controlOverrideRefusedMessage(operation string, apply *storage.Apply) string {
-	operatorGroups := "none configured"
-	if dbConfig, ok := s.config.DatabaseConfigs()[apply.Database]; ok && len(trimmedNonEmpty(dbConfig.OperatorGroups)) > 0 {
-		operatorGroups = strings.Join(trimmedNonEmpty(dbConfig.OperatorGroups), ", ")
+// withholdOverrideOffer marks a freeze refusal of a start or cutover sent by a
+// caller who may not give an override reason (AuthorizeControlOverride), so
+// the refusal does not offer an override the next request would be refused
+// for. It returns err unchanged otherwise.
+func (s *Service) withholdOverrideOffer(r *http.Request, apply *storage.Apply, err error) error {
+	refused, ok := errors.AsType[*ChangeGateRefusedError](err)
+	if !ok || apply == nil {
+		return err
 	}
-	return fmt.Sprintf("a freeze override on %s for database %q needs membership in a deployment write group (%s), or in an operator group of the database (%s) that covers environment %q. Run %s without an override, or send it from an identity in one of those groups",
-		operation, apply.Database, strings.Join(s.config.Auth.ForwardAuth.WriteGroups, ", "), operatorGroups, apply.Environment, operation)
+	refused.OverrideNotPermitted = !s.config.AuthorizeControlOverride(auth.UserFromContext(r.Context()), apply.Database, apply.Environment).Allowed
+	return err
+}
+
+// controlOverrideRefusedMessage names the groups that admit a freeze override
+// on a start or cutover, and the command the caller can still run. It names
+// the database's operator groups only when they cover the environment, since
+// joining one elsewhere would not admit the override.
+func (s *Service) controlOverrideRefusedMessage(operation string, apply *storage.Apply) string {
+	groups := fmt.Sprintf("a deployment write group (%s)", strings.Join(s.config.Auth.ForwardAuth.WriteGroups, ", "))
+	if operatorGroups := s.overrideOperatorGroups(apply); len(operatorGroups) > 0 {
+		groups += fmt.Sprintf(", or in an operator group of the database (%s)", strings.Join(operatorGroups, ", "))
+	}
+	return fmt.Sprintf("a freeze override on %s for database %q in environment %q needs membership in %s. Run %s without an override once no freeze blocks it, or send it from an identity in one of those groups",
+		operation, apply.Database, apply.Environment, groups, operation)
+}
+
+// overrideOperatorGroups returns the database's operator groups when the
+// apply's environment is one of the operator environments, and nil otherwise.
+func (s *Service) overrideOperatorGroups(apply *storage.Apply) []string {
+	if !slices.Contains(trimmedNonEmpty(s.config.Auth.ForwardAuth.OperatorEnvironments), apply.Environment) {
+		return nil
+	}
+	dbConfig, ok := s.config.DatabaseConfigs()[apply.Database]
+	if !ok {
+		return nil
+	}
+	return trimmedNonEmpty(dbConfig.OperatorGroups)
 }
 
 // authorizeDirectWriteForStoredPlan resolves the target database from the

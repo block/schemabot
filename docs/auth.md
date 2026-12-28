@@ -896,9 +896,13 @@ A control grant does not carry the freeze override. Under the default `reason`
 override policy, a `start` or `cutover` with `--override` goes past a freeze on
 the caller's own reason, so SchemaBot refuses it with a `403` unless the caller
 is in a write group, or in an operator group of the database with the
-environment in `operator_environments`. Control group members can still run
-`stop`, `start` and `cutover` without an override, and an active freeze refuses
-those as it refuses everyone. To let them override a freeze, add them to a write
+environment in `operator_environments`. An operator group grants the override
+only in those environments. SchemaBot checks this whenever the command carries
+an override, even when no freeze is in effect, so a script that always passes
+`--override` is refused too. Control group members can still run `stop`, and
+`start` and `cutover` without an override. A freeze refuses `start` and
+`cutover` as it refuses everyone, and that refusal does not offer them an
+override they could not use. To let them override a freeze, add them to a write
 group or to the database's `operator_groups`. Under the `approval` policy a
 second person approves the override, so control group members may ask for one.
 

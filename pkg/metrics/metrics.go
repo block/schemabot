@@ -598,6 +598,8 @@ var knownDirectWriteAuthOperations = map[string]bool{
 	"stop":               true,
 	"start":              true,
 	"cutover":            true,
+	"start_override":     true,
+	"cutover_override":   true,
 	"cancel":             true,
 	"release":            true,
 	"revert":             true,

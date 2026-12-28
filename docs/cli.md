@@ -866,7 +866,12 @@ If this change can't wait, run the same command with --override "<reason>".
 
 `--override "<reason>"` on `apply`, `start` and `cutover` overrides the freeze
 for that one change. It needs a verified caller, and the reason is at most 500
-characters. Under the default `freeze.override_policy`, `reason`, the command
+characters. Under the default `freeze.override_policy`, `reason`, `start` and
+`cutover` with `--override` also need a deployment write group, or an operator
+group of the database with the environment in `operator_environments`. A caller
+admitted only through `control_groups` gets a `403` that names those groups,
+even when no freeze is in effect, and a freeze refusal does not offer them
+`--override`. Under the default `freeze.override_policy`, `reason`, the command
 runs at once and SchemaBot records the reason. The reason covers that command
 only: run it again during the freeze and give `--override` again. On a server
 set to `approval`,

@@ -1076,7 +1076,7 @@ func (s *Service) handleCutover(w http.ResponseWriter, r *http.Request) {
 
 	resp, httpStatus, err := s.executeCutoverForApply(r.Context(), client, apply, ternApplyID, req.Caller, override, "")
 	if err != nil {
-		s.writeControlError(w, "cutover", apply, err)
+		s.writeControlError(w, "cutover", apply, s.withholdOverrideOffer(r, apply, err))
 		return
 	}
 	s.writeJSON(w, httpStatus, resp)
@@ -2870,7 +2870,7 @@ func (s *Service) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, httpStatus, err := s.executeStartForApply(r.Context(), client, apply, req.Caller, "", override, time.Time{})
 	if err != nil {
-		s.writeControlError(w, "start", apply, err)
+		s.writeControlError(w, "start", apply, s.withholdOverrideOffer(r, apply, err))
 		return
 	}
 	s.writeJSON(w, httpStatus, resp)

@@ -72,19 +72,74 @@ func TestControlGroupCannotAskForAFreezeOverrideOnStartOrCutover(t *testing.T) {
 	}
 }
 
-// A control group member who gives no override is unchanged: inside a freeze
-// the gate refuses the command as it does for anyone, and the refusal offers
-// the reason that would let it through.
-func TestControlGroupWithoutAnOverrideIsRefusedByTheFreezeAsBefore(t *testing.T) {
-	controller := &auth.User{Subject: "carol", Groups: []string{"oncall"}}
-	_, apply, _ := overrideControlCases()[0].build()
-	svc, _ := controlOverrideService(t, apply)
+// A control group member who gives no override is refused by the freeze as
+// anyone is, and the refusal says they may not override, so it does not send
+// them to a command that is refused too. An operator group member in the
+// environment gets the same refusal with the override still on offer.
+func TestControlGroupWithoutAnOverrideIsRefusedByTheFreezeWithNoOverrideOffered(t *testing.T) {
 	noReason := strings.Replace(overrideControl, `,"override":"fix for incident 42"`, "", 1)
+	for _, tc := range []struct {
+		caller           *auth.User
+		wantNotPermitted bool
+	}{
+		{&auth.User{Subject: "carol", Groups: []string{"oncall"}}, true},
+		{&auth.User{Subject: "bob", Groups: []string{"testdb-team"}}, false},
+	} {
+		t.Run(tc.caller.Subject, func(t *testing.T) {
+			_, apply, _ := overrideControlCases()[0].build()
+			svc, _ := controlOverrideService(t, apply)
 
-	rec := postAs(t, serveRoutes(svc), controller, "/api/start", noReason)
+			rec := postAs(t, serveRoutes(svc), tc.caller, "/api/start", noReason)
 
-	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
-	assert.True(t, decodeGateError(t, rec).OverrideOnReason)
+			require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+			resp := decodeGateError(t, rec)
+			assert.True(t, resp.OverrideOnReason, "the server's policy is unchanged")
+			assert.Equal(t, tc.wantNotPermitted, resp.OverrideNotPermitted)
+		})
+	}
+}
+
+// operator_environments bounds the operator group's override as it bounds its
+// apply. In staging, made not an operator environment here, an operator
+// group member and a caller in both the operator and the control group are
+// refused an override with a 403, nothing is recorded or queued, and the
+// message does not name the operator group, which would not help there. With
+// staging an operator environment again, the caller in both groups is
+// admitted on the same override.
+func TestControlOverrideFollowsTheOperatorEnvironments(t *testing.T) {
+	operator := &auth.User{Subject: "bob", Groups: []string{"testdb-team"}}
+	both := &auth.User{Subject: "dana", Groups: []string{"testdb-team", "oncall"}}
+	for _, tc := range overrideControlCases()[:2] {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, caller := range []*auth.User{operator, both} {
+				_, apply, _ := tc.build()
+				svc, store := controlOverrideService(t, apply)
+				svc.config.Auth.ForwardAuth.OperatorEnvironments = []string{"production"}
+
+				rec := postAs(t, serveRoutes(svc), caller, tc.path, overrideControl)
+
+				if caller == operator {
+					// Without a control grant the operator group member is
+					// refused the command itself in staging.
+					require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+				} else {
+					require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+					assert.Contains(t, rec.Body.String(), `in environment \"staging\" needs membership in a deployment write group (schema-admins).`)
+					assert.NotContains(t, rec.Body.String(), "testdb-team", "an operator group does not admit an override outside its environments")
+				}
+				assert.Zero(t, store.count(), caller.Subject+": a refused override must not be recorded")
+				pending, err := svc.storage.ControlRequests().GetPending(t.Context(), apply.ID, tc.operation)
+				require.NoError(t, err)
+				assert.Nil(t, pending, caller.Subject+": a refused command must not be queued")
+			}
+
+			_, apply, _ := tc.build()
+			svc, store := controlOverrideService(t, apply)
+			rec := postAs(t, serveRoutes(svc), both, tc.path, overrideControl)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.Equal(t, 1, store.count(), "in staging the operator group admits the override")
+		})
+	}
 }
 
 // With no freeze in effect, a control group member stops being a special case:

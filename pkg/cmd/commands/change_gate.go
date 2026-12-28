@@ -29,12 +29,13 @@ func reportChangeGate(err error, environment, operation string, overrideAsked, q
 	switch {
 	case apiErr.Status == http.StatusConflict && apiErr.ErrorCode == apitypes.ErrCodeChangeGateRefused:
 		data := templates.ChangeGateRefusedData{
-			Environment:     environment,
-			Operation:       operation,
-			Blockers:        apiErr.Blockers,
-			OverrideRequest: apiErr.OverrideRequest,
-			OverrideAsked:   overrideAsked,
-			Message:         apiErr.Message,
+			Environment:          environment,
+			Operation:            operation,
+			Blockers:             apiErr.Blockers,
+			OverrideRequest:      apiErr.OverrideRequest,
+			OverrideAsked:        overrideAsked,
+			Message:              apiErr.Message,
+			OverrideNotPermitted: apiErr.OverrideNotPermitted,
 		}
 		if quiet {
 			return &refusalError{text: oneLine(templates.ChangeGateRefusedText(data)), cause: err}

@@ -269,8 +269,9 @@ verified caller: a request through a port-forward or another unverified lane is
 refused, because nobody could tell who asked. Under the default `reason` policy,
 a CLI or API `start` or `cutover` with `--override` also needs a write group, or
 an operator group in that environment. A caller admitted only through a
-database's `control_groups` gets a `403` and runs the command with no override,
-as [Per-database control](configuration.md#per-database-control-forward-auth)
+database's `control_groups` gets a `403` for the override, even when no freeze
+is in effect. During a freeze the refusal does not offer them `--override`, and
+the command runs once the freeze ends or is lifted, as [Per-database control](configuration.md#per-database-control-forward-auth)
 describes.
 
 ### From a pull request

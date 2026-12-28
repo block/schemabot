@@ -332,6 +332,10 @@ type ChangeGateRefusedData struct {
 	// caller whose own request cannot carry --override: the watch TUI's keys
 	// send none. Empty when the operator ran a command they can rerun with it.
 	OverrideCommand string
+	// OverrideNotPermitted says the caller may not give an override reason
+	// on this start or cutover, so the refusal offers none: a repeat with
+	// --override would be refused too.
+	OverrideNotPermitted bool
 }
 
 // ChangeGateRefusedText is the refusal as lines, so a caller that cannot print
@@ -362,6 +366,13 @@ func ChangeGateRefusedText(d ChangeGateRefusedData) []string {
 	case d.Operation == "rollback":
 		// rollback has no --override; only the freezes ending lets it run.
 		lines = append(lines, "Run the rollback again once these freezes end or are lifted.")
+	case !d.OverrideAsked && d.OverrideNotPermitted:
+		env := ui.TerminalSafeLine(d.Environment)
+		lines = append(lines, fmt.Sprintf("Overriding a freeze in %s needs a deployment write group, or an operator group of the database that covers %s.", env, env))
+		if d.OverrideCommand == "" {
+			// The watch TUI adds its own line on how to try again.
+			lines = append(lines, "Run the same command again once these freezes end or are lifted.")
+		}
 	case !d.OverrideAsked && d.OverrideCommand != "":
 		// The command gets a line of its own so a narrow watch, which cuts
 		// wide lines rather than wrapping them, still shows it whole.

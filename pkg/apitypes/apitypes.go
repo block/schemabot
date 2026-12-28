@@ -242,6 +242,12 @@ type ErrorResponse struct {
 	// server that predates the policy omits it, and always asks an approver.
 	OverrideOnReason bool `json:"override_on_reason,omitempty"`
 
+	// OverrideNotPermitted says the caller of a change_gate_refused start or
+	// cutover may not give an override reason, so the command repeated with
+	// --override is refused too: only the freeze ending lets it run. A server
+	// that predates it omits it.
+	OverrideNotPermitted bool `json:"override_not_permitted,omitempty"`
+
 	// LockHolder is the apply that kept a lock_in_use lock release from
 	// releasing the lock.
 	LockHolder *LockHolder `json:"lock_holder,omitempty"`
