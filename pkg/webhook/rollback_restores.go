@@ -42,8 +42,10 @@ var errRollbackRestoreCheckMissing = errors.New("the open pull request has no st
 const msgRollbackRestoreCheckMissing = "This pull request has no check recorded for %s in %s, so the rollback could not block it before restoring tables. The rollback did not start and nothing was restored. Plan this pull request again to record its check, then confirm the rollback again."
 
 // rollbackRestoreRefusals are the reasons the check cannot be blocked before
-// the restores that hold on every re-drive, so the confirm stops without a
-// retry and tells the operator what to do instead.
+// the restores, so the confirm stops and tells the operator what to do instead.
+// A missing check row stops being missing once the PR is planned again, so the
+// refusal is recorded and a re-drive posts it rather than restoring tables
+// for a confirm SchemaBot refused (AV-7).
 var rollbackRestoreRefusals = []struct {
 	err     error
 	log     string
@@ -104,7 +106,7 @@ func (h *Handler) gateRollbackRestoresOnCheck(ctx context.Context, confirm rollb
 			continue
 		}
 		h.logger.Warn(refusal.log, attrs...)
-		retry, err = h.postTerminalAnswer(confirm.repo, confirm.pr, confirm.installationID, result,
+		retry, err = h.postRecordedAnswer(ctx, confirm.repo, confirm.pr, confirm.installationID, result,
 			h.commandErrorBody(action.RollbackConfirm, confirm.environment, confirm.requestedBy, refusal.comment(confirm)))
 		return true, retry, err
 	}
