@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -45,7 +46,16 @@ func (s *executeApplyAnswerStorage) Locks() storage.LockStore { return s.locks }
 var executeApplyAnswerSites = map[string]struct {
 	prepare func(mux *http.ServeMux, cfg *api.ServerConfig) (afterBuild func(*Handler))
 	comment string
+	// planErr, when set, is how every plan the schema change service is asked
+	// for fails.
+	planErr error
 }{
+	// The re-plan fails with an error no retry clears.
+	"the re-plan fails": {
+		prepare: func(*http.ServeMux, *api.ServerConfig) func(*Handler) { return func(*Handler) {} },
+		comment: "SchemaBot could not complete the command",
+		planErr: errors.New("the plan cannot be made"),
+	},
 	// The re-plan succeeds, then the final read of the PR fails.
 	"the PR cannot be read": {
 		prepare: func(mux *http.ServeMux, _ *api.ServerConfig) func(*Handler) {
@@ -92,7 +102,12 @@ func newExecuteApplyAnswerRun(t *testing.T, site string, failures int, listenOnl
 	mux := http.NewServeMux()
 	server := httptest.NewServer(defaultOpenPullRequest(mux))
 	t.Cleanup(server.Close)
-	afterBuild := executeApplyAnswerSites[site].prepare(mux, cfg)
+	siteCase := executeApplyAnswerSites[site]
+	afterBuild := siteCase.prepare(mux, cfg)
+	planClient := &flakyPlanTernClient{}
+	if siteCase.planErr != nil {
+		planClient = &flakyPlanTernClient{failPlans: math.MaxInt, planErr: siteCase.planErr}
+	}
 	run := &executeApplyAnswerRun{posts: &atomic.Int32{}, comments: make(chan string, 4)}
 	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments",
 		failingCommentPoster(t, run.comments, run.posts, http.StatusServiceUnavailable, failures))
@@ -104,7 +119,7 @@ func newExecuteApplyAnswerRun(t *testing.T, site string, failures int, listenOnl
 	run.client = ghclient.NewInstallationClient(newGitHubClient(t, opts...), testLogger())
 	store := &executeApplyAnswerStorage{locks: &actorAuthLockStore{}}
 	run.h = actorAuthStorageTestHandler(cfg, store, run.client)
-	run.h.service = api.New(store, cfg, map[string]tern.Client{"remote/staging": &flakyPlanTernClient{}}, testLogger())
+	run.h.service = api.New(store, cfg, map[string]tern.Client{"remote/staging": planClient}, testLogger())
 	afterBuild(run.h)
 	return run
 }

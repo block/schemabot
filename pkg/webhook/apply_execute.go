@@ -157,7 +157,7 @@ func (h *Handler) executeApply(
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		h.restoreApplyLock(releaseCtx, pin, "re-plan failed before the apply ran")
-		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, dbType, err)
+		retry, answerErr = answers.comment(h.planCommandErrorBody(environment, requestedBy, dbType, err))
 		return
 	}
 
@@ -283,9 +283,11 @@ func (h *Handler) executeApply(
 	}
 
 	primaryTargetConverged := !planResp.HasChanges()
+	pendingWork := rolloutRefusal{repo: repo, pr: pr, schemaResult: schemaResult, planResp: planResp, environment: environment,
+		actionName: answers.command, outcome: rollout, primaryTargetConverged: primaryTargetConverged}
 	refuseRollout := func(reason string) {
 		h.restoreApplyLock(ctx, pin, reason)
-		h.refusePendingRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged)
+		retry, answerErr = h.refuseRollout(ctx, client, answers, pendingWork, h.pendingRolloutRefusalMessage(pendingWork))
 	}
 	decision := rolloutDecision(rollout, rolloutPreview, planResp)
 	runsMemberWork := decision == api.RolloutRunsEveryTarget
@@ -324,7 +326,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", refusal.String())
 			h.restoreApplyLock(ctx, pin, "the other targets' work cannot run from this apply")
-			h.refuseRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged, memberWorkRefusalMessage(refusal))
+			retry, answerErr = h.refuseRollout(ctx, client, answers, pendingWork, memberWorkRefusalMessage(refusal))
 			return
 		}
 		// A primary plan the engine now blocks cannot run from any
@@ -378,7 +380,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
 			h.restoreApplyLock(ctx, pin, reason)
-			h.refuseRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged, unconfirmedWorkMessage(rollout.work, reason))
+			retry, answerErr = h.refuseRollout(ctx, client, answers, pendingWork, unconfirmedWorkMessage(rollout.work, reason))
 			return
 		}
 		confirmedMemberWork = true
@@ -539,6 +541,7 @@ func (h *Handler) executeApply(
 				h.logger.Error("failed to post the comment disclosing the newly-direct changes, so the pending confirmation was not moved",
 					"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 					"environment", environment, "plan_id", planResp.PlanID, "error", err)
+				retry, answerErr = answers.downgradeFailed(err)
 				return
 			}
 			h.moveConfirmationToShownReplan(ctx, repo, pr, installationID, database, dbType, environment, actionName, requestedBy,
@@ -576,6 +579,7 @@ func (h *Handler) executeApply(
 			h.logger.Error("failed to post the comment disclosing the discard, so no consent was recorded",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 				"environment", environment, "plan_id", planResp.PlanID, "error", err)
+			retry, answerErr = answers.downgradeFailed(err)
 			return
 		}
 		if err := h.repinPendingConfirmation(ctx, repo, pr, database, dbType, environment, actionName, expectedPendingPlanID, planResp.PlanID, discarding); err != nil {
@@ -1044,6 +1048,39 @@ func (a applyAnswerer) comment(body string) (retry bool, err error) {
 	return retry, nil
 }
 
+// downgradeFailed is the disposition of a stop-for-confirmation comment that
+// postAutoConfirmDowngrade could not post. The caller stops without moving the
+// pin, so a re-run of an apply-confirm reaches the same stop and posts the
+// comment again. An error that is not a post GitHub may clear, or a command
+// that is not re-run, ends the command, as it always has.
+func (a applyAnswerer) downgradeFailed(err error) (retry bool, answerErr error) {
+	if !a.rerun || !errors.Is(err, errAnswerNotPosted) {
+		return false, nil
+	}
+	a.h.logger.Warn("the comment asking for confirmation was not posted and will be posted again when the delivery is re-driven",
+		"repo", a.repo, "pr", a.pr, "command", a.command, "environment", a.environment,
+		"delivery_id", a.result.DeliveryID, "error", err)
+	return true, fmt.Errorf("%s %s#%d environment %s: %w", a.command, a.repo, a.pr, a.environment, err)
+}
+
+// retryableAnswerPostError wraps a failed post of an answer with
+// errAnswerNotPosted when the delivery is durable and GitHub may take the post
+// on a later attempt (see postTerminalAnswer). It is for an answer the caller
+// must also know did not land, because it moves state only once the answer
+// has: a nil error means the answer landed.
+func retryableAnswerPostError(result CommandResult, postErr error) error {
+	if postErr == nil {
+		return nil
+	}
+	if !result.SuppressRetryComments {
+		return postErr
+	}
+	if !answerPostMayClear(postErr) {
+		return postErr
+	}
+	return fmt.Errorf("%w: %w", errAnswerNotPosted, postErr)
+}
+
 // unverifiedMemberWorkMessage tells the operator that nothing ran because
 // SchemaBot could not verify the named plans, and how to recover from the
 // state the rejection left: an automatic apply releases its lock unless the
@@ -1325,7 +1362,7 @@ func (h *Handler) postAutoConfirmDowngrade(
 	commentData.DeploymentDrift = rolloutPreview
 	body := templates.RenderPlanComment(commentData)
 	if delivery == nil {
-		return h.postCommentReportingError(repo, pr, installationID, body)
+		return retryableAnswerPostError(result, h.postCommentReportingError(repo, pr, installationID, body))
 	}
 	if err := h.recordDowngradedConfirmation(ctx, repo, pr, delivery, postedPlanID, planResp.PlanID); err != nil {
 		// The PR shows the comment announcing this apply, and the delivery

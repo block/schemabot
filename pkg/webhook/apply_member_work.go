@@ -88,7 +88,31 @@ func undisclosedDiscards(discarding, disclosed []storage.DisclosedCopy) int {
 // The apply does not run, and the check records what is pending so the PR
 // cannot merge as if every target were up to date (MG-12).
 func (h *Handler) refusePendingRollout(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, requestedBy string, actionName string, outcome reviewDriftOutcome, primaryTargetConverged bool) {
-	h.refuseRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, outcome, primaryTargetConverged, pendingRolloutMessage(outcome, primaryTargetConverged, h.primaryTargetName(outcome.work, planResp, schemaResult.Database, environment)))
+	refusal := rolloutRefusal{repo: repo, pr: pr, schemaResult: schemaResult, planResp: planResp, environment: environment,
+		actionName: actionName, outcome: outcome, primaryTargetConverged: primaryTargetConverged}
+	h.recordRolloutRefusal(ctx, client, refusal)
+	h.postRolloutRefusal(repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, outcome, primaryTargetConverged,
+		h.pendingRolloutRefusalMessage(refusal))
+}
+
+// rolloutRefusal is what an apply refused for the rollout's pending work is
+// recorded and logged against.
+type rolloutRefusal struct {
+	repo                   string
+	pr                     int
+	schemaResult           *ghclient.SchemaRequestResult
+	planResp               *apitypes.PlanResponse
+	environment            string
+	actionName             string
+	outcome                reviewDriftOutcome
+	primaryTargetConverged bool
+}
+
+// pendingRolloutRefusalMessage is what a refusal for the rollout's pending work
+// tells the operator.
+func (h *Handler) pendingRolloutRefusalMessage(refusal rolloutRefusal) string {
+	return pendingRolloutMessage(refusal.outcome, refusal.primaryTargetConverged,
+		h.primaryTargetName(refusal.outcome.work, refusal.planResp, refusal.schemaResult.Database, refusal.environment))
 }
 
 // primaryTargetName names the target the apply's own plan was planned against
@@ -126,27 +150,45 @@ func qualifiedTargetName(member routing.ExecutionTarget) string {
 }
 
 // refuseRollout refuses an apply that cannot run what the rollout has pending,
-// recording what is pending on the check before posting message.
-func (h *Handler) refuseRollout(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, requestedBy string, actionName string, outcome reviewDriftOutcome, primaryTargetConverged bool, message string) {
-	if err := h.recordPendingRollout(ctx, client, repo, pr, schemaResult, planResp, environment, outcome); err != nil {
+// recording what is pending on the check before answering with message. It
+// returns the disposition of the answer for the command core to hand its
+// caller (see applyAnswerer).
+func (h *Handler) refuseRollout(ctx context.Context, client *ghclient.InstallationClient, answers applyAnswerer, refusal rolloutRefusal, message string) (retry bool, answerErr error) {
+	h.recordRolloutRefusal(ctx, client, refusal)
+	h.logRolloutRefusal(refusal, message)
+	return answers.commandError(message)
+}
+
+// recordRolloutRefusal records what the rollout has pending on the check, so
+// the PR cannot merge as if every target were up to date (MG-12). A record that
+// cannot be stored is logged: the refusal is still answered.
+func (h *Handler) recordRolloutRefusal(ctx context.Context, client *ghclient.InstallationClient, refusal rolloutRefusal) {
+	if err := h.recordPendingRollout(ctx, client, refusal.repo, refusal.pr, refusal.schemaResult, refusal.planResp, refusal.environment, refusal.outcome); err != nil {
 		h.logger.Error("failed to record the pending rollout on the check; published a failing aggregate from the rollout round instead",
-			"repo", repo, "pr", pr, "head_sha", schemaResult.HeadSHA, "database", schemaResult.Database, "database_type", schemaResult.Type,
-			"environment", environment, "action", actionName, "primary_target_converged", primaryTargetConverged, "error", err)
+			"repo", refusal.repo, "pr", refusal.pr, "head_sha", refusal.schemaResult.HeadSHA, "database", refusal.schemaResult.Database,
+			"database_type", refusal.schemaResult.Type, "environment", refusal.environment, "action", refusal.actionName,
+			"primary_target_converged", refusal.primaryTargetConverged, "error", err)
 	}
-	h.postRolloutRefusal(repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, outcome, primaryTargetConverged, message)
 }
 
 // postRolloutRefusal tells the operator why an apply that cannot run what the
 // rollout has pending did not run. The caller has already recorded the pending
 // rollout on the check.
 func (h *Handler) postRolloutRefusal(repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, requestedBy string, actionName string, outcome reviewDriftOutcome, primaryTargetConverged bool, message string) {
-	h.logger.Info("apply refused: the rollout has work this apply cannot run",
-		"repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type,
-		"environment", environment, "action", actionName, "plan_id", planResp.PlanID,
-		"primary_target_converged", primaryTargetConverged,
-		"drift_blocked", outcome.blocks(), "targets_pending", outcome.work.pending, "targets", outcome.work.members,
-		"pending_targets", outcome.work.names, "refusal", message)
+	h.logRolloutRefusal(rolloutRefusal{repo: repo, pr: pr, schemaResult: schemaResult, planResp: planResp, environment: environment,
+		actionName: actionName, outcome: outcome, primaryTargetConverged: primaryTargetConverged}, message)
 	h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, message)
+}
+
+// logRolloutRefusal logs that an apply that cannot run what the rollout has
+// pending is refused.
+func (h *Handler) logRolloutRefusal(refusal rolloutRefusal, message string) {
+	h.logger.Info("apply refused: the rollout has work this apply cannot run",
+		"repo", refusal.repo, "pr", refusal.pr, "database", refusal.schemaResult.Database, "database_type", refusal.schemaResult.Type,
+		"environment", refusal.environment, "action", refusal.actionName, "plan_id", refusal.planResp.PlanID,
+		"primary_target_converged", refusal.primaryTargetConverged,
+		"drift_blocked", refusal.outcome.blocks(), "targets_pending", refusal.outcome.work.pending, "targets", refusal.outcome.work.members,
+		"pending_targets", refusal.outcome.work.names, "refusal", message)
 }
 
 // recordPendingRollout stores the check record for a rollout with work pending
