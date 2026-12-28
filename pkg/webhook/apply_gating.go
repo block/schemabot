@@ -201,8 +201,11 @@ func (h *Handler) answerForkPRApply(ctx context.Context, cmd applyGateCommand, p
 // suppressRetryComments silences the verification-failure comment on durable
 // attempts, where the driver retries and posts the single terminal answer
 // instead; the merged refusal always comments because it is the command's
-// answer. When this PR still holds the database lock, the refusal also names
-// unlock as the way to release it (see mergedPRRollbackLockHint).
+// answer. When a durable attempt cannot post that refusal, the gate returns
+// blocked with an error wrapping errAnswerNotPosted, so the driver posts it
+// again (see answerGateRefusal). When this PR still holds the database lock,
+// the refusal also names unlock as the way to release it (see
+// mergedPRRollbackLockHint).
 //
 // Like enforcePRReadyToApply, this is a safety re-check that bypasses the
 // request-scoped PR-info cache, so a merge landing between discovery and this
@@ -230,8 +233,26 @@ func (h *Handler) enforceRollbackPRNotMerged(ctx context.Context, client *ghclie
 	}
 	h.logger.Info("rollback command rejected: PR is merged",
 		"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy)
-	h.postComment(repo, pr, installationID, templates.RenderRollbackBlockedMergedPR(environment, requestedBy, database, h.deploymentTenant(), h.mergedPRRollbackLockHint(ctx, repo, pr, environment, database, dbType, commandName)))
-	return true, nil
+	cmd := applyGateCommand{repo: repo, pr: pr, installationID: installationID, name: commandName, environment: environment, database: database, requestedBy: requestedBy}
+	body := templates.RenderRollbackBlockedMergedPR(environment, requestedBy, database, h.deploymentTenant(), h.mergedPRRollbackLockHint(ctx, repo, pr, environment, database, dbType, commandName))
+	return true, h.answerGateRefusal(cmd, suppressRetryComments, body)
+}
+
+// answerGateRefusal posts the comment that refuses a command at a gate that
+// reads current state on every attempt, and returns the error a durable driver
+// needs to retry the post. A PR never becomes unmerged, and a check that has
+// not passed yet is what the refusal asks the author to wait for, so a
+// re-drive that decides again can only answer with what is true by then. That
+// is why the answer is not recorded on the delivery first, as the refusals
+// that depend on the author's own changes are (postRecordedAnswer). The
+// returned error wraps errAnswerNotPosted when a durable attempt could not post
+// the refusal and a later attempt may, and is nil otherwise (AV-7).
+func (h *Handler) answerGateRefusal(cmd applyGateCommand, suppressRetryComments bool, body string) error {
+	result := CommandResult{Action: cmd.name, Environment: cmd.environment, SuppressRetryComments: suppressRetryComments}
+	if _, err := h.postTerminalAnswer(cmd.repo, cmd.pr, cmd.installationID, result, body); err != nil {
+		return fmt.Errorf("answer the gate refusal on %s#%d in %s: %w", cmd.repo, cmd.pr, cmd.environment, err)
+	}
+	return nil
 }
 
 // mergedPRRollbackLockHint reports whether the merged-PR refusal should tell
@@ -298,7 +319,10 @@ func isAggregateCheckName(name, aggregateBase string) bool {
 // evaluate its inputs, so the outcome is not the command's answer and a
 // durable driver may re-drive it. suppressRetryComments silences the
 // read-failure comment on durable attempts, where the driver retries and
-// posts the single terminal answer instead; merit blocks always comment.
+// posts the single terminal answer instead; merit blocks always comment. A
+// merit block that a durable attempt could not post is blocked with an error
+// wrapping errAnswerNotPosted, so the caller returns it as retryable whatever
+// blocked says, and the re-drive reads the checks again (see answerGateRefusal).
 func (h *Handler) enforcePassingChecks(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, headSHA, environment string, suppressRetryComments bool) (blocked bool, err error) {
 	config := h.service.Config()
 	if !config.ShouldRequirePassingChecks() {
@@ -343,15 +367,15 @@ func (h *Handler) enforcePassingChecks(ctx context.Context, client *ghclient.Ins
 
 	checks := prChecksOf(statuses)
 	verdict := config.JudgePRChecks(checks)
+	cmd := applyGateCommand{repo: repo, pr: pr, installationID: installationID, environment: environment}
 	h.flagUntrustedAggregateNamedChecks(ctx, checks, config, verdict.Narrowed, repo, pr, headSHA, environment)
 
 	if len(verdict.Failing) > 0 {
 		h.logger.Info("apply blocked by non-passing PR checks",
 			"repo", repo, "pr", pr, "environment", environment,
 			"not_passing_count", len(verdict.Failing))
-		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByNonPassingChecks(environment, blockingChecks(verdict.Failing, func(c api.PRCheck) string { return c.Conclusion })))
-		return true, nil
+		body := templates.RenderApplyBlockedByNonPassingChecks(environment, blockingChecks(verdict.Failing, func(c api.PRCheck) string { return c.Conclusion }))
+		return true, h.answerGateRefusal(cmd, suppressRetryComments, body)
 	}
 
 	if len(verdict.Unfinished) > 0 || len(verdict.NotReported) > 0 {
@@ -360,11 +384,10 @@ func (h *Handler) enforcePassingChecks(ctx context.Context, client *ghclient.Ins
 			"in_progress_count", len(verdict.Unfinished),
 			"missing_required_count", len(verdict.NotReported),
 			"missing_required_checks", verdict.NotReported)
-		h.postComment(repo, pr, installationID,
-			templates.RenderApplyBlockedByInProgressChecks(environment,
-				blockingChecks(verdict.Unfinished, func(c api.PRCheck) string { return c.Status }),
-				notReportedChecks(verdict.NotReported)))
-		return true, nil
+		body := templates.RenderApplyBlockedByInProgressChecks(environment,
+			blockingChecks(verdict.Unfinished, func(c api.PRCheck) string { return c.Status }),
+			notReportedChecks(verdict.NotReported))
+		return true, h.answerGateRefusal(cmd, suppressRetryComments, body)
 	}
 
 	return false, nil
