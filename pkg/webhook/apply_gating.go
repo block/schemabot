@@ -11,39 +11,6 @@ import (
 	"github.com/block/schemabot/pkg/webhook/templates"
 )
 
-// enforcePRReadyToApply refuses an apply-family command when GitHub reports
-// the PR closed, merged or not, or a draft (api.PullRequest.NotReadyToApply).
-// A closed PR's close-time lock cleanup has already run, so a lock the apply
-// took would be orphaned until a manual unlock. The refusal tells a merged PR
-// from an abandoned one, so its recovery guidance is actually possible (a
-// merged PR cannot be reopened); a draft's author marks it ready and runs the
-// command again. Rollback and unlock stay available on PRs closed without
-// merging: they are the recovery paths for an apply that ran while the PR was
-// open. Rollback is refused on a merged PR (see enforceRollbackPRNotMerged),
-// and unlock stays available there so a lock the merge left behind can still
-// be released.
-//
-// A PR fetch failure stops the command (fail closed) and is returned as an
-// error, not a block: the PR state could not be verified, so the outcome is
-// not the command's answer and a durable driver may re-drive it. blocked is
-// true only for a PR verified closed or draft. suppressRetryComments silences the
-// evaluation-failure comment on durable attempts, where the driver retries
-// and posts the single terminal answer instead; merit blocks always comment
-// because they are the command's answer.
-//
-// This is a safety re-check, so it bypasses the request-scoped PR-info cache:
-// discovery earlier in the same delivery may have cached the PR as open, and a
-// close, or a conversion to draft, landing between discovery and this gate
-// must still block the apply.
-func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
-	cmd := applyGateCommand{repo: repo, pr: pr, installationID: installationID, name: commandName, environment: environment, requestedBy: requestedBy}
-	prInfo, err := h.fetchPRForReadyGate(ctx, client, cmd, suppressRetryComments)
-	if err != nil {
-		return false, err
-	}
-	return h.refusePRNotReadyToApply(repo, pr, installationID, prInfo, commandName, environment, requestedBy), nil
-}
-
 // applyGateCommand identifies the apply-family command the gates answer: the PR
 // it comes from, who ran it, and what it targets.
 type applyGateCommand struct {
@@ -57,8 +24,29 @@ type applyGateCommand struct {
 }
 
 // fetchPRForReadyGate reads the PR fresh from GitHub for the ready-to-apply
-// gate. A failed read stops the command (fail closed) and is returned as an
-// error; unless a durable driver will retry it, the commenter is told to retry.
+// gate, which refuses an apply-family command when GitHub reports the PR
+// closed, merged or not, or a draft (api.PullRequest.NotReadyToApply; see
+// answerPRNotReadyToApply). A closed PR's close-time lock cleanup has already
+// run, so a lock the apply took would be orphaned until a manual unlock. The
+// refusal tells a merged PR from an abandoned one, so its recovery guidance is
+// actually possible (a merged PR cannot be reopened); a draft's author marks it
+// ready and runs the command again. Rollback and unlock stay available on PRs
+// closed without merging: they are the recovery paths for an apply that ran
+// while the PR was open. Rollback is refused on a merged PR (see
+// enforceRollbackPRNotMerged), and unlock stays available there so a lock the
+// merge left behind can still be released.
+//
+// A failed read stops the command (fail closed) and is returned as an error,
+// not a block: the PR state could not be verified, so the outcome is not the
+// command's answer and a durable driver may re-drive it. Unless a durable
+// driver will retry it, the commenter is told to retry; suppressRetryComments
+// silences that comment on durable attempts, where the driver retries and posts
+// the single terminal answer instead.
+//
+// This is a safety re-check, so it bypasses the request-scoped PR-info cache:
+// discovery earlier in the same delivery may have cached the PR as open, and a
+// close, or a conversion to draft, landing between discovery and this gate
+// must still block the apply.
 func (h *Handler) fetchPRForReadyGate(ctx context.Context, client *ghclient.InstallationClient, cmd applyGateCommand, suppressRetryComments bool) (*ghclient.PullRequestInfo, error) {
 	prInfo, err := client.FetchPullRequestNoCache(ctx, cmd.repo, cmd.pr)
 	if err != nil {
@@ -207,7 +195,7 @@ func (h *Handler) answerForkPRApply(ctx context.Context, cmd applyGateCommand, p
 // the refusal also names unlock as the way to release it (see
 // mergedPRRollbackLockHint).
 //
-// Like enforcePRReadyToApply, this is a safety re-check that bypasses the
+// Like fetchPRForReadyGate, this is a safety re-check that bypasses the
 // request-scoped PR-info cache, so a merge landing between discovery and this
 // gate still blocks the rollback.
 func (h *Handler) enforceRollbackPRNotMerged(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, database, dbType, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {

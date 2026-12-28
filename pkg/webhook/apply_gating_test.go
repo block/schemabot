@@ -926,9 +926,10 @@ func TestEnforcePRReadyToApply(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
 			})
 
-			blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", durable)
+			cmd := applyGateCommand{repo: "octocat/hello-world", pr: 1, installationID: 12345, name: "apply", environment: "staging", requestedBy: "alice"}
+			prInfo, err := h.fetchPRForReadyGate(t.Context(), installClient, cmd, durable)
 			require.Error(t, err)
-			assert.False(t, blocked, "evaluation failure must not report a merit block")
+			assert.Nil(t, prInfo, "a PR that could not be read is not judged")
 			if durable {
 				assert.Empty(t, comments, "a durable attempt must not post per-retry evaluation-failure comments")
 				return
@@ -961,7 +962,10 @@ func TestEnforcePRReadyToApply(t *testing.T) {
 				h, installClient, mux, comments := newReadyGateHandler(t)
 				registerPRStateEndpoint(mux, tc.state, tc.merged, tc.draft)
 
-				blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", durable)
+				cmd := applyGateCommand{repo: "octocat/hello-world", pr: 1, installationID: 12345, name: "apply", environment: "staging", requestedBy: "alice"}
+				prInfo, err := h.fetchPRForReadyGate(t.Context(), installClient, cmd, durable)
+				require.NoError(t, err)
+				blocked, err := h.answerPRNotReadyToApply(t.Context(), cmd, prInfo, CommandResult{SuppressRetryComments: durable})
 				require.NoError(t, err)
 				assert.Equal(t, tc.heading != "", blocked)
 				if tc.heading == "" {

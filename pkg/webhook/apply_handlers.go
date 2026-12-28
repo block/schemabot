@@ -619,7 +619,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	// so the apply never dispatches over unknown check state.
 	headSHA, checkErr := h.storeApplyCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout, runsMemberWork)
 	if errors.Is(checkErr, errPRClosed) {
-		return h.stopApplyOnClosedPR(ctx, client, repo, pr, installationID, database, dbType, environment, planResp.PlanID, requestedBy, result.SuppressRetryComments)
+		return h.stopApplyOnClosedPR(ctx, client, repo, pr, installationID, database, dbType, environment, planResp.PlanID, requestedBy, result)
 	}
 	if checkErr != nil {
 		h.logger.Error("failed to store check state for automatic apply; the merge gate does not reflect the pending changes, so nothing was dispatched and the command stays retryable",
@@ -835,20 +835,30 @@ func (h *Handler) storeGateRefusedApplyCheck(ctx context.Context, client *ghclie
 // while the apply was being planned. Nothing has run yet: the lock this plan
 // pinned is released, since close cleanup has already run and will not
 // release it, and the author gets the answer the gate gives for the PR's state
-// now: closed, or a draft if it was reopened as one. A PR that is open and
-// ready for review again by the time the answer is read stays retryable.
-func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, database, dbType, environment, planID, requestedBy string, suppressRetryComments bool) (bool, error) {
+// now: closed, or a draft if it was reopened as one. The answer goes through
+// answerPRNotReadyToApply, so a durable attempt records it on the delivery
+// before posting it, and a post GitHub failed stays retryable: the lock is
+// already released and the author may reopen the PR before a re-drive, so the
+// re-drive posts the recorded answer instead of deciding again. A PR that is
+// open and ready for review again by the time the answer is read stays
+// retryable.
+func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, database, dbType, environment, planID, requestedBy string, result CommandResult) (bool, error) {
 	h.logger.Info("apply stopped before anything ran because the PR closed while it was planned; its check state is not stored, the lock is released, and the PR's current state decides the answer",
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID)
 	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, "PR closed before the apply check state was stored")
-	blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, suppressRetryComments)
+	cmd := applyGateCommand{repo: repo, pr: pr, installationID: installationID, name: action.Apply, environment: environment, database: database, requestedBy: requestedBy}
+	prInfo, err := h.fetchPRForReadyGate(ctx, client, cmd, result.SuppressRetryComments)
+	if err != nil {
+		return true, fmt.Errorf("apply command answer for a PR closed during planning %s#%d: %w", repo, pr, err)
+	}
+	blocked, err := h.answerPRNotReadyToApply(ctx, cmd, prInfo, result)
 	if err != nil {
 		return true, fmt.Errorf("apply command answer for a PR closed during planning %s#%d: %w", repo, pr, err)
 	}
 	if !blocked {
 		h.logger.Warn("PR is open again after the apply found it closed; nothing was applied and the command stays retryable",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID)
-		if !suppressRetryComments {
+		if !result.SuppressRetryComments {
 			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
 				"The pull request was closed and reopened while this apply was being planned. Nothing was applied. Retry the command.")
 		}

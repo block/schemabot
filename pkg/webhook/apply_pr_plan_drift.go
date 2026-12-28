@@ -563,7 +563,7 @@ func (h *Handler) pauseAutomaticApply(
 	database, dbType := schemaResult.Database, schemaResult.Type
 	headSHA, checkErr := h.storeApplyCheckRecord(ctx, client, repo, pr, schemaResult, planResp, environment, rollout, runsMemberWork)
 	if errors.Is(checkErr, errPRClosed) {
-		return h.stopApplyOnClosedPR(ctx, client, repo, pr, installationID, database, dbType, environment, planResp.PlanID, requestedBy, result.SuppressRetryComments)
+		return h.stopApplyOnClosedPR(ctx, client, repo, pr, installationID, database, dbType, environment, planResp.PlanID, requestedBy, result)
 	}
 	if checkErr != nil {
 		h.logger.Error("failed to store check state for a paused automatic apply; the merge gate does not reflect the pending changes, so the command stays retryable",
