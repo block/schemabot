@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -49,17 +50,22 @@ func (s *redriveTestCheckStore) Upsert(_ context.Context, check *storage.Check) 
 	return nil
 }
 
-// redriveTestApplyCommentStore serves the progress comment tracked for the
-// rollback apply, if any, and records the comments a rollback-confirm tracks.
+// redriveTestApplyCommentStore serves the progress and summary comments
+// tracked for the rollback apply, if any, and records the comments a
+// rollback-confirm tracks.
 type redriveTestApplyCommentStore struct {
 	storage.ApplyCommentStore
 	tracked *storage.ApplyComment
+	summary *storage.ApplyComment
 	getErr  error
 
 	upserts []*storage.ApplyComment
 }
 
-func (s *redriveTestApplyCommentStore) Get(context.Context, int64, string) (*storage.ApplyComment, error) {
+func (s *redriveTestApplyCommentStore) Get(_ context.Context, _ int64, commentState string) (*storage.ApplyComment, error) {
+	if commentState == state.Comment.Summary {
+		return s.summary, s.getErr
+	}
 	return s.tracked, s.getErr
 }
 
@@ -158,6 +164,49 @@ func TestRollbackConfirmFinishesTheStartOfARunningRollback(t *testing.T) {
 	assert.Equal(t, state.Comment.Progress, st.applyComment.upserts[0].CommentState)
 }
 
+// A confirm that finds its rollback apply with no progress comment posts the
+// answer first and the progress comment after it. When GitHub refuses the
+// answer, the attempt posts and tracks nothing more and stays retryable, so the
+// PR never shows a progress comment above a missing answer. The re-drive posts
+// the answer, then exactly one tracked progress comment, also when the apply
+// finished in between and its summary is not on the PR yet (AV-7).
+func TestRollbackConfirmAnswerGitHubRefusedStillPrecedesTheProgressComment(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stateAtReDrive string
+		answer         string
+	}{
+		"still running at the re-drive": {stateAtReDrive: state.Apply.Running, answer: "## Rollback Already Running"},
+		"finished before the re-drive":  {stateAtReDrive: state.Apply.Completed, answer: "## Rollback Already Ran"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, mux := setupGitHubServer(t)
+			posts := &atomic.Int32{}
+			comments := make(chan string, 4)
+			mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", failingCommentPoster(t, comments, posts, http.StatusServiceUnavailable, 1))
+			st, prior := newRedriveTestStorage(state.Apply.Running)
+			h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
+
+			retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableRollbackConfirmCommand())
+
+			require.ErrorIs(t, err, errAnswerNotPosted)
+			assert.True(t, retry, "an answer GitHub failed to take keeps the delivery retryable")
+			assert.Empty(t, comments)
+			assert.Empty(t, st.applyComment.upserts, "no progress comment goes out before the answer")
+
+			prior.State = tc.stateAtReDrive
+			retry, err = h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableRollbackConfirmCommand())
+
+			require.NoError(t, err)
+			assert.False(t, retry)
+			assert.Contains(t, requireComment(t, comments, "re-driven answer"), tc.answer)
+			assert.NotContains(t, requireComment(t, comments, "progress comment"), "## Rollback Already", "the progress comment comes after the answer")
+			assert.Empty(t, comments, "the answer and one progress comment are the only comments")
+			require.Len(t, st.applyComment.upserts, 1, "the progress comment is tracked once")
+			assert.Equal(t, state.Comment.Progress, st.applyComment.upserts[0].CommentState)
+		})
+	}
+}
+
 // When the earlier confirm already posted the progress comment but did not
 // claim the check, the confirm claims the check and leaves the comment to the
 // observer: posting another would leave one of the two frozen at its starting
@@ -228,7 +277,8 @@ func TestRollbackConfirmOnlyAnswersWhenTheRollbackStartIsComplete(t *testing.T) 
 	t.Run("finished rollback", func(t *testing.T) {
 		client, mux := setupGitHubServer(t)
 		comments := recordComments(t, mux)
-		st, _ := newRedriveTestStorage(state.Apply.Completed)
+		st, prior := newRedriveTestStorage(state.Apply.Completed)
+		st.applyComment.summary = &storage.ApplyComment{ApplyID: prior.ID, CommentState: state.Comment.Summary, GitHubCommentID: 901}
 		h := unlockTestHandler(t, st, ghclient.NewInstallationClient(client, testLogger()))
 
 		retry, err := h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", durableRollbackConfirmCommand())
@@ -238,7 +288,8 @@ func TestRollbackConfirmOnlyAnswersWhenTheRollbackStartIsComplete(t *testing.T) 
 		assert.Empty(t, st.checks.upserts, "a finished rollback's check is written by its terminal update")
 		answer := requireComment(t, comments, "already ran answer")
 		assert.Contains(t, answer, "## Rollback Already Ran")
-		assert.Empty(t, comments, "a finished rollback gets no progress comment")
+		assert.Empty(t, comments, "a finished rollback whose summary is on the PR gets no progress comment")
+		assert.Empty(t, st.applyComment.upserts)
 	})
 }
 
