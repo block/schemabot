@@ -2359,6 +2359,20 @@ const (
 	ArtifactReleaseAbandoned ArtifactReleaseStatus = "abandoned"
 )
 
+const (
+	// ArtifactReleaseOutcomeExpired is the outcome of a release an expiry
+	// owes. Operator recovery settled the apply, or one deployment of a
+	// degraded rollout, failed with no drive, and the release a failed drive
+	// runs has not run for it yet or has left constraints behind.
+	ArtifactReleaseOutcomeExpired = "expired"
+
+	// ExpiredReleaseGrace is how long after an expiry the release it owes
+	// stays out of the artifact release retry pass. The expiring instance
+	// runs the release itself straight away, so the retry pass only takes
+	// the row when that instance died or could not run it.
+	ExpiredReleaseGrace = 5 * time.Minute
+)
+
 // ArtifactRelease is one row in artifact_releases: the release of one apply
 // operation's artifacts, or of the apply's own when it has no operations.
 type ArtifactRelease struct {
@@ -2388,6 +2402,16 @@ type ArtifactRelease struct {
 	CompletedAt   *time.Time
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+}
+
+// AwaitsFirstInspection reports whether an expiry owes this release and no
+// release has finished inspecting the target for it. Such a row names no
+// constraint because nothing has looked yet, so its empty list does not say
+// the target is clean. The first release that inspects every table counts
+// the attempt, which is what tells this row from one that recorded what it
+// left.
+func (r *ArtifactRelease) AwaitsFirstInspection() bool {
+	return r.Status == ArtifactReleasePending && r.Outcome == ArtifactReleaseOutcomeExpired && r.Attempts == 0
 }
 
 // ReleaseConstraint is a constraint an artifact release left on a live table.

@@ -70,6 +70,16 @@ func markLaterApply(ctx context.Context, stor storage.Storage, logger interface 
 	}
 }
 
+// namesNothingByDesign reports whether an unsettled release names no
+// constraint because of what it is, not because something went wrong. A
+// release an expiry owes has not looked at the target yet, so it has nothing
+// to name until its first release runs, and an abandoned one with an empty
+// list is a release that was never run, such as one left to a remote data
+// plane. Neither is an operator's to-do, and neither is a malformed row.
+func namesNothingByDesign(release *storage.ArtifactRelease) bool {
+	return release.AwaitsFirstInspection() || release.Status == storage.ArtifactReleaseAbandoned
+}
+
 // releaseLeftConstraints returns the constraints one release still leaves on
 // its deployment's target, with whether SchemaBot still retries dropping
 // them, or nothing once the release dropped them all.
@@ -85,6 +95,9 @@ func releaseLeftConstraints(release *storage.ArtifactRelease, apply *storage.App
 	case storage.ArtifactReleaseAbandoned:
 		stoppedBecause = release.LastError
 	default:
+		return nil
+	}
+	if len(release.Remaining) == 0 && namesNothingByDesign(release) {
 		return nil
 	}
 	if len(release.Remaining) == 0 {

@@ -774,6 +774,15 @@ type ArtifactReleaseStore interface {
 	// ErrArtifactReleaseRetryBusy reports that another instance holds it.
 	ClaimNext(ctx context.Context, hold time.Duration) (*ArtifactRelease, error)
 
+	// ClaimOwed claims the apply operation's release that an expiry owes and
+	// no release has inspected yet (ArtifactRelease.AwaitsFirstInspection),
+	// whether or not its next attempt is due, so the instance that ran the
+	// expiry can run the release at once. The claim moves the next attempt
+	// hold from now and gives the release a new claim token, as ClaimNext
+	// does. It returns nil when the operation has no such release, or when
+	// another claim on it is still held.
+	ClaimOwed(ctx context.Context, applyID, applyOperationID int64, hold time.Duration) (*ArtifactRelease, error)
+
 	// RecordRetry records that the claimed release's retry left remaining on
 	// the target, counting the attempt, storing lastError, ending the claim
 	// and setting the next attempt retryAfter from now. It reports whether

@@ -199,10 +199,27 @@ type failedApplyRelease struct {
 	kind       artifactRelease
 }
 
+// releaseFailedApply releases one failed task's table, records the
+// constraints it could not drop as the operation's pending release, and logs
+// what stopped it.
 func (c *LocalClient) releaseFailedApply(ctx context.Context, release failedApplyRelease) {
+	remaining, err := c.releaseFailedTable(ctx, release)
+	if len(remaining) > 0 {
+		c.recordPendingRelease(ctx, release.apply, taskOperationID(release.failedTask), release.kind, remaining, err)
+	}
+	if err != nil {
+		c.logSkippedArtifactRelease(ctx, release.apply, release.kind, err)
+	}
+}
+
+// releaseFailedTable runs the failed apply's release for release.failedTask's
+// table and returns the constraints it found and could not drop, with the
+// error that stopped it. A task that has not failed, and an engine that
+// strands nothing on failure, release nothing and return neither.
+func (c *LocalClient) releaseFailedTable(ctx context.Context, release failedApplyRelease) ([]engine.EngineConstraint, error) {
 	apply, tasks, failedTask, kind := release.apply, release.tasks, release.failedTask, release.kind
 	if failedTask == nil || !state.IsState(failedTask.State, state.Task.Failed) {
-		return
+		return nil, nil
 	}
 	eng := c.getEngine()
 	if _, ok := eng.(engine.FailedArtifactReleaser); !ok {
@@ -210,7 +227,7 @@ func (c *LocalClient) releaseFailedApply(ctx context.Context, release failedAppl
 		// and keeps a failed apply's row copy for its resume.
 		c.logger.Debug("failed schema change leaves nothing this engine releases",
 			append(apply.LogAttrs(), "engine_type", c.config.Type)...)
-		return
+		return nil, nil
 	}
 	history, err := c.taskHistory(ctx, apply, tasks)
 	if err != nil {
@@ -218,8 +235,7 @@ func (c *LocalClient) releaseFailedApply(ctx context.Context, release failedAppl
 		// proof is a completed step a resumed drive may not carry. Without the
 		// stored steps the release cannot tell the apply's constraints from the
 		// table's own, so it keeps every one.
-		c.logSkippedArtifactRelease(ctx, apply, kind, err)
-		return
+		return nil, err
 	}
 	var sameTable []*storage.Task
 	for _, task := range history {
@@ -227,13 +243,7 @@ func (c *LocalClient) releaseFailedApply(ctx context.Context, release failedAppl
 			sameTable = append(sameTable, task)
 		}
 	}
-	remaining, err := c.releaseArtifacts(ctx, eng, apply, sameTable, kind)
-	if len(remaining) > 0 {
-		c.recordPendingRelease(ctx, apply, taskOperationID(failedTask), kind, remaining, err)
-	}
-	if err != nil {
-		c.logSkippedArtifactRelease(ctx, apply, kind, err)
-	}
+	return c.releaseArtifacts(ctx, eng, apply, sameTable, kind)
 }
 
 // taskHistory returns every task the apply stored, with the drive's own

@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -212,4 +213,164 @@ func TestArtifactReleases(t *testing.T, h Harness) {
 		_, err = releases.RecordPending(t.Context(), &storage.ArtifactRelease{ApplyID: 1, Outcome: "cancelled"}, -time.Second)
 		require.Error(t, err)
 	})
+
+	t.Run("Owed", func(t *testing.T) { TestOwedArtifactReleases(t, h) })
+}
+
+// TestOwedArtifactReleases runs the parity suite for the artifact releases an
+// expiry owes, which the expiry's transaction records and ClaimOwed claims.
+func TestOwedArtifactReleases(t *testing.T, h Harness) {
+	t.Run("ExpiryRecordsTheReleaseItOwes", func(t *testing.T) { testExpiryRecordsTheReleaseItOwes(t, h) })
+	t.Run("ExpiryKeepsARecordedRelease", func(t *testing.T) { testExpiryKeepsARecordedRelease(t, h) })
+	t.Run("ClaimOwedClaimsOnlyAnUninspectedRow", func(t *testing.T) { testClaimOwedClaimsOnlyAnUninspectedRow(t, h) })
+}
+
+// owedReleaseHelper is the constraint a failed release leaves behind in the
+// owed-release tests.
+func owedReleaseHelper() storage.ReleaseConstraint {
+	return storage.ReleaseConstraint{
+		Table:      "public.orders",
+		Name:       "orders_note_not_null",
+		Definition: "CHECK ((note IS NOT NULL)) NOT VALID",
+		Effect:     "rejects writes that break CHECK (note IS NOT NULL)",
+		Removal:    `ALTER TABLE "public"."orders" DROP CONSTRAINT "orders_note_not_null"`,
+	}
+}
+
+// testExpiryRecordsTheReleaseItOwes checks that the expiry that settles an
+// apply failed records, in the same transaction, the release its failed task
+// owes: one pending row for the apply, due after the grace, naming no
+// constraint because nothing has looked at the target. An apply whose tasks
+// never started owes nothing.
+func testExpiryRecordsTheReleaseItOwes(t *testing.T, h Harness) {
+	ctx := t.Context()
+	store := h.NewStorage(t)
+	lock := CreateLock(t, store, "owed_release_db", storage.DatabaseTypeMySQL)
+	owing := CreateApplyWithStateEnvDeployment(t, store, lock, "apply_owed_release", 9601, state.Apply.FailedRetryable, "staging", "primary")
+	idleLock := CreateLock(t, store, "owed_nothing_db", storage.DatabaseTypeMySQL)
+	idle := CreateApplyWithStateEnvDeployment(t, store, idleLock, "apply_owed_nothing", 9602, state.Apply.FailedRetryable, "staging", "primary")
+	now := time.Now().UTC().Truncate(time.Second)
+	failing := newTask(owing, "task_owed_failing", "users", now)
+	failing.State = state.Task.FailedRetryable
+	for _, task := range []*storage.Task{failing, newTask(owing, "task_owed_pending", "orders", now), newTask(idle, "task_owed_idle", "users", now)} {
+		_, err := store.Tasks().Create(ctx, task)
+		require.NoError(t, err)
+	}
+	exhaustRetryBudget(t, store, owing)
+	exhaustRetryBudget(t, store, idle)
+
+	expired, err := store.Applies().ExpireRetryable(ctx, endedOperationStopTypes, 10)
+	require.NoError(t, err)
+	require.Len(t, expired, 2)
+
+	owed, err := store.ArtifactReleases().ListByApply(ctx, owing.ID)
+	require.NoError(t, err)
+	require.Len(t, owed, 1)
+	assert.Zero(t, owed[0].ApplyOperationID)
+	assert.Equal(t, "primary", owed[0].Deployment)
+	assert.Equal(t, storage.ArtifactReleaseOutcomeExpired, owed[0].Outcome)
+	assert.Equal(t, storage.ArtifactReleasePending, owed[0].Status)
+	assert.Zero(t, owed[0].Attempts)
+	assert.Empty(t, owed[0].Remaining)
+	assert.True(t, owed[0].AwaitsFirstInspection())
+	assert.True(t, owed[0].NextAttemptAt.After(time.Now().Add(storage.ExpiredReleaseGrace-time.Minute)), "the retry pass leaves the row for its grace")
+	due, err := store.ArtifactReleases().ClaimNext(ctx, time.Minute)
+	require.NoError(t, err)
+	assert.Nil(t, due, "the owed row is not due before its grace passes")
+
+	idleRows, err := store.ArtifactReleases().ListByApply(ctx, idle.ID)
+	require.NoError(t, err)
+	assert.Empty(t, idleRows, "the expiry cancels a task that never started, so the apply failed nothing and owes nothing")
+}
+
+// testExpiryKeepsARecordedRelease checks that a release another path already
+// recorded for the operation is kept, and the expiry still settles the apply.
+func testExpiryKeepsARecordedRelease(t *testing.T, h Harness) {
+	helper := owedReleaseHelper()
+	ctx := t.Context()
+	store := h.NewStorage(t)
+	lock := CreateLock(t, store, "owed_kept_db", storage.DatabaseTypeMySQL)
+	apply := CreateApplyWithStateEnvDeployment(t, store, lock, "apply_owed_kept", 9603, state.Apply.FailedRetryable, "staging", "primary")
+	failing := newTask(apply, "task_owed_kept", "users", time.Now().UTC().Truncate(time.Second))
+	failing.State = state.Task.FailedRetryable
+	_, err := store.Tasks().Create(ctx, failing)
+	require.NoError(t, err)
+	recorded, err := store.ArtifactReleases().RecordPending(ctx, &storage.ArtifactRelease{
+		ApplyID: apply.ID, Deployment: "primary", Outcome: "cancelled",
+		Remaining: []storage.ReleaseConstraint{helper}, LastError: "lock timeout",
+	}, 0)
+	require.NoError(t, err)
+	require.True(t, recorded)
+	exhaustRetryBudget(t, store, apply)
+
+	expired, err := store.Applies().ExpireRetryable(ctx, endedOperationStopTypes, 10)
+	require.NoError(t, err)
+	require.Len(t, expired, 1)
+
+	list, err := store.ArtifactReleases().ListByApply(ctx, apply.ID)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, "cancelled", list[0].Outcome, "the release already recorded is the one that stays")
+	assert.Equal(t, []storage.ReleaseConstraint{helper}, list[0].Remaining)
+}
+
+// testClaimOwedClaimsOnlyAnUninspectedRow checks that ClaimOwed claims the row
+// an expiry owes at once, ignoring its grace, and only while nothing has
+// looked at the target: a held claim, a row that was retried, and an
+// operation with no row all claim nothing.
+func testClaimOwedClaimsOnlyAnUninspectedRow(t *testing.T, h Harness) {
+	helper := owedReleaseHelper()
+	ctx := t.Context()
+	store := h.NewStorage(t)
+	releases := store.ArtifactReleases()
+	lock := CreateLock(t, store, "claim_owed_db", storage.DatabaseTypeMySQL)
+	apply := CreateApplyWithStateEnvDeployment(t, store, lock, "apply_claim_owed", 9604, state.Apply.FailedRetryable, "staging", "primary")
+	failing := newTask(apply, "task_claim_owed", "users", time.Now().UTC().Truncate(time.Second))
+	failing.State = state.Task.FailedRetryable
+	_, err := store.Tasks().Create(ctx, failing)
+	require.NoError(t, err)
+	exhaustRetryBudget(t, store, apply)
+	expired, err := store.Applies().ExpireRetryable(ctx, endedOperationStopTypes, 10)
+	require.NoError(t, err)
+	require.Len(t, expired, 1)
+
+	none, err := releases.ClaimOwed(ctx, apply.ID, 3, time.Hour)
+	require.NoError(t, err)
+	assert.Nil(t, none, "another operation has no owed row")
+	claimed, err := releases.ClaimOwed(ctx, apply.ID, 0, time.Hour)
+	require.NoError(t, err)
+	require.NotNil(t, claimed, "the grace does not hold back the process that expired the apply")
+	assert.NotEmpty(t, claimed.ClaimToken)
+	assert.Equal(t, "primary", claimed.Deployment)
+	held, err := releases.ClaimOwed(ctx, apply.ID, 0, time.Hour)
+	require.NoError(t, err)
+	assert.Nil(t, held, "a claim that is still held is not taken twice")
+
+	changed, err := releases.RecordRetry(ctx, claimed, []storage.ReleaseConstraint{helper}, "lock timeout", 0)
+	require.NoError(t, err)
+	require.True(t, changed)
+	inspected, err := releases.ClaimOwed(ctx, apply.ID, 0, time.Hour)
+	require.NoError(t, err)
+	assert.Nil(t, inspected, "a release that was looked at once is an ordinary retry, which the retry pass owns")
+	_, err = releases.ClaimOwed(ctx, apply.ID, 0, 0)
+	require.Error(t, err)
+}
+
+// exhaustRetryBudget spends the apply's recovery attempts through the storage
+// interface, so the expiry finds its retry budget spent, and leaves it
+// failed_retryable with no lease.
+func exhaustRetryBudget(t *testing.T, store storage.Storage, apply *storage.Apply) {
+	t.Helper()
+	ctx := t.Context()
+	for range storage.MaxRecoveryAttempts {
+		claimed, err := store.Applies().ClaimApplyByID(ctx, apply.ID, "test-driver")
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		lease := storage.ApplyLease{ApplyID: claimed.ID, Owner: claimed.LeaseOwner, Token: claimed.LeaseToken}
+		claimed.State = state.Apply.FailedRetryable
+		require.NoError(t, store.Applies().Update(storage.WithApplyLease(ctx, lease), claimed))
+		released, err := store.Applies().ReleaseClaim(ctx, lease)
+		require.NoError(t, err)
+		require.True(t, released)
+	}
 }
