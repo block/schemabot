@@ -85,12 +85,18 @@ func (s *artifactReleaseStore) RecordRetry(ctx context.Context, claimed *storage
 		return false, err
 	}
 	now := s.dialect.CurrentTimestamp(TimestampPrecisionDefault)
+	// A retry follows a release that inspected the target, so an expired
+	// row's outcome becomes the failed apply's: from here on it is that
+	// release's retry, which every instance, older ones included, re-runs
+	// and shows as a failed schema change's.
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE artifact_releases
 		SET remaining = ?, attempts = attempts + 1, last_error = ?, claim_token = NULL,
+			outcome = CASE WHEN outcome = ? THEN ? ELSE outcome END,
 			next_attempt_at = `+s.nextAttempt(retryAfter)+`, updated_at = `+now+`
 		WHERE apply_id = ? AND apply_operation_id = ? AND status = ? AND claim_token = ?`,
-		encoded, nullString(lastError), claimed.ApplyID, claimed.ApplyOperationID, storage.ArtifactReleasePending, claimed.ClaimToken)
+		encoded, nullString(lastError), storage.ArtifactReleaseOutcomeExpired, storage.ArtifactReleaseOutcomeFailed,
+		claimed.ApplyID, claimed.ApplyOperationID, storage.ArtifactReleasePending, claimed.ClaimToken)
 	if err != nil {
 		return false, fmt.Errorf("record artifact release retry for apply %d operation %d: %w", claimed.ApplyID, claimed.ApplyOperationID, err)
 	}
@@ -102,20 +108,27 @@ func (s *artifactReleaseStore) Settle(ctx context.Context, claimed *storage.Arti
 	if err := requireClaim(claimed, "settle"); err != nil {
 		return false, err
 	}
-	remaining := "remaining"
+	// A completed release left nothing. An abandoned one keeps the claimed
+	// row's constraints, which the caller may have extended with ones its
+	// release found before it stopped.
+	var remaining []storage.ReleaseConstraint
 	switch status {
 	case storage.ArtifactReleaseCompleted:
-		remaining = "'[]'"
 	case storage.ArtifactReleaseAbandoned:
+		remaining = claimed.Remaining
 	default:
 		return false, fmt.Errorf("settle artifact release for apply %d operation %d: status %q is not a settled status", claimed.ApplyID, claimed.ApplyOperationID, status)
+	}
+	encoded, err := encodeReleaseConstraints(claimed.ApplyID, remaining)
+	if err != nil {
+		return false, err
 	}
 	now := s.dialect.CurrentTimestamp(TimestampPrecisionDefault)
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE artifact_releases
-		SET status = ?, remaining = `+remaining+`, last_error = ?, claim_token = NULL, completed_at = `+now+`, updated_at = `+now+`
+		SET status = ?, remaining = ?, last_error = ?, claim_token = NULL, completed_at = `+now+`, updated_at = `+now+`
 		WHERE apply_id = ? AND apply_operation_id = ? AND status = ? AND claim_token = ?`,
-		status, nullString(reason), claimed.ApplyID, claimed.ApplyOperationID, storage.ArtifactReleasePending, claimed.ClaimToken)
+		status, encoded, nullString(reason), claimed.ApplyID, claimed.ApplyOperationID, storage.ArtifactReleasePending, claimed.ClaimToken)
 	if err != nil {
 		return false, fmt.Errorf("settle artifact release for apply %d operation %d as %s: %w", claimed.ApplyID, claimed.ApplyOperationID, status, err)
 	}

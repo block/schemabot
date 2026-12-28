@@ -103,6 +103,7 @@ func TestArtifactReleases(t *testing.T, h Harness) {
 		assert.Equal(t, claimed[0].ApplyID, again.ApplyID)
 		assert.Equal(t, 2, again.Attempts)
 		assert.Equal(t, "lock timeout again", again.LastError)
+		assert.Equal(t, "cancelled", again.Outcome, "a retry keeps any outcome other than expired")
 		assert.NotEqual(t, claimed[0].ClaimToken, again.ClaimToken)
 
 		_, err = releases.ClaimNext(ctx, 0)
@@ -169,6 +170,9 @@ func TestArtifactReleases(t *testing.T, h Harness) {
 		changed, err := releases.Settle(ctx, first, storage.ArtifactReleaseCompleted, "")
 		require.NoError(t, err)
 		assert.True(t, changed)
+		found := helper
+		found.Name = "orders_total_check"
+		second.Remaining = append(second.Remaining, found)
 		changed, err = releases.Settle(ctx, second, storage.ArtifactReleaseAbandoned, "apply_later planned against the target")
 		require.NoError(t, err)
 		assert.True(t, changed)
@@ -194,7 +198,8 @@ func TestArtifactReleases(t *testing.T, h Harness) {
 		require.NoError(t, err)
 		require.Len(t, abandoned, 1)
 		assert.Equal(t, storage.ArtifactReleaseAbandoned, abandoned[0].Status)
-		assert.Equal(t, []storage.ReleaseConstraint{helper}, abandoned[0].Remaining)
+		assert.Equal(t, []storage.ReleaseConstraint{helper, found}, abandoned[0].Remaining,
+			"an abandoned release keeps what it left, with what its last release found")
 		assert.Equal(t, "apply_later planned against the target", abandoned[0].LastError)
 	})
 
@@ -349,6 +354,12 @@ func testClaimOwedClaimsOnlyAnUninspectedRow(t *testing.T, h Harness) {
 	changed, err := releases.RecordRetry(ctx, claimed, []storage.ReleaseConstraint{helper}, "lock timeout", 0)
 	require.NoError(t, err)
 	require.True(t, changed)
+	retried, err := releases.ListByApply(ctx, apply.ID)
+	require.NoError(t, err)
+	require.Len(t, retried, 1)
+	assert.Equal(t, storage.ArtifactReleaseOutcomeFailed, retried[0].Outcome,
+		"once inspected, the row is the failed apply's release, which every instance retries")
+	assert.False(t, retried[0].AwaitsFirstInspection())
 	inspected, err := releases.ClaimOwed(ctx, apply.ID, 0, time.Hour)
 	require.NoError(t, err)
 	assert.Nil(t, inspected, "a release that was looked at once is an ordinary retry, which the retry pass owns")

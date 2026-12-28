@@ -172,7 +172,7 @@ type artifactRelease struct {
 
 var (
 	cancelledRelease = artifactRelease{outcome: "cancelled", release: engine.ReleaseCancelledArtifacts}
-	failedRelease    = artifactRelease{outcome: "failed", release: engine.ReleaseFailedArtifacts}
+	failedRelease    = artifactRelease{outcome: storage.ArtifactReleaseOutcomeFailed, release: engine.ReleaseFailedArtifacts}
 )
 
 // releaseFailedApplyArtifacts removes the constraints an apply that failed for
@@ -371,6 +371,19 @@ func (e *artifactReleaseError) Error() string {
 
 func (e *artifactReleaseError) Unwrap() error { return e.err }
 
+// engineReleaseError is a release error the engine returned after it ran on
+// the target. readEveryTable says the engine read the constraints of every
+// table it was given, so the constraints it reports leaving are all the
+// release left, even though a drop failed.
+type engineReleaseError struct {
+	err            error
+	readEveryTable bool
+}
+
+func (e *engineReleaseError) Error() string { return e.err.Error() }
+
+func (e *engineReleaseError) Unwrap() error { return e.err }
+
 // releaseNamespaceArtifacts reclaims one schema's artifacts and records what it
 // dropped, so an operator can answer "what happened to my copy" from the pull
 // request timeline rather than a server-log dig. It reports whether anything
@@ -431,7 +444,7 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 		c.markRemovedConstraintTasks(ctx, physical, artifacts.adders, result)
 	}
 	if err != nil {
-		return reclaimed, remaining, err
+		return reclaimed, remaining, &engineReleaseError{err: err, readEveryTable: result != nil && len(result.UnreadTables) == 0}
 	}
 	if !reclaimed {
 		// The release looks only for what its engine reclaims, so finding

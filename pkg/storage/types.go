@@ -2366,6 +2366,12 @@ const (
 	// runs has not run for it yet or has left constraints behind.
 	ArtifactReleaseOutcomeExpired = "expired"
 
+	// ArtifactReleaseOutcomeFailed is the outcome of the release a failed
+	// apply runs. An expired release takes it once its first release has
+	// inspected the target and left constraints for a retry, since that
+	// release is the failed apply's own (RecordRetry).
+	ArtifactReleaseOutcomeFailed = "failed"
+
 	// ExpiredReleaseGrace is how long after an expiry the release it owes
 	// stays out of the artifact release retry pass. The expiring instance
 	// runs the release itself straight away, so the retry pass only takes

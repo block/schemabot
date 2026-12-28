@@ -321,7 +321,8 @@ func TestLocalClientPostgresRecordsTheHelperAnExpiredApplysReleaseCouldNotDrop(t
 
 	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the helper stays while the reader holds the table")
 	release := pendingRelease(t, rig.stor, rig.apply.ID)
-	assert.Equal(t, storage.ArtifactReleaseOutcomeExpired, release.Outcome)
+	assert.Equal(t, storage.ArtifactReleaseOutcomeFailed, release.Outcome,
+		"once inspected, the row is the failed apply's release, which every instance retries")
 	assert.Equal(t, 1, release.Attempts, "the inspection counts as the first attempt, so the row is no longer owed")
 	assert.False(t, release.AwaitsFirstInspection())
 	require.Len(t, release.Remaining, 1)

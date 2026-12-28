@@ -63,6 +63,11 @@ func (c *LocalClient) inspectExpiredRelease(ctx context.Context, apply *storage.
 			append(attrs, "error", err)...)
 		return err
 	}
+	if _, ok := c.getEngine().(engine.FailedArtifactReleaser); !ok {
+		// The engine adds no constraint a failure strands, so there is
+		// nothing to release, and no later apply could be planned against one.
+		return c.completeRelease(ctx, apply, release, attrs)
+	}
 	// A later apply that is still active holds the target, so the release
 	// could not take the hold and the row would only stay owed until that
 	// apply ends. Check before the hold as well as under it, as a retry does.
@@ -80,7 +85,11 @@ func (c *LocalClient) inspectExpiredRelease(ctx context.Context, apply *storage.
 	found := c.releaseExpiredTables(ctx, apply, release, tasks)
 	switch {
 	case found.superseded != nil:
+		// The tables released before the later apply appeared may have left
+		// constraints, which the abandoned row keeps so progress and the PR
+		// summary still name them.
 		c.logSkippedArtifactRelease(ctx, apply, failedRelease, found.superseded)
+		release.Remaining = releaseConstraints(found.remaining)
 		return c.abandonSupersededRelease(ctx, apply, found.superseded.later, release, attrs)
 	case !found.reachedEveryTable:
 		c.logger.Warn("the first artifact release of an expired apply did not reach every table; it stays owed and runs again once its claim passes",
@@ -121,19 +130,21 @@ func (c *LocalClient) releaseExpiredTables(ctx context.Context, apply *storage.A
 		}
 		c.logSkippedArtifactRelease(ctx, apply, kind, err)
 		found.err = errors.Join(found.err, err)
-		found.reachedEveryTable = found.reachedEveryTable && tableInspected(left, err)
+		found.reachedEveryTable = found.reachedEveryTable && tableInspected(err)
 	}
 	return found
 }
 
 // tableInspected reports whether a release that returned err for a table
-// still looked at all of it. It did when the engine ran on the table and named
-// the constraints it could not drop, as a drop that cannot get its lock does.
-// An error with nothing named, or one raised before the engine ran, such as an
-// unread task history, says nothing of what the table holds.
-func tableInspected(left []engine.EngineConstraint, err error) bool {
-	var stopped *artifactReleaseError
-	return len(left) > 0 && errors.As(err, &stopped)
+// still looked at all of it. It did when the engine ran on the table and read
+// every constraint it holds, as when a drop cannot get its lock, or an invalid
+// index will not drop. An error raised before the engine ran, such as an
+// unread task history, or one from an engine that could not read a table's
+// constraints, says nothing complete about what the table holds, even when
+// the engine named some constraints first.
+func tableInspected(err error) bool {
+	var ran *engineReleaseError
+	return errors.As(err, &ran) && ran.readEveryTable
 }
 
 // requireReleaseScope refuses a release whose operation is outside this

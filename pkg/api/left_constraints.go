@@ -80,6 +80,17 @@ func namesNothingByDesign(release *storage.ArtifactRelease) bool {
 	return release.AwaitsFirstInspection() || release.Status == storage.ArtifactReleaseAbandoned
 }
 
+// leftConstraintOutcome is how the apply that left a release's constraints
+// ended, as LeftConstraint.Outcome states it: "cancelled" or "failed". An
+// expiry settled the apply failed, so a release an expiry owes reads as a
+// failed schema change's, such as one abandoned for a later apply.
+func leftConstraintOutcome(release *storage.ArtifactRelease) string {
+	if release.Outcome == storage.ArtifactReleaseOutcomeExpired {
+		return storage.ArtifactReleaseOutcomeFailed
+	}
+	return release.Outcome
+}
+
 // releaseLeftConstraints returns the constraints one release still leaves on
 // its deployment's target, with whether SchemaBot still retries dropping
 // them, or nothing once the release dropped them all.
@@ -108,7 +119,7 @@ func releaseLeftConstraints(release *storage.ArtifactRelease, apply *storage.App
 	left := make([]apitypes.LeftConstraint, 0, len(release.Remaining))
 	for _, c := range release.Remaining {
 		left = append(left, apitypes.LeftConstraint{
-			Deployment: release.Deployment, Table: c.Table, Name: c.Name, Effect: c.Effect, Removal: c.Removal, Outcome: release.Outcome,
+			Deployment: release.Deployment, Table: c.Table, Name: c.Name, Effect: c.Effect, Removal: c.Removal, Outcome: leftConstraintOutcome(release),
 			Retrying: retrying, NextAttemptAt: nextAttemptAt, StoppedBecause: stoppedBecause,
 		})
 	}
