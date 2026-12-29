@@ -501,19 +501,26 @@ the stored production aggregate has not been folded again since.
 A check that does not pass is published as completed and failing, not as in
 progress. Nothing updates a merge-group check after its delivery, so an
 in-progress run would hold the queue until GitHub's checks timeout, while a
-failing run removes the entry at once. Once the PR's own check passes again,
-queue the PR again.
+failing run removes the entry at once, as long as the queue setting below is
+on. Once the PR's own check passes again, queue the PR again.
 
 Each queued PR has its own merge group, built on the groups ahead of it, and
 SchemaBot checks only the PR the group's `head_ref` names. The groups behind a
 PR do not need to check it again. When a PR's own group check fails, GitHub
 removes that PR from the queue and builds the groups behind it again without
-it. This holds only while the queue's
-[Only merge non-failing pull requests](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
-setting is on. With it off, a group behind that passes merges a PR ahead whose
-check failed, so keep it on in every repository SchemaBot gates. Nothing checks
-a PR's merge group again after its check passed. A PR whose stored state turns
-blocking after that point still merges.
+it. This holds only while the queue requires every entry to pass its own
+checks. Branch protection calls that setting
+[Only merge non-failing pull requests](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue),
+and a repository ruleset calls it
+[Require all queue entries to pass required checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-merge-queue).
+With it off, a group behind that passes merges a PR ahead whose check failed,
+so keep it on in every repository SchemaBot gates.
+
+Nothing checks a PR's merge group again after its check passed, unless GitHub
+builds the group again because a PR ahead of it left the queue. A PR whose
+stored state turns blocking after its check passed can still merge, so remove
+it from the queue.
+
 Whether GitHub names every PR of a group that merges several PRs together in
 `head_ref` has not been verified. A repository SchemaBot does not manage, or one
 with check publishing disabled, gets no merge-group check because its check is
