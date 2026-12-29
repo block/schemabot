@@ -118,7 +118,7 @@ Under **Organization permissions**, grant:
 | **Check run** | Receive `check_run.rerequested` so a human clicking **Re-run** on a SchemaBot check re-plans the PR head |
 | **Check suite** | Receive `check_suite.rerequested` when someone clicks **Re-run all checks**, which re-plans every open PR at that commit. Also receive `check_suite.requested` as a redundant auto-plan convergence signal: when the organic `pull_request` delivery for a push is lost upstream, SchemaBot recovers the missing auto-plan from the check suite instead of waiting for the next reconciler scan |
 | **Issue comment** | Receive `schemabot plan`, `schemabot help`, etc. from PR comments |
-| **Merge group** | Publish a passing SchemaBot check on a merge-queue commit so a required SchemaBot check does not block the merge queue (only needed if a repo uses a merge queue) |
+| **Merge group** | Publish the SchemaBot check on a merge-queue commit from the queued PR's stored check state, so a required SchemaBot check passes only for a PR that is ready to merge (only needed if a repo uses a merge queue) |
 | **Pull request** | Auto-plan each affected database on PR open/synchronize/reopen and clean up locks and stored check state on close |
 | **Push** | Publish a passing SchemaBot check on default-branch commits so branch rulesets can select the App as a pinned required-check source (rulesets only index Apps whose check suites ran against the target branch) |
 

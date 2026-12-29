@@ -500,26 +500,28 @@ ended is left to the reaper, and so is one the reaper's stop reaches first:
 it is stopped and keeps its copy. A shard whose cutover has started finishes
 it.
 
-SchemaBot does not leave the other operations waiting at the cutover, holding
-their targets, until the wait times out. The reaper ends the apply in two
-steps:
+SchemaBot does not leave the failed operation's own siblings, the other
+operations of the same deployment and target, waiting at the cutover and
+holding their targets until the wait times out. The reaper ends the apply when
+every operation a stop still has to reach has an ended operation on its own
+deployment and target. Operations already stopped or waiting on a retry are not
+counted, so two targets that each have an ended operation, with operations
+waiting behind it, are ended together. The reaper ends the apply in two steps:
 
 1. It records a stop on the apply, requested by `schemabot`, and writes why
-   to the apply's log. The drives holding the other operations stop them, and
-   each one saves the copy it made.
+   to the apply's log. The drives holding the siblings stop them, and each one
+   saves the copy it made.
 2. Once no operation is running or driven, it settles the apply `failed`.
    Each stopped operation fails and names the operation it failed for, and its
    task stays `stopped`, so its saved copy is kept.
 
-Shard `-80` of target `users` fails while shard `80-` of `users` is still
-copying and both shards of target `orders` wait at the cutover:
+Shard `-80` of target `users` waits on a retry after the apply spent its retry
+budget, while shard `80-` of `users` waits at the cutover:
 
 ```
- users/-80    copying ──> failed (halt)
- users/80-    copying ──> cancelled, its drive halts it for users/-80
- orders/-80   copying ──> waiting_for_cutover ──> stopped ──> failed, for users/-80
- orders/80-   copying ──> waiting_for_cutover ──> stopped ──> failed, for users/-80
- apply        running ──> running_degraded ──────────────────> failed
+ users/-80    copying ──> failed_retryable, budget spent ─────────> failed
+ users/80-    copying ──> waiting_for_cutover ──> stopped ──> failed, for users/-80
+ apply        running ──> failed_retryable ───────────────────────> failed
                                 │
                                 └── reaper records a stop as schemabot
 ```
@@ -534,6 +536,42 @@ away, so the apply waits for its cutover until the wait times out. An apply
 an operator has already stopped or cancelled is left to that request. A stop
 sent after SchemaBot's is answered by SchemaBot's, so the apply still ends
 `failed` with its copies saved. A cancel sent at any point wins.
+
+### An operation on another target
+
+The reaper does not act while an operation a stop still has to reach has no
+ended operation on its own deployment and target. That operation's cutover is
+a separate decision from the failed one, so SchemaBot leaves it to you. The
+reaper stops nothing in that apply, not even the failed operation's own
+siblings.
+
+Shard `-80` of target `users` fails while both shards of target `orders` wait
+at the cutover:
+
+```
+ users/-80    copying ──> failed (halt)
+ users/80-    copying ──> cancelled, its drive halts it for users/-80
+ orders/-80   copying ──> waiting_for_cutover, left as it is
+ orders/80-   copying ──> waiting_for_cutover, left as it is
+ apply        running ──> running_degraded, and no stop is recorded
+```
+
+The apply stays `running_degraded`, and the `orders` operations keep their
+drives and the target. To end it, run `schemabot cancel <apply-id> -e <env>`.
+The cancel ends the operations still running, and the apply ends `failed`
+because `users/-80` had already failed. Where a stop pauses the work, a
+`schemabot stop` only pauses them. A stopped operation that has started keeps
+its target, so the apply stays open. Where a stop ends the change, as it does
+for PlanetScale, a `schemabot stop` throws their copies away.
+
+If nobody acts, each of those drives stops its operation once it has waited
+at the cutover for 14 days. It logs that the wait for the cutover timed out.
+Where a stop pauses the work, the stopped operations still keep the target,
+so the apply remains `running_degraded` until you cancel it. The drive counts
+the 14 days in memory. If the drive ends first, for example on a server
+restart, its wait does not carry over, and recovery does not claim an
+operation parked at the cutover again on its own, so no timeout comes. Run
+`schemabot cancel` to end the apply.
 
 ## Guidance for agents
 

@@ -168,6 +168,80 @@ func (h *Handler) updateAggregateCheck(ctx context.Context, client *ghclient.Ins
 	h.applyAggregateFoldFollowUp(ctx, client, repo, pr, headSHA, followUp)
 }
 
+// planFold names a plan path that stored check state for a PR head, and the
+// environment and database the state is for.
+type planFold struct {
+	repo        string
+	pr          int
+	headSHA     string
+	path        string
+	environment string
+	database    string
+}
+
+// logAttrs returns the identifiers the path's logs carry.
+func (f planFold) logAttrs() []any {
+	return []any{"repo", f.repo, "pr", f.pr, "head_sha", f.headSHA, "plan_path", f.path,
+		"environment", f.environment, "database", f.database}
+}
+
+// foldAggregateWithCatchUp folds the PR's aggregate once after a plan path
+// stored check state, and applies the fold's follow-up as updateAggregateCheck
+// does. When the fold fails, the Check Run on the head can still show an
+// earlier pass over stored check state that now blocks the merge, and the
+// in-memory re-fold timer is not armed on every deployment, so it queues a
+// durable re-plan of the head that folds the aggregate again once GitHub
+// answers (MG-1, MG-10).
+func (h *Handler) foldAggregateWithCatchUp(ctx context.Context, client *ghclient.InstallationClient, fold planFold) {
+	followUp, err := h.updateAggregateCheckOnce(ctx, client, fold.repo, fold.pr, fold.headSHA)
+	h.applyAggregateFoldFollowUp(ctx, client, fold.repo, fold.pr, fold.headSHA, followUp)
+	if err != nil {
+		h.queuePlanFoldCatchUp(ctx, client, fold, err)
+	}
+}
+
+// queuePlanFoldCatchUp queues the durable re-plan of a head whose aggregate
+// fold failed after a plan stored check state. A failure to queue it
+// is logged with the fold's own error, since the Check Run then stays wrong
+// until the PR is pushed or its SchemaBot check is re-run.
+func (h *Handler) queuePlanFoldCatchUp(ctx context.Context, client *ghclient.InstallationClient, fold planFold, foldErr error) {
+	repo := storage.CanonicalKey(fold.repo)
+	installationID := client.InstallationID()
+	if installationID <= 0 {
+		var err error
+		installationID, err = h.resolveRepoWebhookInstallation(ctx, repo)
+		if err != nil {
+			h.logger.Error("a plan stored check state, but the aggregate fold that publishes it failed and no re-plan could be queued without the installation; the Check Run keeps its old result until the PR is pushed or its SchemaBot check is re-run",
+				append(fold.logAttrs(), "fold_error", foldErr, "error", err)...)
+			return
+		}
+	}
+	guid := synthesizedDeliveryGUID(repo, fold.pr, fold.headSHA, planFoldCatchUpIdentity(fold.path))
+	inserted, err := h.enqueueSynthesizedHeadDelivery(ctx, guid, repo, fold.pr, fold.headSHA, installationID, nil)
+	if err != nil {
+		h.logger.Error("a plan stored check state, but the aggregate fold that publishes it failed and no re-plan could be queued; the Check Run keeps its old result until the PR is pushed or its SchemaBot check is re-run",
+			append(fold.logAttrs(), "fold_error", foldErr, "error", err)...)
+		return
+	}
+	h.logger.Error("a plan stored check state, but the aggregate fold that publishes it failed; a durable re-plan of the PR head is queued to correct the Check Run",
+		append(fold.logAttrs(), "delivery_id", guid, "newly_queued", inserted, "error", foldErr)...)
+}
+
+// The plan paths that fold the aggregate through foldAggregateWithCatchUp.
+const (
+	planFoldPathManualPlan         = "manual-plan"
+	planFoldPathNamespacePlacement = "namespace-placement"
+	planFoldPathPlanFailures       = "plan-failures"
+	planFoldPathPausedApply        = "paused-apply"
+)
+
+// planFoldCatchUpIdentity scopes a plan path's catch-up delivery to that path,
+// so a failed fold on one path does not share a dedup key with another path's
+// on the same head.
+func planFoldCatchUpIdentity(path string) string {
+	return "plan-fold\x00" + path
+}
+
 // applyAggregateFoldFollowUp applies the in-memory post-fold side effect
 // updateAggregateCheckOnce returns: scheduling a bounded re-fold timer or
 // clearing the participant re-fold budget. It is shared by the fire-and-forget
@@ -1019,6 +1093,19 @@ func (h *Handler) aggregateOutcome(ctx context.Context, repo string, pr int, hea
 	return contributions, staleCount, stopped, conclusion, status
 }
 
+// ownContributions returns the fold contributions that are the environment's
+// own rows, leaving out the earlier environments' rows it waits on, which its
+// prerequisite notice names instead.
+func ownContributions(contributions []*storage.Check) []*storage.Check {
+	var own []*storage.Check
+	for _, contribution := range contributions {
+		if contribution.BlockingReason != prerequisiteContribution {
+			own = append(own, contribution)
+		}
+	}
+	return own
+}
+
 // guardBlockHoldsAggregate reports whether stored aggregate state carries a
 // PR-level guard block, which keeps a recompute from publishing over it.
 func guardBlockHoldsAggregate(existing *storage.Check) bool {
@@ -1116,19 +1203,14 @@ func (h *Handler) foldAggregateCheckRun(
 	}
 
 	contributions, staleCount, stopped, conclusion, status := h.aggregateOutcome(ctx, repo, pr, headSHA, dbChecks)
-	var ownContributions []*storage.Check
-	for _, contribution := range contributions {
-		if contribution.BlockingReason != prerequisiteContribution {
-			ownContributions = append(ownContributions, contribution)
-		}
-	}
+	own := ownContributions(contributions)
 	render := aggregateRender{
 		HeadSHA:            headSHA,
 		Status:             status,
 		Conclusion:         conclusion,
-		Contributions:      ownContributions,
+		Contributions:      own,
 		Stopped:            stopped,
-		Progress:           h.rolloutProgressForPR(ctx, repo, pr, ownContributions),
+		Progress:           h.rolloutProgressForPR(ctx, repo, pr, own),
 		PrerequisiteNotice: prerequisiteSummary(contributions, h.aggregateCheckNameForRepo(repo), repo, headSHA),
 		Inputs:             renderInputsOf(dbChecks),
 		Tenant:             h.deploymentTenant(),

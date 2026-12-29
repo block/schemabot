@@ -36,15 +36,19 @@ type fakeCheckRunBackfiller struct {
 	// mergeQueueCalls records each merge group head the fake posted on, and
 	// failHead names one whose post fails.
 	mergeQueueCalls []string
+	// mergeQueueHeads records the listed merge group each post received, so a
+	// test can check the backfiller is handed the queued pull request's branch.
+	mergeQueueHeads []ghclient.MergeQueueHead
 	failHead        string
 	// mergeQueueScopes records the scope each merge group post carried.
 	mergeQueueScopes []MergeQueueCheckScope
 }
 
-func (f *fakeCheckRunBackfiller) BackfillMergeQueueCheck(_ context.Context, _ string, _ int64, headSHA string, scope MergeQueueCheckScope) (string, error) {
-	f.mergeQueueCalls = append(f.mergeQueueCalls, headSHA)
+func (f *fakeCheckRunBackfiller) BackfillMergeQueueCheck(_ context.Context, _ string, _ int64, head ghclient.MergeQueueHead, scope MergeQueueCheckScope) (string, error) {
+	f.mergeQueueCalls = append(f.mergeQueueCalls, head.HeadSHA)
+	f.mergeQueueHeads = append(f.mergeQueueHeads, head)
 	f.mergeQueueScopes = append(f.mergeQueueScopes, scope)
-	if headSHA == f.failHead {
+	if head.HeadSHA == f.failHead {
 		return "", errors.New("create check run: 502 Bad Gateway")
 	}
 	return "posted passing merge queue check", nil
@@ -1589,6 +1593,7 @@ func TestBackfillMergeQueuePostsOnlyOnLiveHeads(t *testing.T) {
 		ChecksSynthesizeRequest{Repo: "octo/repo", MergeQueueHeads: []string{"group-412", "merged-group", "group-418"}, Environment: "production", CheckName: "SchemaBot (production)"}, 7, discardLogger())
 
 	assert.Equal(t, []string{"group-412", "group-418"}, backfiller.mergeQueueCalls)
+	assert.Equal(t, testMergeQueue, backfiller.mergeQueueHeads, "each post gets the listed head, whose branch names the queued pull request")
 	scope := MergeQueueCheckScope{Environment: "production", CheckName: "SchemaBot (production)"}
 	assert.Equal(t, []MergeQueueCheckScope{scope, scope}, backfiller.mergeQueueScopes, "each post carries the run's scope, so it posts only the checks the scan looked for")
 	assert.Equal(t, []ChecksMergeQueueResult{

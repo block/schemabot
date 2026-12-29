@@ -27,8 +27,8 @@ type applyAdmission struct {
 // means the command was answered or failed, and retry and err are the
 // command's result.
 func (h *Handler) admitApplyCommand(ctx context.Context, client *ghclient.InstallationClient, a applyAdmission) (_ context.Context, schema *ghclient.SchemaRequestResult, retry bool, err error) {
-	if h.answerUnregisteredDatabase(a.repo, a.pr, a.installationID, a.environment, a.database, a.result.Tenant, a.requestedBy, a.action, a.result.SuppressRetryComments) {
-		return ctx, nil, false, nil
+	if answered, answerErr := h.answerUnregisteredDatabase(a.repo, a.pr, a.installationID, a.environment, a.database, a.result.Tenant, a.requestedBy, a.action, a.result.SuppressRetryComments); answered {
+		return ctx, nil, answerErr != nil, a.gateError("unregistered database answer", answerErr)
 	}
 
 	if blocked, gateErr := h.enforcePRTarget(ctx, client, a.repo, a.pr, a.installationID, a.action, a.environment, a.requestedBy, false, a.result.SuppressRetryComments); gateErr != nil {
@@ -95,8 +95,8 @@ func (h *Handler) discoverApplySchema(ctx context.Context, client *ghclient.Inst
 		return nil, retry, err
 	}
 	if err := h.attachServerEnvironments(schema, a.environment); err != nil {
-		if h.handleSchemaRequestError(a.repo, a.pr, a.installationID, a.environment, a.database, a.requestedBy, a.action, err, a.result.SuppressRetryComments) {
-			return nil, false, nil
+		if handled, answerErr := h.handleSchemaRequestError(a.repo, a.pr, a.installationID, a.environment, a.database, a.requestedBy, a.action, err, a.result.SuppressRetryComments); handled {
+			return nil, answerErr != nil, a.gateError("server environments answer", answerErr)
 		}
 		return nil, true, fmt.Errorf("%s command attach server environments %s#%d: %w", a.action, a.repo, a.pr, err)
 	}
@@ -120,8 +120,8 @@ func (h *Handler) answerApplyDiscoveryFailure(a applyAdmission, acked bool, err 
 	if !acked {
 		h.acknowledgeCommandActPoint(a.repo, a.pr, a.installationID, a.result)
 	}
-	if h.handleSchemaRequestError(a.repo, a.pr, a.installationID, a.environment, a.database, a.requestedBy, a.action, err, a.result.SuppressRetryComments) {
-		return false, nil
+	if handled, answerErr := h.handleSchemaRequestError(a.repo, a.pr, a.installationID, a.environment, a.database, a.requestedBy, a.action, err, a.result.SuppressRetryComments); handled {
+		return answerErr != nil, a.gateError("schema request answer", answerErr)
 	}
 	return true, fmt.Errorf("%s command schema request %s#%d: %w", a.action, a.repo, a.pr, err)
 }
@@ -228,10 +228,12 @@ func (a applyAdmission) gateError(gate string, err error) error {
 	return fmt.Errorf("%s command %s %s#%d: %w", a.action, gate, a.repo, a.pr, err)
 }
 
-// postApplyLockConflict says another PR holds the database's lock.
-func (h *Handler) postApplyLockConflict(ctx context.Context, a applyAdmission, lock *storage.Lock, dbType string) {
+// answerApplyLockConflict says another PR holds the database's lock, as the
+// command's answer. It returns the command's result: a durable run whose
+// comment GitHub failed to take is retried to post it again.
+func (h *Handler) answerApplyLockConflict(ctx context.Context, a applyAdmission, lock *storage.Lock, dbType string) (retry bool, err error) {
 	h.logger.Info(a.action+" blocked by lock conflict", "repo", a.repo, "pr", a.pr, "database", lock.DatabaseName, "lock_owner", lock.Owner)
-	h.postComment(a.repo, a.pr, a.installationID, templates.RenderApplyBlockedByOtherPR(templates.ApplyLockConflictData{
+	return h.postTerminalAnswer(a.repo, a.pr, a.installationID, a.result, templates.RenderApplyBlockedByOtherPR(templates.ApplyLockConflictData{
 		Database:     lock.DatabaseName,
 		DatabaseType: dbType,
 		Environment:  a.environment,

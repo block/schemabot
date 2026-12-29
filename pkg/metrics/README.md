@@ -609,6 +609,7 @@ Reason values:
 | `scoped_allow` | Allowed via the target database's `operator_groups` grant. |
 | `control_allow` | A control command allowed via the target database's `control_groups` grant. |
 | `control_identity_unverified` | A control command denied: the caller matched the database's `control_groups`, but the trusted proxy did not verify their identity (the loopback break-glass lane). |
+| `control_override_refused` | A `start` or `cutover` that carried a freeze override denied, recorded under operation `start_override` or `cutover_override`: the caller matched only the database's `control_groups`, and no write group or operator group admits them in that environment. The command's own decision for the same request is recorded separately as `control_allow`. |
 | `missing_identity` | No authenticated user in the request context. |
 | `not_admin` | Caller is not in `write_groups` (and, for admin-only operations, has no other path). |
 | `not_database_operator` | Caller's groups do not match the target database's `operator_groups`. |
@@ -619,7 +620,7 @@ Reason values:
 | `not_freeze_approver` | Freeze override approval denied: caller is not in `freeze.groups`; `write_groups` do not approve. |
 
 Operation names mirror the mutating endpoints (`plan`, `apply`, control
-operations, `lock_acquire`/`lock_release`/`lock_force_release`,
+operations, `start_override`/`cutover_override` for the freeze override check, `lock_acquire`/`lock_release`/`lock_force_release`,
 `restore_pending_drop`, and the
 admin-only `checks_*`, `settings_set`, and the freeze writes `freeze_create`/`freeze_lift`/`freeze_override_approve`). Unrecognized
 operation, status, or reason values are recorded as `unknown` to keep

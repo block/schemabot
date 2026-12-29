@@ -59,6 +59,13 @@ func (s *rollbackConfirmTestTaskStore) GetByApplyID(context.Context, int64) ([]*
 	return s.tasks, s.err
 }
 
+// ApplyComments reports a progress comment already tracked for any apply, so a
+// confirm that finds its plan already ran only answers. Tests of a missing
+// progress comment use redriveTestStorage.
+func (s *rollbackConfirmTestStorage) ApplyComments() storage.ApplyCommentStore {
+	return &redriveTestApplyCommentStore{tracked: &storage.ApplyComment{GitHubCommentID: 1}}
+}
+
 func (s *rollbackConfirmTestStorage) Locks() storage.LockStore { return s.locks }
 func (s *rollbackConfirmTestStorage) Plans() storage.PlanStore { return s.plans }
 
