@@ -5,74 +5,112 @@
 // it stores the outcome. A drive whose failure is retryable keeps them, because
 // its resume builds on them. When the retry budget runs out, the operator
 // settles the apply, or one deployment of a degraded rollout, failed in storage
-// without a drive, so nothing reaches the release a failed drive runs. This is
-// that release, run by the operator after the settlement.
+// without a drive, so nothing reaches the release a failed drive runs. The
+// settlement therefore records that release as owed, in the same transaction,
+// and this is the release it owes: the instance that settled it runs it
+// straight away, and the artifact release retry pass runs it if that instance
+// could not.
 package tern
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 )
 
-// ExpiredApplyReleaser is the client capability that reclaims what one
-// operation of an apply left on the target after operator recovery settled it
-// failed. A client that executes against the target has it, and a router that
-// hands the release to such a client does too. A client that runs the schema
-// change somewhere else does not, since that plane settles its own apply.
-//
-// The caller resolves the client for the operation's own deployment, as the
-// artifact release retry does, so each deployment's release runs against that
-// deployment's target and reads only that operation's tasks. An apply with no
-// operations is released with operationID zero, on the apply's deployment.
-type ExpiredApplyReleaser interface {
-	ReleaseExpiredOperationArtifacts(ctx context.Context, apply *storage.Apply, operationID int64) error
+// expiredInspection is what the first release of an expired operation found
+// on its target.
+type expiredInspection struct {
+	// remaining is every constraint the release found and could not drop.
+	remaining []engine.EngineConstraint
+	// err is what stopped the release on the tables it did not finish.
+	err error
+	// reachedEveryTable is false when the release stopped before it could
+	// name what one of its tables still holds, so it cannot say what is left.
+	reachedEveryTable bool
+	// superseded is set when a later apply exists on the deployment, which
+	// leaves the release nothing to drop.
+	superseded *releaseSupersededError
 }
 
-var (
-	_ ExpiredApplyReleaser = (*LocalClient)(nil)
-	_ ExpiredApplyReleaser = (*TargetRouter)(nil)
-)
-
-// ReleaseExpiredOperationArtifacts runs the failed apply's release for each
-// table of operationID that the settlement failed, as the drive that failed it
-// would have. It runs under the same hold on the target as every release, and
-// the constraints it cannot drop are recorded as a pending release the
-// operator retries.
+// inspectExpiredRelease runs the first release of what an expired operation
+// left on its target, under release's claim. It is the failed apply's own
+// release, for each table that failed, as the drive that failed the apply would
+// have run it, and it holds the target as every release does.
 //
-// It refuses an operation outside this client's database scope, as a drive
-// does: a shared storage database can resolve a fallback client bound to
-// another database, and the release would run the apply's drops there.
+// The row it runs for names no constraint yet, so it records what the release
+// found: nothing left completes the row, and constraints a drop could not
+// reach, such as ones a transaction holding the table blocked, are recorded
+// for the retries every other release gets. A release that could not reach
+// every table records nothing, so the row stays owed and a later claim runs
+// the release again, because a partial list would lose the tables it never
+// reached. The target is released only while no later apply exists on the
+// deployment, since that apply was planned against the table with the
+// constraint on it.
 //
-// The settlement has already freed the target, so a later apply may have been
-// planned against the table with the constraint on it. The release checks for
-// one under the hold and leaves the constraint when it finds one.
-//
-// A release that does not complete is logged on the server log and the apply
-// log and does not fail the call. Its error is a refused scope, or the stored
-// rows it could not read.
-func (c *LocalClient) ReleaseExpiredOperationArtifacts(ctx context.Context, apply *storage.Apply, operationID int64) error {
-	if apply == nil {
-		return fmt.Errorf("release expired apply artifacts: apply is required")
+// It refuses an operation outside this client's database scope and leaves the
+// row owed, as a drive refuses one: a shared storage database can resolve a
+// fallback client bound to another database, and an instance whose client owns
+// the target claims the row once this claim passes.
+func (c *LocalClient) inspectExpiredRelease(ctx context.Context, apply *storage.Apply, release *storage.ArtifactRelease, attrs []any) error {
+	if err := c.requireReleaseScope(apply, release); err != nil {
+		c.logger.Warn("this client does not own the target of an expired apply's artifact release, so it leaves the release for the client that does",
+			append(attrs, "error", err)...)
+		return err
 	}
-	deployment, err := c.releaseDeployment(ctx, apply, operationID)
+	if _, ok := c.getEngine().(engine.FailedArtifactReleaser); !ok {
+		// The engine adds no constraint a failure strands, so there is
+		// nothing to release, and no later apply could be planned against one.
+		return c.completeRelease(ctx, apply, release, attrs)
+	}
+	// A later apply that is still active holds the target, so the release
+	// could not take the hold and the row would only stay owed until that
+	// apply ends. Check before the hold as well as under it, as a retry does.
+	var superseded *releaseSupersededError
+	if err := c.requireNoLaterApply(apply, release.Deployment)(ctx); errors.As(err, &superseded) {
+		c.logSkippedArtifactRelease(ctx, apply, failedRelease, superseded)
+		return c.abandonSupersededRelease(ctx, apply, superseded.later, release, attrs)
+	} else if err != nil {
+		return err
+	}
+	tasks, err := c.releaseOperationTasks(ctx, apply, release.ApplyOperationID)
 	if err != nil {
 		return err
 	}
-	if deployment != c.config.Database && apply.Database != c.config.Database {
-		return fmt.Errorf("apply %s operation %d (database %q, deployment %q) is outside this client's database scope (%q), so SchemaBot will not release its artifacts on the wrong target",
-			apply.ApplyIdentifier, operationID, apply.Database, deployment, c.config.Database)
+	found := c.releaseExpiredTables(ctx, apply, release, tasks)
+	switch {
+	case found.superseded != nil:
+		// The tables released before the later apply appeared may have left
+		// constraints, which the abandoned row keeps so progress and the PR
+		// summary still name them.
+		c.logSkippedArtifactRelease(ctx, apply, failedRelease, found.superseded)
+		release.Remaining = releaseConstraints(found.remaining)
+		return c.abandonSupersededRelease(ctx, apply, found.superseded.later, release, attrs)
+	case !found.reachedEveryTable:
+		c.logger.Warn("the first artifact release of an expired apply did not reach every table; it stays owed and runs again once its claim passes",
+			append(attrs, "error", found.err)...)
+		return fmt.Errorf("release the artifacts of expired apply %s operation %d: %w", apply.ApplyIdentifier, release.ApplyOperationID, found.err)
+	case len(found.remaining) > 0:
+		recorded, err := c.recordRetry(ctx, release, found.remaining, found.err, attrs)
+		if recorded {
+			c.logRetryScheduled(ctx, apply, found.remaining, artifactReleaseRetryDelay(release.Attempts))
+		}
+		return err
 	}
-	tasks, err := c.storage.Tasks().GetByApplyID(ctx, apply.ID)
-	if err != nil {
-		return fmt.Errorf("read the tasks of expired apply %s: %w", apply.ApplyIdentifier, err)
-	}
-	tasks = slices.DeleteFunc(tasks, func(task *storage.Task) bool {
-		return task == nil || taskOperationID(task) != operationID
-	})
+	return c.completeRelease(ctx, apply, release, attrs)
+}
+
+// releaseExpiredTables runs the failed apply's release for each table of tasks
+// that a task of the operation failed on, and gathers what it found.
+func (c *LocalClient) releaseExpiredTables(ctx context.Context, apply *storage.Apply, release *storage.ArtifactRelease, tasks []*storage.Task) expiredInspection {
+	found := expiredInspection{reachedEveryTable: true}
+	kind := failedRelease
+	kind.beforeRelease = c.requireNoLaterApply(apply, release.Deployment)
 	var released []*storage.Task
 	for _, task := range tasks {
 		if !state.IsState(task.State, state.Task.Failed) {
@@ -82,11 +120,54 @@ func (c *LocalClient) ReleaseExpiredOperationArtifacts(ctx context.Context, appl
 			continue
 		}
 		released = append(released, task)
-		kind := failedRelease
-		kind.beforeRelease = c.requireNoLaterApply(apply, deployment)
-		c.releaseFailedApply(ctx, failedApplyRelease{apply: apply, tasks: tasks, failedTask: task, kind: kind})
+		left, err := c.releaseFailedTable(ctx, failedApplyRelease{apply: apply, tasks: tasks, failedTask: task, kind: kind})
+		found.remaining = append(found.remaining, left...)
+		if err == nil {
+			continue
+		}
+		if errors.As(err, &found.superseded) {
+			return found
+		}
+		c.logSkippedArtifactRelease(ctx, apply, kind, err)
+		found.err = errors.Join(found.err, err)
+		found.reachedEveryTable = found.reachedEveryTable && tableInspected(err)
 	}
-	return nil
+	return found
+}
+
+// tableInspected reports whether a release that returned err for a table
+// still looked at all of it. It did when the engine ran on the table and read
+// every constraint it holds, as when a drop cannot get its lock, or an invalid
+// index will not drop. An error raised before the engine ran, such as an
+// unread task history, or one from an engine that could not read a table's
+// constraints, says nothing complete about what the table holds, even when
+// the engine named some constraints first.
+func tableInspected(err error) bool {
+	var ran *engineReleaseError
+	return errors.As(err, &ran) && ran.readEveryTable
+}
+
+// requireReleaseScope refuses a release whose operation is outside this
+// client's database scope, so a client bound to another database never runs
+// the apply's drops on the wrong target.
+func (c *LocalClient) requireReleaseScope(apply *storage.Apply, release *storage.ArtifactRelease) error {
+	if release.Deployment == c.config.Database || apply.Database == c.config.Database {
+		return nil
+	}
+	return fmt.Errorf("apply %s operation %d (database %q, deployment %q) is outside this client's database scope (%q), so SchemaBot will not release its artifacts on the wrong target",
+		apply.ApplyIdentifier, release.ApplyOperationID, apply.Database, release.Deployment, c.config.Database)
+}
+
+// releaseOperationTasks returns the apply's tasks that belong to one operation, or to
+// the apply itself when operationID is zero.
+func (c *LocalClient) releaseOperationTasks(ctx context.Context, apply *storage.Apply, operationID int64) ([]*storage.Task, error) {
+	tasks, err := c.storage.Tasks().GetByApplyID(ctx, apply.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load %s's tasks to release its artifacts: %w", apply.ApplyIdentifier, err)
+	}
+	return slices.DeleteFunc(tasks, func(task *storage.Task) bool {
+		return task == nil || taskOperationID(task) != operationID
+	}), nil
 }
 
 // requireNoLaterApply returns the check that stops a release when another

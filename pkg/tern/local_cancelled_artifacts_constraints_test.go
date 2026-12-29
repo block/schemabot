@@ -273,3 +273,19 @@ func TestCancelledArtifactTablesKeepsARuleReplacedUnderTheSameNameReadNewestFirs
 	assert.Equal(t, []string{"accounts_id_check"}, artifacts.droppedConstraints["accounts"], "the plan drops the rule the table had")
 	assert.Equal(t, map[string]string{"accounts_id_check": "its plan also drops a rule the table had"}, artifacts.heldConstraints["accounts"])
 }
+
+// An expired apply's first release counts a table as inspected only when the
+// engine ran on it and read every constraint it holds. A drop that failed
+// after a full read counts, whether or not a constraint is left. An engine
+// that could not read some table's constraints does not, even when it named
+// others first, and neither does an error raised before the engine ran.
+func TestTableInspectedRequiresAFullRead(t *testing.T) {
+	stopped := func(readEveryTable bool) error {
+		return &artifactReleaseError{namespace: "testdb", err: &engineReleaseError{err: errors.New("drop failed"), readEveryTable: readEveryTable}}
+	}
+	assert.True(t, tableInspected(stopped(true)), "the engine read every table before a drop failed")
+	assert.False(t, tableInspected(stopped(false)), "the engine could not read a table's constraints")
+	assert.False(t, tableInspected(&artifactReleaseError{namespace: "testdb", err: errors.New("read task history")}),
+		"an error before the engine ran says nothing of the table")
+	assert.False(t, tableInspected(errors.New("hold not taken")))
+}

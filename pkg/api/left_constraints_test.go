@@ -79,6 +79,60 @@ func TestLeftConstraintsFollowsEachRelease(t *testing.T) {
 	assert.Nil(t, read(listedArtifactReleases{err: errors.New("storage unavailable")}))
 }
 
+// warnCounter counts the warnings a reader logs.
+type warnCounter struct{ warnings int }
+
+func (w *warnCounter) Warn(string, ...any) { w.warnings++ }
+
+// A release an expiry owes has not looked at the target yet, and a release
+// left to a remote data plane never will. Neither names a constraint, so
+// progress and the PR summary render nothing for them and the reader logs no
+// warning about a malformed row. A pending release that has been looked at
+// and still names nothing is not expected, so it does log one.
+func TestLeftConstraintsRendersNothingForAReleaseThatNamesNothingByDesign(t *testing.T) {
+	apply := &storage.Apply{ID: 7, ApplyIdentifier: "apply-1"}
+	read := func(release *storage.ArtifactRelease) ([]apitypes.LeftConstraint, int) {
+		warned := &warnCounter{}
+		left := LeftConstraints(t.Context(), &releaseStorage{releases: listedArtifactReleases{releases: []*storage.ArtifactRelease{release}}, applies: nextOnDeployment{}}, warned, apply)
+		return left, warned.warnings
+	}
+
+	owed := &storage.ArtifactRelease{ApplyID: 7, Deployment: "us-west", Outcome: storage.ArtifactReleaseOutcomeExpired, Status: storage.ArtifactReleasePending}
+	left, warnings := read(owed)
+	assert.Nil(t, left, "an owed release is not yet an operator's to-do")
+	assert.Zero(t, warnings)
+
+	remote := &storage.ArtifactRelease{ApplyID: 7, Deployment: "eu-west", Outcome: storage.ArtifactReleaseOutcomeExpired, Status: storage.ArtifactReleaseAbandoned,
+		LastError: `deployment "eu-west" runs its schema changes on a remote data plane, which releases the artifacts of its own applies`}
+	left, warnings = read(remote)
+	assert.Nil(t, left, "a release left to a remote data plane names no constraint")
+	assert.Zero(t, warnings)
+
+	inspected := &storage.ArtifactRelease{ApplyID: 7, Deployment: "us-west", Outcome: storage.ArtifactReleaseOutcomeExpired, Status: storage.ArtifactReleasePending, Attempts: 1}
+	left, warnings = read(inspected)
+	assert.Nil(t, left)
+	assert.Equal(t, 1, warnings, "a release retried at least once that names nothing is unexpected")
+}
+
+// An expiry settled the apply failed, so a constraint its release left reads
+// as a failed schema change's, never as "expired", which the surfaces would
+// show as a cancelled one's.
+func TestLeftConstraintsShowsAnExpiredReleaseAsFailed(t *testing.T) {
+	helper := storage.ReleaseConstraint{Table: "public.users", Name: "users_name_not_null_check"}
+	apply := &storage.Apply{ID: 7, ApplyIdentifier: "apply-1"}
+	releases := listedArtifactReleases{releases: []*storage.ArtifactRelease{
+		{ApplyID: 7, ApplyOperationID: 1, Deployment: "us-west", Outcome: storage.ArtifactReleaseOutcomeExpired, Status: storage.ArtifactReleaseAbandoned,
+			Remaining: []storage.ReleaseConstraint{helper}, LastError: "apply-2 was created on the same target"},
+		{ApplyID: 7, ApplyOperationID: 2, Deployment: "eu-west", Outcome: "cancelled", Status: storage.ArtifactReleaseAbandoned,
+			Remaining: []storage.ReleaseConstraint{helper}, LastError: "apply-3 was created on the same target"},
+	}}
+	left := LeftConstraints(t.Context(), &releaseStorage{releases: releases, applies: nextOnDeployment{}}, slog.Default(), apply)
+	if assert.Len(t, left, 2) {
+		assert.Equal(t, storage.ArtifactReleaseOutcomeFailed, left[0].Outcome)
+		assert.Equal(t, "cancelled", left[1].Outcome, "any other outcome is shown as stored")
+	}
+}
+
 // Once SchemaBot stopped retrying a drop, each constraint names the later
 // apply on its deployment that was planned with it in place, and whether that
 // apply finished, so the surfaces ask the operator to check it before

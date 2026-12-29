@@ -272,7 +272,8 @@ func TestApplyRefusedWhenPRLeavesReadyDuringReplan(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, pinned)
 			tc.leave(fixture)
-			h.executeApply(t.Context(), ic, "octocat/hello-world", 1, schema, nil, "staging", 12345, "alice", CommandResult{LockFound: pinned}, nil, disclosed, planID, nil, nil)
+			_, _, answerErr := h.executeApply(t.Context(), ic, "octocat/hello-world", 1, schema, nil, "staging", 12345, "alice", CommandResult{LockFound: pinned}, nil, disclosed, planID, nil, nil)
+			require.NoError(t, answerErr)
 
 			body := requireComment(t, fixture.comments, tc.name+" PR refusal")
 			assert.Contains(t, body, tc.refusal)

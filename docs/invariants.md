@@ -733,7 +733,8 @@ automatic apply, which dispatches only after its pending changes are stored
 (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), and the merge-group check, which passes
 only when the queued pull request's stored check state passes and fails closed when that state is
 missing or the group names no pull request (`postMergeGroupChecks` in
-`pkg/webhook/merge_group_gate.go`). These guards apply to the state a
+`pkg/webhook/merge_group_gate.go`), whether a delivery or `checks backfill` posts it
+(`BackfillMergeQueueCheck` in `pkg/webhook/merge_group.go`). These guards apply to the state a
 fold observes; concurrent publication can leave stale success over a later blocker
 ([publication concurrency](check-runs.md#publication-concurrency)).
 
@@ -882,7 +883,8 @@ plan on the PR, which settles the row only on a no-op plan and leaves it blocked
 result (`settleRemovedSchemaRows` in `pkg/webhook/removed_schema_plan.go`).
 The same block holds a pull request in a merge queue: its merge-group check folds the stored rows
 and fails while a started apply's row is in progress or blocked
-(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`).
+(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`), on a `checks backfill`
+post as on a delivery (`BackfillMergeQueueCheck` in `pkg/webhook/merge_group.go`).
 
 ### MG-7: A completed rollback never shows green
 
@@ -1674,11 +1676,15 @@ claim is still the release's, and drops the constraint under the apply-target
 lock (`ClaimNext`, `RecordRetry` and `Settle`,
 `pkg/storage/internal/sqlstore/artifact_releases.go`; `RetryArtifactRelease`,
 `pkg/tern/local_artifact_release_retry.go`); and the release of the constraints
-an expired apply kept for a resume that never came, which the instance that won
-the expiry pass runs after it settles the apply or one deployment of a degraded
-rollout, for each operation on its own deployment's client, under the
-apply-target lock and only while no later apply exists on that deployment
-(`ReleaseExpiredOperationArtifacts`, `pkg/tern/local_expired_artifacts.go`;
+an expired apply kept for a resume that never came, which the expiry owes as a pending
+`artifact_releases` row written in the transaction that settles the apply or one deployment of a
+degraded rollout, so a reaper that stops after the commit cannot lose it
+(`commitOwingReleases`, `pkg/storage/internal/sqlstore/artifact_releases.go`). The instance that won
+the expiry pass claims the row at once (`ClaimOwed`) and runs it, and the artifact release retry pass
+claims it once its grace has passed (`ClaimNext`), so both run the same release
+(`RetryArtifactRelease`, `pkg/tern/local_artifact_release_retry.go`). That release runs for each
+operation on its own deployment's client, under the apply-target lock and only while no later apply
+exists on that deployment (`inspectExpiredRelease`, `pkg/tern/local_expired_artifacts.go`;
 `releaseExpiredApplyArtifacts`, `pkg/api/reaper.go`).
 
 ### OW-11: An apply records only a lock that is held when it is stored

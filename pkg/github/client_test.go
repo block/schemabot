@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1116,9 +1117,17 @@ func writeGitHubSecondaryRateLimitError(t *testing.T, w http.ResponseWriter, sta
 	}))
 }
 
+// entryPRFromOID is the pull request a test's merge queue entry is for: the
+// number after the last "-" of its head commit, so "group-412" is #412.
+func entryPRFromOID(oid string) int {
+	n, _ := strconv.Atoi(oid[strings.LastIndex(oid, "-")+1:])
+	return n
+}
+
 // serveMergeQueueEntries serves GitHub's merge queue GraphQL query: the
 // entry head commits of each base branch's queue, one page per call, so a
-// test can check that every page is read. A branch absent from the map has no
+// test can check that every page is read. Each entry is for the pull request
+// entryPRFromOID reads from its commit. A branch absent from the map has no
 // merge queue. It returns the branches each request asked for, in order.
 func serveMergeQueueEntries(t *testing.T, mux *http.ServeMux, pagesByBranch map[string][][]string) *[]string {
 	t.Helper()
@@ -1146,7 +1155,7 @@ func serveMergeQueueEntries(t *testing.T, mux *http.ServeMux, pagesByBranch map[
 		}
 		nodes := make([]map[string]any, 0, len(pages[page]))
 		for _, oid := range pages[page] {
-			nodes = append(nodes, map[string]any{"headCommit": map[string]string{"oid": oid}})
+			nodes = append(nodes, map[string]any{"headCommit": map[string]string{"oid": oid}, "pullRequest": map[string]int{"number": entryPRFromOID(oid)}})
 		}
 		hasNext := page+1 < len(pages)
 		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{"mergeQueue": map[string]any{
@@ -1219,6 +1228,31 @@ func TestListMergeQueueHeadsLeavesOutBranchesTheQueueDoesNotList(t *testing.T) {
 	assert.Equal(t, []string{"main"}, *asked, "a branch with no base branch in its name asks no queue")
 }
 
+// Two queue branches point at the commit the queue is testing for #7, one
+// named for #7 and one for #70. GitHub's entry at that commit is for #7, so the
+// branch named for #70 is left out: a caller reading the PR from the branch
+// name would otherwise read #70's state as the queued group's.
+func TestListMergeQueueHeadsLeavesOutABranchNamingAnotherPRAtAnEntrysCommit(t *testing.T) {
+	t.Parallel()
+
+	client, mux := setupRateLimitedTestGitHubServer(t)
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/matching-refs/heads/gh-readonly-queue/", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode([]*gh.Reference{
+			{Ref: new("refs/heads/gh-readonly-queue/main/pr-70-feedface"), Object: &gh.GitObject{SHA: new("group-7")}},
+			{Ref: new("refs/heads/gh-readonly-queue/main/pr-7-0a1b2c3d"), Object: &gh.GitObject{SHA: new("group-7")}},
+		}))
+	})
+	serveMergeQueueEntries(t, mux, map[string][][]string{"main": {{"group-7"}}})
+
+	ic := NewInstallationClient(client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	heads, err := ic.ListMergeQueueHeads(t.Context(), "octocat/hello-world")
+
+	require.NoError(t, err)
+	assert.Equal(t, []MergeQueueHead{
+		{Ref: "gh-readonly-queue/main/pr-7-0a1b2c3d", BaseRef: "main", PR: 7, HeadSHA: "group-7"},
+	}, heads)
+}
+
 // A base branch with queue branches but no merge queue GitHub will return, as
 // when the App cannot read merge queues, is an error rather than an empty
 // queue, so the caller reports the queue as unread instead of clean.
@@ -1268,7 +1302,7 @@ func TestListMergeQueueHeadsRetriesAQueueGitHubWasUnavailableFor(t *testing.T) {
 					w.WriteHeader(http.StatusBadGateway)
 					return
 				}
-				_, err := io.WriteString(w, `{"data":{"repository":{"mergeQueue":{"entries":{"nodes":[{"headCommit":{"oid":"group-412"}}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}`)
+				_, err := io.WriteString(w, `{"data":{"repository":{"mergeQueue":{"entries":{"nodes":[{"headCommit":{"oid":"group-412"},"pullRequest":{"number":412}}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}`)
 				require.NoError(t, err)
 			})
 
