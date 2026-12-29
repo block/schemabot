@@ -60,9 +60,10 @@ type autoApplyComment struct {
 //
 // retry and answerErr are the disposition of an answer executeApply stopped
 // on before it called the schema change engine, for the core to hand its
-// caller (see applyAnswerer). Apart from the recorded answers after the final
-// PR read (see applyAnswerer.recorded), they are set only on apply-confirm: a
-// durable automatic apply is re-driven by resumeApplyCommand, which never runs
+// caller (see applyAnswerer). Apart from the answers it records (see
+// applyAnswerer.recorded), which are the refusals after the final PR read and
+// the unsafe changes refusal, they are set only on apply-confirm: a durable
+// automatic apply is re-driven by resumeApplyCommand, which never runs
 // executeApply again, so its other answers are posted once and end the command.
 func (h *Handler) executeApply(
 	ctx context.Context, client *ghclient.InstallationClient,
@@ -635,7 +636,9 @@ func (h *Handler) executeApply(
 
 	// Block unsafe changes on confirm (re-plan may have detected new unsafe
 	// changes), on every target the apply runs.
-	if blocked := h.blockUnsafeWithoutOptIn(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, runsMemberWork, rolloutPreview); blocked {
+	if blocked, unsafeRetry, unsafeErr := h.blockUnsafeWithoutOptIn(ctx, client, answers,
+		unsafeChangesGate{schemaResult: schemaResult, planResp: planResp, result: result, runsMemberWork: runsMemberWork, rolloutPreview: rolloutPreview}); blocked {
+		retry, answerErr = unsafeRetry, unsafeErr
 		return
 	}
 
