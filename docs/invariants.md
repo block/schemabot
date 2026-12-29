@@ -2597,8 +2597,11 @@ is passed (`blockRollbackUnsafeWithoutOptIn` and `rollbackPlanUnsafeChanges` in
 written, so a delivery that runs late carries neither its confirmation nor its opt-in to a plan
 pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
 those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning,
+and the driver withdraws it when the delivery runs out of attempts before the comment is recorded
+as posted,
 unless a `rollback-confirm` already started an apply from the plan, which keeps the pin for that
-apply (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
+apply (`withdrawUndisclosedRollbackPin` and `withdrawExhaustedRollbackPin` in
+`pkg/webhook/rollback.go`, over the conditional
 `LockStore.ClearPendingPlanID`, or `LockStore.ReleaseUnconsumedRollbackPin` when the command took
 the lock). A pending apply confirmation lasts only as long as its comment in
 the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply

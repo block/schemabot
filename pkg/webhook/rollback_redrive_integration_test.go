@@ -40,10 +40,20 @@ func (s *rollbackRedriveStorage) WebhookEvents() storage.WebhookEventStore { ret
 func (s *rollbackRedriveStorage) Locks() storage.LockStore { return s.locks }
 
 // rollbackRedriveLocks delegates to the real lock store. beforePin, when set,
-// runs once before the command pins its plan, after it read the lock.
+// runs once before the command pins its plan, after it read the lock. getErr,
+// when set, is returned once by Get in place of the read.
 type rollbackRedriveLocks struct {
 	storage.LockStore
 	beforePin func(ctx context.Context)
+	getErr    error
+}
+
+func (s *rollbackRedriveLocks) Get(ctx context.Context, database, dbType string) (*storage.Lock, error) {
+	if err := s.getErr; err != nil {
+		s.getErr = nil
+		return nil, err
+	}
+	return s.LockStore.Get(ctx, database, dbType)
 }
 
 func (s *rollbackRedriveLocks) AcquireIfPendingPlanID(ctx context.Context, lock *storage.Lock, observed string) error {
@@ -183,8 +193,11 @@ func newRollbackRedriveFixture(t *testing.T, dbName string) *rollbackRedriveFixt
 // does before its first attempt.
 func (f *rollbackRedriveFixture) claim(t *testing.T) *storage.WebhookEvent {
 	t.Helper()
-	event := durableIssueCommentEvent(fmt.Sprintf("schemabot rollback %s -e staging", f.applyID))
+	comment := fmt.Sprintf("schemabot rollback %s -e staging", f.applyID)
+	event := durableIssueCommentEvent(comment)
 	event.DeliveryID = f.deliveryID
+	event.PullRequest = 1
+	event.Payload = durableIssueCommentPayloadOnPR(comment, 1)
 	inserted, err := f.events.Create(t.Context(), event)
 	require.NoError(t, err)
 	require.True(t, inserted)
@@ -570,8 +583,9 @@ func TestE2ERollbackPinReplacedBeforeThePostAnswersOutOfDate(t *testing.T) {
 }
 
 // The plan comment fails to post while the attempt still holds the delivery.
-// Nobody was shown the plan, so the pin is withdrawn, and the retry answers
-// that the plan is out of date, naming the failed post among the causes.
+// Nobody was shown the plan, so the pin is withdrawn and the delivery's
+// record of it is cleared. The retry then plans the rollback afresh and posts
+// the new plan, instead of answering that the withdrawn plan is out of date.
 func TestE2ERollbackFailedPostWithTheDeliveryHeldWithdrawsThePin(t *testing.T) {
 	f := newRollbackRedriveFixture(t, "webhook_rb_post_failed_held")
 	planHeading := "## Schema Rollback Plan"
@@ -582,14 +596,21 @@ func TestE2ERollbackFailedPostWithTheDeliveryHeldWithdrawsThePin(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, retry)
 	assert.Nil(t, f.lock(t), "the pin whose comment failed is withdrawn with the lock the command took")
+	assert.Nil(t, f.progress(t), "the withdrawn pin's record is cleared")
 
 	f.result.FailCommentPostContaining.Store(nil)
 	retry, err = f.rollback(t, f.redrive(t, first))
 	require.NoError(t, err)
 	assert.False(t, retry)
-	body := awaitCommentContaining(t, f.result, "no longer the pending rollback")
-	assert.Contains(t, body, "or its plan comment could not be posted")
-	assert.Zero(t, f.postedPlanComments())
+	awaitCommentContaining(t, f.result, planHeading)
+	assert.Equal(t, 1, f.postedPlanComments(), "the retry posts a fresh plan")
+	assert.Zero(t, f.postedCommentsContaining("no longer the pending rollback"))
+	progress := f.progress(t)
+	require.NotNil(t, progress, "the retry records the plan it pinned")
+	assert.NotNil(t, progress.CommentPostedAt)
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, rollbackPendingPlanID(progress.PlanID), lock.PendingPlanID, "the fresh plan is the pending rollback")
 }
 
 // The plan comment fails to post after another driver claimed the delivery.
@@ -639,6 +660,9 @@ func TestE2ERollbackFailedPostWithTheDeliveryClaimedAfterTheHeartbeatLeavesThePi
 	lock := f.lock(t)
 	require.NotNil(t, lock, "the displaced attempt leaves the lock the command took")
 	assert.Equal(t, rollbackPendingPlanID(second.CommandProgress.PlanID), lock.PendingPlanID, "the displaced attempt leaves the recorded pin")
+	progress := f.progress(t)
+	require.NotNil(t, progress, "the displaced attempt leaves the record the holder resumes from")
+	assert.Equal(t, second.CommandProgress.PlanID, progress.PlanID)
 
 	f.result.FailCommentPostContaining.Store(nil)
 	retry, err = f.rollback(t, second)
@@ -706,6 +730,9 @@ func TestE2ERollbackRedriveFailedPostWithTheDeliveryClaimedLeavesThePin(t *testi
 	lock := f.lock(t)
 	require.NotNil(t, lock)
 	assert.NotEmpty(t, lock.PendingPlanID, "the re-driven attempt clears only the pin, under its lease")
+	progress := f.progress(t)
+	require.NotNil(t, progress, "the re-driven attempt leaves the record the holder resumes from")
+	assert.Equal(t, rollbackPendingPlanID(progress.PlanID), lock.PendingPlanID)
 }
 
 // postedCommentsContaining counts the comments GitHub accepted whose body holds
@@ -974,4 +1001,114 @@ func TestE2ERollbackFailedOutOfDateAnswerAfterThePinWasReplacedIsRetried(t *test
 	lock := f.lock(t)
 	require.NotNil(t, lock)
 	assert.Equal(t, newerPin, lock.PendingPlanID)
+}
+
+// firstAttemptStopsBeforeThePost runs a first attempt that pins and records
+// its plan and marks the comment as being posted, then stops before the post,
+// as a crash would leave it.
+func (f *rollbackRedriveFixture) firstAttemptStopsBeforeThePost(t *testing.T) *storage.WebhookEvent {
+	t.Helper()
+	f.events.postingMarkErr = storage.ErrWebhookEventLeaseLost
+	first := f.claim(t)
+	retry, err := f.rollback(t, first)
+	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
+	require.True(t, retry)
+	progress := f.progress(t)
+	require.NotNil(t, progress)
+	require.Nil(t, progress.CommentPostedAt)
+	return first
+}
+
+// A re-driven attempt resumes a recorded pin whose comment never posted, and
+// its post of the pinned plan fails while it holds the delivery. It withdraws
+// the pin and clears the record, so the next retry plans the rollback afresh
+// and posts the new plan instead of answering that the old one is out of date.
+func TestE2ERollbackRedriveFailedPostWithTheDeliveryHeldPlansAgainOnRetry(t *testing.T) {
+	f := newRollbackRedriveFixture(t, "webhook_rb_redrive_post_failed_held")
+	first := f.firstAttemptStopsBeforeThePost(t)
+	withdrawnPlan := f.progress(t).PlanID
+	planHeading := "## Schema Rollback Plan"
+	f.result.FailCommentPostContaining.Store(&planHeading)
+
+	second := f.redrive(t, first)
+	retry, err := f.rollback(t, second)
+	require.Error(t, err)
+	assert.True(t, retry)
+	lock := f.lock(t)
+	require.NotNil(t, lock, "the re-driven attempt keeps the lock and clears only the pin")
+	assert.Empty(t, lock.PendingPlanID)
+	assert.Nil(t, f.progress(t), "the withdrawn pin's record is cleared")
+
+	f.result.FailCommentPostContaining.Store(nil)
+	retry, err = f.rollback(t, f.redrive(t, second))
+	require.NoError(t, err)
+	assert.False(t, retry)
+	awaitCommentContaining(t, f.result, planHeading)
+	assert.Equal(t, 1, f.postedPlanComments(), "the retry posts a fresh plan")
+	assert.Zero(t, f.postedCommentsContaining("no longer the pending rollback"))
+	progress := f.progress(t)
+	require.NotNil(t, progress)
+	assert.NotEqual(t, withdrawnPlan, progress.PlanID, "the retry made a new plan")
+	assert.Equal(t, rollbackPendingPlanID(progress.PlanID), f.lock(t).PendingPlanID)
+}
+
+// driveLastAttemptWithTheLockUnreadable runs the delivery's last attempt
+// through the durable driver with the lock read failing, so the attempt that
+// resumes the recorded plan exits retryably and the delivery runs out of
+// attempts. It returns the delivery as the driver left it.
+func (f *rollbackRedriveFixture) driveLastAttemptWithTheLockUnreadable(t *testing.T, claimed *storage.WebhookEvent) *storage.WebhookEvent {
+	t.Helper()
+	require.NoError(t, f.events.Release(t.Context(), claimed.ID, claimed.LeaseToken))
+	// The store has no call that sets the attempt count, and driving every
+	// attempt would wait out each backoff, so the test writes the row.
+	_, err := f.schemabot.ExecContext(t.Context(), "UPDATE webhook_events SET attempts = ?, retry_after = NULL WHERE delivery_id = ?",
+		storage.MaxWebhookEventAttempts-1, f.deliveryID)
+	require.NoError(t, err)
+	last := f.claimNext(t)
+	f.locks.getErr = errors.New("lock store unavailable")
+	f.h.driveClaimedDurableWebhook(t.Context(), 0, f.events, last)
+	require.NoError(t, f.locks.getErr, "the resumed attempt reads the lock")
+	event, err := f.events.GetByDeliveryID(t.Context(), storage.ProviderGitHub, f.deliveryID)
+	require.NoError(t, err)
+	require.NotNil(t, event)
+	require.Equal(t, storage.WebhookEventFailed, event.State, "the last attempt marks the delivery failed")
+	return event
+}
+
+// A rollback attempt stops after marking its plan comment as being posted,
+// and the attempt that resumes it fails before posting, until the delivery
+// runs out of attempts. Nothing resumes the delivery after that, so the driver
+// withdraws the pin whose comment may never have reached the PR and clears the
+// record: rollback-confirm cannot run a plan nobody was shown.
+func TestE2ERollbackDeliveryOutOfAttemptsBeforeItsCommentPostedWithdrawsThePin(t *testing.T) {
+	f := newRollbackRedriveFixture(t, "webhook_rb_exhausted_unposted")
+	first := f.firstAttemptStopsBeforeThePost(t)
+	require.NotEmpty(t, f.lock(t).PendingPlanID)
+
+	exhausted := f.driveLastAttemptWithTheLockUnreadable(t, first)
+	assert.Nil(t, exhausted.CommandProgress, "the withdrawn pin's record is cleared")
+	lock := f.lock(t)
+	require.NotNil(t, lock, "the lock stays, since the record does not say whether the command took it")
+	assert.Empty(t, lock.PendingPlanID, "the pin whose comment never posted is withdrawn")
+	assert.Zero(t, f.postedPlanComments())
+}
+
+// A rollback delivery posts its plan comment, and a later re-drive of it
+// fails on every attempt until the delivery runs out of attempts. The plan is
+// on the PR, so the driver keeps both the pin rollback-confirm runs from and
+// the record.
+func TestE2ERollbackDeliveryOutOfAttemptsAfterItsCommentPostedKeepsThePin(t *testing.T) {
+	f := newRollbackRedriveFixture(t, "webhook_rb_exhausted_posted")
+	first, _ := f.firstAttemptPosts(t)
+	posted := f.progress(t)
+	require.NotNil(t, posted)
+	require.NotNil(t, posted.CommentPostedAt)
+
+	exhausted := f.driveLastAttemptWithTheLockUnreadable(t, first)
+	require.NotNil(t, exhausted.CommandProgress, "the record of the posted plan stays")
+	assert.Equal(t, posted.PlanID, exhausted.CommandProgress.PlanID)
+	assert.NotNil(t, exhausted.CommandProgress.CommentPostedAt)
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, rollbackPendingPlanID(posted.PlanID), lock.PendingPlanID, "the pin whose comment posted stays")
 }
