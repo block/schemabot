@@ -604,6 +604,19 @@ func TestCreateStoredApply_MarksPendingDropCopiesFromTheServerConfig(t *testing.
 	}
 }
 
+// A pull request apply names the plan comment it acted on, and the stored
+// apply records it for plan comment clean-up to read.
+func TestCreateStoredApply_RecordsThePlanCommentTheApplyActedOn(t *testing.T) {
+	svc := multiTargetApplyService(t, &listingPlanStore{plans: []*storage.Plan{memberPlanRow("plan-second", "testapp-002", "plan-primary")}})
+
+	_, _, err := svc.createStoredApply(t.Context(), primaryPlanRow("testapp-001"), ApplyRequest{Environment: "production", PlanCommentID: 7001}, nil, "apply-records-comment")
+	require.NoError(t, err)
+	applies, ok := svc.storage.Applies().(*capturingApplyStore)
+	require.True(t, ok)
+	require.NotNil(t, applies.apply)
+	assert.Equal(t, int64(7001), applies.apply.PlanCommentID)
+}
+
 // The preflight a PR apply runs before it pauses asks of each member what apply
 // creation asks, so a confirmation is never pinned for work creation refuses.
 func TestMemberWorkThePrimaryPlanCannotRun(t *testing.T) {

@@ -28,6 +28,7 @@ CREATE TABLE `applies` (
   `superseded_by` varchar(255) NOT NULL DEFAULT '',
   `resumed_at` datetime DEFAULT NULL,
   `expected_pending_plan_id` varchar(255) DEFAULT NULL,
+  `plan_comment_id` bigint unsigned DEFAULT NULL,
   `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),

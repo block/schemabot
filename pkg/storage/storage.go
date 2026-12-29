@@ -774,18 +774,31 @@ type ArtifactReleaseStore interface {
 	// ErrArtifactReleaseRetryBusy reports that another instance holds it.
 	ClaimNext(ctx context.Context, hold time.Duration) (*ArtifactRelease, error)
 
+	// ClaimOwed claims the apply operation's release that an expiry owes and
+	// no release has inspected yet (ArtifactRelease.AwaitsFirstInspection),
+	// whether or not its next attempt is due, so the instance that ran the
+	// expiry can run the release at once. The claim moves the next attempt
+	// hold from now and gives the release a new claim token, as ClaimNext
+	// does. It returns nil when the operation has no such release, or when
+	// another claim on it is still held.
+	ClaimOwed(ctx context.Context, applyID, applyOperationID int64, hold time.Duration) (*ArtifactRelease, error)
+
 	// RecordRetry records that the claimed release's retry left remaining on
 	// the target, counting the attempt, storing lastError, ending the claim
-	// and setting the next attempt retryAfter from now. It reports whether
-	// the claim was still the release's, and changes nothing when it was
-	// not.
+	// and setting the next attempt retryAfter from now. A release with outcome
+	// ArtifactReleaseOutcomeExpired takes ArtifactReleaseOutcomeFailed, since
+	// the release that inspected its target was the failed apply's own. It
+	// reports whether the claim was still the release's, and changes nothing
+	// when it was not.
 	RecordRetry(ctx context.Context, claimed *ArtifactRelease, remaining []ReleaseConstraint, lastError string, retryAfter time.Duration) (bool, error)
 
 	// Settle ends the claimed release with status, which is
 	// ArtifactReleaseCompleted or ArtifactReleaseAbandoned, recording reason
-	// as its last error and clearing the remaining constraints only when the
-	// release completed. It reports whether the claim was still the
-	// release's, and changes nothing when it was not.
+	// as its last error. A completed release's remaining constraints are
+	// cleared, and an abandoned one stores claimed.Remaining, which a caller
+	// extends with constraints its release found before it stopped. It
+	// reports whether the claim was still the release's, and changes nothing
+	// when it was not.
 	Settle(ctx context.Context, claimed *ArtifactRelease, status ArtifactReleaseStatus, reason string) (bool, error)
 
 	// ListByApply returns the apply's releases, by operation.

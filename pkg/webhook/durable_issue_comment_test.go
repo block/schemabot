@@ -32,13 +32,18 @@ import (
 // the given PR comment body, mirroring what GitHub delivers for a user comment
 // on a pull request.
 func durableIssueCommentPayload(comment string) []byte {
+	return durableIssueCommentPayloadOnPR(comment, 7)
+}
+
+// durableIssueCommentPayloadOnPR is durableIssueCommentPayload for PR pr.
+func durableIssueCommentPayloadOnPR(comment string, pr int) []byte {
 	return fmt.Appendf(nil, `{
 		"action": "created",
-		"issue": {"number": 7, "pull_request": {"url": "https://api.github.com/repos/octocat/hello-world/pulls/7"}},
+		"issue": {"number": %d, "pull_request": {"url": "https://api.github.com/repos/octocat/hello-world/pulls/%d"}},
 		"comment": {"id": 42, "body": %q, "user": {"login": "testuser", "type": "User"}},
 		"repository": {"full_name": "octocat/hello-world"},
 		"installation": {"id": 12345}
-	}`, comment)
+	}`, pr, pr, comment)
 }
 
 // newDurableIssueCommentEnqueueHandler builds a durable-dispatch handler whose

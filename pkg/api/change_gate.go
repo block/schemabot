@@ -619,6 +619,10 @@ type ChangeGateRefusedError struct {
 	// OverrideOnReason reports the server's override policy: a repeat with
 	// an override reason runs at once, with no approver.
 	OverrideOnReason bool
+	// OverrideNotPermitted reports a start or cutover whose caller may not
+	// give an override reason (AuthorizeControlOverride), so the refusal
+	// must not offer one. The control handlers set it.
+	OverrideNotPermitted bool
 }
 
 func (e *ChangeGateRefusedError) Error() string {
@@ -786,6 +790,7 @@ func (s *Service) writeChangeGateError(w http.ResponseWriter, opName string, err
 	if refused, isRefusal := errors.AsType[*ChangeGateRefusedError](err); isRefusal {
 		response.Blockers = refused.Blockers
 		response.OverrideOnReason = refused.OverrideOnReason
+		response.OverrideNotPermitted = refused.OverrideNotPermitted
 		if refused.OverrideRequest != nil {
 			overrideRequest := freezeOverrideResponse(refused.OverrideRequest)
 			response.OverrideRequest = &overrideRequest

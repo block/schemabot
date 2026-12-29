@@ -3334,6 +3334,18 @@ func TestApplyStore_ExpireRetryable(t *testing.T) {
 	require.NotNil(t, pendingTask)
 	assert.Equal(t, state.Task.Cancelled, pendingTask.State, "a task that never started is cancelled, not failed")
 	assert.NotNil(t, pendingTask.CompletedAt)
+
+	owed, err := store.ArtifactReleases().ListByApply(ctx, apply.ID)
+	require.NoError(t, err)
+	require.Len(t, owed, 1, "the expiry records the release the failed task owes")
+	assert.Zero(t, owed[0].ApplyOperationID, "an apply with no operations is released once, as the apply")
+	assert.Equal(t, apply.Deployment, owed[0].Deployment)
+	assert.Equal(t, storage.ArtifactReleaseOutcomeExpired, owed[0].Outcome)
+	assert.Equal(t, storage.ArtifactReleasePending, owed[0].Status)
+	assert.Zero(t, owed[0].Attempts)
+	assert.Empty(t, owed[0].Remaining)
+	assert.True(t, owed[0].NextAttemptAt.After(time.Now().Add(storage.ExpiredReleaseGrace-time.Minute)),
+		"the retry pass leaves the row alone while the expiring process can run it")
 }
 
 // TestApplyStore_ExpireRetryableExpiresOldFailures verifies that retryable
@@ -3752,6 +3764,13 @@ func TestApplyStore_ExpireRetryableOperations_SettlesOnlyThePausedDeployment(t *
 	assertTaskState(t, store, rollout.pausedTask.TaskIdentifier, state.Task.Failed)
 	assertTaskState(t, store, rollout.queuedTask.TaskIdentifier, state.Task.Cancelled)
 	assertTaskState(t, store, "apply_degraded_budget_queued", state.Task.Pending)
+
+	owed, err := store.ArtifactReleases().ListByApply(ctx, rollout.apply.ID)
+	require.NoError(t, err)
+	require.Len(t, owed, 1, "only the deployment that expired owes a release")
+	assert.Equal(t, rollout.paused, owed[0].ApplyOperationID)
+	assert.Equal(t, "region-b", owed[0].Deployment, "the release is owed on the operation's own deployment")
+	assert.True(t, owed[0].AwaitsFirstInspection())
 
 	again, err := store.Applies().ExpireRetryableOperations(ctx, 10)
 	require.NoError(t, err)

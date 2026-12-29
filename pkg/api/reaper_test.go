@@ -18,6 +18,7 @@ import (
 
 	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 )
 
 // reaperMetricReader points the global meter provider at a manual reader for the
@@ -620,6 +621,143 @@ func TestRunRetryableExpiryPassPublishesTheTerminalSummary(t *testing.T) {
 	require.Len(t, published[0].tasks, 1)
 	assert.Equal(t, "task-1", published[0].tasks[0].TaskIdentifier)
 	assert.True(t, tasks.called, "the summary reloads every task of the apply")
+}
+
+// A failed drive releases what its apply left on the target before it stores
+// the outcome, and a retryable failure keeps it for the resume. Expiry
+// settles the apply failed with no drive, and records the release it owes in
+// the same transaction. The pass claims that row and runs it through the
+// client that executes against the target before it publishes the summary
+// that reads the result.
+func TestRunRetryableExpiryPassRunsTheReleaseTheExpiryOwes(t *testing.T) {
+	releasing := &retryingTernClient{}
+	owed := &owedArtifactReleases{rows: []*storage.ArtifactRelease{owedRelease(0, "region-a")}}
+	svc := New(&owedReleaseStorage{mockStorageWithApplyStores: mockStorageWithApplyStores{applies: &expiringApplyStore{expirations: budgetExpiration()}, tasks: &terminalSummaryTaskStore{}, applyLogs: &capturingApplyLogStore{}}, releases: owed},
+		&ServerConfig{}, map[string]tern.Client{"region-a/staging": releasing}, slog.New(slog.DiscardHandler))
+	svc.OnApplyTerminalSummary = func(context.Context, *storage.Apply, []*storage.Task) error {
+		assert.Len(t, releasing.retried, 1, "the release runs before the summary is published")
+		return nil
+	}
+
+	svc.runRetryableExpiryPass(t.Context())
+
+	require.Len(t, releasing.retried, 1)
+	assert.Equal(t, int64(0), releasing.retried[0].ApplyOperationID, "an apply with no operations is released once, on its own deployment")
+	assert.Equal(t, "claim", releasing.retried[0].ClaimToken, "the release runs under a claim the pass took")
+	assert.Equal(t, []int64{0}, owed.claimed)
+}
+
+// An expired apply ran on two deployments, region-a (operation 7) and
+// region-b (operation 9). Each operation's release runs on the client for its
+// own deployment, so region-b's helper is dropped on region-b's target, and
+// neither client is handed the other's operation. The apply's own deployment
+// is region-a, which a release routed by the apply alone would have used for
+// both.
+func TestRunRetryableExpiryPassReleasesEachOperationOnItsOwnDeployment(t *testing.T) {
+	regionA, regionB := &retryingTernClient{}, &retryingTernClient{}
+	owed := &owedArtifactReleases{rows: []*storage.ArtifactRelease{owedRelease(7, "region-a"), owedRelease(9, "region-b")}}
+	svc := New(&owedReleaseStorage{
+		mockStorageWithApplyStores: mockStorageWithApplyStores{applies: &expiringApplyStore{expirations: budgetExpiration()}, tasks: &terminalSummaryTaskStore{}, applyLogs: &capturingApplyLogStore{}},
+		releases:                   owed,
+	}, &ServerConfig{}, map[string]tern.Client{"region-a/staging": regionA, "region-b/staging": regionB}, slog.New(slog.DiscardHandler))
+
+	svc.runRetryableExpiryPass(t.Context())
+
+	require.Len(t, regionA.retried, 1)
+	assert.Equal(t, int64(7), regionA.retried[0].ApplyOperationID, "region-a releases only its own operation")
+	require.Len(t, regionB.retried, 1)
+	assert.Equal(t, int64(9), regionB.retried[0].ApplyOperationID, "region-b releases only its own operation")
+}
+
+// A degraded rollout's paused retry on region-b expires while the rollout
+// stays open for its other deployments. The expiry owes region-b's operation a
+// release, which the pass runs on region-b's client. The rollout's other
+// operation owes one too, and it is not run: that deployment did not expire.
+func TestExpireDegradedRetriesRunsTheExpiredOperationsOwedRelease(t *testing.T) {
+	regionA, regionB := &retryingTernClient{}, &retryingTernClient{}
+	rollout := expiredApply()
+	rollout.State = state.Apply.RunningDegraded
+	owed := &owedArtifactReleases{rows: []*storage.ArtifactRelease{owedRelease(7, "region-a"), owedRelease(9, "region-b")}}
+	svc := New(&owedReleaseStorage{
+		mockStorageWithApplyStores: mockStorageWithApplyStores{
+			applies: &expiringApplyStore{operationExpirations: []*storage.RetryableOperationExpiration{{
+				Apply: rollout, Operation: &storage.ApplyOperation{ID: 9, ApplyID: 42, Deployment: "region-b"}, Reason: storage.RetryableExpirationAttemptBudget,
+			}}},
+			applyLogs: &capturingApplyLogStore{},
+		},
+		releases: owed,
+	}, &ServerConfig{}, map[string]tern.Client{"region-a/staging": regionA, "region-b/staging": regionB}, slog.New(slog.DiscardHandler))
+
+	svc.expireDegradedRetries(t.Context())
+
+	require.Len(t, regionB.retried, 1)
+	assert.Equal(t, int64(9), regionB.retried[0].ApplyOperationID)
+	assert.Empty(t, regionA.retried, "a sibling deployment's release is not run")
+}
+
+// The pass could not resolve the client for the deployment the release runs
+// on. The owed row stays unclaimed and pending, so the artifact release retry
+// pass runs it once its grace passes, and the summary is still published.
+func TestRunRetryableExpiryPassLeavesTheOwedReleaseForTheRetryPassWhenItsClientCannotBeResolved(t *testing.T) {
+	owed := &owedArtifactReleases{rows: []*storage.ArtifactRelease{owedRelease(0, DefaultDeployment)}}
+	summaries := 0
+	svc := New(&owedReleaseStorage{
+		mockStorageWithApplyStores: mockStorageWithApplyStores{applies: &expiringApplyStore{expirations: budgetExpiration()}, tasks: &terminalSummaryTaskStore{}, applyLogs: &capturingApplyLogStore{}},
+		releases:                   owed,
+	}, &ServerConfig{}, map[string]tern.Client{}, slog.New(slog.DiscardHandler))
+	svc.OnApplyTerminalSummary = func(context.Context, *storage.Apply, []*storage.Task) error {
+		summaries++
+		return nil
+	}
+
+	svc.runRetryableExpiryPass(t.Context())
+
+	assert.Empty(t, owed.claimed, "no claim is taken for a release that cannot run")
+	assert.Empty(t, owed.settled, "the row is not settled, so it stays pending")
+	assert.Equal(t, 1, summaries, "the expiry still publishes its summary")
+}
+
+// A release that cannot be listed leaves every owed row pending for the retry
+// pass, and the expiry carries on to its summary.
+func TestRunRetryableExpiryPassLeavesTheOwedReleaseForTheRetryPassWhenItCannotBeListed(t *testing.T) {
+	releasing := &retryingTernClient{}
+	owed := &owedArtifactReleases{rows: []*storage.ArtifactRelease{owedRelease(0, "region-a")}, listErr: errors.New("storage unavailable")}
+	svc := New(&owedReleaseStorage{
+		mockStorageWithApplyStores: mockStorageWithApplyStores{applies: &expiringApplyStore{expirations: budgetExpiration()}, tasks: &terminalSummaryTaskStore{}, applyLogs: &capturingApplyLogStore{}},
+		releases:                   owed,
+	}, &ServerConfig{}, map[string]tern.Client{"region-a/staging": releasing}, slog.New(slog.DiscardHandler))
+
+	svc.runRetryableExpiryPass(t.Context())
+
+	assert.Empty(t, releasing.retried)
+	assert.Empty(t, owed.claimed)
+}
+
+// A deployment whose schema changes run on a remote data plane releases its
+// own artifacts there, so the row the expiry owes would wait forever for a
+// client that cannot run it. The pass abandons it with a reason naming the
+// deployment's plane, both for a client that cannot retry a release at all and
+// for a router whose target's client cannot.
+func TestRunRetryableExpiryPassAbandonsTheOwedReleaseOfARemoteDataPlane(t *testing.T) {
+	remote := map[string]tern.Client{
+		"a client without the capability": &mockTernClient{},
+		"a router whose target is remote": &routedRemoteTernClient{},
+	}
+	for name, client := range remote {
+		t.Run(name, func(t *testing.T) {
+			owed := &owedArtifactReleases{rows: []*storage.ArtifactRelease{owedRelease(0, "region-a")}}
+			svc := New(&owedReleaseStorage{
+				mockStorageWithApplyStores: mockStorageWithApplyStores{applies: &expiringApplyStore{expirations: budgetExpiration()}, tasks: &terminalSummaryTaskStore{}, applyLogs: &capturingApplyLogStore{}},
+				releases:                   owed,
+			}, &ServerConfig{}, map[string]tern.Client{"region-a/staging": client}, slog.New(slog.DiscardHandler))
+
+			svc.runRetryableExpiryPass(t.Context())
+
+			require.Len(t, owed.settled, 1)
+			assert.Equal(t, storage.ArtifactReleaseAbandoned, owed.settled[0].status)
+			assert.Equal(t, `deployment "region-a" runs its schema changes on a remote data plane, which releases the artifacts of its own applies`, owed.settled[0].reason)
+		})
+	}
 }
 
 // A retryable-apply expiry is a control-plane lifecycle transition an operator

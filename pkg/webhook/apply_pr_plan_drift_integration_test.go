@@ -198,17 +198,57 @@ func (f *prPlanDriftFixture) pushWithoutSchemaChange(t *testing.T) {
 
 // The PR shows a plan of its head, then a push changes no schema file, and
 // the database is left as it was. An automatic apply of the new head plans
-// what the PR's comment shows, so it runs without waiting for apply-confirm.
+// what the PR's comment shows, so it runs without waiting for apply-confirm,
+// and the apply records that comment as the one it acted on.
 func TestE2EAutomaticApplyRunsWhenThePlanCommentOfAnEarlierHeadStillMatches(t *testing.T) {
 	f := newPRPlanDriftFixture(t, "webhook_apply_pr_plan_carried_same")
 
 	planned := f.run("schemabot plan -e staging", "the PR's plan comment")
 	require.Contains(t, planned, "idx_actor_id", "the PR's plan shows the index it adds")
+	visible, err := f.svc.Storage().PlanComments().ListUnretiredForSlot(t.Context(), "octocat/hello-world", 1, f.dbName, storage.DatabaseTypeMySQL)
+	require.NoError(t, err)
+	require.NotEmpty(t, visible)
 	f.pushWithoutSchemaChange(t)
 
 	applied := f.run("schemabot apply -e staging", "the apply comment")
 	assert.Contains(t, applied, "**Applying now**", "the apply runs the plan the PR showed")
 	assert.NotContains(t, applied, "Confirmation required")
+	awaitApplyOn(t, f.svc, f.result, f.dbName, func(apply *storage.Apply) bool {
+		return apply.PlanCommentID == visible[len(visible)-1].ID
+	}, "the apply records the plan comment the PR showed")
+}
+
+// The database changes after the PR's plan, so the apply waits for
+// apply-confirm. The confirmed apply records the plan comment the PR shows,
+// the same as an apply that ran straight away.
+func TestE2EApplyConfirmRecordsThePlanComment(t *testing.T) {
+	f := newPRPlanDriftFixture(t, "webhook_apply_confirm_records")
+	f.run("schemabot plan -e staging", "the PR's plan comment")
+	visible, err := f.svc.Storage().PlanComments().ListUnretiredForSlot(t.Context(), "octocat/hello-world", 1, f.dbName, storage.DatabaseTypeMySQL)
+	require.NoError(t, err)
+	require.NotEmpty(t, visible)
+
+	f.changeTargetOutsideSchemaBot(t)
+	f.requirePausedForConfirmation(t, f.run("schemabot apply -e staging", "the paused apply comment"))
+	f.run("schemabot apply-confirm -e staging", "the apply-confirm comment")
+
+	awaitApplyOn(t, f.svc, f.result, f.dbName, func(apply *storage.Apply) bool {
+		return apply.PlanCommentID == visible[len(visible)-1].ID
+	}, "apply-confirm records the plan comment the PR shows")
+}
+
+// Reading the PR's plan comments fails as the apply is made. The apply still
+// runs and records no plan comment, so clean-up judges it by recorded times.
+func TestE2EApplyRecordsNoPlanCommentWhenItCannotBeRead(t *testing.T) {
+	f, failing := newPlanCommentFailureFixture(t, "webhook_apply_record_unreadable")
+	f.run("schemabot plan -e staging", "the PR's plan comment")
+
+	failing.failList.Store(true)
+	applied := f.run("schemabot apply -e staging", "the apply comment")
+	require.Contains(t, applied, "**Applying now**")
+	awaitApplyOn(t, f.svc, f.result, f.dbName, func(apply *storage.Apply) bool {
+		return apply.PlanCommentID == 0
+	}, "the apply runs and records no plan comment")
 }
 
 // planCommentFailureStorage fails recording a posted plan comment while

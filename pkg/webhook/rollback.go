@@ -179,7 +179,7 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 		}
 		return true, fmt.Errorf("rollback command actor authorization client %s#%d: %w", repo, pr, err)
 	}
-	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, action.Rollback, result.SuppressRetryComments)
+	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, action.Rollback, result)
 	if authErr != nil {
 		return true, fmt.Errorf("rollback command actor authorization gate %s#%d database %s: %w", repo, pr, database, authErr)
 	}
@@ -1124,15 +1124,30 @@ func isRollbackConfirmRejection(err error) bool {
 //     authorization block on the merits, nothing left to roll back, unsafe
 //     changes refused without --allow-unsafe, or any other exit at or after
 //     the ExecuteApply dispatch).
+//   - retry=true, err wrapping errAnswerNotPosted — a terminal answer that
+//     GitHub failed to take under the durable driver. The pinned-plan
+//     rejections, the no-lock answer and the restore-check refusals read
+//     locks or check rows that can change before the re-drive, so they are
+//     recorded on the delivery first (postRecordedAnswer) and the re-drive
+//     posts the recorded answer without running the command. The
+//     plan-predates-confirmation, unsafe-changes and --defer-cutover answers
+//     depend only on the pinned plan, and the already-confirmed answer on the
+//     apply that plan produced, so the re-drive runs the command again and
+//     reaches the same answer. The already-confirmed answer can also follow
+//     the ExecuteApply dispatch, when storage refused a second apply from the
+//     plan; its re-drive finds that apply and answers with it. The other
+//     answers that follow a lock release or the dispatch are not re-driven,
+//     since a re-run could not be shown to reach the same state.
 //   - retry=false, err!=nil — a deterministic failure a re-drive would only
 //     reproduce (a GitHub App resolution failure): the delivery must not be
 //     re-driven, but the command never ran and no PR comment could be posted,
 //     so the error is recorded on the delivery as its only triage trail
 //     rather than marking it completed.
 //
-// Every exit at or after the ExecuteApply call is terminal, except one: when
-// the durable driver's run is cancelled (shutdown or lease loss) during or
-// after the dispatch, the core withholds the failure comment it would post and
+// Every exit at or after the ExecuteApply call is terminal, except two: the
+// already-confirmed answer to a lost race that GitHub failed to take, above,
+// and a durable run cancelled (shutdown or lease loss) during or after the
+// dispatch, for which the core withholds the failure comment it would post and
 // reports retry=true. A re-drive never stores a second apply from the plan:
 // it finds the apply the plan produced and answers with it, and storage
 // refuses a second one in the transaction that creates it (ST-2). The pinned
@@ -1192,9 +1207,12 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 		h.logger.Error("failed to resolve rollback-confirm plan; nothing was confirmed and nothing ran",
 			"repo", repo, "pr", pr, "environment", environment, "command", action.RollbackConfirm, "error", err)
 		if isRollbackConfirmRejection(err) {
-			h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
-				rollbackConfirmPlanFailureMessage(err, environment))
-			return false, nil
+			// The rejection reads the PR's rollback locks, which can change
+			// before a re-drive: with one of two pending plans released, a
+			// re-run would confirm the other. So the answer is recorded and a
+			// re-drive posts it instead of deciding again (AV-7).
+			return h.postRecordedAnswer(ctx, repo, pr, installationID, result,
+				h.commandErrorBody(action.RollbackConfirm, environment, requestedBy, rollbackConfirmPlanFailureMessage(err, environment)))
 		}
 		h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
 			rollbackConfirmPlanFailureMessage(err, environment))
@@ -1210,8 +1228,9 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 				"repo", repo, "pr", pr, "environment", environment)
 			return false, nil
 		}
-		h.postComment(repo, pr, installationID, templates.RenderRollbackConfirmNoLock("", environment, h.deploymentTenant()))
-		return false, nil
+		// Recorded for the same reason: a re-drive gives this answer, not
+		// whatever a lock taken or released since then would decide.
+		return h.postRecordedAnswer(ctx, repo, pr, installationID, result, templates.RenderRollbackConfirmNoLock("", environment, h.deploymentTenant()))
 	}
 	h.acknowledgeCommandActPoint(repo, pr, installationID, result)
 
@@ -1228,7 +1247,7 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	// authorized admin/operator before any lock is released or acted on. The
 	// database comes from the lock-pinned rollback plan instead of current PR
 	// files so confirmation follows the reviewed rollback artifact.
-	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, action.RollbackConfirm, result.SuppressRetryComments)
+	blocked, authErr := h.enforcePRCommandActorAuthorization(ctx, client, repo, pr, installationID, requestedBy, database, dbType, environment, action.RollbackConfirm, result)
 	if authErr != nil {
 		return true, fmt.Errorf("rollback-confirm command actor authorization gate %s#%d database %s: %w", repo, pr, database, authErr)
 	}
@@ -1259,10 +1278,9 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 			"environment", environment, "plan_id", rollbackPlan.PlanIdentifier,
 			"plan_created_at", rollbackPlan.CreatedAt, "command_requested_at", result.RequestedAt,
 			"delivery_id", result.DeliveryID)
-		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
+		return h.postTerminalAnswer(repo, pr, installationID, result, h.commandErrorBody(action.RollbackConfirm, environment, requestedBy,
 			fmt.Sprintf(msgRollbackConfirmPredatesPlan, ui.CodeSpan(environment),
-				ui.CodeSpan(templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant()))))
-		return false, nil
+				ui.CodeSpan(templates.TenantCommand("schemabot "+action.RollbackConfirm, environment, h.deploymentTenant())))))
 	}
 
 	// A rollback plan runs once. The lock keeps pinning the plan after its
@@ -1270,8 +1288,10 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	// comment, or a re-drive of this one — resolves the same plan and would
 	// store a second apply from it. The check runs after the authorization
 	// gate so it cannot tell an unauthorized actor whether a rollback ran.
+	confirm := rollbackConfirmRequest{repo: repo, pr: pr, installationID: installationID, requestedBy: requestedBy,
+		environment: environment, plan: rollbackPlan, lock: existingLock}
 	if done, retry, err := h.answerRollbackAlreadyConfirmed(ctx, repo, pr, installationID, requestedBy, environment, rollbackPlan, result,
-		&rollbackStartRepair{client: client, run: parent, lock: existingLock}); done {
+		&rollbackStartRepair{client: client, run: parent, confirm: confirm}); done {
 		return retry, err
 	}
 
@@ -1316,8 +1336,8 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	// A rollback runs its unsafe changes only with --allow-unsafe, like an
 	// apply. The refusal leaves the lock pin in place, so re-issuing the
 	// command with the flag confirms the same plan.
-	if h.blockRollbackUnsafeWithoutOptIn(repo, pr, installationID, rollbackPlan, environment, requestedBy, result) {
-		return false, nil
+	if blocked, retry, err := h.blockRollbackUnsafeWithoutOptIn(repo, pr, installationID, rollbackPlan, environment, requestedBy, result); blocked {
+		return retry, err
 	}
 
 	// --defer-cutover has nothing to defer when every change runs as direct
@@ -1332,14 +1352,11 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 		if result.AllowUnsafe {
 			retryCommand += " --allow-unsafe"
 		}
-		h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
-			fmt.Sprintf(msgDeferCutoverAllDirectRollbackConfirm, retryCommand))
-		return false, nil
+		return h.postTerminalAnswer(repo, pr, installationID, result, h.commandErrorBody(action.RollbackConfirm, environment, requestedBy,
+			fmt.Sprintf(msgDeferCutoverAllDirectRollbackConfirm, retryCommand)))
 	}
 
-	confirm := rollbackConfirmRequest{repo: repo, pr: pr, installationID: installationID, requestedBy: requestedBy,
-		environment: environment, plan: rollbackPlan, lock: existingLock}
-	if stop, retry, err := h.gateRollbackRestoresOnCheck(ctx, confirm, result.SuppressRetryComments); stop {
+	if stop, retry, err := h.gateRollbackRestoresOnCheck(ctx, confirm, result); stop {
 		return retry, err
 	}
 
@@ -1544,7 +1561,8 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 // answerRollbackAlreadyConfirmed answers a rollback-confirm whose pinned
 // rollback plan already produced an apply, and reports done=true with the
 // command's disposition when it did. Nothing runs on that path: the answer
-// names the existing apply and is terminal. A failed lookup is also done: it
+// names the existing apply and is terminal once it lands, and an answer GitHub
+// failed to take leaves the delivery retryable. A failed lookup is also done: it
 // proves nothing either way, so the command stops before anything runs and
 // stays retryable. done=false means no apply exists for the plan and the
 // confirm proceeds.
@@ -1553,8 +1571,9 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 // running (rollbackStartRepair): it claims the PR's check for the apply before
 // the answer when the stored check row does not name the apply, and posts the
 // apply's progress comment after the answer when none is tracked, so the
-// comment lands at the bottom of the PR. A confirm that finds both in place
-// only answers.
+// comment lands at the bottom of the PR. The progress comment is posted even
+// when the apply has finished since, unless its summary is already on the PR
+// (postInitialProgressComment). A confirm that finds both in place only answers.
 func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo string, pr int, installationID int64, requestedBy, environment string, plan *storage.Plan, result CommandResult, repair *rollbackStartRepair) (done, retry bool, err error) {
 	existing, err := h.service.Storage().Applies().GetByPlan(ctx, plan.ID)
 	if err != nil {
@@ -1571,44 +1590,28 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 	h.logger.Info("rollback-confirm found that the pinned rollback plan already produced an apply; nothing new was started",
 		append(existing.LogAttrs(), "command", action.RollbackConfirm, "plan_id", plan.PlanIdentifier)...)
 	if repair != nil && rollbackStoredRestoreOnly(plan, existing) {
-		h.finishStoredRestoreOnlyRollback(ctx, rollbackConfirmRequest{repo: repo, pr: pr, installationID: installationID,
-			requestedBy: requestedBy, environment: environment, plan: plan, lock: repair.lock}, existing)
+		h.finishStoredRestoreOnlyRollback(ctx, repair.confirm, existing)
 		return true, false, nil
 	}
 	data := h.rollbackAlreadyConfirmedData(ctx, plan.Database, environment, existing)
 	var start rollbackStartGaps
-	if repair != nil && !data.Finished {
-		start, err = h.readRollbackStartGaps(ctx, repo, pr, environment, plan, existing)
+	if repair != nil {
+		// The progress comment is read even for an apply that has finished:
+		// an earlier attempt whose answer GitHub refused stopped before
+		// posting it, and the apply may have finished before this re-drive.
+		start, err = h.readRollbackStartGaps(ctx, repo, pr, environment, plan, existing, data.Finished)
 		if err != nil {
-			h.logger.Error("rollback-confirm could not read whether the running rollback apply's check and progress comment are in place; nothing was posted",
+			h.logger.Error("rollback-confirm could not read whether the rollback apply's check and progress comment are in place; nothing was posted",
 				append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", err)...)
 			h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
-				fmt.Sprintf("The rollback for %s in %s is already running, but SchemaBot could not check whether its required status check and progress comment are in place. %s", ui.CodeSpan(plan.Database), ui.CodeSpan(environment), rerunAdvice))
+				fmt.Sprintf("The rollback for %s in %s already started, but SchemaBot could not check whether its required status check and progress comment are in place. %s", ui.CodeSpan(plan.Database), ui.CodeSpan(environment), rerunAdvice))
 			return true, true, fmt.Errorf("rollback-confirm command read start state of running rollback apply %s %s#%d: %w",
 				existing.ApplyIdentifier, repo, pr, err)
 		}
 	}
 	if start.checkUnclaimed {
-		if claimErr := h.claimCheckForRunningRollback(ctx, repair.client, repo, pr, environment, plan, existing); claimErr != nil {
-			if runErr := repair.run.Err(); runErr != nil {
-				h.logger.Warn("rollback-confirm run was cancelled while claiming the check for the running rollback apply; withholding the failure comment because the driver re-drives the command, which claims the check",
-					append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", claimErr)...)
-				return true, true, fmt.Errorf("rollback-confirm command claim check for running rollback apply %s %s#%d: run cancelled: %w (check error: %w)",
-					existing.ApplyIdentifier, repo, pr, runErr, claimErr)
-			}
-			if isApplyStartCheckRefusal(claimErr) {
-				h.logger.Warn("rollback-confirm left the check as it is for the running rollback apply because a review-time block refuses the claim",
-					append(existing.LogAttrs(), "command", action.RollbackConfirm, "error", claimErr)...)
-				h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
-					rollbackCheckUpdateFailedMessage(claimErr, plan.Database, environment))
-				return true, false, nil
-			}
-			h.logger.Error("rollback-confirm failed to mark the check in_progress for the running rollback apply; the command stays retryable and the next rollback-confirm of this plan claims it",
-				append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", claimErr)...)
-			h.postRollbackConfirmRetryableError(repo, pr, installationID, environment, requestedBy, result.SuppressRetryComments,
-				rollbackCheckUpdateFailedMessage(claimErr, plan.Database, environment))
-			return true, true, fmt.Errorf("rollback-confirm command claim check for running rollback apply %s %s#%d: %w",
-				existing.ApplyIdentifier, repo, pr, claimErr)
+		if stop, retry, err := h.claimCheckBeforeAlreadyConfirmedAnswer(ctx, existing, result, repair); stop {
+			return true, retry, err
 		}
 	}
 	if repair != nil && !data.Finished && !start.checkUnclaimed {
@@ -1620,7 +1623,11 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 			append(existing.LogAttrs(), "command", action.RollbackConfirm, "head_sha", start.checkHeadSHA)...)
 		h.updateAggregateCheck(ctx, repair.client, repo, pr, start.checkHeadSHA)
 	}
-	h.postComment(repo, pr, installationID, templates.RenderRollbackAlreadyConfirmed(data))
+	if retry, postErr := h.postTerminalAnswer(repo, pr, installationID, result, templates.RenderRollbackAlreadyConfirmed(data)); retry {
+		// The re-drive reads the gaps again and posts the progress comment
+		// after the answer lands.
+		return true, true, postErr
+	}
 	if start.progressCommentMissing {
 		h.logger.Info("rollback-confirm found no progress comment for the running rollback apply; posting it",
 			append(existing.LogAttrs(), "command", action.RollbackConfirm)...)
@@ -1628,6 +1635,39 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 		h.postInitialProgressComment(ctx, repo, pr, installationID, existing, progressBody)
 	}
 	return true, false, nil
+}
+
+// claimCheckBeforeAlreadyConfirmedAnswer claims the PR's check for the running
+// rollback apply an earlier confirm stored, before the already-confirmed answer
+// is posted, and reports whether the command stops with the returned
+// disposition. A run cancelled during the claim and a claim failure a retry can
+// get past are retryable. A claim a review-time block refuses is answered and
+// terminal. A claim that landed does not stop the command.
+func (h *Handler) claimCheckBeforeAlreadyConfirmedAnswer(ctx context.Context, existing *storage.Apply, result CommandResult, repair *rollbackStartRepair) (stop, retry bool, err error) {
+	confirm := repair.confirm
+	claimErr := h.claimCheckForRunningRollback(ctx, repair.client, confirm.repo, confirm.pr, confirm.environment, confirm.plan, existing)
+	if claimErr == nil {
+		return false, false, nil
+	}
+	if runErr := repair.run.Err(); runErr != nil {
+		h.logger.Warn("rollback-confirm run was cancelled while claiming the check for the running rollback apply; withholding the failure comment because the driver re-drives the command, which claims the check",
+			append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", claimErr)...)
+		return true, true, fmt.Errorf("rollback-confirm command claim check for running rollback apply %s %s#%d: run cancelled: %w (check error: %w)",
+			existing.ApplyIdentifier, confirm.repo, confirm.pr, runErr, claimErr)
+	}
+	if isApplyStartCheckRefusal(claimErr) {
+		h.logger.Warn("rollback-confirm left the check as it is for the running rollback apply because a review-time block refuses the claim",
+			append(existing.LogAttrs(), "command", action.RollbackConfirm, "error", claimErr)...)
+		h.postCommandError(confirm.repo, confirm.pr, confirm.installationID, action.RollbackConfirm, confirm.environment, confirm.requestedBy,
+			rollbackCheckUpdateFailedMessage(claimErr, confirm.plan.Database, confirm.environment))
+		return true, false, nil
+	}
+	h.logger.Error("rollback-confirm failed to mark the check in_progress for the running rollback apply; the command stays retryable and the next rollback-confirm of this plan claims it",
+		append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", claimErr)...)
+	h.postRollbackConfirmRetryableError(confirm.repo, confirm.pr, confirm.installationID, confirm.environment, confirm.requestedBy, result.SuppressRetryComments,
+		rollbackCheckUpdateFailedMessage(claimErr, confirm.plan.Database, confirm.environment))
+	return true, true, fmt.Errorf("rollback-confirm command claim check for running rollback apply %s %s#%d: %w",
+		existing.ApplyIdentifier, confirm.repo, confirm.pr, claimErr)
 }
 
 // rollbackAlreadyConfirmedData describes existing, the rollback apply an
@@ -1665,9 +1705,10 @@ type rollbackStartRepair struct {
 	// run is the durable driver's run context. A claim that fails because the
 	// run ended is withheld, since the driver re-drives the command.
 	run context.Context
-	// lock is the lock that pins the rollback plan, which a restore-only
-	// rollback stopped before its release still holds.
-	lock *storage.Lock
+	// confirm is the rollback-confirm being answered. Its lock is the one that
+	// pins the rollback plan, which a restore-only rollback stopped before its
+	// release still holds.
+	confirm rollbackConfirmRequest
 }
 
 // rollbackStartGaps is what stored state says is missing from the start of a
@@ -1686,8 +1727,9 @@ type rollbackStartGaps struct {
 
 // readRollbackStartGaps reads the PR's check row and the apply's tracked
 // progress comment. It runs before anything is posted, so a failed read leaves
-// the command retryable with nothing on the PR.
-func (h *Handler) readRollbackStartGaps(ctx context.Context, repo string, pr int, environment string, plan *storage.Plan, apply *storage.Apply) (rollbackStartGaps, error) {
+// the command retryable with nothing on the PR. A finished apply's check
+// already shows its outcome, so only its progress comment can be missing.
+func (h *Handler) readRollbackStartGaps(ctx context.Context, repo string, pr int, environment string, plan *storage.Plan, apply *storage.Apply, finished bool) (rollbackStartGaps, error) {
 	check, err := h.service.Storage().Checks().Get(ctx, repo, pr, environment, plan.DatabaseType, plan.Database)
 	if err != nil {
 		return rollbackStartGaps{}, fmt.Errorf("read check row %s#%d environment %s database_type %s database %s: %w",
@@ -1698,7 +1740,7 @@ func (h *Handler) readRollbackStartGaps(ctx context.Context, repo string, pr int
 		return rollbackStartGaps{}, fmt.Errorf("read tracked progress comment of apply %s: %w", apply.ApplyIdentifier, err)
 	}
 	gaps := rollbackStartGaps{
-		checkUnclaimed:         check == nil || check.ApplyID != apply.ID,
+		checkUnclaimed:         !finished && (check == nil || check.ApplyID != apply.ID),
 		progressCommentMissing: tracked == nil,
 	}
 	if check != nil {
@@ -1757,19 +1799,21 @@ func (h *Handler) rollbackApplyPartlyRan(ctx context.Context, rollbackApply *sto
 }
 
 // blockRollbackUnsafeWithoutOptIn posts the unsafe-changes refusal and reports
-// true when the pinned rollback plan carries an unsafe change and
+// blocked when the pinned rollback plan carries an unsafe change and
 // rollback-confirm was not given --allow-unsafe. The refusal lists every unsafe
-// change, a divergent shard's included, and names the command to re-issue.
-func (h *Handler) blockRollbackUnsafeWithoutOptIn(repo string, pr int, installationID int64, plan *storage.Plan, environment, requestedBy string, result CommandResult) bool {
+// change, a divergent shard's included, and names the command to re-issue. It
+// is the command's answer, so a post GitHub failed to take is retryable under
+// the durable driver (postTerminalAnswer).
+func (h *Handler) blockRollbackUnsafeWithoutOptIn(repo string, pr int, installationID int64, plan *storage.Plan, environment, requestedBy string, result CommandResult) (blocked, retry bool, err error) {
 	if result.AllowUnsafe {
-		return false
+		return false, false, nil
 	}
 	unsafe := rollbackPlanUnsafeChanges(plan)
 	if len(unsafe) == 0 {
 		h.logger.Debug("rollback-confirm plan carries no unsafe changes; no --allow-unsafe needed",
 			"repo", repo, "pr", pr, "database", plan.Database, "database_type", plan.DatabaseType,
 			"environment", environment, "plan_id", plan.PlanIdentifier)
-		return false
+		return false, false, nil
 	}
 	planResp := api.PlanContentFromStorage(plan)
 	commentData := h.rollbackCommentData(plan.Database, plan.DatabaseType, environment, "", planResp, requestedBy)
@@ -1782,8 +1826,8 @@ func (h *Handler) blockRollbackUnsafeWithoutOptIn(repo string, pr int, installat
 	h.logger.Info("rollback-confirm blocked by unsafe changes without --allow-unsafe; the lock still pins the rollback plan",
 		"repo", repo, "pr", pr, "database", plan.Database, "database_type", plan.DatabaseType,
 		"environment", environment, "plan_id", plan.PlanIdentifier, "unsafe", len(unsafe))
-	h.postComment(repo, pr, installationID, templates.RenderRollbackUnsafeChangesBlocked(commentData))
-	return true
+	retry, err = h.postTerminalAnswer(repo, pr, installationID, result, templates.RenderRollbackUnsafeChangesBlocked(commentData))
+	return true, retry, err
 }
 
 // rollbackPlanUnsafeChanges lists the unsafe changes a stored rollback plan

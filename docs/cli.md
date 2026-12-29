@@ -866,7 +866,12 @@ If this change can't wait, run the same command with --override "<reason>".
 
 `--override "<reason>"` on `apply`, `start` and `cutover` overrides the freeze
 for that one change. It needs a verified caller, and the reason is at most 500
-characters. Under the default `freeze.override_policy`, `reason`, the command
+characters. Under the default `freeze.override_policy`, `reason`, `start` and
+`cutover` with `--override` also need a deployment write group, or an operator
+group of the database with the environment in `operator_environments`. A caller
+admitted only through `control_groups` gets a `403` that names those groups,
+even when no freeze is in effect, and a freeze refusal does not offer them
+`--override`. Under the default `freeze.override_policy`, `reason`, the command
 runs at once and SchemaBot records the reason. The reason covers that command
 only: run it again during the freeze and give `--override` again. On a server
 set to `approval`,
@@ -1503,8 +1508,9 @@ them again, so live webhook traffic keeps its headroom.
 
 A blocked merge queue holds every PR queued behind it, so a sweep of a
 repository also reads its merge queue. A merge group missing its SchemaBot
-check gets the same passing check the `merge_group` webhook posts, before
-any PR's check is recreated. The server lists the queue again first and
+check gets a passing check, before any PR's check is recreated. Unlike the
+`merge_group` webhook, the backfill does not read the queued PR's stored check
+state, so use it only for a group the queue is still testing. The server lists the queue again first and
 posts only on groups it still holds. It posts only the checks in the run's
 `-e` and `--check-name` that the group is missing, and leaves the group's
 existing checks as they are:
