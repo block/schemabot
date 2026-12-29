@@ -35,30 +35,37 @@ func (t listenOnlyPostTransport) RoundTrip(req *http.Request) (*http.Response, e
 // apply gives back.
 type executeApplyAnswerStorage struct {
 	planRetryStorage
-	locks storage.LockStore
+	locks  *actorAuthLockStore
+	events storage.WebhookEventStore
 }
 
 func (s *executeApplyAnswerStorage) Locks() storage.LockStore { return s.locks }
 
-// executeApplyAnswerSites are answers executeApply gives before it calls the
-// schema change engine. Each site prepares the fake GitHub server and the
-// config so that executeApply stops on that answer.
-var executeApplyAnswerSites = map[string]struct {
-	prepare func(mux *http.ServeMux, cfg *api.ServerConfig) (afterBuild func(*Handler))
+func (s *executeApplyAnswerStorage) WebhookEvents() storage.WebhookEventStore { return s.events }
+
+// executeApplyAnswerSite is an answer executeApply gives before it calls the
+// schema change engine. It prepares the fake GitHub server and the config so
+// that executeApply stops on that answer.
+type executeApplyAnswerSite struct {
+	prepare func(t *testing.T, mux *http.ServeMux, cfg *api.ServerConfig) (afterBuild func(*Handler))
 	comment string
 	// planErr, when set, is how every plan the schema change service is asked
 	// for fails.
 	planErr error
-}{
+}
+
+// executeApplyAnswerSites are the answers whose post a re-run of executeApply
+// gives again.
+var executeApplyAnswerSites = map[string]executeApplyAnswerSite{
 	// The re-plan fails with an error no retry clears.
 	"the re-plan fails": {
-		prepare: func(*http.ServeMux, *api.ServerConfig) func(*Handler) { return func(*Handler) {} },
+		prepare: func(*testing.T, *http.ServeMux, *api.ServerConfig) func(*Handler) { return func(*Handler) {} },
 		comment: "SchemaBot could not complete the command",
 		planErr: errors.New("the plan cannot be made"),
 	},
 	// The re-plan succeeds, then the final read of the PR fails.
 	"the PR cannot be read": {
-		prepare: func(mux *http.ServeMux, _ *api.ServerConfig) func(*Handler) {
+		prepare: func(_ *testing.T, mux *http.ServeMux, _ *api.ServerConfig) func(*Handler) {
 			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
 				http.Error(w, "not found", http.StatusNotFound)
 			})
@@ -68,7 +75,7 @@ var executeApplyAnswerSites = map[string]struct {
 	},
 	// The PR database limit cannot be checked, which is not a refusal.
 	"the PR database limit cannot be verified": {
-		prepare: func(_ *http.ServeMux, cfg *api.ServerConfig) func(*Handler) {
+		prepare: func(_ *testing.T, _ *http.ServeMux, cfg *api.ServerConfig) func(*Handler) {
 			cfg.Repos = map[string]api.RepoConfig{"octocat/hello-world": {PRSchemaCap: &api.PRSchemaCapConfig{Label: "schema-cap"}}}
 			return func(h *Handler) {
 				h.service.OnPRSchemaAdmission = func(context.Context, string, int, string) error {
@@ -78,20 +85,35 @@ var executeApplyAnswerSites = map[string]struct {
 		},
 		comment: "Could not verify the PR database limit",
 	},
+	// The PR's target branch could not be evaluated after the re-plan.
+	"the PR target cannot be evaluated": {
+		prepare: func(t *testing.T, mux *http.ServeMux, cfg *api.ServerConfig) func(*Handler) {
+			cfg.SkipUnrequiredBranches = true
+			serveMutablePRTarget(t, mux, atomicString("parent"))
+			mux.HandleFunc("GET /repos/octocat/hello-world/rules/branches/", func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "unavailable", http.StatusInternalServerError)
+			})
+			return func(*Handler) {}
+		},
+		comment: "Could not verify the PR target",
+	},
 }
 
 // executeApplyAnswerRun is one executeApply run that stops on an answer.
 type executeApplyAnswerRun struct {
 	h        *Handler
 	client   *ghclient.InstallationClient
+	store    *executeApplyAnswerStorage
 	posts    *atomic.Int32
 	comments chan string
+	// delivery, when set, is the durable delivery the command runs for.
+	delivery *storage.WebhookEvent
 }
 
 // newExecuteApplyAnswerRun serves a PR whose comment route answers its first
 // failures posts with a 503, and a listen-only repository when listenOnly is
 // set.
-func newExecuteApplyAnswerRun(t *testing.T, site string, failures int, listenOnly bool) *executeApplyAnswerRun {
+func newExecuteApplyAnswerRun(t *testing.T, siteCase executeApplyAnswerSite, failures int, listenOnly bool) *executeApplyAnswerRun {
 	t.Helper()
 	cfg := actorAuthTestConfig(false, func(cfg *api.ServerConfig) {
 		db := cfg.Databases["orders"]
@@ -102,8 +124,7 @@ func newExecuteApplyAnswerRun(t *testing.T, site string, failures int, listenOnl
 	mux := http.NewServeMux()
 	server := httptest.NewServer(defaultOpenPullRequest(mux))
 	t.Cleanup(server.Close)
-	siteCase := executeApplyAnswerSites[site]
-	afterBuild := siteCase.prepare(mux, cfg)
+	afterBuild := siteCase.prepare(t, mux, cfg)
 	planClient := &flakyPlanTernClient{}
 	if siteCase.planErr != nil {
 		planClient = &flakyPlanTernClient{failPlans: math.MaxInt, planErr: siteCase.planErr}
@@ -117,9 +138,9 @@ func newExecuteApplyAnswerRun(t *testing.T, site string, failures int, listenOnl
 		opts = append(opts, gh.WithTransport(listenOnlyPostTransport{next: http.DefaultTransport}))
 	}
 	run.client = ghclient.NewInstallationClient(newGitHubClient(t, opts...), testLogger())
-	store := &executeApplyAnswerStorage{locks: &actorAuthLockStore{}}
-	run.h = actorAuthStorageTestHandler(cfg, store, run.client)
-	run.h.service = api.New(store, cfg, map[string]tern.Client{"remote/staging": planClient}, testLogger())
+	run.store = &executeApplyAnswerStorage{locks: &actorAuthLockStore{}}
+	run.h = actorAuthStorageTestHandler(cfg, run.store, run.client)
+	run.h.service = api.New(run.store, cfg, map[string]tern.Client{"remote/staging": planClient}, testLogger())
 	afterBuild(run.h)
 	return run
 }
@@ -132,6 +153,7 @@ func (r *executeApplyAnswerRun) execute(t *testing.T, durable, automatic bool) (
 		HeadSHA: "abc123", SchemaFiles: planRetryTestRequest().SchemaFiles}
 	result := CommandResult{Action: action.ApplyConfirm, SuppressRetryComments: durable,
 		LockFound: &storage.Lock{PendingPlanID: "plan_confirm123"}}
+	result.Delivery = r.delivery
 	var storedPlan *storage.Plan
 	if automatic {
 		result.Action = action.Apply
@@ -169,7 +191,7 @@ func TestExecuteApplyAnswersKeepTheDeliveryRetryableWhenGitHubRefusesThem(t *tes
 	for site, siteCase := range executeApplyAnswerSites {
 		for _, tc := range scenarios {
 			t.Run(site+"/"+tc.name, func(t *testing.T) {
-				run := newExecuteApplyAnswerRun(t, site, tc.failures, tc.listenOnly)
+				run := newExecuteApplyAnswerRun(t, siteCase, tc.failures, tc.listenOnly)
 
 				interrupted, retry, err := run.execute(t, tc.durable, tc.automatic)
 

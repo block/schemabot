@@ -60,9 +60,10 @@ type autoApplyComment struct {
 //
 // retry and answerErr are the disposition of an answer executeApply stopped
 // on before it called the schema change engine, for the core to hand its
-// caller (see applyAnswerer). They are set only on apply-confirm: a durable
-// automatic apply is re-driven by resumeApplyCommand, which never runs
-// executeApply again, so its answers are posted once and end the command.
+// caller (see applyAnswerer). Apart from the recorded answers after the final
+// PR read (see applyAnswerer.recorded), they are set only on apply-confirm: a
+// durable automatic apply is re-driven by resumeApplyCommand, which never runs
+// executeApply again, so its other answers are posted once and end the command.
 func (h *Handler) executeApply(
 	ctx context.Context, client *ghclient.InstallationClient,
 	repo string, pr int, schemaResult *ghclient.SchemaRequestResult, sharedSchemaPeers []sharedSchemaPeerInputs,
@@ -184,17 +185,16 @@ func (h *Handler) executeApply(
 		h.restoreApplyLock(ctx, pin, "final PR freshness fetch failure")
 		return
 	}
-	if h.refusePRNotReadyToApply(repo, pr, installationID, freshPRInfo, actionName, environment, requestedBy) {
-		h.restoreApplyLock(ctx, pin, "the PR was closed or turned back to a draft before the apply ran")
+	if refused, refusalRetry, refusalErr := h.answerPRNotReadyAfterFinalRead(ctx, answers, pin, freshPRInfo); refused {
+		retry, answerErr = refusalRetry, refusalErr
 		return
 	}
 	targetDecision, targetErr := h.evaluatePRTarget(ctx, client, repo, freshPRInfo)
 	if targetErr != nil && stoppedByCancelledRun("PR target check", targetErr) {
 		return
 	}
-	if blocked, gateErr := h.enforcePRTargetDecision(repo, pr, installationID, freshPRInfo, actionName, environment, requestedBy, false, false, targetDecision, targetErr); gateErr != nil {
-		return
-	} else if blocked {
+	if stop, targetRetry, targetAnswerErr := h.answerPRTargetAfterFinalRead(ctx, answers, finalReadTarget{info: freshPRInfo, decision: targetDecision, err: targetErr}); stop {
+		retry, answerErr = targetRetry, targetAnswerErr
 		return
 	}
 	if rejected := h.assertSchemaStillCurrent(ctx, repo, pr, installationID, schemaResult, freshPRInfo.HeadSHA, environment, requestedBy, actionName); rejected {

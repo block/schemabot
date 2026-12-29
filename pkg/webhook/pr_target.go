@@ -88,8 +88,7 @@ func (h *Handler) enforcePRTargetDecision(repo string, pr int, installationID in
 	}
 	h.logger.Info("command rejected because PR target is excluded", "repo", repo, "pr", pr, "head_sha", info.HeadSHA, "effective_target", decision.Target, "command", command)
 	if !silent {
-		answer := h.commandErrorBody(command, environment, requestedBy,
-			fmt.Sprintf("This PR targets `%s`, where SchemaBot plans and applies are disabled. Retarget it to `%s` or a branch requiring SchemaBot checks, then retry.", sanitizeCheckRunErrorSummary(decision.Target), sanitizeCheckRunErrorSummary(info.DefaultBranch)))
+		answer := h.commandErrorBody(command, environment, requestedBy, prTargetExcludedDetail(info, decision))
 		if retry, answerErr := h.postTerminalAnswer(repo, pr, installationID, CommandResult{Action: command, SuppressRetryComments: suppressRetryComments}, answer); retry {
 			return false, fmt.Errorf("answer refused PR target for %s#%d: %w", repo, pr, answerErr)
 		}
@@ -97,10 +96,20 @@ func (h *Handler) enforcePRTargetDecision(repo string, pr int, installationID in
 	return true, nil
 }
 
+// prTargetExcludedDetail is what a command from a PR whose target branch
+// SchemaBot does not plan or apply for is told.
+func prTargetExcludedDetail(info *ghclient.PullRequestInfo, decision ghclient.PRTargetEligibility) string {
+	return fmt.Sprintf("This PR targets `%s`, where SchemaBot plans and applies are disabled. Retarget it to `%s` or a branch requiring SchemaBot checks, then retry.", sanitizeCheckRunErrorSummary(decision.Target), sanitizeCheckRunErrorSummary(info.DefaultBranch))
+}
+
+// prTargetUnverifiedDetail is what a command is told when SchemaBot could not
+// evaluate its PR's target.
+const prTargetUnverifiedDetail = "Could not verify the PR target, so the command was blocked. Retry, and see server logs if it persists."
+
 func (h *Handler) prTargetVerificationFailure(repo string, pr int, installationID int64, command, environment, requestedBy string, silent, suppressRetryComments bool, err error) (bool, error) {
 	h.logger.Error("could not verify PR target eligibility", "repo", repo, "pr", pr, "command", command, "error", err)
 	if !silent && !suppressRetryComments {
-		h.postCommandError(repo, pr, installationID, command, environment, requestedBy, "Could not verify the PR target, so the command was blocked. Retry, and see server logs if it persists.")
+		h.postCommandError(repo, pr, installationID, command, environment, requestedBy, prTargetUnverifiedDetail)
 	}
 	return false, fmt.Errorf("verify target eligibility for %s#%d: %w", repo, pr, err)
 }
