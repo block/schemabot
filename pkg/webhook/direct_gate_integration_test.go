@@ -336,9 +336,10 @@ func TestE2EReplanNewlyDirectDowngradesToConfirm(t *testing.T) {
 	shown := f.engineRoutedPlan(t)
 	f.pinLock(t, f.directPlan.PlanID)
 
-	f.h.executeApply(t.Context(), f.client, "octocat/hello-world", 1, f.schemaResult, nil, "staging", 1, "testuser",
+	_, _, answerErr := f.h.executeApply(t.Context(), f.client, "octocat/hello-world", 1, f.schemaResult, nil, "staging", 1, "testuser",
 		CommandResult{Action: action.Apply, Environment: "staging", Found: true, IsMention: true, AllowUnsafe: true},
 		shown, shown, f.directPlan.PlanID, nil, nil)
+	require.NoError(t, answerErr)
 
 	body := f.awaitComment(t, "Confirmation required")
 	requireNewlyDirectDisclosure(t, body)
@@ -369,9 +370,10 @@ func TestE2EReplanWithChangedObjectsStopsAndConfirmApplies(t *testing.T) {
 	}
 	f.pinLock(t, f.directPlan.PlanID)
 
-	f.h.executeApply(t.Context(), f.client, "octocat/hello-world", 1, f.schemaResult, nil, "staging", 1, "testuser",
+	_, _, answerErr := f.h.executeApply(t.Context(), f.client, "octocat/hello-world", 1, f.schemaResult, nil, "staging", 1, "testuser",
 		CommandResult{Action: action.Apply, Environment: "staging", Found: true, IsMention: true, AllowUnsafe: true},
 		shown, shown, f.directPlan.PlanID, nil, nil)
+	require.NoError(t, answerErr)
 
 	body := f.awaitComment(t, "Confirmation required")
 	assert.Contains(t, body, "The objects these schema changes act on changed after the plan was posted")
@@ -416,9 +418,10 @@ func TestE2EReplanWithDDLDriftStopsAndConfirmApplies(t *testing.T) {
 	}
 	f.pinLock(t, f.directPlan.PlanID)
 
-	f.h.executeApply(t.Context(), f.client, "octocat/hello-world", 1, f.schemaResult, nil, "staging", 1, "testuser",
+	_, _, answerErr := f.h.executeApply(t.Context(), f.client, "octocat/hello-world", 1, f.schemaResult, nil, "staging", 1, "testuser",
 		CommandResult{Action: action.Apply, Environment: "staging", Found: true, IsMention: true, AllowUnsafe: true},
 		shown, shown, f.directPlan.PlanID, nil, nil)
+	require.NoError(t, answerErr)
 
 	body := f.awaitComment(t, "Confirmation required")
 	assert.Contains(t, body, "Schema changes differ from the plan this apply was started from")
