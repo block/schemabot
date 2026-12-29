@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -48,6 +50,36 @@ func TestRunArtifactReleasePassRoutesEachReleaseToItsDeployment(t *testing.T) {
 	assert.Equal(t, storage.ArtifactReleaseAbandoned, releases.settled[0].status)
 	assert.Equal(t, "the apply no longer exists", releases.settled[0].reason)
 	assert.Len(t, releases.due, 2, "two releases wait for the next pass")
+}
+
+// The pass that finds a release an expiry owed, because the process that
+// recorded it stopped before it ran, hands it to the client for its
+// deployment like any other release. On a deployment whose schema changes run
+// on a remote data plane it abandons an owed release, because that plane
+// releases the artifacts of its own applies, and it leaves a release that
+// was already looked at where it is, so the warning keeps showing.
+func TestRunArtifactReleasePassRunsAnOwedReleaseOrLeavesItToTheRemotePlane(t *testing.T) {
+	owed := &storage.ArtifactRelease{ApplyID: 1, ApplyOperationID: 1, Deployment: "local", Outcome: storage.ArtifactReleaseOutcomeExpired, Status: storage.ArtifactReleasePending}
+	remoteOwed := &storage.ArtifactRelease{ApplyID: 1, ApplyOperationID: 2, Deployment: "remote", Outcome: storage.ArtifactReleaseOutcomeExpired, Status: storage.ArtifactReleasePending}
+	remoteInspected := &storage.ArtifactRelease{ApplyID: 1, ApplyOperationID: 3, Deployment: "remote", Outcome: storage.ArtifactReleaseOutcomeExpired, Status: storage.ArtifactReleasePending, Attempts: 1}
+	releases := &queuedArtifactReleases{due: []*storage.ArtifactRelease{owed, remoteOwed, remoteInspected}}
+	applies := &appliesByID{applies: map[int64]*storage.Apply{
+		1: {ID: 1, ApplyIdentifier: "apply_orders", Database: "orders", Environment: "staging"},
+	}}
+	local := &retryingTernClient{}
+	svc := New(&artifactReleaseStorage{releases: releases, applies: applies}, &ServerConfig{}, map[string]tern.Client{
+		"local/staging":  local,
+		"remote/staging": &mockTernClient{},
+	}, slog.New(slog.DiscardHandler))
+
+	svc.runArtifactReleasePass(t.Context())
+
+	require.Len(t, local.retried, 1)
+	assert.Equal(t, int64(1), local.retried[0].ApplyOperationID)
+	require.Len(t, releases.settled, 1, "only the release nothing has looked at is abandoned")
+	assert.Equal(t, int64(2), releases.settled[0].release.ApplyOperationID)
+	assert.Equal(t, storage.ArtifactReleaseAbandoned, releases.settled[0].status)
+	assert.Equal(t, `deployment "remote" runs its schema changes on a remote data plane, which releases the artifacts of its own applies`, releases.settled[0].reason)
 }
 
 // artifactReleaseStorage serves artifact releases and applies from memory.
@@ -108,4 +140,62 @@ type retryingTernClient struct {
 func (c *retryingTernClient) RetryArtifactRelease(_ context.Context, release *storage.ArtifactRelease) error {
 	c.retried = append(c.retried, release)
 	return nil
+}
+
+// owedRelease is the row an expiry records for one operation: pending, owed,
+// and naming no constraint because nothing has looked at the target.
+func owedRelease(operationID int64, deployment string) *storage.ArtifactRelease {
+	return &storage.ArtifactRelease{ApplyID: 42, ApplyOperationID: operationID, Deployment: deployment,
+		Outcome: storage.ArtifactReleaseOutcomeExpired, Status: storage.ArtifactReleasePending}
+}
+
+// owedReleaseStorage serves the artifact releases an expiry owes on top of
+// the apply stores the expiry pass reads.
+type owedReleaseStorage struct {
+	mockStorageWithApplyStores
+	releases storage.ArtifactReleaseStore
+}
+
+func (s *owedReleaseStorage) ArtifactReleases() storage.ArtifactReleaseStore { return s.releases }
+
+// owedArtifactReleases lists the rows an expiry owes and records each claim and
+// settle the pass makes on them.
+type owedArtifactReleases struct {
+	noArtifactReleases
+	rows    []*storage.ArtifactRelease
+	listErr error
+	claimed []int64
+	settled []settledRelease
+}
+
+func (o *owedArtifactReleases) ListByApply(context.Context, int64) ([]*storage.ArtifactRelease, error) {
+	return slices.Clone(o.rows), o.listErr
+}
+
+func (o *owedArtifactReleases) ClaimOwed(_ context.Context, _, operationID int64, _ time.Duration) (*storage.ArtifactRelease, error) {
+	for _, row := range o.rows {
+		if row.ApplyOperationID == operationID && row.AwaitsFirstInspection() {
+			o.claimed = append(o.claimed, operationID)
+			claimed := *row
+			claimed.ClaimToken = "claim"
+			return &claimed, nil
+		}
+	}
+	return nil, nil
+}
+
+func (o *owedArtifactReleases) Settle(_ context.Context, claimed *storage.ArtifactRelease, status storage.ArtifactReleaseStatus, reason string) (bool, error) {
+	o.settled = append(o.settled, settledRelease{release: claimed, status: status, reason: reason})
+	return true, nil
+}
+
+// routedRemoteTernClient is a router whose target's client runs the schema
+// change on a remote data plane: it takes a release and reports that it has
+// nothing here to run.
+type routedRemoteTernClient struct {
+	mockTernClient
+}
+
+func (c *routedRemoteTernClient) RetryArtifactRelease(context.Context, *storage.ArtifactRelease) error {
+	return fmt.Errorf("route the release: %w", tern.ErrArtifactReleaseNotLocal)
 }

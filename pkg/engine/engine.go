@@ -464,6 +464,11 @@ type ReleaseArtifactsResult struct {
 	// did not, with why. One that is still there goes on checking the
 	// application's writes.
 	RemainingIndexes []EngineIndex
+	// UnreadTables names each table whose constraints the release could not
+	// read, so it cannot say what that table still holds. Its
+	// RemainingConstraints for the table may name some constraints and miss
+	// others.
+	UnreadTables []string
 }
 
 // EngineIndex is an index a stopped schema change may have left on a live

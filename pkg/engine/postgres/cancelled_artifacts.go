@@ -95,6 +95,7 @@ func releaseAddedHelpers(ctx context.Context, req *engine.ReleaseArtifactsReques
 			// cannot be told apart from one, so the table waits for a release
 			// that can read them.
 			errs = append(errs, fmt.Errorf("find SET NOT NULL helper constraints on %s.%s: %w", req.Database, table, err))
+			result.UnreadTables = append(result.UnreadTables, table)
 			continue
 		}
 		left := leftDefinitions(req, table)
@@ -161,6 +162,7 @@ func releaseUnvalidatedConstraints(ctx context.Context, pool *pgxpool.Pool, sche
 	}
 	constraints, err := unvalidatedConstraints(ctx, pool, schema, table, validating)
 	if err != nil {
+		result.UnreadTables = append(result.UnreadTables, table)
 		return fmt.Errorf("find unvalidated constraints on %s.%s: %w", schema, table, err)
 	}
 	var errs []error
