@@ -1340,7 +1340,10 @@ type MergeQueueHead struct {
 //
 // A gh-readonly-queue/ branch alone does not prove the merge queue made it, so
 // a branch is returned only when GitHub's merge queue for its base branch has
-// an entry whose head commit is the branch's commit. A branch whose name does
+// an entry whose head commit is the branch's commit and whose pull request is
+// the one the branch name gives. A second branch pushed at an entry's commit
+// under another pull request's number is left out, so a caller never reads
+// that pull request's state as the queued one's. A branch whose name does
 // not say which base branch it targets cannot be checked that way and is left
 // out. GitHub deletes a merge group's branch once the group merges or leaves
 // the queue, so every head returned is a commit the queue is still waiting on.
@@ -1359,7 +1362,7 @@ func (ic *InstallationClient) ListMergeQueueHeads(ctx context.Context, repo stri
 	if err != nil {
 		return nil, fmt.Errorf("list merge queue refs for %s: %w", repo, err)
 	}
-	entryHeadsByBase := make(map[string]map[string]bool)
+	entryHeadsByBase := make(map[string]map[string]int)
 	heads := make([]MergeQueueHead, 0, len(refs))
 	for _, ref := range refs {
 		head := mergeQueueHeadFrom(strings.TrimPrefix(ref.GetRef(), "refs/"), ref.GetObject().GetSHA())
@@ -1375,8 +1378,13 @@ func (ic *InstallationClient) ListMergeQueueHeads(ctx context.Context, repo stri
 			}
 			entryHeadsByBase[head.BaseRef] = entryHeads
 		}
-		if !entryHeads[head.HeadSHA] {
+		entryPR, queued := entryHeads[head.HeadSHA]
+		if !queued {
 			ic.warnMergeQueueHeadLeftOut(repo, head, "no entry in the base branch's merge queue has this commit as its head")
+			continue
+		}
+		if entryPR != head.PR {
+			ic.warnMergeQueueHeadLeftOut(repo, head, fmt.Sprintf("the merge queue entry at this commit is for pull request #%d, not the one the branch name gives", entryPR))
 			continue
 		}
 		heads = append(heads, head)
@@ -1393,13 +1401,14 @@ func (ic *InstallationClient) warnMergeQueueHeadLeftOut(repo string, head MergeQ
 }
 
 // mergeQueueEntryHeads returns the head commit of every entry in the merge
-// queue for base. It is an error, never an empty set, when GitHub returns no
-// merge queue for a base branch that has queue branches, so a caller cannot
-// mistake a queue it could not read for an empty one.
-func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, base string) (map[string]bool, error) {
+// queue for base, mapped to the number of the pull request the entry is for (0
+// when GitHub names none). It is an error, never an empty set, when GitHub
+// returns no merge queue for a base branch that has queue branches, so a
+// caller cannot mistake a queue it could not read for an empty one.
+func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, base string) (map[string]int, error) {
 	ctx = withGitHubRateLimitContext(ctx, metrics.GitHubOperationGraphQLMergeQueueEntries, repo)
 	owner, name := splitRepo(repo)
-	heads := make(map[string]bool)
+	heads := make(map[string]int)
 	cursor := ""
 	for {
 		variables := map[string]any{"owner": owner, "name": name, "branch": base}
@@ -1407,7 +1416,7 @@ func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, ba
 			variables["after"] = cursor
 		}
 		payload, err := json.Marshal(map[string]any{
-			"query":     `query($owner: String!, $name: String!, $branch: String!, $after: String) { repository(owner: $owner, name: $name) { mergeQueue(branch: $branch) { entries(first: 100, after: $after) { nodes { headCommit { oid } } pageInfo { hasNextPage endCursor } } } } }`,
+			"query":     `query($owner: String!, $name: String!, $branch: String!, $after: String) { repository(owner: $owner, name: $name) { mergeQueue(branch: $branch) { entries(first: 100, after: $after) { nodes { headCommit { oid } pullRequest { number } } pageInfo { hasNextPage endCursor } } } } }`,
 			"variables": variables,
 		})
 		if err != nil {
@@ -1435,7 +1444,7 @@ func (ic *InstallationClient) mergeQueueEntryHeads(ctx context.Context, repo, ba
 		}
 		for _, entry := range queue.Entries.Nodes {
 			if entry.HeadCommit != nil && entry.HeadCommit.OID != "" {
-				heads[entry.HeadCommit.OID] = true
+				heads[entry.HeadCommit.OID] = entry.PullRequest.GetNumber()
 			}
 		}
 		if !queue.Entries.PageInfo.HasNextPage {
@@ -1459,6 +1468,7 @@ type mergeQueueEntriesResponse struct {
 						HeadCommit *struct {
 							OID string `json:"oid"`
 						} `json:"headCommit"`
+						PullRequest *mergeQueueEntryPullRequest `json:"pullRequest"`
 					} `json:"nodes"`
 					PageInfo struct {
 						HasNextPage bool   `json:"hasNextPage"`
@@ -1469,6 +1479,19 @@ type mergeQueueEntriesResponse struct {
 		} `json:"repository"`
 	} `json:"data"`
 	Errors []graphQLError `json:"errors"`
+}
+
+// mergeQueueEntryPullRequest is the pull request a merge queue entry is for.
+type mergeQueueEntryPullRequest struct {
+	Number int `json:"number"`
+}
+
+// GetNumber returns the pull request's number, or 0 when GitHub named none.
+func (p *mergeQueueEntryPullRequest) GetNumber() int {
+	if p == nil {
+		return 0
+	}
+	return p.Number
 }
 
 // OpenPullRequestHeadedAt returns the number of an open pull request whose

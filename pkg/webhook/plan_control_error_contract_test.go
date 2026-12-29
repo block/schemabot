@@ -431,7 +431,7 @@ func TestSchemaFileCheckOnAServerWithNoStorageAsksForSetup(t *testing.T) {
 	h := &Handler{logger: testLogger()}
 
 	_, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), ghclient.NewInstallationClient(client, testLogger()),
-		"octocat/hello-world", 1, 12345, action.Plan, "staging", "orders", "alice")
+		"octocat/hello-world", 1, 12345, "staging", "orders", "alice", CommandResult{Action: action.Plan})
 	require.ErrorIs(t, err, errStorageNotConfigured)
 
 	for name, got := range map[string]string{

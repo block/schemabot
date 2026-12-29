@@ -681,8 +681,9 @@ func TestApplyConfirmPlanFailureIsHeadedAsAPlanFailure(t *testing.T) {
 	schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "mysql", SchemaPath: "orders",
 		HeadSHA: "abc123", SchemaFiles: planRetryTestRequest().SchemaFiles}
 
-	h.executeApply(t.Context(), client, "octocat/hello-world", 1, schema, nil, "staging", 12345, "hubot",
+	_, _, answerErr := h.executeApply(t.Context(), client, "octocat/hello-world", 1, schema, nil, "staging", 12345, "hubot",
 		CommandResult{Action: action.ApplyConfirm}, nil, nil, "plan_confirm123", nil, nil)
+	require.NoError(t, answerErr)
 
 	body := requireComment(t, comments, "apply-confirm plan failure comment")
 	assert.Contains(t, body, "Plan Failed")

@@ -49,9 +49,14 @@ func artifactReleaseRetryDelay(attempts int) time.Duration {
 
 // retryableReleases are the releases RetryArtifactRelease re-runs, by the
 // outcome a pending release records.
+//
+// An expired release is the failed apply's release: operator recovery settled
+// the apply failed with no drive, and it runs the release a failed drive would
+// have.
 var retryableReleases = map[string]artifactRelease{
-	cancelledRelease.outcome: cancelledRelease,
-	failedRelease.outcome:    failedRelease,
+	cancelledRelease.outcome:              cancelledRelease,
+	failedRelease.outcome:                 failedRelease,
+	storage.ArtifactReleaseOutcomeExpired: failedRelease,
 }
 
 // ArtifactReleaseRetrier is the client capability that re-runs an artifact
@@ -66,6 +71,11 @@ var (
 	_ ArtifactReleaseRetrier = (*LocalClient)(nil)
 	_ ArtifactReleaseRetrier = (*TargetRouter)(nil)
 )
+
+// ErrArtifactReleaseNotLocal reports that the client for a release's target
+// runs its schema changes on a remote data plane, which releases its own
+// artifacts, so this server has nothing to retry.
+var ErrArtifactReleaseNotLocal = errors.New("the target's client cannot retry artifact releases")
 
 // recordPendingRelease records that kind's first release of an apply
 // operation's artifacts left remaining on the target, so the operator retries
@@ -102,6 +112,12 @@ func (c *LocalClient) recordPendingRelease(ctx context.Context, apply *storage.A
 	}
 	c.logger.Info("recorded a pending artifact release; the operator retries dropping the constraints it left",
 		append(attrs, "operation_deployment", deployment, "next_attempt_in", delay)...)
+	c.logRetryScheduled(ctx, apply, remaining, delay)
+}
+
+// logRetryScheduled tells the apply log that SchemaBot retries dropping
+// remaining, the first time in delay.
+func (c *LocalClient) logRetryScheduled(ctx context.Context, apply *storage.Apply, remaining []engine.EngineConstraint, delay time.Duration) {
 	c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelWarn, storage.LogEventInfo, storage.LogSourceSchemaBot,
 		fmt.Sprintf("SchemaBot retries dropping %s until the drop succeeds, starting in %s", strings.Join(remainingConstraintNames(remaining), ", "), delay), "", "")
 }
@@ -138,6 +154,10 @@ func (c *LocalClient) releaseDeployment(ctx context.Context, apply *storage.Appl
 // dropping it is the operator's decision. The check runs under the hold, so
 // no apply can be created between it and the drop. The apply log says so and
 // names the statement.
+//
+// A release an expiry owes that no release has inspected yet is not a retry of
+// anything: its first release runs as the failed apply's own, and records what
+// it found (inspectExpiredRelease).
 func (c *LocalClient) RetryArtifactRelease(ctx context.Context, release *storage.ArtifactRelease) error {
 	if release == nil {
 		return fmt.Errorf("retry artifact release: release is required")
@@ -158,13 +178,14 @@ func (c *LocalClient) RetryArtifactRelease(ctx context.Context, release *storage
 	}
 	attrs = append(apply.LogAttrs(), attrs[2:]...)
 
-	tasks, err := c.storage.Tasks().GetByApplyID(ctx, apply.ID)
-	if err != nil {
-		return fmt.Errorf("load %s's tasks to retry its artifact release: %w", apply.ApplyIdentifier, err)
+	if release.AwaitsFirstInspection() {
+		return c.inspectExpiredRelease(ctx, apply, release, attrs)
 	}
-	tasks = slices.DeleteFunc(tasks, func(task *storage.Task) bool {
-		return task == nil || taskOperationID(task) != release.ApplyOperationID
-	})
+
+	tasks, err := c.releaseOperationTasks(ctx, apply, release.ApplyOperationID)
+	if err != nil {
+		return err
+	}
 	kind.reported = make(map[string]bool, len(release.Remaining))
 	kind.left = make(map[string]string, len(release.Remaining))
 	kind.settled = make(map[string]bool, len(release.Remaining))
@@ -173,16 +194,7 @@ func (c *LocalClient) RetryArtifactRelease(ctx context.Context, release *storage
 		kind.reported[key] = true
 		kind.left[key] = constraint.Definition
 	}
-	kind.beforeRelease = func(ctx context.Context) error {
-		next, err := c.storage.Applies().GetNextOnDeployment(ctx, apply, release.Deployment)
-		if err != nil {
-			return fmt.Errorf("check for a later apply on %s deployment %q before retrying %s's artifact release: %w", apply.Database, release.Deployment, apply.ApplyIdentifier, err)
-		}
-		if next != nil {
-			return &releaseSupersededError{later: next}
-		}
-		return nil
-	}
+	kind.beforeRelease = c.requireNoLaterApply(apply, release.Deployment)
 
 	// A later apply that is still active holds the target, so the release
 	// could not take the hold and would only be retried again. Check before
@@ -206,9 +218,15 @@ func (c *LocalClient) RetryArtifactRelease(ctx context.Context, release *storage
 		remaining = carriedForward(release.Remaining, remaining, kind.settled)
 	}
 	if len(remaining) > 0 || releaseErr != nil {
-		return c.recordRetry(ctx, release, remaining, releaseErr, attrs)
+		_, err := c.recordRetry(ctx, release, remaining, releaseErr, attrs)
+		return err
 	}
+	return c.completeRelease(ctx, apply, release, attrs)
+}
 
+// completeRelease records that a release removed every constraint it left, or
+// that the first release of an expired operation found none.
+func (c *LocalClient) completeRelease(ctx context.Context, apply *storage.Apply, release *storage.ArtifactRelease, attrs []any) error {
 	settled, err := c.storage.ArtifactReleases().Settle(ctx, release, storage.ArtifactReleaseCompleted, "")
 	if err != nil {
 		return fmt.Errorf("complete %s's artifact release: %w", apply.ApplyIdentifier, err)
@@ -218,27 +236,28 @@ func (c *LocalClient) RetryArtifactRelease(ctx context.Context, release *storage
 			attrs...)
 		return nil
 	}
-	c.logger.Info("artifact release retry removed every constraint the schema change left",
+	c.logger.Info("artifact release removed every constraint the schema change left",
 		append(attrs, "attempts", release.Attempts+1)...)
 	return nil
 }
 
 // recordRetry records that release's retry left remaining on the target,
-// with the next attempt further off.
-func (c *LocalClient) recordRetry(ctx context.Context, release *storage.ArtifactRelease, remaining []engine.EngineConstraint, releaseErr error, attrs []any) error {
+// with the next attempt further off. It reports whether the release's claim
+// still held, and records nothing when it did not.
+func (c *LocalClient) recordRetry(ctx context.Context, release *storage.ArtifactRelease, remaining []engine.EngineConstraint, releaseErr error, attrs []any) (bool, error) {
 	delay := artifactReleaseRetryDelay(release.Attempts)
 	recorded, err := c.storage.ArtifactReleases().RecordRetry(ctx, release, releaseConstraints(remaining), errorText(releaseErr), delay)
 	if err != nil {
-		return fmt.Errorf("record the retry of apply %d operation %d's artifact release: %w", release.ApplyID, release.ApplyOperationID, err)
+		return false, fmt.Errorf("record the retry of apply %d operation %d's artifact release: %w", release.ApplyID, release.ApplyOperationID, err)
 	}
 	if !recorded {
 		c.logger.Warn("artifact release retry left constraints, but another instance had claimed the release since, so this retry records nothing",
 			append(attrs, "left", remainingConstraintNames(remaining), "error", releaseErr)...)
-		return nil
+		return false, nil
 	}
 	c.logger.Info("artifact release retry left constraints on the target; the operator retries it later",
 		append(attrs, "left", remainingConstraintNames(remaining), "attempts", release.Attempts+1, "next_attempt_in", delay, "error", releaseErr)...)
-	return nil
+	return true, nil
 }
 
 // abandonRelease stops retrying release for reason when its apply cannot be

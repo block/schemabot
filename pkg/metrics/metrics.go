@@ -598,6 +598,8 @@ var knownDirectWriteAuthOperations = map[string]bool{
 	"stop":               true,
 	"start":              true,
 	"cutover":            true,
+	"start_override":     true,
+	"cutover_override":   true,
 	"cancel":             true,
 	"release":            true,
 	"revert":             true,
@@ -641,6 +643,7 @@ var knownDirectWriteAuthReasons = map[string]bool{
 	"not_freeze_approver":         true,
 	"control_allow":               true,
 	"control_identity_unverified": true,
+	"control_override_refused":    true,
 	"unknown":                     true,
 }
 
