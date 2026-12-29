@@ -568,10 +568,11 @@ If nobody acts, each of those drives stops its operation once it has waited
 at the cutover for 14 days. It logs that the wait for the cutover timed out.
 Where a stop pauses the work, the stopped operations still keep the target,
 so the apply remains `running_degraded` until you cancel it. The drive counts
-the 14 days in memory. If the drive ends first, for example on a server
-restart, its wait does not carry over, and recovery does not claim an
-operation parked at the cutover again on its own, so no timeout comes. Run
-`schemabot cancel` to end the apply.
+the 14 days from when the operation reached its cutover, as the apply's
+timeline records it, so a later drive of the operation keeps counting from
+there. If the drive ends first, for example on a server restart, recovery
+does not claim an operation parked at the cutover again on its own, so no
+timeout comes. Run `schemabot cancel` to end the apply.
 
 ## Guidance for agents
 
