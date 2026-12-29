@@ -535,8 +535,9 @@ whether the checks it posted were passing, failing or both.
 Before it posts, the server lists the queue again and posts only on heads the
 queue still holds, and it skips the repositories this webhook would skip. A
 `gh-readonly-queue/` branch counts only when GitHub's merge queue for its base
-branch has an entry whose head is that branch's commit, so a branch pushed
-under that name by hand gets nothing. If the queue cannot be read, it posts
+branch has an entry whose head is that branch's commit and whose PR is the one
+the branch name gives. A branch pushed under that name by hand gets nothing,
+even at a queued commit under another PR's number. If the queue cannot be read, it posts
 nothing (MG-1).
 The backfill posts only the checks in the run's `-e` and `--check-name`, and
 only those the merge group does not already carry. It leaves an existing
@@ -1071,8 +1072,9 @@ the GitHub budget before each PR and stops the batch below
 `--rate-limit-floor`; the CLI resends the PRs it did not start after the
 budget resets.
 
-A sweep of a repository also reads its merge queue and posts the passing
-check on each merge group missing one, before it recreates any PR's check,
+A sweep of a repository also reads its merge queue and posts the merge queue
+check on each merge group missing one, passing or failing as the queued PR's
+stored check state says, before it recreates any PR's check,
 because a blocked group holds every PR queued behind it. See
 [Merge Queue Events](#merge-queue-events). A scan of named PRs leaves the
 merge queue out.

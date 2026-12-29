@@ -203,7 +203,8 @@ type checksBackfillAction struct {
 }
 
 // checksMergeQueueAction is one merge group missing a SchemaBot check, and
-// (after acting) the outcome of posting the passing check on its head. Until
+// (after acting) the outcome of posting the check on its head, which passes or
+// fails as the queued PR's stored check state says. Until
 // the check exists, the group blocks every PR queued behind it.
 type checksMergeQueueAction struct {
 	Repo string `json:"repo"`

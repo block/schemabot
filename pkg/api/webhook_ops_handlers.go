@@ -451,8 +451,9 @@ type mergeQueueSynthesizeClient interface {
 // gave it. If the queue cannot be listed, nothing is posted (MG-1).
 //
 // The listing returns only heads GitHub's merge queue itself reports as an
-// entry's head commit, so a gh-readonly-queue/ branch the queue did not make
-// gets nothing. As a second guard, a head that is also an open PR's head is
+// entry's head commit, with the PR that entry is for, so a gh-readonly-queue/
+// branch the queue did not make gets nothing, even one pushed at a queued
+// commit under another PR's number. As a second guard, a head that is also an open PR's head is
 // refused, because a passing check there would pass that PR's own required
 // check too. If that cannot be checked, nothing is posted on it.
 func backfillMergeQueueWithinBudget(ctx context.Context, client mergeQueueSynthesizeClient, backfiller CheckRunBackfiller, req ChecksSynthesizeRequest, installationID int64, logger *slog.Logger) []ChecksMergeQueueResult {

@@ -174,15 +174,14 @@ func (h *Handler) handleMergeGroup(ctx context.Context, metricApp string, w http
 	h.writeJSON(w, http.StatusOK, map[string]string{"message": "merge_group checks posted"})
 }
 
-// mergeGroupCheckContent is the passing Check Run content published on a
-// merge-queue head. Both the request path and the durable driver use it so a
-// redelivery updates the same check with identical output.
+// mergeGroupCheckContent names the Check Run published on a merge-queue head:
+// its operation and its title when it passes. The conclusion and summary come
+// from the queued pull request's stored check state. Both the request path and
+// the durable driver use it so a redelivery updates the same check.
 func mergeGroupCheckContent() passingAggregateCheckContent {
 	return passingAggregateCheckContent{
 		operation: "merge_group_check",
 		title:     "Schema changes verified before merge queue",
-		summary: "Schema changes in queued pull requests are applied and verified by SchemaBot before " +
-			"they enter the merge queue, so no additional verification is required for this merge group.",
 	}
 }
 

@@ -1503,7 +1503,7 @@ them again, so live webhook traffic keeps its headroom.
 
 A blocked merge queue holds every PR queued behind it, so a sweep of a
 repository also reads its merge queue. A merge group missing its SchemaBot
-check gets a passing check, before any PR's check is recreated. The check is the one the
+check gets that check, before any PR's check is recreated. The check is the one the
 `merge_group` webhook would post now. It passes only when the queued PR's
 stored check state passes, and it fails when that PR has a blocking result, a
 running apply, or no stored state, so a backfill never lets a blocked PR
