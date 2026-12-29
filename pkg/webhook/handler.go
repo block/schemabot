@@ -614,6 +614,70 @@ const terminalCheckRefreshTimeout = time.Minute
 // at the refresh's own deadline, as opposed to one its caller ended.
 var errTerminalCheckRefreshTimedOut = errors.New("terminal check refresh reached its deadline")
 
+// terminalRefreshFailure is why a terminal check refresh failed, as far as it
+// says how GitHub is treating the requests of the apply's installation. The
+// reconciliation stages use it to decide when to stop sending that
+// installation's remaining rows for the rest of a pass.
+type terminalRefreshFailure uint8
+
+const (
+	// terminalRefreshNoGitHubFailure is a refresh that finished, or failed for
+	// a reason that says nothing about the installation's requests: GitHub
+	// rejected this one request, storage failed, or the caller ended it.
+	terminalRefreshNoGitHubFailure terminalRefreshFailure = iota
+	// terminalRefreshReachedDeadline is a refresh its own deadline ended.
+	terminalRefreshReachedDeadline
+	// terminalRefreshRateLimited is a refresh GitHub refused under a primary
+	// or secondary rate limit.
+	terminalRefreshRateLimited
+	// terminalRefreshGitHubUnavailable is a refresh whose GitHub request
+	// failed as unavailable, such as a 5xx answer, after the client's retries.
+	terminalRefreshGitHubUnavailable
+)
+
+// String names the failure in logs.
+func (f terminalRefreshFailure) String() string {
+	switch f {
+	case terminalRefreshNoGitHubFailure:
+		return "none"
+	case terminalRefreshReachedDeadline:
+		return "refresh_deadline"
+	case terminalRefreshRateLimited:
+		return "rate_limited"
+	case terminalRefreshGitHubUnavailable:
+		return "github_unavailable"
+	default:
+		return "unknown"
+	}
+}
+
+// githubRequestFailure classifies err, the error of a GitHub request a
+// terminal refresh made under ctx. A request that failed because ctx ended
+// says nothing about GitHub: terminalRefreshEnd names a refresh whose own
+// deadline ended it.
+func githubRequestFailure(ctx context.Context, err error) terminalRefreshFailure {
+	switch {
+	case err == nil, ctx.Err() != nil:
+		return terminalRefreshNoGitHubFailure
+	case github.IsRateLimitError(err):
+		return terminalRefreshRateLimited
+	case github.IsUnavailableError(err):
+		return terminalRefreshGitHubUnavailable
+	default:
+		return terminalRefreshNoGitHubFailure
+	}
+}
+
+// terminalRefreshEnd returns the failure a refresh that ran under ctx reports,
+// given the failure its GitHub requests reported. A refresh its own deadline
+// ended reached the deadline, whatever its last request reported.
+func terminalRefreshEnd(ctx context.Context, failure terminalRefreshFailure) terminalRefreshFailure {
+	if errors.Is(context.Cause(ctx), errTerminalCheckRefreshTimedOut) {
+		return terminalRefreshReachedDeadline
+	}
+	return failure
+}
+
 // What a terminal check refresh that reached its deadline leaves on the PR,
 // by how far it got.
 const (
@@ -647,11 +711,12 @@ func (h *Handler) warnIfTerminalCheckRefreshTimedOut(ctx context.Context, a *sto
 // identifier and side effect from the apply it is handed so logs and check
 // updates never mix fields from two apply instances. logCtx names the caller
 // (e.g. "recovered apply") so operators can tell which path refreshed the check.
-// It reports whether the refresh's own deadline ended it.
-func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.Apply, logCtx string) (reachedDeadline bool) {
+// It reports why the refresh failed, when GitHub or the refresh's own deadline
+// is the reason.
+func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.Apply, logCtx string) (failure terminalRefreshFailure) {
 	ctx, cancel := context.WithTimeoutCause(ctx, h.terminalCheckRefreshDeadline(), errTerminalCheckRefreshTimedOut)
 	defer cancel()
-	defer func() { reachedDeadline = errors.Is(context.Cause(ctx), errTerminalCheckRefreshTimedOut) }()
+	defer func() { failure = terminalRefreshEnd(ctx, failure) }()
 	fields := applyCheckLogFields(a, logCtx)
 	updated, err := h.updateCheckRecordForApplyResult(ctx, a.Repository, a.PullRequest, a)
 	if err != nil {
@@ -667,17 +732,16 @@ func (h *Handler) refreshChecksForTerminalApply(ctx context.Context, a *storage.
 		// stays blocked. No re-plan follows: the stopped apply still holds its
 		// check, so a plan for a newer head would be refused until the apply is
 		// started or cancelled.
-		h.republishAggregateForHeldCheck(ctx, a, logCtx)
+		failure = h.republishAggregateForHeldCheck(ctx, a, logCtx)
 		h.warnIfTerminalCheckRefreshTimedOut(ctx, a, logCtx, terminalCheckRefreshCutOnStoppedApply, false)
-		return
+		return failure
 	}
 	if !updated {
 		h.logger.Debug("observer: skipping aggregate check update for terminal apply, apply no longer owns check state",
 			fields()...)
 		return
 	}
-	h.publishTerminalApplyOutcome(ctx, a, logCtx, fields)
-	return
+	return h.publishTerminalApplyOutcome(ctx, a, logCtx, fields)
 }
 
 // refreshRestoreOnlyRollbackCheck refreshes the PR check of a rollback whose
@@ -709,30 +773,33 @@ func applyHasGitHubDestination(apply *storage.Apply) bool {
 // terminal refresh runs, so it shows only what stored check state says. It runs
 // under the terminal refresh's deadline, and a publish that fails again leaves
 // the row's outcome publish token set for the next reconciliation pass. It
-// reports whether the refresh's own deadline ended the publish.
-func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string) (reachedDeadline bool) {
+// reports why the publish failed, when GitHub or the refresh's own deadline is
+// the reason.
+func (h *Handler) republishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string) terminalRefreshFailure {
 	ctx, cancel := context.WithTimeoutCause(ctx, h.terminalCheckRefreshDeadline(), errTerminalCheckRefreshTimedOut)
 	defer cancel()
-	h.publishTerminalApplyOutcome(ctx, a, logCtx, applyCheckLogFields(a, logCtx))
-	return errors.Is(context.Cause(ctx), errTerminalCheckRefreshTimedOut)
+	failure := h.publishTerminalApplyOutcome(ctx, a, logCtx, applyCheckLogFields(a, logCtx))
+	return terminalRefreshEnd(ctx, failure)
 }
 
 // publishTerminalApplyOutcome publishes a terminal apply's stored outcome on
 // the PR's aggregate Check Run, then re-plans the PR when its head moved while
 // the apply held the check. A PR that closed while the apply ran is cleaned up
 // instead: its close kept the lock and check state for this apply, and nothing
-// else runs the cleanup again once the apply settles.
-func (h *Handler) publishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string, fields func() []any) {
-	checkRecord, prInfo, published, shown := h.publishApplyAggregate(ctx, a, fields, false)
+// else runs the cleanup again once the apply settles. It returns why the
+// aggregate publish failed, as publishApplyAggregate reports it.
+func (h *Handler) publishTerminalApplyOutcome(ctx context.Context, a *storage.Apply, logCtx string, fields func() []any) terminalRefreshFailure {
+	checkRecord, prInfo, published, shown, failure := h.publishApplyAggregate(ctx, a, fields, false)
 	h.warnIfTerminalCheckRefreshTimedOut(ctx, a, logCtx, terminalCheckRefreshCutAfterStoredCheck, true)
 	if !published || prInfo == nil {
-		return
+		return failure
 	}
 	if prInfo.IsClosed() {
 		h.settleClosedPRAfterTerminalApply(ctx, a, prInfo, checkRecord, shown, fields)
-		return
+		return failure
 	}
 	h.replanAfterTerminalApply(a, checkRecord, prInfo)
+	return failure
 }
 
 // settleClosedPRAfterTerminalApply runs the close cleanup for a closed PR once
@@ -784,9 +851,11 @@ func (h *Handler) cleanupClosedPRAfterTerminalApply(ctx context.Context, a *stor
 // apply that holds its stored check in_progress across a stop and a resume, so
 // the Check Run follows the apply between stopped and running. The stored check
 // state is not written. An apply whose check another apply has since claimed
-// has nothing to show and is skipped.
-func (h *Handler) republishAggregateForHeldCheck(ctx context.Context, a *storage.Apply, logCtx string) {
-	h.publishApplyAggregate(ctx, a, applyCheckLogFields(a, logCtx), true)
+// has nothing to show and is skipped. It returns why the publish failed, as
+// publishApplyAggregate reports it.
+func (h *Handler) republishAggregateForHeldCheck(ctx context.Context, a *storage.Apply, logCtx string) terminalRefreshFailure {
+	_, _, _, _, failure := h.publishApplyAggregate(ctx, a, applyCheckLogFields(a, logCtx), true)
+	return failure
 }
 
 // applyCheckLogFields returns the identifiers every apply check refresh logs.
@@ -813,25 +882,28 @@ func applyCheckLogFields(a *storage.Apply, logCtx string) func() []any {
 // stored outcome. The outcome publishes even when the PR closes while it is
 // being published, since it reports what the apply did (MG-11). On a closed PR
 // the outcome publish token stays set even when the outcome is shown: the
-// terminal refresh clears it once the close cleanup succeeds.
-func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, fields func() []any, ownedOnly bool) (checkRecord *storage.Check, prInfo *github.PullRequestInfo, published, shown bool) {
+// terminal refresh clears it once the close cleanup succeeds. failure is why
+// the publish failed when a GitHub request it made says why, so a
+// reconciliation pass can stop sending an installation's requests that GitHub
+// is refusing or not answering.
+func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, fields func() []any, ownedOnly bool) (checkRecord *storage.Check, prInfo *github.PullRequestInfo, published, shown bool, failure terminalRefreshFailure) {
 	ctx = withApplyOutcomePublication(ctx)
 	ghInstClient, err := h.clientForRepo(a.Repository, a.InstallationID)
 	if err != nil {
 		h.logger.Warn("observer: aggregate check not refreshed for apply; cannot resolve GitHub App client",
 			append(fields(), "error", err)...)
-		return nil, nil, false, false
+		return nil, nil, false, false, githubRequestFailure(ctx, err)
 	}
 	checkRecord, err = h.service.Storage().Checks().Get(ctx, a.Repository, a.PullRequest, a.Environment, a.DatabaseType, a.Database)
 	if err != nil {
 		h.logger.Warn("observer: aggregate check not refreshed for apply; failed to load stored check state",
 			append(fields(), "error", err)...)
-		return nil, nil, false, false
+		return nil, nil, false, false, terminalRefreshNoGitHubFailure
 	}
 	if checkRecord == nil {
 		h.logger.Debug("observer: no stored check state for apply; nothing to refresh",
 			fields()...)
-		return nil, nil, false, false
+		return nil, nil, false, false, terminalRefreshNoGitHubFailure
 	}
 	if ownedOnly && checkRecord.ApplyID != a.ID {
 		// Naming the owner costs a lookup, so it is paid only when the line is kept.
@@ -839,7 +911,7 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 			h.logger.Debug("observer: skipping aggregate check update, another apply owns the stored check state",
 				append(fields(), "check_apply_id", h.checkOwnerApplyID(ctx, checkRecord, nil))...)
 		}
-		return nil, nil, false, false
+		return nil, nil, false, false, terminalRefreshNoGitHubFailure
 	}
 	// The stored row names the commit the apply started on. Which commit
 	// carries the update, and whether a re-plan is owed, turn on where the PR
@@ -857,9 +929,10 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 		h.logger.Warn("apply's aggregate refresh targets the apply's commit and no re-plan is considered: could not read the PR head",
 			append(fields(), "check_head_sha", checkRecord.HeadSHA, "error", err)...)
 		h.updateAggregateCheck(ctx, ghInstClient, a.Repository, a.PullRequest, checkRecord.HeadSHA)
-		return checkRecord, nil, true, false
+		return checkRecord, nil, true, false, githubRequestFailure(ctx, err)
 	}
-	shown = h.foldAggregateForApplyOutcome(publishHeadCtx(ctx, a, prInfo), ghInstClient, a.Repository, a.PullRequest, aggregatePublishSHA(checkRecord, prInfo), checkRecord.Environment)
+	shown, err = h.foldAggregateForApplyOutcome(publishHeadCtx(ctx, a, prInfo), ghInstClient, a.Repository, a.PullRequest, aggregatePublishSHA(checkRecord, prInfo), checkRecord.Environment)
+	failure = githubRequestFailure(ctx, err)
 	switch {
 	case checkRecord.OutcomePublishToken == "":
 		h.logger.Debug("observer: stored check state owes no outcome publish; nothing to clear", fields()...)
@@ -872,7 +945,7 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 	default:
 		h.clearOutcomePublishToken(ctx, checkRecord, fields)
 	}
-	return checkRecord, prInfo, true, shown
+	return checkRecord, prInfo, true, shown, failure
 }
 
 // foldAggregateForApplyOutcome folds the PR's aggregate as updateAggregateCheck
@@ -881,14 +954,17 @@ func (h *Handler) publishApplyAggregate(ctx context.Context, a *storage.Apply, f
 // or SchemaBot deliberately gates nothing on the PR, so no fold ever will. A
 // fold that failed, that stopped because it could not confirm the head is
 // current, or that left the aggregate alone because a stored guard block holds
-// it, reports false.
-func (h *Handler) foldAggregateForApplyOutcome(ctx context.Context, client *github.InstallationClient, repo string, pr int, headSHA, environment string) bool {
+// it, reports false. err is the fold's error, when it failed.
+func (h *Handler) foldAggregateForApplyOutcome(ctx context.Context, client *github.InstallationClient, repo string, pr int, headSHA, environment string) (bool, error) {
 	foldCtx, publication := withAggregatePublication(ctx)
 	followUp, err := h.updateAggregateCheckOnce(foldCtx, client, repo, pr, headSHA)
 	// The follow-up can arm a re-fold that outlives this call, so it runs on
 	// the context without the report.
 	h.applyAggregateFoldFollowUp(ctx, client, repo, pr, headSHA, followUp)
-	return err == nil && publication.shows(environment)
+	if err != nil {
+		return false, fmt.Errorf("fold the aggregate to show an apply's outcome on %s#%d: %w", repo, pr, err)
+	}
+	return publication.shows(environment), nil
 }
 
 // clearOutcomePublishToken records that the aggregate Check Run now shows the
@@ -1259,21 +1335,23 @@ func (h *Handler) clientForRepo(repo string, installationID int64) (*github.Inst
 // reconciliation pass refreshes; the rest wait for the next pass.
 const terminalCheckReconcileBatch = 100
 
-// terminalCheckDeadlineStreakLimit is how many consecutive rows of one
+// terminalCheckFailureStreakLimit is how many consecutive rows of one
 // installation a terminal check reconciliation stage refreshes that each end
-// at the refresh deadline before it skips that installation's remaining rows.
-// A run of them means requests for that installation are not being answered,
-// and every further row would wait out its own deadline while the inbox sweeps
-// behind the pass wait too. Rows left out stay owed and a later pass retries
-// them.
-const terminalCheckDeadlineStreakLimit = 3
+// at the refresh deadline, or find GitHub unavailable, before it skips that
+// installation's remaining rows. A run of them means requests for that
+// installation are not being answered, and every further row would wait out
+// its own deadline or the client's retries while the inbox sweeps behind the
+// pass wait too. Rows left out stay owed and a later pass retries them.
+const terminalCheckFailureStreakLimit = 3
 
-// installationDeadlineStreaks is one reconciliation stage's count, per
-// installation, of consecutive rows whose refresh ended at its deadline, and
-// of the rows the stage then left out.
-type installationDeadlineStreaks struct {
-	streaks map[int64]int
-	skipped map[int64]*skippedInstallationRows
+// installationFailureStreaks is one reconciliation stage's count, per
+// installation, of consecutive rows whose refresh GitHub did not answer, the
+// failure that made the stage stop sending the installation's rows, and the
+// rows the stage then left out.
+type installationFailureStreaks struct {
+	streaks   map[int64]int
+	stoppedBy map[int64]terminalRefreshFailure
+	skipped   map[int64]*skippedInstallationRows
 	// order lists installations in the order their first row was skipped.
 	order []int64
 }
@@ -1285,14 +1363,18 @@ type skippedInstallationRows struct {
 	count int
 }
 
-func newInstallationDeadlineStreaks() *installationDeadlineStreaks {
-	return &installationDeadlineStreaks{streaks: map[int64]int{}, skipped: map[int64]*skippedInstallationRows{}}
+func newInstallationFailureStreaks() *installationFailureStreaks {
+	return &installationFailureStreaks{
+		streaks:   map[int64]int{},
+		stoppedBy: map[int64]terminalRefreshFailure{},
+		skipped:   map[int64]*skippedInstallationRows{},
+	}
 }
 
-// skip reports whether apply's installation has reached the streak limit, and
-// if it has, counts apply as left out.
-func (s *installationDeadlineStreaks) skip(apply *storage.Apply) bool {
-	if s.streaks[apply.InstallationID] < terminalCheckDeadlineStreakLimit {
+// skip reports whether the stage stopped sending the rows of apply's
+// installation, and if it has, counts apply as left out.
+func (s *installationFailureStreaks) skip(apply *storage.Apply) bool {
+	if _, stopped := s.stoppedBy[apply.InstallationID]; !stopped {
 		return false
 	}
 	rows := s.skipped[apply.InstallationID]
@@ -1305,24 +1387,32 @@ func (s *installationDeadlineStreaks) skip(apply *storage.Apply) bool {
 	return true
 }
 
-// record counts a row the stage refreshed. A row that reached the deadline
-// extends its installation's streak, and any other row ends it.
-func (s *installationDeadlineStreaks) record(apply *storage.Apply, reachedDeadline bool) {
-	if !reachedDeadline {
+// record counts a row the stage refreshed. A rate limit stops the
+// installation's rows at once: its quota is spent, so every further request
+// for it this pass is refused the same way. A row that reached the deadline
+// or found GitHub unavailable extends the installation's streak, which stops
+// its rows at the limit. Any other row ends the streak.
+func (s *installationFailureStreaks) record(apply *storage.Apply, failure terminalRefreshFailure) {
+	if failure == terminalRefreshNoGitHubFailure {
 		s.streaks[apply.InstallationID] = 0
 		return
 	}
 	s.streaks[apply.InstallationID]++
+	if failure == terminalRefreshRateLimited || s.streaks[apply.InstallationID] >= terminalCheckFailureStreakLimit {
+		s.stoppedBy[apply.InstallationID] = failure
+	}
 }
 
 // warnSkipped logs msg once for each installation the stage left rows out of,
-// naming the first row left out and how many there were.
-func (s *installationDeadlineStreaks) warnSkipped(logger *slog.Logger, msg string, deadline time.Duration) {
+// naming the failure that stopped it, the first row left out and how many
+// there were.
+func (s *installationFailureStreaks) warnSkipped(logger *slog.Logger, msg string, deadline time.Duration) {
 	for _, installationID := range s.order {
 		rows := s.skipped[installationID]
 		logger.Warn(msg, append(rows.first.LogAttrs(),
 			"installation_id", installationID,
-			"consecutive_deadlines", terminalCheckDeadlineStreakLimit,
+			"reason", s.stoppedBy[installationID].String(),
+			"consecutive_failures", s.streaks[installationID],
 			"deadline", deadline,
 			"skipped", rows.count)...)
 	}
@@ -1401,11 +1491,12 @@ func (h *Handler) ReconcileTerminalApplyChecks(ctx context.Context) {
 // passed its deadline, so a publisher still delivering the outcome is not
 // raced, and each publish is the same aggregate fold the refresh runs. Each
 // pass takes the page after the one the previous pass took, and starts from
-// the first again after a page that comes back short. The deadline streak is
-// kept per installation: once an installation's consecutive publishes each end
-// at the refresh deadline, the pass skips that installation's remaining rows
-// and goes on with the others, so one installation whose requests are not
-// answered does not hold up the rest. A pass that skips rows leaves the page
+// the first again after a page that comes back short. The failure streak is
+// kept per installation: once GitHub rate limits an installation's publish, or
+// its consecutive publishes each end at the refresh deadline or find GitHub
+// unavailable, the pass skips that installation's remaining rows and goes on
+// with the others, so one installation whose requests GitHub refuses or does
+// not answer does not hold up the rest. A pass that skips rows leaves the page
 // just before the first one, so the next pass starts at the first row it did
 // not publish.
 func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
@@ -1428,11 +1519,11 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 		return
 	}
 	h.logger.Info("found terminal applies whose stored check outcome no Check Run shows", "count", len(applies))
-	streaks := newInstallationDeadlineStreaks()
+	streaks := newInstallationFailureStreaks()
 	firstSkipped := -1
 	for i, apply := range applies {
 		if streaks.skip(apply) {
-			h.logger.Debug("skipping stored check outcome this pass: its installation's last publishes each reached the refresh deadline; it stays owed a publish",
+			h.logger.Debug("skipping stored check outcome this pass: GitHub rate limited its installation's last publish or did not answer several in a row. It stays owed a publish",
 				append(apply.LogAttrs(), "installation_id", apply.InstallationID)...)
 			if firstSkipped < 0 {
 				firstSkipped = i
@@ -1442,7 +1533,7 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 		h.logger.Info("publishing stored check outcome for terminal apply", apply.LogAttrs()...)
 		streaks.record(apply, h.republishTerminalApplyOutcome(ctx, apply, "unpublished terminal check reconciliation"))
 	}
-	streaks.warnSkipped(h.logger, "unpublished terminal check reconciliation left out an installation's remaining stored check outcomes this pass after consecutive refresh deadlines. They stay owed a publish, and the next pass starts at the first one left out",
+	streaks.warnSkipped(h.logger, "unpublished terminal check reconciliation left out an installation's remaining stored check outcomes this pass because GitHub rate limited its publishes or stopped answering them. They stay owed a publish, and the next pass starts at the first one left out",
 		h.terminalCheckRefreshDeadline())
 	if firstSkipped > 0 {
 		// The next pass reads the rows after the cursor, so it starts at the
@@ -1454,9 +1545,10 @@ func (h *Handler) reconcileUnpublishedTerminalApplyChecks(ctx context.Context) {
 
 // reconcileTerminalApplyChecksInProgress refreshes the checks of terminal
 // applies whose stored check state is still in progress. It keeps the same
-// per-installation deadline streak as the unpublished-outcome stage: once an
-// installation's consecutive refreshes each end at the refresh deadline, the
-// stage leaves out the publish of that installation's remaining rows and goes
+// per-installation failure streak as the unpublished-outcome stage: once
+// GitHub rate limits an installation's refresh, or its consecutive refreshes
+// each end at the refresh deadline or find GitHub unavailable, the stage
+// leaves out the publish of that installation's remaining rows and goes
 // on with the others. It still completes their stored check state, which needs
 // no GitHub request, so they leave this stage's batch for the
 // unpublished-outcome stage to publish under its own streak. That keeps the
@@ -1475,7 +1567,7 @@ func (h *Handler) reconcileTerminalApplyChecksInProgress(ctx context.Context) {
 		return
 	}
 	h.logger.Info("found terminal applies with in-progress stored check state", "count", len(applies))
-	streaks := newInstallationDeadlineStreaks()
+	streaks := newInstallationFailureStreaks()
 	for _, apply := range applies {
 		if streaks.skip(apply) {
 			h.completeStoredCheckWithoutPublish(ctx, apply)
@@ -1484,7 +1576,7 @@ func (h *Handler) reconcileTerminalApplyChecksInProgress(ctx context.Context) {
 		h.logger.Info("completing stored check state for terminal apply", apply.LogAttrs()...)
 		streaks.record(apply, h.refreshChecksForTerminalApply(ctx, apply, "terminal check reconciliation"))
 	}
-	streaks.warnSkipped(h.logger, "terminal check reconciliation left out an installation's remaining Check Run publishes this pass after consecutive refresh deadlines. It still completed their stored check state, and the unpublished-outcome stage publishes them",
+	streaks.warnSkipped(h.logger, "terminal check reconciliation left out an installation's remaining Check Run publishes this pass because GitHub rate limited its refreshes or stopped answering them. It still completed their stored check state, and the unpublished-outcome stage publishes them",
 		h.terminalCheckRefreshDeadline())
 }
 
@@ -1493,7 +1585,7 @@ func (h *Handler) reconcileTerminalApplyChecksInProgress(ctx context.Context) {
 // the refresh deadline, and leaves out the GitHub publish. A row whose write
 // lands leaves the in-progress batch, so the rows behind it are reached.
 func (h *Handler) completeStoredCheckWithoutPublish(ctx context.Context, apply *storage.Apply) {
-	h.logger.Debug("completing stored check state without its Check Run publish this pass: its installation's last refreshes each reached the refresh deadline. The unpublished-outcome stage publishes it",
+	h.logger.Debug("completing stored check state without its Check Run publish this pass: GitHub rate limited its installation's last refresh or did not answer several in a row. The unpublished-outcome stage publishes it",
 		append(apply.LogAttrs(), "installation_id", apply.InstallationID)...)
 	writeCtx, cancel := context.WithTimeout(ctx, h.terminalCheckRefreshDeadline())
 	defer cancel()

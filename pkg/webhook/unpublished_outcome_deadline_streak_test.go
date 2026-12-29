@@ -28,6 +28,12 @@ import (
 // it would count as a row that reached the deadline.
 const streakTestDeadline = 250 * time.Millisecond
 
+// noHangTestDeadline is the refresh deadline of a streak test in which no
+// read hangs. A row that waits out the client's retries on a 5xx can then
+// never be mistaken for one that reached the deadline, however slow the
+// machine running the test is.
+const noHangTestDeadline = 10 * time.Second
+
 // perPRCheckStore holds one completed stored check per pull request number and
 // records the pull requests whose owed outcome was cleared.
 type perPRCheckStore struct {
@@ -96,6 +102,14 @@ const (
 	// rowFails is a read GitHub refuses at once, so the publish fails well
 	// before the deadline.
 	rowFails
+	// rowRateLimited is a read GitHub refuses under the installation's primary
+	// rate limit. The reset it names has passed, so the client still sends the
+	// next request and the test sees which rows the pass asked about.
+	rowRateLimited
+	// rowServerError is a read GitHub answers with a 5xx on every attempt, so
+	// the publish fails as GitHub unavailable once the client's retries run
+	// out, well before the deadline.
+	rowServerError
 )
 
 // streakFixture is a handler with one owed outcome per entry of rows, applied
@@ -148,6 +162,14 @@ func newStreakFixture(t *testing.T, rows []streakRow) *streakFixture {
 			return
 		case rowFails:
 			w.WriteHeader(http.StatusNotFound)
+			return
+		case rowRateLimited:
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", "1")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		case rowServerError:
+			w.WriteHeader(http.StatusBadGateway)
 			return
 		case rowAnswers:
 		}
@@ -294,6 +316,91 @@ func TestUnpublishedOutcomePassStreakOnTheLastRowEndsThePassNormally(t *testing.
 	assert.Equal(t, []int{1, 2, 3}, f.pass(t), "a short page resets the cursor, so the next pass starts over")
 	assert.Equal(t, []int64{0, 0}, f.applies.cursors)
 	assert.Empty(t, f.checks.cleared)
+}
+
+// installations gives the owed outcomes, in order, to the installations named.
+func (f *streakFixture) installations(ids ...int64) {
+	for i, id := range ids {
+		f.applies.owed[i].InstallationID = id
+	}
+}
+
+// GitHub refuses installation 1's first publish under its primary rate limit.
+// Every further request for that installation this pass would be refused the
+// same way, so the pass asks GitHub nothing more for it and still publishes
+// installation 2's rows. It warns once, naming the rate limit, and the next
+// pass starts at the first row it left out.
+func TestUnpublishedOutcomePassSkipsAnInstallationGitHubRateLimits(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowRateLimited, rowAnswers, rowRateLimited, rowAnswers, rowRateLimited})
+	f.installations(1, 2, 1, 2, 1)
+	f.handler.terminalCheckRefreshTimeoutOverride = noHangTestDeadline
+	leftOut := f.leftOutWarnings()
+
+	assert.Equal(t, []int{1, 2, 4}, f.pass(t), "after the rate limit on row 1 the pass skips installation 1's rows 3 and 5")
+	assert.Equal(t, []int{2, 4}, f.checks.cleared, "installation 2's rows are published in the same pass")
+	warns := leftOut()
+	require.Len(t, warns, 1, "one warning for the one installation left out")
+	assert.Contains(t, warns[0], "reason=rate_limited")
+	assert.Contains(t, warns[0], "consecutive_failures=1")
+	assert.Contains(t, warns[0], "apply_id=apply-streak-3", "the warning names the first row left out")
+	assert.Contains(t, warns[0], "skipped=2")
+	assert.Equal(t, int64(2), f.handler.unpublishedOutcomeCursor.Load(), "the cursor sits just before the first row left out")
+	assert.Equal(t, []int{3, 4}, f.pass(t), "the next pass starts at row 3, and its rate limit skips row 5 again")
+	assert.Equal(t, []int64{0, 2}, f.applies.cursors)
+}
+
+// GitHub answers installation 1's reads with a 5xx. Each one fails only after
+// the client's retries, so once the streak limit's worth fail in a row the
+// pass skips the installation's remaining rows and still publishes
+// installation 2's row behind them.
+func TestUnpublishedOutcomePassSkipsAnInstallationAfterConsecutiveServerErrors(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowServerError, rowServerError, rowServerError, rowServerError, rowServerError, rowAnswers})
+	f.installations(1, 1, 1, 1, 1, 2)
+	f.handler.terminalCheckRefreshTimeoutOverride = noHangTestDeadline
+	leftOut := f.leftOutWarnings()
+
+	assert.Equal(t, []int{1, 2, 3, 6}, f.pass(t), "the pass skips installation 1's rows 4 and 5 after three server errors")
+	assert.Equal(t, []int{6}, f.checks.cleared)
+	warns := leftOut()
+	require.Len(t, warns, 1)
+	assert.Contains(t, warns[0], "reason=github_unavailable")
+	assert.Contains(t, warns[0], "consecutive_failures=3")
+	assert.Contains(t, warns[0], "apply_id=apply-streak-4")
+	assert.Contains(t, warns[0], "skipped=2")
+	assert.Equal(t, int64(3), f.handler.unpublishedOutcomeCursor.Load(), "the cursor sits just before the first row left out")
+}
+
+// A row GitHub answers between server errors ends their run, so the pass goes
+// on past it and stops only after the streak limit's worth in a row.
+func TestUnpublishedOutcomePassServerErrorStreakResetsWhenARowPublishes(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowServerError, rowServerError, rowAnswers, rowServerError, rowServerError, rowServerError, rowServerError})
+	f.handler.terminalCheckRefreshTimeoutOverride = noHangTestDeadline
+	leftOut := f.leftOutWarnings()
+
+	assert.Equal(t, []int{1, 2, 3, 4, 5, 6}, f.pass(t), "the published row resets the streak, so the pass stops only after row 6")
+	assert.Equal(t, []int{3}, f.checks.cleared)
+	warns := leftOut()
+	require.Len(t, warns, 1)
+	assert.Contains(t, warns[0], "apply_id=apply-streak-7")
+	assert.Contains(t, warns[0], "skipped=1")
+}
+
+// The in-progress stage stops on a rate limit the same way: it completes the
+// stored check state of installation 1's remaining row without asking GitHub,
+// and still refreshes installation 2's row.
+func TestInProgressCheckPassSkipsAnInstallationGitHubRateLimits(t *testing.T) {
+	f := newStreakFixture(t, []streakRow{rowRateLimited, rowAnswers, rowRateLimited})
+	f.installations(1, 2, 1)
+	f.handler.terminalCheckRefreshTimeoutOverride = noHangTestDeadline
+	w := newInProgressWorld(f, nil)
+	leftOut := f.leftOutWarnings()
+
+	assert.Equal(t, []int{1, 2}, f.inProgressPass(t), "the pass asks GitHub nothing for installation 1's row 3")
+	assert.True(t, w.done[3], "the row whose publish was left out still has its stored check state completed")
+	warns := leftOut()
+	require.Len(t, warns, 1)
+	assert.Contains(t, warns[0], "reason=rate_limited")
+	assert.Contains(t, warns[0], "apply_id=apply-streak-3")
 }
 
 // Terminal applies of two installations still hold their stored check state
