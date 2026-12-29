@@ -652,6 +652,7 @@ func (h *Handler) driveClaimedDurableWebhook(ctx context.Context, driverID int, 
 			metrics.RecordWebhookEvent(finishCtx, appName, event.Event, event.Action, metricRepo, "durable_dispatch_"+outcome)
 		}
 		if notifyTerminalCommand {
+			h.withdrawExhaustedRollbackPin(finishCtx, store, event)
 			h.postDurableCommandTerminalComment(event, processErr)
 		}
 		if refusedByQuotaReserve {

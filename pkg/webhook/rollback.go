@@ -717,7 +717,8 @@ func (h *Handler) storedRollbackPlanComment(ctx context.Context, apply *storage.
 // storage.ErrWebhookEventLeaseLost and the lock is untouched. recordUncertain
 // says the attempt could not tell whether it recorded the pin. A lost lease
 // then keeps the pin only when the delivery records it, since otherwise no
-// attempt can find the pin.
+// attempt can find the pin. Once the pin is withdrawn, the plan the delivery
+// recorded is cleared under the same lease, so a retry plans afresh.
 func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *storage.Lock, acquiredByCommand bool, delivery *storage.WebhookEvent, recordUncertain bool) error {
 	withdrawCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackLockReleaseTimeout)
 	defer cancel()
@@ -752,7 +753,132 @@ func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *st
 		return nil
 	}
 	h.logger.Info("withdrew the rollback pin after a failed plan comment, so rollback-confirm cannot run a plan that was never shown", attrs...)
+	return h.clearWithdrawnRollbackRecord(withdrawCtx, delivery, attrs)
+}
+
+// clearWithdrawnRollbackRecord clears the plan a delivery recorded once its
+// pin was withdrawn, so a retry of the delivery plans afresh instead of
+// answering that its plan is out of date. The write is guarded by the
+// delivery's lease, so an attempt another driver displaced changes nothing.
+// A record left in place only makes the retry answer that the plan is out of
+// date, so a failed clear is returned for the retry and never undoes the
+// withdrawal.
+func (h *Handler) clearWithdrawnRollbackRecord(ctx context.Context, delivery *storage.WebhookEvent, attrs []any) error {
+	if delivery == nil {
+		return nil
+	}
+	if err := h.webhookEventStore().ClearCommandPlan(ctx, delivery.ID, delivery.LeaseToken); err != nil {
+		h.logger.Warn("withdrew the rollback pin but could not clear the plan the delivery recorded; a retry that finds the record answers that the plan is out of date instead of planning again",
+			append(attrs, "delivery_id", delivery.DeliveryID, "error", err)...)
+		return fmt.Errorf("clear the rollback plan recorded on delivery %s: %w", delivery.DeliveryID, err)
+	}
 	return nil
+}
+
+// withdrawExhaustedRollbackPin withdraws the pin a rollback delivery recorded
+// when the delivery ran out of attempts before its plan comment was recorded
+// as posted. No attempt resumes the delivery, so a pin left in place would let
+// rollback-confirm run a plan whose comment may never have reached the PR
+// (RV-3). A pin whose comment was recorded as posted stays. The withdrawal is
+// the one a failed post makes: it needs the delivery's lease, the lock still
+// pinning the recorded plan, and no apply run from it. It keeps the lock,
+// since the record does not say whether the command took it. The delivery is
+// already terminal, so a failure is logged rather than retried.
+func (h *Handler) withdrawExhaustedRollbackPin(parent context.Context, store storage.WebhookEventStore, event *storage.WebhookEvent) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), rollbackLockReleaseTimeout)
+	defer cancel()
+	pinned, err := h.unpostedRollbackPin(ctx, store, event)
+	if err != nil {
+		h.logger.Error("could not read the rollback pin of a delivery that ran out of attempts; a pin whose plan comment may not have posted can stay on the lock, so run schemabot unlock before confirming the rollback",
+			"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest, "error", err)
+		return
+	}
+	if pinned == nil {
+		return
+	}
+	err = h.withdrawUndisclosedRollbackPin(ctx, pinned, false, event, false)
+	if err != nil && !rollbackPinKeptOnPurpose(err) {
+		h.logger.Error("withdrawing the rollback pin of a delivery that ran out of attempts before its plan comment was recorded as posted failed; if the lock still pins the plan, run schemabot unlock before confirming the rollback",
+			"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest,
+			"expected_pending_plan_id", pinned.PendingPlanID, "error", err)
+	}
+}
+
+// rollbackPinKeptOnPurpose reports whether a withdrawal refused because the
+// pin still has a reader: an apply rollback-confirm started from the plan, or
+// the driver that holds the delivery now. withdrawUndisclosedRollbackPin logs
+// both, and neither calls for an unlock.
+func rollbackPinKeptOnPurpose(err error) bool {
+	if errors.Is(err, storage.ErrRollbackPlanAlreadyApplied) {
+		return true
+	}
+	return errors.Is(err, storage.ErrWebhookEventLeaseLost)
+}
+
+// unpostedRollbackPin returns the lock pin a rollback delivery recorded and
+// never recorded a posted plan comment for, or nil, with the reason logged,
+// when the delivery is not a rollback or has no such pin.
+func (h *Handler) unpostedRollbackPin(ctx context.Context, store storage.WebhookEventStore, event *storage.WebhookEvent) (*storage.Lock, error) {
+	attrs := []any{"delivery_id", event.DeliveryID, "event", event.Event, "repo", event.Repository, "pr", event.PullRequest}
+	result, repo, pr, ok := h.exhaustedRollbackCommand(event, attrs)
+	if !ok {
+		return nil, nil
+	}
+	current, err := store.GetByDeliveryID(ctx, event.Provider, event.DeliveryID)
+	if err != nil {
+		return nil, fmt.Errorf("read rollback delivery %s: %w", event.DeliveryID, err)
+	}
+	if current == nil || current.CommandProgress == nil {
+		h.logger.Debug("no rollback pin to withdraw: the exhausted delivery recorded no plan", attrs...)
+		return nil, nil
+	}
+	progress := current.CommandProgress
+	if progress.CommentPostedAt != nil {
+		h.logger.Info("kept the rollback pin of a delivery that ran out of attempts, because its plan comment was recorded as posted",
+			append(attrs, "plan_id", progress.PlanID, "comment_id", progress.CommentID)...)
+		return nil, nil
+	}
+	pinned, err := h.recordedRollbackPin(ctx, result.ApplyID, progress)
+	if err != nil {
+		return nil, fmt.Errorf("rollback delivery %s: %w", event.DeliveryID, err)
+	}
+	pinned.Repository, pinned.PullRequest = repo, pr
+	return pinned, nil
+}
+
+// exhaustedRollbackCommand returns the rollback command an exhausted delivery
+// carries, with its repository and PR. It reports false, with the reason
+// logged, when the delivery carries no rollback command.
+func (h *Handler) exhaustedRollbackCommand(event *storage.WebhookEvent, attrs []any) (CommandResult, string, int, bool) {
+	if event.Event != "issue_comment" {
+		h.logger.Debug("no rollback pin to withdraw: the exhausted delivery is not a PR comment command", attrs...)
+		return CommandResult{}, "", 0, false
+	}
+	result, repo, pr, _, _, err := durableIssueCommentCommand(event)
+	if err != nil {
+		h.logger.Debug("no rollback pin to withdraw: the exhausted delivery is not a PR comment command SchemaBot drives", append(attrs, "error", err)...)
+		return CommandResult{}, "", 0, false
+	}
+	if result.Action != action.Rollback {
+		h.logger.Debug("no rollback pin to withdraw: the exhausted delivery is not a rollback command", append(attrs, "command", result.Action)...)
+		return CommandResult{}, "", 0, false
+	}
+	return result, repo, pr, true
+}
+
+// recordedRollbackPin returns the lock pin a rollback of applyID recorded as
+// progress: the rollback plan, on the lock of the apply's database, under the
+// recorded owner.
+func (h *Handler) recordedRollbackPin(ctx context.Context, applyID string, progress *storage.WebhookCommandProgress) (*storage.Lock, error) {
+	apply, err := h.service.Storage().Applies().GetByApplyIdentifier(ctx, applyID)
+	if err != nil {
+		return nil, fmt.Errorf("look up apply %s: %w", applyID, err)
+	}
+	if apply == nil {
+		return nil, fmt.Errorf("apply %s not found", applyID)
+	}
+	return &storage.Lock{DatabaseName: apply.Database, DatabaseType: apply.DatabaseType, Owner: progress.LockOwner,
+		PendingPlanID: rollbackPendingPlanID(progress.PlanID)}, nil
 }
 
 // rollbackPlanNotShownOutcome is the disposition for a rollback plan comment

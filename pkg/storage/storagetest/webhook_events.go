@@ -1031,6 +1031,33 @@ func TestWebhookEvents(t *testing.T, h Harness) {
 		require.ErrorIs(t, events.ClearCommandPlan(ctx, next.ID+1000, next.LeaseToken), storage.ErrWebhookEventNotFound)
 	})
 
+	// A delivery that ran out of attempts keeps the token of its last claim,
+	// so the driver that marked it failed can still clear the plan it
+	// recorded, as a rollback does when it withdraws a pin whose comment never
+	// posted. A displaced attempt's stale token still changes nothing.
+	t.Run("ClearCommandPlan_AfterTerminalFailure", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+		events := store.WebhookEvents()
+
+		createEvent(t, store, newEvent("delivery-command-clear-terminal"))
+		displaced, last := claimDisplaced(t, events)
+		require.NoError(t, events.RecordCommandPlan(ctx, last.ID, last.LeaseToken, rollbackPlan))
+		require.NoError(t, events.MarkFailed(ctx, last.ID, last.LeaseToken, "out of attempts", nil))
+
+		require.ErrorIs(t, events.ClearCommandPlan(ctx, displaced.ID, displaced.LeaseToken), storage.ErrWebhookEventLeaseLost)
+		kept, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-clear-terminal")
+		require.NoError(t, err)
+		require.NotNil(t, kept.CommandProgress, "a stale token leaves the record in place")
+		assert.Equal(t, rollbackPlan, kept.CommandProgress.WebhookCommandPlan)
+
+		require.NoError(t, events.ClearCommandPlan(ctx, last.ID, last.LeaseToken))
+		cleared, err := events.GetByDeliveryID(ctx, storage.ProviderGitHub, "delivery-command-clear-terminal")
+		require.NoError(t, err)
+		assert.Equal(t, storage.WebhookEventFailed, cleared.State, "the clear leaves the delivery terminal")
+		assert.Nil(t, cleared.CommandProgress, "the last claim's token clears the record")
+	})
+
 	// A command records its terminal answer before posting it, and a later
 	// claim of the same delivery reads that answer back, so a re-drive after
 	// a failed post can post the same answer instead of running the command
