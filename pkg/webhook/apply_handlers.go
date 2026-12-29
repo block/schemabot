@@ -906,6 +906,13 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 // to take, keeps the durable delivery retryable (AV-7): the re-run reaches the
 // same answer, because the pin stays on the lock.
 //
+// The refusals about the pending confirmation itself (no lock, a plan that
+// cannot be loaded, a plan made for another environment) describe the lock as
+// this attempt saw it, and a re-run could see a lock another command pinned in
+// between. They are recorded on the delivery before they are posted
+// (answerApplyConfirmRefusal), so a re-drive posts the recorded refusal without
+// running the command again.
+//
 // The core logs each failure at its site, so the request path can discard
 // the result without losing observability.
 func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, pr int, environment, databaseName string, installationID int64, requestedBy string, result CommandResult) (bool, error) {
@@ -945,8 +952,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 			return false, nil
 		}
 		h.logger.Info("apply-confirm rejected: no lock held", "repo", repo, "pr", pr, "database", database, "environment", environment)
-		h.postComment(repo, pr, installationID, templates.RenderApplyConfirmNoLock(database, environment))
-		return false, nil
+		return h.answerApplyConfirmNoLock(ctx, cmd, database)
 	}
 	// A same-PR rollback lock uses the same owner string but is confirmed via
 	// rollback-confirm, never here. Reject it before the freshness checks so no
@@ -1010,13 +1016,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 		h.logger.Warn("apply-confirm rejected: pending confirmation has no loadable plan",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "pending_plan_id", existingLock.PendingPlanID, "requested_by", requestedBy)
-		h.postComment(repo, pr, installationID, templates.RenderConfirmationPlanUnavailable(templates.ConfirmationRefusalData{
-			RequestedBy:          requestedBy,
-			Database:             databaseName,
-			RequestedEnvironment: environment,
-			Options:              applyCommandOptionsOf(result),
-		}))
-		return false, nil
+		return h.answerApplyConfirmPlanUnavailable(ctx, cmd)
 	}
 	// The pending confirmation authorizes the environment it was planned for
 	// and nothing else: confirming it into another environment would dispatch
@@ -1028,14 +1028,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
 			"environment", environment, "plan_environment", storedPlan.Environment,
 			"pending_plan_id", existingLock.PendingPlanID, "requested_by", requestedBy)
-		h.postComment(repo, pr, installationID, templates.RenderConfirmationPlanForOtherEnvironment(templates.ConfirmationRefusalData{
-			RequestedBy:          requestedBy,
-			Database:             databaseName,
-			PlanEnvironment:      storedPlan.Environment,
-			RequestedEnvironment: environment,
-			Options:              applyCommandOptionsOf(result),
-		}))
-		return false, nil
+		return h.answerApplyConfirmPlanForOtherEnvironment(ctx, cmd, storedPlan.Environment)
 	}
 	// Environment mismatch wins over stale-plan rejection because this outcome
 	// preserves the reviewed intent.
