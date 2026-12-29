@@ -2497,6 +2497,10 @@ or a plan the PR showed that no tracked comment accounts for, also waits for con
 `pkg/webhook/apply_handlers.go`; `publishPlans` in `pkg/webhook/plan_comment_retire.go`, which
 records the posts of one PR, database and environment one at a time, in the order they begin,
 through `MarkPosting` and `MarkPostingUnlessNewerPosting` in `pkg/storage/internal/sqlstore/plans.go`).
+The comments of one head and environment are retired in that same order, whichever GitHub request
+returns first, so an older comment whose request returns last retires itself rather than the newer
+one (`planCommentPostedAfter` and `newerPlanCommentReplacing`, called from
+`retireSupersededPlanComments` in `pkg/webhook/plan_comment_retire.go`).
 The cross-deployment comparison a plan is reviewed against
 is a separate, earlier mechanism (`pkg/tern/change_set_compare.go`, applied on the review-drift
 and rollup paths). Rollback confirmation also re-checks the lock owner and pinned plan in the

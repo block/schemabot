@@ -136,7 +136,10 @@ func (s *planStore) MarkPosting(ctx context.Context, planIdentifiers []string) e
 //
 // The scope is also read FOR UPDATE, and the stamp is written in the same
 // transaction, for a writer that does not take the posting lock, such as an
-// older SchemaBot during a rolling upgrade. The read does not filter on
+// older SchemaBot during a rolling upgrade. The row locks cover only a stamp
+// of a plan that exists when the read runs: a plan such a writer stores
+// after the read is not locked, so its comment can still be missed, as it
+// could before the posting lock existed. The read does not filter on
 // posting_at: a locking read waits for a concurrent stamp of a newer plan to
 // commit and then returns that row as committed, on MySQL at any isolation
 // level and on PostgreSQL at READ COMMITTED, where a filter in the WHERE
