@@ -87,7 +87,7 @@ func (h *Handler) executeApply(
 		automaticDelivery = result.Delivery
 	}
 
-	answers := applyAnswerer{h: h, repo: repo, pr: pr, installationID: installationID, result: result,
+	answers := applyAnswerer{h: h, ctx: ctx, repo: repo, pr: pr, installationID: installationID, result: result,
 		command: actionName, environment: environment, requestedBy: requestedBy, rerun: storedPlan == nil}
 
 	// A refused automatic apply has no pending confirmation to resume.
@@ -157,7 +157,7 @@ func (h *Handler) executeApply(
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		h.restoreApplyLock(releaseCtx, pin, "re-plan failed before the apply ran")
-		h.postPlanCommandError(repo, pr, installationID, environment, requestedBy, dbType, err)
+		retry, answerErr = answers.comment(h.planCommandErrorBody(environment, requestedBy, dbType, err))
 		return
 	}
 
@@ -1000,20 +1000,26 @@ func (h *Handler) rejectBlockedChanges(
 // applyAnswerer posts the answers executeApply ends a command with, before it
 // calls the schema change engine, and says how the core should end.
 //
-// A durable apply-confirm is re-driven by running its core again, and executeApply
-// again: the pin stays on the lock (restoreApplyLock keeps a lock that already
-// carried the plan), and everything before the answer only reads or stores a
-// plan, so the re-run reaches the same answer (rerun is true). A durable
-// automatic apply is re-driven by resumeApplyCommand from the plan its
-// delivery recorded, which never runs executeApply and answers with a pending
-// confirmation or an out-of-date notice instead, so its answers are posted
-// once and end the command, as they always have (rerun is false).
+// A durable apply-confirm would be re-driven by running its core again, so
+// its answer is recorded on the delivery before it is posted
+// (postRecordedAnswer), and the re-drive posts that answer without running
+// the command (rerun is true). Running it again could act on what the
+// operator was just told did not happen: another apply can move the lock's
+// pin onto a plan nobody confirmed, and a failure that has cleared would let
+// the apply start below a comment saying it was rejected. Every such answer
+// says what to do next, such as retrying the command, so the operator's own
+// new comment is what runs it again. A durable automatic apply is re-driven by
+// resumeApplyCommand from the plan its delivery recorded, which never runs
+// executeApply and answers with a pending confirmation or an out-of-date
+// notice instead, so its answers are posted once and end the command, as they
+// always have (rerun is false).
 //
-// result is the command as it arrived. postTerminalAnswer reads only its
-// identifiers and SuppressRetryComments, which a narrowing of the command's
-// target leaves alone.
+// result is the command as it arrived. postRecordedAnswer reads only its
+// delivery, identifiers and SuppressRetryComments, which a narrowing of the
+// command's target leaves alone.
 type applyAnswerer struct {
 	h              *Handler
+	ctx            context.Context
 	repo           string
 	pr             int
 	installationID int64
@@ -1029,15 +1035,16 @@ func (a applyAnswerer) commandError(detail string) (retry bool, err error) {
 	return a.comment(a.h.commandErrorBody(a.command, a.environment, a.requestedBy, detail))
 }
 
-// comment answers with body. On a command a re-drive runs again, it keeps the
-// delivery retryable when GitHub fails to take the answer (see
-// postTerminalAnswer); otherwise the post is best effort and the command ends.
+// comment answers with body. On a command a re-drive would run again, the
+// answer is recorded before it is posted, and the delivery stays retryable
+// when GitHub fails to take it, so the re-drive posts it (see
+// postRecordedAnswer); otherwise the post is best effort and the command ends.
 func (a applyAnswerer) comment(body string) (retry bool, err error) {
 	if !a.rerun {
 		a.h.postComment(a.repo, a.pr, a.installationID, body)
 		return false, nil
 	}
-	retry, err = a.h.postTerminalAnswer(a.repo, a.pr, a.installationID, a.result, body)
+	retry, err = a.h.postRecordedAnswer(a.ctx, a.repo, a.pr, a.installationID, a.result, body)
 	if err != nil {
 		return retry, fmt.Errorf("%s %s#%d environment %s: %w", a.command, a.repo, a.pr, a.environment, err)
 	}

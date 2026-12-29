@@ -901,10 +901,14 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 // the run was cancelled before the apply was dispatched: then it posted no
 // failure comment and the core reports retry=true, because the re-drive gives
 // the command's answer. A cancel that lands after the apply was stored leaves
-// the outcome terminal, so the stored apply is not re-driven. An answer that
-// executeApply stops on before the apply is dispatched, and that GitHub failed
-// to take, keeps the durable delivery retryable (AV-7): the re-run reaches the
-// same answer, because the pin stays on the lock.
+// the outcome terminal, so the stored apply is not re-driven. The refusals and
+// failures executeApply answers through applyAnswerer before the apply is
+// dispatched are recorded on the delivery before they are posted, so one
+// GitHub failed to take keeps the durable delivery retryable (AV-7), and the
+// re-drive posts that answer without running the confirmation again. The
+// comments that move the pending confirmation onto a new plan, such as a
+// disclosure of newly direct changes or of a copy the re-plan would discard,
+// are still posted once.
 //
 // The core logs each failure at its site, so the request path can discard
 // the result without losing observability.

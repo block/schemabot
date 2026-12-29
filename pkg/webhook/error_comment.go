@@ -76,8 +76,13 @@ func (h *Handler) postPlanCommandError(
 	repo string, pr int, installationID int64,
 	environment, requestedBy, databaseType string, err error,
 ) {
+	h.postCommentBestEffortID(repo, pr, installationID, h.planCommandErrorBody(environment, requestedBy, databaseType, err))
+}
+
+// planCommandErrorBody renders the comment postPlanCommandError posts.
+func (h *Handler) planCommandErrorBody(environment, requestedBy, databaseType string, err error) string {
 	problems, omitted := api.PlanRefusalProblems(err)
-	h.postCommentBestEffortID(repo, pr, installationID, templates.RenderGenericError(templates.SchemaErrorData{
+	return templates.RenderGenericError(templates.SchemaErrorData{
 		RequestedBy:  requestedBy,
 		Timestamp:    templates.NowFunc().UTC().Format("2006-01-02 15:04:05"),
 		Environment:  environment,
@@ -86,7 +91,7 @@ func (h *Handler) postPlanCommandError(
 		ErrorDetail:  userFacingError(err),
 		PlanProblems: templates.RefusedStatements{Problems: problems, Omitted: omitted},
 		DatabaseType: databaseType,
-	}))
+	})
 }
 
 // postCommandErrorLanded is postCommandError reporting whether the comment

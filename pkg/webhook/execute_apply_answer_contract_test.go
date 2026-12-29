@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/block/schemabot/pkg/api"
+	"github.com/block/schemabot/pkg/apitypes"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/schemabot/pkg/tern"
@@ -31,13 +32,17 @@ func (t listenOnlyPostTransport) RoundTrip(req *http.Request) (*http.Response, e
 }
 
 // executeApplyAnswerStorage is storage whose lock store records what the
-// apply gives back.
+// apply gives back, and whose webhook event store records the answers the
+// command writes on its delivery.
 type executeApplyAnswerStorage struct {
 	planRetryStorage
-	locks storage.LockStore
+	locks  storage.LockStore
+	events *answerRecordingEvents
 }
 
 func (s *executeApplyAnswerStorage) Locks() storage.LockStore { return s.locks }
+
+func (s *executeApplyAnswerStorage) WebhookEvents() storage.WebhookEventStore { return s.events }
 
 // executeApplyAnswerSites are answers executeApply gives before it calls the
 // schema change engine. Each site prepares the fake GitHub server and the
@@ -68,6 +73,16 @@ var executeApplyAnswerSites = map[string]struct {
 		},
 		comment: "Could not verify the PR database limit",
 	},
+	// The re-plan fails, so the confirmation answers as the plan command would.
+	"the re-plan fails": {
+		prepare: func(_ *http.ServeMux, _ *api.ServerConfig) func(*Handler) {
+			return func(h *Handler) {
+				failing := &flakyPlanTernClient{failPlans: 100, planErr: errors.New("the schema files do not parse")}
+				h.service = api.New(h.service.Storage(), h.service.Config(), map[string]tern.Client{"remote/staging": failing}, testLogger())
+			}
+		},
+		comment: "Plan Failed",
+	},
 }
 
 // executeApplyAnswerRun is one executeApply run that stops on an answer.
@@ -76,6 +91,8 @@ type executeApplyAnswerRun struct {
 	client   *ghclient.InstallationClient
 	posts    *atomic.Int32
 	comments chan string
+	events   *answerRecordingEvents
+	delivery *storage.WebhookEvent
 }
 
 // newExecuteApplyAnswerRun serves a PR whose comment route answers its first
@@ -93,7 +110,8 @@ func newExecuteApplyAnswerRun(t *testing.T, site string, failures int, listenOnl
 	server := httptest.NewServer(defaultOpenPullRequest(mux))
 	t.Cleanup(server.Close)
 	afterBuild := executeApplyAnswerSites[site].prepare(mux, cfg)
-	run := &executeApplyAnswerRun{posts: &atomic.Int32{}, comments: make(chan string, 4)}
+	run := &executeApplyAnswerRun{posts: &atomic.Int32{}, comments: make(chan string, 4), events: &answerRecordingEvents{},
+		delivery: &storage.WebhookEvent{ID: 7, DeliveryID: "delivery-1", LeaseToken: "token-7"}}
 	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments",
 		failingCommentPoster(t, run.comments, run.posts, http.StatusServiceUnavailable, failures))
 
@@ -102,7 +120,7 @@ func newExecuteApplyAnswerRun(t *testing.T, site string, failures int, listenOnl
 		opts = append(opts, gh.WithTransport(listenOnlyPostTransport{next: http.DefaultTransport}))
 	}
 	run.client = ghclient.NewInstallationClient(newGitHubClient(t, opts...), testLogger())
-	store := &executeApplyAnswerStorage{locks: &actorAuthLockStore{}}
+	store := &executeApplyAnswerStorage{locks: &actorAuthLockStore{}, events: run.events}
 	run.h = actorAuthStorageTestHandler(cfg, store, run.client)
 	run.h.service = api.New(store, cfg, map[string]tern.Client{"remote/staging": &flakyPlanTernClient{}}, testLogger())
 	afterBuild(run.h)
@@ -115,8 +133,7 @@ func (r *executeApplyAnswerRun) execute(t *testing.T, durable, automatic bool) (
 	t.Helper()
 	schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "mysql", SchemaPath: "orders",
 		HeadSHA: "abc123", SchemaFiles: planRetryTestRequest().SchemaFiles}
-	result := CommandResult{Action: action.ApplyConfirm, SuppressRetryComments: durable,
-		LockFound: &storage.Lock{PendingPlanID: "plan_confirm123"}}
+	result := r.command(durable)
 	var storedPlan *storage.Plan
 	if automatic {
 		result.Action = action.Apply
@@ -127,12 +144,88 @@ func (r *executeApplyAnswerRun) execute(t *testing.T, durable, automatic bool) (
 		result, storedPlan, nil, "plan_confirm123", nil, nil)
 }
 
+// command is the apply-confirm this run answers. A durable one carries its
+// delivery, which the answer is recorded on.
+func (r *executeApplyAnswerRun) command(durable bool) CommandResult {
+	result := CommandResult{Action: action.ApplyConfirm, SuppressRetryComments: durable,
+		LockFound: &storage.Lock{PendingPlanID: "plan_confirm123"}}
+	if durable {
+		result.Delivery, result.DeliveryID = r.delivery, r.delivery.DeliveryID
+	}
+	return result
+}
+
+// reDrive runs the next attempt at the delivery as the durable driver does,
+// through runDurableCommandCore, and reports whether the command ran again.
+func (r *executeApplyAnswerRun) reDrive(t *testing.T) (ran, retry bool, err error) {
+	t.Helper()
+	core := func(context.Context, *Handler, durableCommand) (bool, error) {
+		ran = true
+		return false, nil
+	}
+	retry, err = r.h.runDurableCommandCore(t.Context(), core,
+		durableCommand{repo: "octocat/hello-world", pr: 1, installationID: 12345, requestedBy: "hubot", result: r.command(true)})
+	return ran, retry, err
+}
+
+// The refusals executeApply gives through its shared reject helpers, for
+// engine-blocked changes and for other targets' work it cannot verify, are
+// recorded on the delivery before they are posted, as every other answer an
+// apply-confirm stops on is, so a re-drive posts them and never applies.
+func TestExecuteApplyRejectHelpersRecordTheirAnswer(t *testing.T) {
+	pin := applyLockPin{repo: "octocat/hello-world", pr: 1, database: "orders", dbType: "mysql", environment: "staging",
+		planID: "plan_confirm123", found: &storage.Lock{PendingPlanID: "plan_confirm123"}}
+	helpers := map[string]struct {
+		reject  func(*executeApplyAnswerRun, applyAnswerer) (bool, error)
+		comment string
+	}{
+		"engine-blocked changes": {
+			reject: func(run *executeApplyAnswerRun, answers applyAnswerer) (bool, error) {
+				schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "mysql", SchemaPath: "orders", HeadSHA: "abc123"}
+				return run.h.rejectBlockedChanges(t.Context(), answers, schema, &apitypes.PlanResponse{PlanID: "plan-after-retry"}, nil, answers.result, pin)
+			},
+			comment: "Apply rejected",
+		},
+		"other targets' work it cannot verify": {
+			reject: func(run *executeApplyAnswerRun, answers applyAnswerer) (bool, error) {
+				return run.h.rejectUnverifiedMemberWork(t.Context(), answers, pin, "plan-after-retry",
+					"could not verify that the reviewed plans cover the other targets' work", errors.New("storage unavailable"),
+					"the plans this apply covers")
+			},
+			comment: "the plans this apply covers",
+		},
+	}
+	for name, helper := range helpers {
+		t.Run(name, func(t *testing.T) {
+			run := newExecuteApplyAnswerRun(t, "the PR cannot be read", 1, false)
+			answers := applyAnswerer{h: run.h, ctx: t.Context(), repo: "octocat/hello-world", pr: 1, installationID: 12345,
+				result: run.command(true), command: action.ApplyConfirm, environment: "staging", requestedBy: "hubot", rerun: true}
+
+			retry, err := helper.reject(run, answers)
+
+			require.ErrorIs(t, err, errAnswerNotPosted)
+			assert.True(t, retry)
+			require.Len(t, run.events.recorded, 1, "the refusal is recorded before it is posted")
+			assert.Contains(t, run.events.recorded[0], helper.comment)
+
+			ran, retry, err := run.reDrive(t)
+
+			require.NoError(t, err)
+			assert.False(t, retry)
+			assert.False(t, ran, "the re-drive posts the recorded refusal and never runs the confirmation again")
+			assert.Equal(t, run.events.recorded[0], requireComment(t, run.comments, "re-driven refusal"))
+		})
+	}
+}
+
 // An apply-confirm that stops on an answer before it calls the schema change
-// engine hands the durable driver the answer's disposition. A post GitHub
-// fails to take keeps the delivery retryable, and the re-run reaches the same
-// answer, because the pin stays on the lock. A listen-only repository, a
-// synchronous run and an automatic apply, which a re-drive resumes from its
-// record instead of running again, end the command as before.
+// engine records the answer on its delivery before it posts it. A post GitHub
+// fails to take keeps the delivery retryable, and the re-drive posts the
+// recorded answer without running the confirmation again: running it could
+// apply a plan another apply pinned since, or start the apply below a comment
+// saying it was rejected. A listen-only repository, a synchronous run and an
+// automatic apply, which a re-drive resumes from its record instead of running
+// again, end the command as before.
 func TestExecuteApplyAnswersKeepTheDeliveryRetryableWhenGitHubRefusesThem(t *testing.T) {
 	scenarios := []struct {
 		name       string
@@ -142,12 +235,15 @@ func TestExecuteApplyAnswersKeepTheDeliveryRetryableWhenGitHubRefusesThem(t *tes
 		failures   int
 		wantRetry  bool
 		wantPosts  int32
-		// reRun is the disposition of a second attempt, run when set.
-		reRun bool
+		// wantRecorded says the answer is recorded on the delivery.
+		wantRecorded bool
+		// reDrive runs a second attempt through the durable driver when set.
+		reDrive bool
 	}{
-		{name: "a durable run whose answer GitHub refuses with 503", durable: true, failures: 1, wantRetry: true, wantPosts: 1},
-		{name: "a durable run whose answer lands on the next attempt", durable: true, failures: 1, wantRetry: true, wantPosts: 2, reRun: true},
-		{name: "a listen-only repository", durable: true, listenOnly: true},
+		{name: "a durable run whose answer GitHub refuses with 503", durable: true, failures: 1, wantRetry: true, wantPosts: 1, wantRecorded: true},
+		{name: "a durable run whose answer lands on the re-drive", durable: true, failures: 1, wantRetry: true, wantPosts: 2, wantRecorded: true, reDrive: true},
+		{name: "a durable run whose answer lands", durable: true, wantPosts: 1, wantRecorded: true},
+		{name: "a listen-only repository", durable: true, listenOnly: true, wantRecorded: true},
 		{name: "a synchronous run", failures: 1, wantPosts: 1},
 		{name: "a durable automatic apply, which a re-drive resumes instead of running again", durable: true, automatic: true, failures: 1, wantPosts: 1},
 	}
@@ -167,13 +263,19 @@ func TestExecuteApplyAnswersKeepTheDeliveryRetryableWhenGitHubRefusesThem(t *tes
 				} else {
 					require.NoError(t, err)
 				}
-				if tc.reRun {
-					interrupted, retry, err = run.execute(t, tc.durable, tc.automatic)
+				if tc.wantRecorded {
+					require.Len(t, run.events.recorded, 1, "the answer is recorded before it is posted")
+					assert.Contains(t, run.events.recorded[0], siteCase.comment)
+				} else {
+					assert.Empty(t, run.events.recorded)
+				}
+				if tc.reDrive {
+					ran, retry, err := run.reDrive(t)
 
-					assert.False(t, interrupted)
+					assert.False(t, ran, "the re-drive posts the recorded answer and never runs the confirmation again")
 					assert.False(t, retry, "the answer landed, so the delivery is done")
 					require.NoError(t, err)
-					assert.Contains(t, requireComment(t, run.comments, "re-driven answer"), siteCase.comment)
+					assert.Equal(t, run.events.recorded[0], requireComment(t, run.comments, "re-driven answer"))
 					assert.Empty(t, run.comments, "the answer is posted once")
 				}
 				assert.Equal(t, tc.wantPosts, run.posts.Load())
