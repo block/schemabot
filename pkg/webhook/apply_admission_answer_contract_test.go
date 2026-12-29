@@ -1,8 +1,13 @@
 package webhook
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -12,6 +17,7 @@ import (
 	"github.com/block/schemabot/pkg/api"
 	ghclient "github.com/block/schemabot/pkg/github"
 	"github.com/block/schemabot/pkg/storage"
+	"github.com/block/schemabot/pkg/tern"
 	"github.com/block/schemabot/pkg/webhook/action"
 )
 
@@ -20,12 +26,86 @@ import (
 // the GitHub routes it needs, how to run the command core, and a line of the
 // comment that answers it.
 type applyAdmissionAnswerCase struct {
-	name    string
-	cfg     *api.ServerConfig
-	store   storage.Storage
+	name  string
+	cfg   *api.ServerConfig
+	store storage.Storage
+	// terns are the data plane clients the case needs, keyed by deployment and
+	// environment; nil when admission reaches none.
+	terns   map[string]tern.Client
 	serve   func(t *testing.T, mux *http.ServeMux)
 	run     func(t *testing.T, h *Handler, result CommandResult) (bool, error)
 	comment string
+}
+
+const (
+	sharedSchemaAnswerUnsharded = "shop"
+	sharedSchemaAnswerSharded   = "shop_sharded"
+)
+
+// sharedSchemaAnswerConfig serves two databases that plan one schema on the
+// same staging target.
+func sharedSchemaAnswerConfig() *api.ServerConfig {
+	environments := map[string]api.EnvironmentConfig{
+		"staging": {Deployment: "us", Targets: []api.TargetEntry{{Target: "shop-001", Namespaces: []string{"shop_0"}}}},
+	}
+	return &api.ServerConfig{
+		Databases: map[string]api.DatabaseConfig{
+			sharedSchemaAnswerUnsharded: {Type: storage.DatabaseTypeMySQL, Environments: environments},
+			sharedSchemaAnswerSharded:   {Type: storage.DatabaseTypeMySQL, Environments: environments},
+		},
+		TernDeployments: api.TernConfig{"us": {"staging": "tern-us-staging:9090"}},
+		Repos:           map[string]api.RepoConfig{"octocat/hello-world": {}},
+	}
+}
+
+// serveSharedSchemaMismatch serves a PR that adds `refunds` to the sharded
+// database's shard 0 and changes nothing of the unsharded database, which
+// shares that schema on the staging target and does not ignore the new table.
+func serveSharedSchemaMismatch(t *testing.T, mux *http.ServeMux) {
+	t.Helper()
+	table := func(name string) string {
+		return "CREATE TABLE `" + name + "` (`id` bigint unsigned NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`))"
+	}
+	files := map[string]string{
+		"schema/shop/schemabot.yaml":             "database: shop\ntype: mysql\nignore_tables:\n  - orders\n",
+		"schema/shop/shop_0/sequences.sql":       table("sequences"),
+		"schema/shop_sharded/schemabot.yaml":     "database: shop_sharded\ntype: mysql\nignore_tables:\n  - sequences\n",
+		"schema/shop_sharded/shop_0/orders.sql":  table("orders"),
+		"schema/shop_sharded/shop_0/refunds.sql": table("refunds"),
+	}
+	paths := slices.Sorted(maps.Keys(files))
+	changed := make([]map[string]string, 0, len(paths))
+	tree := make([]map[string]any, 0, len(paths))
+	for i, path := range paths {
+		content := files[path]
+		sha := fmt.Sprintf("blobsha%03d", i)
+		changed = append(changed, map[string]string{"filename": path, "status": "added"})
+		tree = append(tree, map[string]any{"path": path, "mode": "100644", "type": "blob", "sha": sha, "size": len(content)})
+		blob := map[string]string{"content": base64.StdEncoding.EncodeToString([]byte(content)), "encoding": "base64"}
+		mux.HandleFunc("GET /repos/octocat/hello-world/git/blobs/"+sha, func(w http.ResponseWriter, _ *http.Request) {
+			require.NoError(t, json.NewEncoder(w).Encode(blob))
+		})
+		if strings.HasSuffix(path, "schemabot.yaml") {
+			mux.HandleFunc("GET /repos/octocat/hello-world/contents/"+path, func(w http.ResponseWriter, _ *http.Request) {
+				require.NoError(t, json.NewEncoder(w).Encode(blob))
+			})
+		}
+	}
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"state": "open",
+			"head":  map[string]any{"sha": "abc123", "ref": "feature-branch"},
+			"base":  map[string]any{"sha": "def456", "ref": "main", "repo": map[string]any{"default_branch": "main"}},
+			"user":  map[string]any{"login": "testuser"}, "author_association": "MEMBER",
+		}))
+	})
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(changed))
+	})
+	mux.HandleFunc("GET /repos/octocat/hello-world/git/trees/abc123", func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"tree": tree, "truncated": false}))
+	})
+	registerCheckStatusRESTHandlers(mux, nil)
 }
 
 func runApplyCore(database string) func(*testing.T, *Handler, CommandResult) (bool, error) {
@@ -164,6 +244,24 @@ func applyAdmissionAnswerCases() []applyAdmissionAnswerCase {
 			comment: "Review Required",
 		},
 		{
+			name:    "a database whose ignore_tables disagree with one it shares a schema with",
+			cfg:     sharedSchemaAnswerConfig(),
+			store:   &emptyStorage{},
+			terns:   map[string]tern.Client{"us/staging": &namespaceSelectingTernClient{}},
+			serve:   serveSharedSchemaMismatch,
+			run:     runApplyCore(sharedSchemaAnswerSharded),
+			comment: "Add `refunds` to ignore_tables in schema/shop/schemabot.yaml",
+		},
+		{
+			name:    "an apply-confirm of a database whose ignore_tables disagree with one it shares a schema with",
+			cfg:     sharedSchemaAnswerConfig(),
+			store:   &emptyStorage{},
+			terns:   map[string]tern.Client{"us/staging": &namespaceSelectingTernClient{}},
+			serve:   serveSharedSchemaMismatch,
+			run:     runApplyConfirmCore(sharedSchemaAnswerSharded),
+			comment: "Add `refunds` to ignore_tables in schema/shop/schemabot.yaml",
+		},
+		{
 			name: "a lock another PR holds",
 			cfg:  actorAuthTestConfig(false),
 			store: &actorAuthStorage{locks: &actorAuthLockStore{locks: []*storage.Lock{
@@ -194,7 +292,11 @@ func failingPostApplyHandler(t *testing.T, tc applyAdmissionAnswerCase, status, 
 	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", failingCommentPoster(t, comments, posts, status, failures))
 	installClient := ghclient.NewInstallationClient(client, testLogger())
 	installClient.SetConfigDirHints(tc.cfg)
-	return actorAuthStorageTestHandler(tc.cfg, tc.store, installClient), comments, posts
+	h = actorAuthStorageTestHandler(tc.cfg, tc.store, installClient)
+	if tc.terns != nil {
+		h.service = api.New(tc.store, tc.cfg, tc.terns, testLogger())
+	}
+	return h, comments, posts
 }
 
 // When GitHub fails to take the comment that refuses an apply or apply-confirm
