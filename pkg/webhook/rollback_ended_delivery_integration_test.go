@@ -50,7 +50,8 @@ func (f *rollbackRedriveFixture) requireEndedDeliveryPinWithdrawn(t *testing.T) 
 	retry, err := f.h.rollbackConfirmCommandCore(t.Context(), "octocat/hello-world", 1, "staging", 12345, "testuser", confirm)
 	require.NoError(t, err)
 	assert.False(t, retry)
-	awaitCommentContaining(t, f.result, "No Lock Found")
+	body := awaitCommentContaining(t, f.result, "No Lock Found")
+	assert.Contains(t, body, "`schemabot unlock`", "the answer says how to release the lock the PR still holds")
 	applies, err := f.svc.Storage().Applies().GetByDatabase(t.Context(), f.dbName, "mysql", "staging")
 	require.NoError(t, err)
 	for _, a := range applies {
@@ -123,6 +124,30 @@ func TestE2ERollbackDeliveryEndedAfterThePlanWasShownOrConfirmedKeepsThePin(t *t
 			assert.Equal(t, pinned.PendingPlanID, lock.PendingPlanID, "the pin stays")
 		})
 	}
+}
+
+// A rollback delivery ends with its plan comment unposted, and a GitHub
+// Redeliver reopens the row before the cleanup reads it. The row's progress
+// now belongs to the new attempt, whose pin waits for its own plan comment, so
+// the cleanup for the ended receipt leaves the pin alone.
+func TestE2ERollbackDeliveryReopenedBeforeTheCleanupKeepsThePin(t *testing.T) {
+	f := newRollbackRedriveFixture(t, "webhook_rb_ended_reopened")
+	ended := f.leaveUnpostedRollbackPin(t)
+	pinned := f.lock(t)
+	require.NotNil(t, pinned)
+	_, err := f.schemabot.ExecContext(t.Context(), `
+		UPDATE webhook_events
+		SET state = ?, reopens = reopens + 1, received_at = received_at + INTERVAL 1 SECOND,
+			command_plan_received_at = received_at
+		WHERE delivery_id = ?`, storage.WebhookEventProcessing, f.deliveryID)
+	require.NoError(t, err)
+	require.NotNil(t, f.progress(t), "the reopened receipt carries the pinned plan")
+
+	f.h.withdrawEndedRollbackPin(t.Context(), f.events, ended)
+
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, pinned.PendingPlanID, lock.PendingPlanID, "the new attempt's pin stays")
 }
 
 // A driver dies on a rollback delivery's last attempt, so the reconciler's

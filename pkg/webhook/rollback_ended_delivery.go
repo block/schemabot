@@ -27,6 +27,9 @@ import (
 // A failure is logged and leaves the pin for `unlock`, since the ended delivery
 // has no later attempt to retry it.
 func (h *Handler) withdrawEndedRollbackPin(ctx context.Context, store storage.WebhookEventStore, event *storage.WebhookEvent) {
+	if event.Event != "issue_comment" {
+		return
+	}
 	attrs := []any{"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest}
 	command, _, _, _, _, err := durableIssueCommentCommand(event)
 	if err != nil {
@@ -87,15 +90,30 @@ func (h *Handler) endedRollbackPin(ctx context.Context, store storage.WebhookEve
 // plan it pinned, read from storage because the claimed row predates the
 // attempts that recorded it. It returns nil when the delivery recorded no plan
 // or its plan comment is recorded as posted.
+//
+// It also returns nil when the row is no longer the receipt that ended: a
+// GitHub Redeliver can reopen it between the end and this read, and then the
+// progress belongs to the new attempt, whose pin must stay for its own plan
+// comment.
 func (h *Handler) unpostedRollbackProgress(ctx context.Context, store storage.WebhookEventStore, event *storage.WebhookEvent) (*storage.WebhookCommandProgress, error) {
 	current, err := store.GetByDeliveryID(ctx, event.Provider, event.DeliveryID)
 	if err != nil {
 		return nil, fmt.Errorf("read ended delivery %s %s#%d: %w", event.DeliveryID, event.Repository, event.PullRequest, err)
 	}
-	if current == nil {
+	if !sameEndedReceipt(current, event) {
 		return nil, nil
 	}
 	return unpostedPlanProgress(current.CommandProgress), nil
+}
+
+// sameEndedReceipt reports whether current is still the receipt of event
+// that ended: the same row, still failed, not reopened since.
+func sameEndedReceipt(current, event *storage.WebhookEvent) bool {
+	return current != nil &&
+		current.ID == event.ID &&
+		current.State == storage.WebhookEventFailed &&
+		current.Reopens == event.Reopens &&
+		current.ReceivedAt.Equal(event.ReceivedAt)
 }
 
 // unpostedPlanProgress returns progress when it records a pinned plan whose
