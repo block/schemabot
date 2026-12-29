@@ -32,8 +32,9 @@ import (
 //   - freshHeadSHA must come from FetchPullRequestNoCache — the cached fetch
 //     would return the confirm-time discovery SHA and defeat the comparison.
 //
-// Returns true to mean "rejected — caller must release the lock and stop".
-// Returns false when the plan is still current and execution may proceed.
+// Returns the rejection comment for the caller to answer with, and "" when the
+// plan is still current and execution may proceed. It posts nothing, so the
+// caller can record the answer on a durable delivery before posting it.
 //
 // A plan whose HeadSHA is empty predates the column and is allowed through
 // rather than failed closed, so a confirmation that was pending when the
@@ -42,12 +43,11 @@ func (h *Handler) assertPlanStillCurrent(
 	ctx context.Context,
 	repo string,
 	pr int,
-	installationID int64,
 	plan *storage.Plan,
 	freshHeadSHA string,
 	environment string,
 	requestedBy string,
-) bool {
+) (refusal string) {
 	if plan.HeadSHA == "" {
 		h.logger.Debug("cross-delivery plan-freshness check skipped: stored plan has no head_sha (legacy row)",
 			"repo", repo,
@@ -57,10 +57,10 @@ func (h *Handler) assertPlanStillCurrent(
 			"plan_identifier", plan.PlanIdentifier,
 			"current_sha", freshHeadSHA,
 		)
-		return false
+		return ""
 	}
 	if plan.HeadSHA == freshHeadSHA {
-		return false
+		return ""
 	}
 
 	h.logger.Warn("rejected: confirmation plan is stale, PR HEAD advanced since plan was posted",
@@ -77,15 +77,13 @@ func (h *Handler) assertPlanStillCurrent(
 
 	metrics.RecordStalePlanRejected(ctx, environment)
 
-	h.postComment(repo, pr, installationID, templates.RenderStalePlanRejection(templates.StalePlanRejectionData{
+	return templates.RenderStalePlanRejection(templates.StalePlanRejectionData{
 		RequestedBy: requestedBy,
 		Database:    plan.Database,
 		Environment: environment,
 		PlanSHA:     plan.HeadSHA,
 		CurrentSHA:  freshHeadSHA,
-	}))
-
-	return true
+	})
 }
 
 // confirmationPlanTargetsOtherEnvironment reports whether the pending

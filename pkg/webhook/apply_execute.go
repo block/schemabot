@@ -197,16 +197,20 @@ func (h *Handler) executeApply(
 		retry, answerErr = targetRetry, targetAnswerErr
 		return
 	}
-	if rejected := h.assertSchemaStillCurrent(ctx, repo, pr, installationID, schemaResult, freshPRInfo.HeadSHA, environment, requestedBy, actionName); rejected {
+	// The refusals below depend on the PR's head, which the author can move
+	// before a re-drive, so each is recorded and posted as it was decided. The
+	// lock goes back before the post, whether or not the post lands.
+	if refusal := h.checkSchemaStillCurrent(ctx, schemaResult, freshPRInfo.HeadSHA, schemaCurrencyCommand{repo: repo, pr: pr, environment: environment, requestedBy: requestedBy, action: actionName}); refusal != "" {
 		h.restoreApplyLock(ctx, pin, "final stale-schema rejection")
+		retry, answerErr = answers.recorded(ctx, refusal)
 		return
 	}
 	// executeApply runs past the durable hand-off boundary, so a verification
 	// failure and a verified-stale rejection both stop the apply here and put
-	// the lock back the way the command found it; the gate has already logged and
-	// posted the distinction, and the user's recovery is re-issuing the
-	// command.
-	rejected, freshnessErr := h.assertBaseSchemaStillCurrent(ctx, client, repo, pr, installationID, schemaResult, sharedSchemaPeers, freshPRInfo, environment, requestedBy, actionName)
+	// the lock back the way the command found it. A verification failure is
+	// posted by the gate and keeps a durable delivery retryable through its
+	// error. The user's recovery is re-issuing the command.
+	baseRefusal, freshnessErr := h.assertBaseSchemaStillCurrent(ctx, client, repo, pr, installationID, schemaResult, sharedSchemaPeers, freshPRInfo, environment, requestedBy, actionName)
 	if freshnessErr != nil {
 		if stoppedByCancelledRun("base schema freshness check", freshnessErr) {
 			return
@@ -214,8 +218,9 @@ func (h *Handler) executeApply(
 		h.restoreApplyLock(ctx, pin, "final base-schema freshness verification failure")
 		return
 	}
-	if rejected {
+	if baseRefusal != "" {
 		h.restoreApplyLock(ctx, pin, "final base-schema freshness rejection")
+		retry, answerErr = answers.recorded(ctx, baseRefusal)
 		return
 	}
 
