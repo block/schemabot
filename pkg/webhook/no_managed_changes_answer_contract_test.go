@@ -156,3 +156,26 @@ func TestReconciliationRefusalIsPostedNotDecidedAgainOnReDrive(t *testing.T) {
 	assert.Empty(t, comments, "the refusal posts once")
 	assert.EqualValues(t, 2, posts.Load())
 }
+
+// Another driver takes the delivery before the attempt records its
+// reconciliation refusal. The check itself succeeded and the driver that holds
+// the delivery answers the command, so this attempt posts nothing: neither the
+// refusal nor an error saying the managed-schema check failed.
+func TestReconciliationRefusalWithTheLeaseLostPostsNothing(t *testing.T) {
+	client, mux := setupGitHubServer(t)
+	serveNoManagedChangesPR(t, mux, nil)
+	posts := &atomic.Int32{}
+	comments := make(chan string, 4)
+	mux.HandleFunc("POST /repos/octocat/hello-world/issues/1/comments", failingCommentPoster(t, comments, posts, http.StatusServiceUnavailable, 0))
+	events := &answerRecordingEvents{recordErr: storage.ErrWebhookEventLeaseLost}
+	h := actorAuthStorageTestHandler(actorAuthTestConfig(false), &reconciliationOwedStorage{events: events}, ghclient.NewInstallationClient(client, testLogger()))
+	result := CommandResult{Action: action.Apply, Environment: "staging", Database: "orders"}
+	result.Delivery = &storage.WebhookEvent{ID: 7, DeliveryID: "delivery-1", LeaseToken: "token-7"}
+	result.DeliveryID = result.Delivery.DeliveryID
+
+	retry, err := h.applyCommandCore(t.Context(), "octocat/hello-world", 1, "staging", "orders", 12345, "hubot", result)
+
+	require.ErrorIs(t, err, storage.ErrWebhookEventLeaseLost)
+	assert.True(t, retry)
+	assert.Zero(t, posts.Load(), "an attempt that lost the delivery posts nothing")
+}

@@ -67,7 +67,7 @@ func (h *Handler) handlePlanCommand(w http.ResponseWriter, repo string, pr int, 
 		return
 	}
 
-	if handled, err := h.handleNoManagedSchemaChangesForCommand(ctx, client, repo, pr, installationID, environment, databaseName, requestedBy, CommandResult{Action: action.Plan, DeliveryID: deliveryID, CommentID: commentID}); err != nil {
+	if handled, err := h.handleNoManagedSchemaChangesForCommand(ctx, client, repo, pr, installationID, environment, databaseName, requestedBy, CommandResult{Action: action.Plan, Environment: environment, Database: databaseName, DeliveryID: deliveryID, CommentID: commentID}); err != nil {
 		h.logger.Error("failed to check whether plan command needs schema change reconciliation", "repo", repo, "pr", pr, "environment", environment, "database", databaseName, "command", action.Plan, "error", err)
 		h.postCommandError(repo, pr, installationID, action.Plan, environment, requestedBy, planReconciliationFailureMessage(err, databaseName))
 		h.writeJSON(w, http.StatusOK, map[string]string{"message": "schema reconciliation check failed"})
