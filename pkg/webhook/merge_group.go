@@ -174,15 +174,14 @@ func (h *Handler) handleMergeGroup(ctx context.Context, metricApp string, w http
 	h.writeJSON(w, http.StatusOK, map[string]string{"message": "merge_group checks posted"})
 }
 
-// mergeGroupCheckContent is the passing Check Run content published on a
-// merge-queue head. Both the request path and the durable driver use it so a
-// redelivery updates the same check with identical output.
+// mergeGroupCheckContent names the Check Run published on a merge-queue head:
+// its operation and its title when it passes. The conclusion and summary come
+// from the queued pull request's stored check state. Both the request path and
+// the durable driver use it so a redelivery updates the same check.
 func mergeGroupCheckContent() passingAggregateCheckContent {
 	return passingAggregateCheckContent{
 		operation: "merge_group_check",
 		title:     "Schema changes verified before merge queue",
-		summary: "Schema changes in queued pull requests are applied and verified by SchemaBot before " +
-			"they enter the merge queue, so no additional verification is required for this merge group.",
 	}
 }
 
@@ -303,17 +302,17 @@ func (h *Handler) mergeGroupCheckSkipReason(ctx context.Context, repo string, at
 	return ""
 }
 
-// BackfillMergeQueueCheck posts the passing merge-queue check on headSHA for
-// each target in scope that the head is still missing, as the merge_group
-// delivery for that merge group would have. A check already on the head is
-// left as it is, so the backfill only fills gaps. The caller must have
-// verified that headSHA is a merge group the queue is still testing. Unlike
-// the merge_group delivery (postMergeGroupChecks), the backfill does not read
-// the queued pull request's stored check state: its check passes
-// unconditionally, so it can pass a pull request whose state turned blocking
-// after it was queued.
-func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, installationID int64, headSHA string, scope api.MergeQueueCheckScope) (string, error) {
+// BackfillMergeQueueCheck posts the merge-queue check on head for each target
+// in scope that the head is still missing, as the merge_group delivery for that
+// merge group would have: the outcome the PR-head aggregate fold gives the
+// pull request the merge group was built for, from its stored check state, and
+// a failing check when that state does not pass or the group names no pull
+// request (MG-1, MG-6). A check already on the head is left as it is, so the
+// backfill only fills gaps. The caller must have verified that head is a merge
+// group the queue is still testing.
+func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, installationID int64, head ghclient.MergeQueueHead, scope api.MergeQueueCheckScope) (string, error) {
 	repo = storage.CanonicalKey(repo)
+	headSHA := head.HeadSHA
 	if skip := h.mergeGroupCheckSkipReason(ctx, repo, "head_sha", headSHA, "installation_id", installationID, "source", "checks.backfill"); skip != "" {
 		return skip, nil
 	}
@@ -323,7 +322,7 @@ func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, inst
 	if err != nil {
 		return "", fmt.Errorf("create GitHub client for merge queue check %s@%s: %w", repo, headSHA, err)
 	}
-	posted, err := h.postMissingMergeQueueChecks(ctx, client, repo, headSHA, scope)
+	posts, err := h.postMissingMergeQueueChecks(ctx, client, mergeGroupOfQueueHead(repo, head), scope)
 	if err != nil {
 		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
 			Operation:  "merge_group_check",
@@ -337,13 +336,14 @@ func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, inst
 			"repo", repo, "head_sha", headSHA)
 		return "skipped: listen-only repository", nil
 	}
-	if posted == 0 {
+	if posts.total() == 0 {
 		h.logger.Info("merge queue check backfill posted nothing: every check in scope is already on the merge group",
 			"repo", repo, "head_sha", headSHA, "environment", scope.Environment, "check_name", scope.CheckName)
 		return mergeQueueChecksAlreadyPresent, nil
 	}
-	h.logger.Info("merge queue check backfilled", "repo", repo, "head_sha", headSHA, "installation_id", installationID, "posted", posted)
-	return "posted passing merge queue check", nil
+	h.logger.Info("merge queue check backfilled", "repo", repo, "head_sha", headSHA, "installation_id", installationID,
+		"passing", posts.passing, "failing", posts.failing)
+	return posts.outcome(), nil
 }
 
 // mergeQueueChecksAlreadyPresent is the outcome for a merge group whose checks
@@ -351,18 +351,113 @@ func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, inst
 // merge_group delivery.
 const mergeQueueChecksAlreadyPresent = "skipped: checks already present"
 
-// postMissingMergeQueueChecks creates the passing merge queue check for each
-// target in scope that headSHA does not already carry, and returns how many it
-// created. A scope that keeps no target is an error: the operator asked for a
-// check this server does not post on the merge group, so the group stays
+// Outcomes for a merge group the backfill posted checks on. A check fails when
+// the queued pull request's stored check state does not pass, or when the
+// group names no pull request, so the group does not merge.
+const (
+	mergeQueuePostedPassing = "posted passing merge queue check"
+	mergeQueuePostedFailing = "posted failing merge queue check (the queued pull request is not ready to merge)"
+	mergeQueuePostedMixed   = "posted passing and failing merge queue checks (the queued pull request is not ready to merge in every environment)"
+)
+
+// mergeQueuePosts counts the merge queue checks one backfill created.
+type mergeQueuePosts struct {
+	passing, failing int
+}
+
+func (p mergeQueuePosts) total() int {
+	return p.passing + p.failing
+}
+
+// outcome is what the backfill reports for a head it posted checks on.
+func (p mergeQueuePosts) outcome() string {
+	switch {
+	case p.failing == 0:
+		return mergeQueuePostedPassing
+	case p.passing == 0:
+		return mergeQueuePostedFailing
+	default:
+		return mergeQueuePostedMixed
+	}
+}
+
+// mergeQueueHeadRef is the full ref of the merge group's branch, as a
+// merge_group delivery carries it in head_ref. ListMergeQueueHeads names the
+// branch without refs/heads/. A head with no branch name yields no ref, which
+// names no pull request.
+func mergeQueueHeadRef(head ghclient.MergeQueueHead) string {
+	if head.Ref == "" {
+		return ""
+	}
+	return "refs/heads/" + head.Ref
+}
+
+// mergeGroupOfQueueHead is the merge group a backfill acts on, built from the
+// branch the merge queue listing returned, so the queued pull request resolves
+// from the same ref the merge_group delivery would have carried.
+func mergeGroupOfQueueHead(repo string, head ghclient.MergeQueueHead) mergeGroup {
+	return mergeGroup{repo: repo, headSHA: head.HeadSHA, headRef: mergeQueueHeadRef(head)}
+}
+
+// postMissingMergeQueueChecks creates the merge queue check for each target in
+// scope that the group's head does not already carry, with the verdict the
+// merge_group delivery would publish (mergeGroupVerdictFor), and returns how
+// many it created. A scope that keeps no target is an error: the operator asked
+// for a check this server does not post on the merge group, so the group stays
 // reported as missing it. A failed lookup is an error too, rather than a
 // create, because a backfill that cannot tell whether a check exists must not
-// add a second one beside it.
-func (h *Handler) postMissingMergeQueueChecks(ctx context.Context, client *ghclient.InstallationClient, repo, headSHA string, scope api.MergeQueueCheckScope) (int, error) {
-	content := mergeGroupCheckContent()
-	targets, err := h.passingAggregateCheckTargets(ctx, client, repo, headSHA, content.operation)
+// add a second one beside it. A stored check state that cannot be read is an
+// error, so no check is posted on state SchemaBot could not read (MG-1).
+func (h *Handler) postMissingMergeQueueChecks(ctx context.Context, client *ghclient.InstallationClient, group mergeGroup, scope api.MergeQueueCheckScope) (mergeQueuePosts, error) {
+	var posts mergeQueuePosts
+	operation := mergeGroupCheckContent().operation
+	targets, err := h.mergeQueueTargetsInScope(ctx, client, group, scope)
 	if err != nil {
-		return 0, err
+		return posts, err
+	}
+	missing, err := h.mergeQueueTargetsMissingCheck(ctx, client, group, targets)
+	if err != nil {
+		return posts, err
+	}
+	if len(missing) == 0 {
+		return posts, nil
+	}
+	queued, err := h.loadQueuedPullRequest(ctx, group)
+	if err != nil {
+		return posts, err
+	}
+	for _, target := range missing {
+		verdict := h.mergeGroupVerdictFor(ctx, queued, target)
+		if _, err := client.CreateCheckRun(ctx, group.repo, group.headSHA, mergeGroupCheckRunOptions(target, verdict)); err != nil {
+			return posts, fmt.Errorf("create %s check %q on %s@%s: %w", operation, target.name, group.repo, group.headSHA, err)
+		}
+		status := "blocked"
+		if verdict.passes {
+			posts.passing++
+			status = "success"
+		} else {
+			posts.failing++
+		}
+		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+			Operation:   operation,
+			Repository:  group.repo,
+			Environment: target.environment,
+			Status:      status,
+		})
+		h.logger.Info("posted merge queue check from stored check state",
+			"repo", group.repo, "pr", queued.number, "head_sha", group.headSHA, "check_name", target.name,
+			"environment", target.environment, "passes", verdict.passes, "action", "created",
+			"operation", operation)
+	}
+	return posts, nil
+}
+
+// mergeQueueTargetsInScope lists the checks the merge_group delivery would post
+// on the group's head that the operator's scope keeps.
+func (h *Handler) mergeQueueTargetsInScope(ctx context.Context, client *ghclient.InstallationClient, group mergeGroup, scope api.MergeQueueCheckScope) ([]aggregateCheckTarget, error) {
+	targets, err := h.passingAggregateCheckTargets(ctx, client, group.repo, group.headSHA, mergeGroupCheckContent().operation)
+	if err != nil {
+		return nil, err
 	}
 	var inScope []aggregateCheckTarget
 	for _, target := range targets {
@@ -375,42 +470,37 @@ func (h *Handler) postMissingMergeQueueChecks(ctx context.Context, client *ghcli
 		inScope = append(inScope, target)
 	}
 	if len(inScope) == 0 {
-		return 0, fmt.Errorf("this server posts no merge queue check matching environment %q and check name %q on %s@%s", scope.Environment, scope.CheckName, repo, headSHA)
+		return nil, fmt.Errorf("this server posts no merge queue check matching environment %q and check name %q on %s@%s", scope.Environment, scope.CheckName, group.repo, group.headSHA)
 	}
-	listenOnly := h.isRepoListenOnly(repo)
-	posted := 0
-	for _, target := range inScope {
-		existing, _, err := client.FindCheckRunByName(ctx, repo, headSHA, target.name)
+	return inScope, nil
+}
+
+// mergeQueueTargetsMissingCheck returns the targets whose check the group's head
+// does not carry. A check already on the head is left as it is. A listen-only
+// repository posts none.
+func (h *Handler) mergeQueueTargetsMissingCheck(ctx context.Context, client *ghclient.InstallationClient, group mergeGroup, targets []aggregateCheckTarget) ([]aggregateCheckTarget, error) {
+	operation := mergeGroupCheckContent().operation
+	listenOnly := h.isRepoListenOnly(group.repo)
+	var missing []aggregateCheckTarget
+	for _, target := range targets {
+		existing, _, err := client.FindCheckRunByName(ctx, group.repo, group.headSHA, target.name)
 		if err != nil {
-			return posted, fmt.Errorf("look up %s check %q on %s@%s: %w", content.operation, target.name, repo, headSHA, err)
+			return nil, fmt.Errorf("look up %s check %q on %s@%s: %w", operation, target.name, group.repo, group.headSHA, err)
 		}
 		if existing != nil {
 			h.logger.Info("merge queue check backfill leaving an existing check as it is",
-				"repo", repo, "head_sha", headSHA, "check_name", target.name, "environment", target.environment, "check_run_id", existing.ID)
+				"repo", group.repo, "head_sha", group.headSHA, "check_name", target.name, "environment", target.environment, "check_run_id", existing.ID)
 			continue
 		}
 		if listenOnly {
-			h.logger.Info("skipping passing aggregate Check Run on listen-only repository",
-				"repo", repo, "head_sha", headSHA, "check_name", target.name,
-				"environment", target.environment, "operation", content.operation)
+			h.logger.Info("skipping merge queue Check Run on listen-only repository",
+				"repo", group.repo, "head_sha", group.headSHA, "check_name", target.name,
+				"environment", target.environment, "operation", operation)
 			continue
 		}
-		if _, err := client.CreateCheckRun(ctx, repo, headSHA, passingAggregateCheckRunOptions(target, content)); err != nil {
-			return posted, fmt.Errorf("create %s check %q on %s@%s: %w", content.operation, target.name, repo, headSHA, err)
-		}
-		posted++
-		metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
-			Operation:   content.operation,
-			Repository:  repo,
-			Environment: target.environment,
-			Status:      "success",
-		})
-		h.logger.Info("posted passing aggregate",
-			"repo", repo, "head_sha", headSHA, "check_name", target.name,
-			"environment", target.environment, "action", "created",
-			"operation", content.operation)
+		missing = append(missing, target)
 	}
-	return posted, nil
+	return missing, nil
 }
 
 // passingAggregateCheckContent carries the operation name and Check Run output
