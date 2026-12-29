@@ -62,18 +62,28 @@ func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.In
 // (AZ-15): a PR closed or turned back to a draft while the re-plan ran must
 // not start the apply.
 func (h *Handler) refusePRNotReadyToApply(repo string, pr int, installationID int64, prInfo *ghclient.PullRequestInfo, commandName, environment, requestedBy string) bool {
-	notReady := pullRequestFacts(prInfo).NotReadyToApply()
-	switch notReady {
-	case api.PRReady:
+	body, notReady := prNotReadyToApplyAnswer(prInfo, environment, requestedBy)
+	if notReady == api.PRReady {
 		return false
-	case api.PRDraft:
-		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedDraftPR(environment, requestedBy))
-	default:
-		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedClosedPR(environment, requestedBy, notReady == api.PRMerged))
 	}
+	h.postComment(repo, pr, installationID, body)
 	h.logger.Info("apply command rejected: PR is not open and ready for review",
 		"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy, "pr_state", string(notReady))
 	return true
+}
+
+// prNotReadyToApplyAnswer reads the PR's state and returns the comment that
+// refuses the apply it is in, or PRReady and no comment when the PR may apply.
+func prNotReadyToApplyAnswer(prInfo *ghclient.PullRequestInfo, environment, requestedBy string) (body string, notReady api.PRNotReady) {
+	notReady = pullRequestFacts(prInfo).NotReadyToApply()
+	switch notReady {
+	case api.PRReady:
+		return "", notReady
+	case api.PRDraft:
+		return templates.RenderApplyBlockedDraftPR(environment, requestedBy), notReady
+	default:
+		return templates.RenderApplyBlockedClosedPR(environment, requestedBy, notReady == api.PRMerged), notReady
+	}
 }
 
 // enforcePRMayApply runs, in order, the gates every apply and apply-confirm
