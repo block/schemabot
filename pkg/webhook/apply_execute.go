@@ -283,9 +283,9 @@ func (h *Handler) executeApply(
 	}
 
 	primaryTargetConverged := !planResp.HasChanges()
-	refuseRollout := func(reason string) {
+	refuseRollout := func(reason string) (bool, error) {
 		h.restoreApplyLock(ctx, pin, reason)
-		h.refusePendingRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged)
+		return h.refusePendingRollout(ctx, client, answers, schemaResult, planResp, rollout, primaryTargetConverged)
 	}
 	decision := rolloutDecision(rollout, rolloutPreview, planResp)
 	runsMemberWork := decision == api.RolloutRunsEveryTarget
@@ -324,7 +324,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", refusal.String())
 			h.restoreApplyLock(ctx, pin, "the other targets' work cannot run from this apply")
-			h.refuseRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged, memberWorkRefusalMessage(refusal))
+			retry, answerErr = h.refuseRollout(ctx, client, answers, schemaResult, planResp, rollout, primaryTargetConverged, memberWorkRefusalMessage(refusal))
 			return
 		}
 		// A primary plan the engine now blocks cannot run from any
@@ -378,7 +378,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
 			h.restoreApplyLock(ctx, pin, reason)
-			h.refuseRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged, unconfirmedWorkMessage(rollout.work, reason))
+			retry, answerErr = h.refuseRollout(ctx, client, answers, schemaResult, planResp, rollout, primaryTargetConverged, unconfirmedWorkMessage(rollout.work, reason))
 			return
 		}
 		confirmedMemberWork = true
@@ -386,10 +386,10 @@ func (h *Handler) executeApply(
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 			"action", actionName, "plan_id", planResp.PlanID, "primary_target_converged", primaryTargetConverged, "pending_targets", rollout.work.names)
 	case api.RolloutBlocked:
-		refuseRollout("the rollout round could not confirm every target's plan")
+		retry, answerErr = refuseRollout("the rollout round could not confirm every target's plan")
 		return
 	case api.RolloutPending:
-		refuseRollout("the rest of the rollout is not at the desired schema")
+		retry, answerErr = refuseRollout("the rest of the rollout is not at the desired schema")
 		return
 	case api.RolloutUpToDate:
 		lockReleased, _ := h.restoreApplyLock(ctx, pin, "no changes to apply")
@@ -631,7 +631,8 @@ func (h *Handler) executeApply(
 
 	// Block unsafe changes on confirm (re-plan may have detected new unsafe
 	// changes), on every target the apply runs.
-	if blocked := h.blockUnsafeWithoutOptIn(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, runsMemberWork, rolloutPreview); blocked {
+	if blocked, blockRetry, blockErr := h.blockUnsafeWithoutOptIn(ctx, client, answers, schemaResult, planResp, result, runsMemberWork, rolloutPreview); blocked {
+		retry, answerErr = blockRetry, blockErr
 		return
 	}
 

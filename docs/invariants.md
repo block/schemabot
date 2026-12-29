@@ -339,10 +339,13 @@ withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsum
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
 `ApplyStore.GetByLockAndPendingPlan`). A refusal that depends on state that can change, such as
 an environment-order block, an actor authorization refusal, a control command the service
-declined or a schema change reconciliation refusal, is recorded on its row before it is posted
-(`postRecordedAnswer`, `pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
-`enforcePRCommandActorAuthorization`, `handleNoManagedSchemaChangesForCommand` and the control
-command answers), and a retry posts the
+declined or a schema change reconciliation refusal, is recorded on its row before it is posted,
+even when the command's run was cancelled or ran out of time (`postRecordedAnswer`,
+`pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
+`enforcePRCommandActorAuthorization`, `handleNoManagedSchemaChangesForCommand`, the control
+command answers, and the apply-confirm answers `applyAnswerer` gives in
+`pkg/webhook/apply_execute.go`, the rollout refusals and the unsafe-change block included), and a
+retry posts the
 recorded answer instead of running the command again (`runDurableCommandCore`,
 `pkg/webhook/issue_comment.go`).
 

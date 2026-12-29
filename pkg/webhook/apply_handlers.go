@@ -248,6 +248,10 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	primaryTargetConverged := !planResp.HasChanges()
 	decision := rolloutDecision(rollout, rolloutPreview, planResp)
 	runsMemberWork := decision == api.RolloutRunsEveryTarget
+	// The apply command pins nothing before these refusals, so a re-drive runs
+	// it again to the same answer and the refusal is posted once.
+	refusals := applyAnswerer{h: h, ctx: ctx, repo: repo, pr: pr, installationID: installationID, result: result,
+		command: action.Apply, environment: environment, requestedBy: requestedBy}
 	switch decision {
 	case api.RolloutRunsEveryTarget:
 		// Record the pending work on the check before anything else can end
@@ -278,8 +282,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			return true, fmt.Errorf("apply command member-work preflight %s#%d: %w", repo, pr, refusalErr)
 		}
 		if refusal.refuses() {
-			h.postRolloutRefusal(repo, pr, installationID, schemaResult, planResp, environment, requestedBy, action.Apply, rollout, primaryTargetConverged, memberWorkRefusalMessage(refusal))
-			return false, nil
+			return h.postRolloutRefusal(refusals, schemaResult, planResp, rollout, primaryTargetConverged, memberWorkRefusalMessage(refusal))
 		}
 		h.logger.Info("apply: other targets have plans of their own; the apply runs each of them",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
@@ -291,8 +294,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		// could run for it. Pending work on an empty primary plan cannot be
 		// shown on a comment rendering every target's plan, so there is nothing
 		// to confirm.
-		h.refusePendingRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, action.Apply, rollout, primaryTargetConverged)
-		return false, nil
+		return h.refusePendingRollout(ctx, client, refusals, schemaResult, planResp, rollout, primaryTargetConverged)
 	case api.RolloutRunsPrimary:
 		h.logger.Debug("apply: only the primary target's own plan runs",
 			"repo", repo, "pr", pr, "database", database, "environment", environment, "plan_id", planResp.PlanID)
@@ -390,8 +392,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 
 	// Block unsafe changes unless --allow-unsafe was specified, on every target
 	// the apply runs: one opt-in consents for all of them, as it does for one.
-	if blocked := h.blockUnsafeWithoutOptIn(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, runsMemberWork, rolloutPreview); blocked {
-		return false, nil
+	if blocked, retry, err := h.blockUnsafeWithoutOptIn(ctx, client, refusals, schemaResult, planResp, result, runsMemberWork, rolloutPreview); blocked {
+		return retry, err
 	}
 
 	if blocked, gateErr := h.enforcePRTarget(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, false, result.SuppressRetryComments); gateErr != nil {

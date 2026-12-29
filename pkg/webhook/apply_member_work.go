@@ -87,8 +87,9 @@ func undisclosedDiscards(discarding, disclosed []storage.DisclosedCopy) int {
 //
 // The apply does not run, and the check records what is pending so the PR
 // cannot merge as if every target were up to date (MG-12).
-func (h *Handler) refusePendingRollout(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, requestedBy string, actionName string, outcome reviewDriftOutcome, primaryTargetConverged bool) {
-	h.refuseRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, outcome, primaryTargetConverged, pendingRolloutMessage(outcome, primaryTargetConverged, h.primaryTargetName(outcome.work, planResp, schemaResult.Database, environment)))
+func (h *Handler) refusePendingRollout(ctx context.Context, client *ghclient.InstallationClient, answers applyAnswerer, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, outcome reviewDriftOutcome, primaryTargetConverged bool) (retry bool, err error) {
+	primary := h.primaryTargetName(outcome.work, planResp, schemaResult.Database, answers.environment)
+	return h.refuseRollout(ctx, client, answers, schemaResult, planResp, outcome, primaryTargetConverged, pendingRolloutMessage(outcome, primaryTargetConverged, primary))
 }
 
 // primaryTargetName names the target the apply's own plan was planned against
@@ -126,27 +127,29 @@ func qualifiedTargetName(member routing.ExecutionTarget) string {
 }
 
 // refuseRollout refuses an apply that cannot run what the rollout has pending,
-// recording what is pending on the check before posting message.
-func (h *Handler) refuseRollout(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, requestedBy string, actionName string, outcome reviewDriftOutcome, primaryTargetConverged bool, message string) {
-	if err := h.recordPendingRollout(ctx, client, repo, pr, schemaResult, planResp, environment, outcome); err != nil {
+// recording what is pending on the check before answering with message.
+func (h *Handler) refuseRollout(ctx context.Context, client *ghclient.InstallationClient, answers applyAnswerer, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, outcome reviewDriftOutcome, primaryTargetConverged bool, message string) (retry bool, err error) {
+	if err := h.recordPendingRollout(ctx, client, answers.repo, answers.pr, schemaResult, planResp, answers.environment, outcome); err != nil {
 		h.logger.Error("failed to record the pending rollout on the check; published a failing aggregate from the rollout round instead",
-			"repo", repo, "pr", pr, "head_sha", schemaResult.HeadSHA, "database", schemaResult.Database, "database_type", schemaResult.Type,
-			"environment", environment, "action", actionName, "primary_target_converged", primaryTargetConverged, "error", err)
+			"repo", answers.repo, "pr", answers.pr, "head_sha", schemaResult.HeadSHA, "database", schemaResult.Database, "database_type", schemaResult.Type,
+			"environment", answers.environment, "action", answers.command, "primary_target_converged", primaryTargetConverged, "error", err)
 	}
-	h.postRolloutRefusal(repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, outcome, primaryTargetConverged, message)
+	return h.postRolloutRefusal(answers, schemaResult, planResp, outcome, primaryTargetConverged, message)
 }
 
-// postRolloutRefusal tells the operator why an apply that cannot run what the
-// rollout has pending did not run. The caller has already recorded the pending
-// rollout on the check.
-func (h *Handler) postRolloutRefusal(repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, requestedBy string, actionName string, outcome reviewDriftOutcome, primaryTargetConverged bool, message string) {
+// postRolloutRefusal tells the operator why an apply that cannot run what
+// the rollout has pending did not run. The caller has already recorded the
+// pending rollout on the check. On apply-confirm the refusal is recorded on
+// the delivery before it is posted (see applyAnswerer), so a re-drive repeats
+// it rather than confirming again.
+func (h *Handler) postRolloutRefusal(answers applyAnswerer, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, outcome reviewDriftOutcome, primaryTargetConverged bool, message string) (retry bool, err error) {
 	h.logger.Info("apply refused: the rollout has work this apply cannot run",
-		"repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type,
-		"environment", environment, "action", actionName, "plan_id", planResp.PlanID,
+		"repo", answers.repo, "pr", answers.pr, "database", schemaResult.Database, "database_type", schemaResult.Type,
+		"environment", answers.environment, "action", answers.command, "plan_id", planResp.PlanID,
 		"primary_target_converged", primaryTargetConverged,
 		"drift_blocked", outcome.blocks(), "targets_pending", outcome.work.pending, "targets", outcome.work.members,
 		"pending_targets", outcome.work.names, "refusal", message)
-	h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, message)
+	return answers.commandError(message)
 }
 
 // recordPendingRollout stores the check record for a rollout with work pending
@@ -259,22 +262,26 @@ func (h *Handler) annotateMemberApplyRefusal(ctx context.Context, data *template
 	data.MemberApplyRefusal = refusal.reason
 }
 
-// blockUnsafeWithoutOptIn posts the unsafe-changes refusal and reports true
-// when the apply carries an unsafe change and was not given --allow-unsafe.
-// The unsafe changes are the primary plan's and, when the apply runs other
-// targets' own plans, theirs too, each named with the targets that carry it.
-func (h *Handler) blockUnsafeWithoutOptIn(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, requestedBy string, result CommandResult, runsMemberWork bool, rolloutPreview *templates.DeploymentDriftData) bool {
+// blockUnsafeWithoutOptIn answers with the unsafe-changes refusal and reports
+// blocked when the apply carries an unsafe change and was not given
+// --allow-unsafe; retry and err are the answer's disposition (see
+// applyAnswerer). The unsafe changes are the primary plan's and, when the
+// apply runs other targets' own plans, theirs too, each named with the targets
+// that carry it. result is the command as the apply runs it, after any
+// narrowing to one target.
+func (h *Handler) blockUnsafeWithoutOptIn(ctx context.Context, client *ghclient.InstallationClient, answers applyAnswerer, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, result CommandResult, runsMemberWork bool, rolloutPreview *templates.DeploymentDriftData) (blocked, retry bool, err error) {
+	repo, pr, environment := answers.repo, answers.pr, answers.environment
 	if result.AllowUnsafe {
-		return false
+		return false, false, nil
 	}
 	var memberUnsafe []templates.UnsafeChangeData
 	if runsMemberWork {
 		memberUnsafe = templates.TargetPlanUnsafeChanges(rolloutPreview)
 	}
 	if len(planResp.UnsafeChanges()) == 0 && len(memberUnsafe) == 0 {
-		return false
+		return false, false, nil
 	}
-	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, requestedBy, result)
+	commentData := h.commandPlanCommentData(schemaResult, planResp, rolloutPreview, environment, answers.requestedBy, result)
 	commentData.ScopedDatabase = result.Database
 	narrowPlanComment(&commentData, planResp, result.Target)
 	commentData.UnsafeChanges = append(commentData.UnsafeChanges, memberUnsafe...)
@@ -291,8 +298,8 @@ func (h *Handler) blockUnsafeWithoutOptIn(ctx context.Context, client *ghclient.
 	h.logger.Info("apply blocked by unsafe changes",
 		"repo", repo, "pr", pr, "database", schemaResult.Database, "database_type", schemaResult.Type, "environment", environment,
 		"plan_id", planResp.PlanID, "primary_unsafe", len(planResp.UnsafeChanges()), "other_targets_unsafe", len(memberUnsafe))
-	h.postComment(repo, pr, installationID, templates.RenderUnsafeChangesBlocked(commentData))
-	return true
+	retry, err = answers.comment(templates.RenderUnsafeChangesBlocked(commentData))
+	return true, retry, err
 }
 
 // narrowedTarget returns the --target selector a comment about this plan names,
