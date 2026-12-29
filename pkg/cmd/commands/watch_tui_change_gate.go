@@ -22,6 +22,10 @@ const changeGateRetryHint = "Once a freeze approver other than you approves it, 
 // reason, is refused for as long as the freeze holds.
 const changeGateOnReasonHint = "Run that in another terminal: it starts the change at once, and this watch follows it."
 
+// changeGateAfterFreezeHint is the hint for a watcher who may not override
+// the freeze: only its end lets the change run.
+const changeGateAfterFreezeHint = "Press Enter to try again once these freezes end or are lifted."
+
 // changeGateLines is what the watcher shows when the freeze gate answers a
 // start or cutover it sent, and whether err was such an answer. The watcher's
 // keys carry no override reason, so a refusal names the exact CLI command that
@@ -34,13 +38,17 @@ func (m WatchModel) changeGateLines(operation string, err error) ([]string, bool
 	switch {
 	case apiErr.Status == http.StatusConflict && apiErr.ErrorCode == apitypes.ErrCodeChangeGateRefused:
 		lines := templates.ChangeGateRefusedText(templates.ChangeGateRefusedData{
-			Environment:     m.environment,
-			Operation:       operation,
-			Blockers:        apiErr.Blockers,
-			OverrideRequest: apiErr.OverrideRequest,
-			Message:         apiErr.Message,
-			OverrideCommand: templates.ControlCommand(operation, m.applyID, m.environment),
+			Environment:          m.environment,
+			Operation:            operation,
+			Blockers:             apiErr.Blockers,
+			OverrideRequest:      apiErr.OverrideRequest,
+			Message:              apiErr.Message,
+			OverrideCommand:      templates.ControlCommand(operation, m.applyID, m.environment),
+			OverrideNotPermitted: apiErr.OverrideNotPermitted,
 		})
+		if apiErr.OverrideNotPermitted {
+			return append(lines, changeGateAfterFreezeHint), true
+		}
 		if apiErr.OverrideOnReason {
 			return append(lines, changeGateOnReasonHint), true
 		}

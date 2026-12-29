@@ -539,7 +539,7 @@ func TestE2ELeaderPlanCommandExpectsNoParticipantForADeletionTheDefaultBranchHol
 
 	h := newLeaderHandler(t, svc, client)
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), leaderOwnAppSlug, trustedTenantAppSlug)
-	handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, action.Plan, "", "", "testuser")
+	handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, "", "", "testuser", CommandResult{Action: action.Plan})
 	require.NoError(t, err)
 	require.True(t, handled)
 
@@ -625,7 +625,7 @@ func TestE2ELeaderPlanCommandKeepsFoldingAParticipantRunOnTheHead(t *testing.T) 
 
 			h := newLeaderHandler(t, svc, client)
 			installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), leaderOwnAppSlug, trustedTenantAppSlug)
-			handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, action.Plan, "", "", "testuser")
+			handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, "", "", "testuser", CommandResult{Action: action.Plan})
 			require.NoError(t, err)
 			require.True(t, handled)
 
@@ -680,7 +680,7 @@ func TestE2EParticipantPlanCommandStaysSilentForADeletionTheDefaultBranchHolds(t
 
 	h := newLeaderHandler(t, svc, client)
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), leaderOwnAppSlug)
-	handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, action.Plan, "", "", "testuser")
+	handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, "", "", "testuser", CommandResult{Action: action.Plan})
 	require.NoError(t, err)
 	require.True(t, handled)
 	assert.Empty(t, checkRuns, "a participant the PR proposes nothing for publishes no Check Run")
@@ -761,7 +761,7 @@ func TestE2ELeaderNoManagedSchemaPathReadsUnscopedParticipantRunOnlyWhenUnscoped
 			h := newLeaderHandler(t, svc, client)
 			if tt.planCommand {
 				installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), leaderOwnAppSlug, trustedTenantAppSlug)
-				handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, action.Plan, "", "", "testuser")
+				handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, "", "", "testuser", CommandResult{Action: action.Plan})
 				require.NoError(t, err)
 				require.True(t, handled)
 				select {
@@ -851,7 +851,7 @@ func TestE2ELeaderPlanCommandFailsWhenTheDefaultBranchComparisonFails(t *testing
 
 	h := newLeaderHandler(t, svc, client)
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), leaderOwnAppSlug, trustedTenantAppSlug)
-	handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, action.Plan, "", "", "testuser")
+	handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, "", "", "testuser", CommandResult{Action: action.Plan})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "scope PR files to what the PR proposes")
 	assert.True(t, handled)
@@ -875,7 +875,7 @@ func TestE2EPlanCommandWithoutAggregateRoleSkipsTheDefaultBranchComparison(t *te
 
 	h := newLeaderHandler(t, svc, client)
 	installClient := ghclient.NewInstallationClientWithSlug(client, testLogger(), leaderOwnAppSlug)
-	handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, action.Plan, "", "", "testuser")
+	handled, err := h.handleNoManagedSchemaChangesForCommand(t.Context(), installClient, "octocat/hello-world", 1, 0, "", "", "testuser", CommandResult{Action: action.Plan})
 	require.NoError(t, err)
 	require.True(t, handled)
 

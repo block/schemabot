@@ -42,8 +42,10 @@ var errRollbackRestoreCheckMissing = errors.New("the open pull request has no st
 const msgRollbackRestoreCheckMissing = "This pull request has no check recorded for %s in %s, so the rollback could not block it before restoring tables. The rollback did not start and nothing was restored. Plan this pull request again to record its check, then confirm the rollback again."
 
 // rollbackRestoreRefusals are the reasons the check cannot be blocked before
-// the restores that hold on every re-drive, so the confirm stops without a
-// retry and tells the operator what to do instead.
+// the restores, so the confirm stops and tells the operator what to do instead.
+// A missing check row stops being missing once the PR is planned again, so the
+// refusal is recorded and a re-drive posts it rather than restoring tables
+// for a confirm SchemaBot refused (AV-7).
 var rollbackRestoreRefusals = []struct {
 	err     error
 	log     string
@@ -90,7 +92,7 @@ func (c rollbackConfirmRequest) logAttrs() []any {
 // that apply is stored already completed because the restores were all it had
 // to do or runs the rest of the rollback. Either way the check is blocked first
 // (MG-7). A plan with no restores passes through untouched.
-func (h *Handler) gateRollbackRestoresOnCheck(ctx context.Context, confirm rollbackConfirmRequest, suppressRetryComments bool) (stop, retry bool, err error) {
+func (h *Handler) gateRollbackRestoresOnCheck(ctx context.Context, confirm rollbackConfirmRequest, result CommandResult) (stop, retry bool, err error) {
 	if len(confirm.plan.Restores()) == 0 {
 		return false, false, nil
 	}
@@ -104,12 +106,12 @@ func (h *Handler) gateRollbackRestoresOnCheck(ctx context.Context, confirm rollb
 			continue
 		}
 		h.logger.Warn(refusal.log, attrs...)
-		h.postCommandError(confirm.repo, confirm.pr, confirm.installationID, action.RollbackConfirm, confirm.environment, confirm.requestedBy,
-			refusal.comment(confirm))
-		return true, false, nil
+		retry, err = h.postRecordedAnswer(ctx, confirm.repo, confirm.pr, confirm.installationID, result,
+			h.commandErrorBody(action.RollbackConfirm, confirm.environment, confirm.requestedBy, refusal.comment(confirm)))
+		return true, retry, err
 	}
 	h.logger.Error("rollback-confirm did not start: the check could not be blocked before restoring tables from quarantine, so nothing was restored", attrs...)
-	h.postRollbackConfirmRetryableError(confirm.repo, confirm.pr, confirm.installationID, confirm.environment, confirm.requestedBy, suppressRetryComments,
+	h.postRollbackConfirmRetryableError(confirm.repo, confirm.pr, confirm.installationID, confirm.environment, confirm.requestedBy, result.SuppressRetryComments,
 		rollbackNotStartedMessage("block this pull request's check before restoring its dropped tables"))
 	return true, true, fmt.Errorf("rollback-confirm block check before restoring tables of rollback plan %s %s#%d environment %s: %w",
 		confirm.plan.PlanIdentifier, confirm.repo, confirm.pr, confirm.environment, err)

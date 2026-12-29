@@ -75,7 +75,7 @@ func applyAdmissionAnswerCases() []applyAdmissionAnswerCase {
 		registerApplyDiscoveryEndpoints(t, mux, "orders")
 		registerCheckStatusRESTHandlers(mux, nil)
 	}
-	return []applyAdmissionAnswerCase{
+	return append(reconciliationOwedAnswerCases(), []applyAdmissionAnswerCase{
 		{
 			name:    "a database this deployment does not serve",
 			cfg:     nonAggregateConfig(),
@@ -180,7 +180,7 @@ func applyAdmissionAnswerCases() []applyAdmissionAnswerCase {
 			run:     runApplyConfirmCore(""),
 			comment: "**Locked by**: [octocat/hello-world#2]",
 		},
-	}
+	}...)
 }
 
 // failingPostApplyHandler is an apply handler whose first failures comment

@@ -262,12 +262,17 @@ func TestMergeGroupPublishesAtTheQuotaReserve(t *testing.T) {
 			return h.postPassingAggregateChecks(ctx, client, "octocat/hello-world", "abc123", mergeGroupCheckContent())
 		},
 		"checks backfill": func(h *Handler, ctx context.Context, client *ghclient.InstallationClient) error {
-			_, err := h.postMissingMergeQueueChecks(ctx, client, "octocat/hello-world", "abc123", api.MergeQueueCheckScope{})
+			head := backfillGroupHead
+			head.HeadSHA = "abc123"
+			_, err := h.postMissingMergeQueueChecks(ctx, client, mergeGroupOfQueueHead("octocat/hello-world", head), api.MergeQueueCheckScope{})
 			return err
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			h, mux, client, reserve := newQuotaReserveFoldHandler(t, &foldCheckStore{})
+			h, mux, client, reserve := newQuotaReserveFoldHandler(t, &foldCheckStore{byPR: []*storage.Check{
+				storedAggregate("production", checkStatusCompleted, checkConclusionSuccess),
+				storedDatabaseRow("production", checkStatusCompleted, checkConclusionSuccess),
+			}})
 			serveTrustedCheckRuns(t, mux, "octocat/hello-world", "abc123")
 			var names []string
 			mux.HandleFunc("POST /repos/octocat/hello-world/check-runs", func(w http.ResponseWriter, r *http.Request) {
