@@ -196,18 +196,18 @@ agents:
 ```
 
 - `environments` lists where your agent may post `apply`. Elsewhere it hands
-  you the command. Production is off until you list it. When you ask your
-  agent to add it, the agent warns you and asks if you are sure, because it
-  then posts production applies from your account.
+    you the command. Production is off until you list it. When you ask your
+    agent to add it, the agent warns you and asks if you are sure, because it
+    then posts production applies from your account.
 - `when` lists conditions that must all hold before your agent applies
-  without being asked:
-  - `approved`: a reviewer approved the pull request's latest commit, and no
-    reviewer's latest review requests changes. An approval of an earlier
-    commit doesn't count.
-  - `checks_passed`: the pull request has at least one required check
-    besides SchemaBot's own, and all of them passed.
+    without being asked:
+    - `approved`: a reviewer approved the pull request's latest commit, and no
+        reviewer's latest review requests changes. An approval of an earlier
+        commit doesn't count.
+    - `checks_passed`: the pull request has at least one required check
+        besides SchemaBot's own, and all of them passed.
 - Leave out `when` and your agent applies in a listed environment only when
-  you ask.
+    you ask.
 
 Your agent reads the policy from your repository's default branch, so a pull
 request can't change it for itself. The policy covers `apply` only. Every

@@ -111,7 +111,8 @@ Start here:
 - [Authentication and authorization](./docs/auth.md): Set access rules for GitHub, the CLI, and the API
 - [Embedding](./docs/embedding.md): Run SchemaBot as a Go library inside your own service
 
-Every other guide is in [docs/](./docs/). For the bigger picture, read the
+Every other guide is in [docs/](./docs/), and all of them are on the website at
+[block.github.io/schemabot](https://block.github.io/schemabot/). For the bigger picture, read the
 [vision](./docs/vision.md), the [safety invariants](./docs/invariants.md)
 behind each change, and the [architecture](./docs/architecture.md). To help
 build SchemaBot, see [Contributing](./CONTRIBUTING.md).
