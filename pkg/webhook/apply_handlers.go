@@ -248,8 +248,10 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	primaryTargetConverged := !planResp.HasChanges()
 	decision := rolloutDecision(rollout, rolloutPreview, planResp)
 	runsMemberWork := decision == api.RolloutRunsEveryTarget
-	// The apply command pins nothing before these refusals, so a re-drive runs
-	// it again to the same answer and the refusal is posted once.
+	// The apply command pins nothing before these refusals, so each is posted
+	// once (rerun is false): when GitHub fails to take the post, the delivery
+	// completes with no comment, and the operator's recovery is running apply
+	// again.
 	refusals := applyAnswerer{h: h, ctx: ctx, repo: repo, pr: pr, installationID: installationID, result: result,
 		command: action.Apply, environment: environment, requestedBy: requestedBy}
 	switch decision {

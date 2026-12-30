@@ -1327,14 +1327,27 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 	if coreErr != nil {
 		return coreRetry, coreErr
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		// The run was cancelled (shutdown or lease loss) — the command may have
-		// stopped partway, so keep the delivery retryable instead of completing
-		// it. The cores bound their own work with a private timeout, so ctx here
-		// only carries the driver's run lifetime.
-		return true, fmt.Errorf("durable issue_comment delivery %s run cancelled during %s command: %w", event.DeliveryID, result.Action, ctxErr)
+	return h.cancelledRunOutcome(ctx, event, result.Action, coreRetry)
+}
+
+// cancelledRunOutcome is the disposition of a durable delivery whose command
+// core returned coreRetry with no error. A run cancelled (shutdown or lease loss)
+// may have stopped the command partway, so the delivery stays retryable instead
+// of completing. The one exception is a command whose answer is recorded on the
+// delivery and was posted: the answer is the command's end, and a re-drive
+// would only post the same comment again. The cores bound their own work with a
+// private timeout, so ctx here only carries the driver's run lifetime.
+func (h *Handler) cancelledRunOutcome(ctx context.Context, event *storage.WebhookEvent, command string, coreRetry bool) (bool, error) {
+	ctxErr := ctx.Err()
+	if ctxErr == nil {
+		return coreRetry, nil
 	}
-	return coreRetry, nil
+	if event.CommandAnswer != "" {
+		h.logger.Info("durable issue_comment delivery completed although its run was cancelled, because the command's recorded answer was posted",
+			"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest, "command", command, "cause", context.Cause(ctx))
+		return coreRetry, nil
+	}
+	return true, fmt.Errorf("durable issue_comment delivery %s run cancelled during %s command: %w", event.DeliveryID, command, ctxErr)
 }
 
 // runDurableCommandCore runs the command core for a claimed delivery, unless

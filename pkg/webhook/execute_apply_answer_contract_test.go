@@ -318,6 +318,68 @@ func TestApplyAnswerOfAStoppedRunIsStillRecorded(t *testing.T) {
 	}
 }
 
+// cancelledRun is a command run context whose run was cancelled, as shutdown
+// or lease loss cancels a durable driver's run.
+func cancelledRun(t *testing.T) context.Context {
+	t.Helper()
+	parent, cancel := context.WithCancel(t.Context())
+	ctx := withRunParent(parent)
+	cancel()
+	return ctx
+}
+
+// A read that fails because the command's run was cancelled is not answered.
+// Answering would record "SchemaBot could not verify ..." for a confirmation
+// nothing was wrong with, and the re-drive would only post that again, so the
+// apply would never run. The delivery stays retryable instead, and the
+// re-drive runs the confirmation against reads that complete.
+func TestApplyReadFailureOfACancelledRunIsLeftToTheReDrive(t *testing.T) {
+	pin := applyLockPin{repo: "octocat/hello-world", pr: 1, database: "orders", dbType: "mysql", environment: "staging",
+		planID: "plan_confirm123", found: &storage.Lock{PendingPlanID: "plan_confirm123"}}
+	run := newExecuteApplyAnswerRun(t, "the PR cannot be read", 0, false)
+	answers := applyAnswerer{h: run.h, ctx: cancelledRun(t), repo: "octocat/hello-world", pr: 1, installationID: 12345,
+		result: run.command(true), command: action.ApplyConfirm, environment: "staging", requestedBy: "hubot", rerun: true}
+
+	retry, err := run.h.rejectUnverifiedMemberWork(answers.ctx, answers, pin, "plan-after-retry",
+		"could not verify that the reviewed plans cover the other targets' work", context.Canceled,
+		"the plans this apply covers")
+
+	assert.True(t, retry, "the re-drive runs the confirmation again")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotErrorIs(t, err, errAnswerNotPosted)
+	assert.Empty(t, run.events.recorded, "nothing is recorded for the re-drive to repeat")
+	assert.Zero(t, run.posts.Load(), "nothing is posted")
+
+	ran, _, err := run.reDrive(t)
+
+	require.NoError(t, err)
+	assert.True(t, ran, "the re-drive runs the confirmation")
+}
+
+// A cancelled run whose answer was recorded and posted is done: the answer is
+// the command's end, so the delivery completes instead of being re-driven to
+// post the same comment again. A cancelled run with no recorded answer may
+// have stopped partway, so its delivery stays retryable.
+func TestCancelledRunWithAPostedRecordedAnswerCompletesTheDelivery(t *testing.T) {
+	run := newExecuteApplyAnswerRun(t, "the PR cannot be read", 0, false)
+	ctx := cancelledRun(t)
+	answers := applyAnswerer{h: run.h, ctx: ctx, repo: "octocat/hello-world", pr: 1, installationID: 12345,
+		result: run.command(true), command: action.ApplyConfirm, environment: "staging", requestedBy: "hubot", rerun: true}
+
+	coreRetry, coreErr := answers.commandError("The comment this confirmation acts on is out of date, so nothing was applied.")
+	require.NoError(t, coreErr)
+	retry, err := run.h.cancelledRunOutcome(ctx, run.delivery, action.ApplyConfirm, coreRetry)
+
+	require.NoError(t, err)
+	assert.False(t, retry, "the answer landed, so the delivery is done")
+	assert.Equal(t, int32(1), run.posts.Load(), "the answer is posted once")
+
+	retry, err = run.h.cancelledRunOutcome(ctx, &storage.WebhookEvent{DeliveryID: "delivery-2"}, action.ApplyConfirm, false)
+
+	assert.True(t, retry, "a cancelled run with no recorded answer is re-driven")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 // An apply-confirm that stops on an answer before it calls the schema change
 // engine records the answer on its delivery before it posts it. A post GitHub
 // fails to take keeps the delivery retryable, and the re-drive posts the
