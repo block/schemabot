@@ -31,7 +31,7 @@ jobs:
         if: github.event_name == 'pull_request'
         id: filter
         continue-on-error: true
-        uses: dorny/paths-filter@v3.0.3
+        uses: dorny/paths-filter@v3.0.4
         with:
           predicate-quantifier: 'every'
           filters: |
@@ -69,11 +69,11 @@ jobs:
         run: echo "No non-markdown files changed; reporting success so the required check resolves."
       - name: Checkout code
         if: needs.changes.outputs.code == 'true'
-        uses: actions/checkout@v6.0.0
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - if: needs.changes.outputs.code == 'true'
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false

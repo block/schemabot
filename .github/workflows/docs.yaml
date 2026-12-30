@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6.0.0
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: Check docs/*.md Table of Contents freshness
@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6.0.0
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: Check prose terminology and that messages name the fix
@@ -51,11 +51,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6.0.0
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -79,11 +79,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6.0.0
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false

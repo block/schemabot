@@ -41,7 +41,7 @@ jobs:
         if: github.event_name == 'pull_request'
         id: filter
         continue-on-error: true
-        uses: dorny/paths-filter@v3.0.3
+        uses: dorny/paths-filter@v3.0.4
         with:
           # The action's default quantifier ORs the patterns, and '**'
           # matches every file, so without 'every' this filter reports
@@ -104,11 +104,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -186,11 +186,11 @@ jobs:
           - shard: webhook
           - shard: other-packages
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -296,11 +296,11 @@ jobs:
           # added package is picked up here without touching this file.
           - shard: per-package
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -448,7 +448,7 @@ jobs:
       # job fails as an unusable tree rather than discovering nothing. The
       # filter is spelled out, rather than left to the action's default for
       # a sparse checkout, so the clone stays blobless across action bumps.
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
           sparse-checkout: pkg/localscale
@@ -525,11 +525,11 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.localscale-matrix.outputs.shards) }}
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -578,11 +578,11 @@ jobs:
     # first.
     timeout-minutes: 16
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -637,11 +637,11 @@ jobs:
     # the runner cancelling the job first.
     timeout-minutes: 14
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -712,11 +712,11 @@ jobs:
           - shard: targets
             run: TestGRPCMultiDeploy_(TargetsRolloutThroughCLI)$$
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -779,7 +779,7 @@ jobs:
     steps:
       # Sparse and blobless for the reasons given on the LocalScale Matrix job;
       # the sparse path must cover what the discovery step below greps.
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
           sparse-checkout: e2e/local
@@ -850,11 +850,11 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.e2e-vitess-matrix.outputs.shards) }}
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -912,11 +912,11 @@ jobs:
     # unusually slow setup can still push it out.
     timeout-minutes: 17
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -940,7 +940,7 @@ jobs:
             ~/.minikube/cache/preloaded-tarball
           key: minikube-${{ env.MINIKUBE_VERSION }}-${{ runner.os }}-${{ runner.arch }}
       - name: "Start minikube"
-        uses: medyagh/setup-minikube@v0.0.18
+        uses: medyagh/setup-minikube@v0.0.21
         with:
           driver: docker
           # The e2e scripts build images through `minikube docker-env`, which
@@ -1009,11 +1009,11 @@ jobs:
     # slow setup can still push it out.
     timeout-minutes: 18
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -1037,7 +1037,7 @@ jobs:
             ~/.minikube/cache/preloaded-tarball
           key: minikube-${{ env.MINIKUBE_VERSION }}-${{ runner.os }}-${{ runner.arch }}
       - name: "Start minikube"
-        uses: medyagh/setup-minikube@v0.0.18
+        uses: medyagh/setup-minikube@v0.0.21
         with:
           driver: docker
           # The e2e scripts build images through `minikube docker-env`, which
@@ -1097,7 +1097,7 @@ jobs:
     steps:
       # Sparse and blobless for the reasons given on the LocalScale Matrix job;
       # the sparse path must cover what the discovery step below greps.
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
           sparse-checkout: e2e/k8s
@@ -1158,11 +1158,11 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.e2e-k8s-multi-target-matrix.outputs.shards) }}
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -1186,7 +1186,7 @@ jobs:
             ~/.minikube/cache/preloaded-tarball
           key: minikube-${{ env.MINIKUBE_VERSION }}-${{ runner.os }}-${{ runner.arch }}
       - name: "Start minikube"
-        uses: medyagh/setup-minikube@v0.0.18
+        uses: medyagh/setup-minikube@v0.0.21
         with:
           driver: docker
           # The e2e scripts build images through `minikube docker-env`, which
@@ -1251,11 +1251,11 @@ jobs:
     # per shard of every keyspace the stack declares before the suite can start.
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -1290,7 +1290,7 @@ jobs:
             ~/.minikube/cache/preloaded-tarball
           key: minikube-${{ env.MINIKUBE_VERSION }}-${{ runner.os }}-${{ runner.arch }}
       - name: "Start minikube"
-        uses: medyagh/setup-minikube@v0.0.18
+        uses: medyagh/setup-minikube@v0.0.21
         with:
           driver: docker
           # The e2e scripts build images through `minikube docker-env`, which

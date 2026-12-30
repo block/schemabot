@@ -49,7 +49,7 @@ jobs:
         if: github.event_name == 'pull_request'
         id: filter
         continue-on-error: true
-        uses: dorny/paths-filter@v3.0.3
+        uses: dorny/paths-filter@v3.0.4
         with:
           # The action's default quantifier ORs the patterns, and '**'
           # matches every file, so without 'every' this filter reports
@@ -90,7 +90,7 @@ jobs:
     runs-on: ubuntu-24.04
     if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -99,7 +99,7 @@ jobs:
         uses: azure/setup-helm@v4.3.1
 
       - name: Lint Helm chart
-        uses: helm/chart-testing-action@v2.7.0
+        uses: helm/chart-testing-action@v2.9.0
 
       - name: Run chart-testing lint
         env:
@@ -141,7 +141,7 @@ jobs:
       packages: write
 
     steps:
-      - uses: actions/checkout@v6.0.0
+      - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -230,7 +230,7 @@ jobs:
       # and a single dropped stream fails the publish; with it the download
       # is a cache hit.
       - name: "Configure Go"
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
