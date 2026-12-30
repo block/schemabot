@@ -27,23 +27,6 @@ import (
 	"github.com/block/schemabot/pkg/storage"
 )
 
-// ResolveEndpoint returns the endpoint to use, checking in order:
-// 1. Explicit flag value
-// 2. SCHEMABOT_ENDPOINT environment variable
-// 3. Config file value (if provided)
-func ResolveEndpoint(flag string, configEndpoint ...string) string {
-	if flag != "" {
-		return strings.TrimSuffix(flag, "/")
-	}
-	if env := os.Getenv("SCHEMABOT_ENDPOINT"); env != "" {
-		return strings.TrimSuffix(env, "/")
-	}
-	if len(configEndpoint) > 0 && configEndpoint[0] != "" {
-		return strings.TrimSuffix(configEndpoint[0], "/")
-	}
-	return ""
-}
-
 // GetEnvironments fetches the list of environments for a database from the API.
 func GetEnvironments(endpoint, database string) ([]string, error) {
 	var result struct {

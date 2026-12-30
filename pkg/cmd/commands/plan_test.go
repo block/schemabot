@@ -25,7 +25,6 @@ import (
 	"github.com/block/schemabot/pkg/engine"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/schema"
-	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/ui"
 )
 
@@ -1009,41 +1008,6 @@ func TestWriteMultiTablePlanOutput(t *testing.T) {
 	// For multi-line DDL statements, blank lines appear after the closing )
 	// Just check that there are double newlines in the output (blank lines exist)
 	assert.Contains(t, plainOutput, ");\n\n", "Expected blank lines between DDL statements for readability")
-}
-
-func TestWriteTimeInfo(t *testing.T) {
-	t.Run("empty started_at", func(t *testing.T) {
-		output := captureStdout(func() {
-			templates.WriteTimeInfo("", "", "")
-		})
-		assert.Empty(t, output, "Expected empty output for empty started_at")
-	})
-
-	t.Run("running schema change", func(t *testing.T) {
-		startedAt := time.Now().Add(-5 * time.Minute).Format(time.RFC3339)
-		output := captureStdout(func() {
-			templates.WriteTimeInfo(startedAt, "", state.Apply.Running)
-		})
-		assert.Contains(t, output, "Running for", "Expected 'Running for' in output")
-	})
-
-	t.Run("completed schema change", func(t *testing.T) {
-		startedAt := time.Now().Add(-10 * time.Minute).Format(time.RFC3339)
-		completedAt := time.Now().Add(-1 * time.Minute).Format(time.RFC3339)
-		output := captureStdout(func() {
-			templates.WriteTimeInfo(startedAt, completedAt, state.Apply.Completed)
-		})
-		assert.Contains(t, output, "Completed in", "Expected 'Completed in' in output")
-	})
-
-	t.Run("failed schema change", func(t *testing.T) {
-		startedAt := time.Now().Add(-10 * time.Minute).Format(time.RFC3339)
-		completedAt := time.Now().Add(-1 * time.Minute).Format(time.RFC3339)
-		output := captureStdout(func() {
-			templates.WriteTimeInfo(startedAt, completedAt, state.Apply.Failed)
-		})
-		assert.Contains(t, output, "Failed after", "Expected 'Failed after' in output")
-	})
 }
 
 // Eight keyspaces run the same ALTER. The plan prints the ALTER once, under

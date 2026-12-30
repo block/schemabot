@@ -12,8 +12,6 @@ import (
 	spiritlint "github.com/block/spirit/pkg/lint"
 	"github.com/block/spirit/pkg/statement"
 	"github.com/block/spirit/pkg/table"
-
-	"github.com/block/schemabot/pkg/engine"
 )
 
 var spiritLintMu sync.Mutex
@@ -308,21 +306,4 @@ func FindingContext(context map[string]any) map[string]string {
 		}
 	}
 	return out
-}
-
-// ToEngineWarnings converts lint Results to engine.LintViolation format.
-func ToEngineWarnings(results []Result) []engine.LintViolation {
-	warnings := make([]engine.LintViolation, len(results))
-	for i, r := range results {
-		warnings[i] = engine.LintViolation{
-			Table:      r.Table,
-			Column:     r.Column,
-			Linter:     r.Linter,
-			Message:    r.Message,
-			Severity:   r.Severity,
-			Suggestion: r.Suggestion,
-			Context:    r.Context,
-		}
-	}
-	return warnings
 }

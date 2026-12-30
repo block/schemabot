@@ -179,16 +179,6 @@ func isAlphaNum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-// FormatStatusLine returns a styled status line with optional ETA.
-// Example output: "🔄 Copying rows... ETA 5m 30s"
-func FormatStatusLine(status, eta string) string {
-	styled := fmt.Sprintf("%s🔄 %s%s", ANSIBold(), status, ANSIReset())
-	if eta != "" && eta != "TBD" {
-		styled += fmt.Sprintf(" %sETA %s%s", ANSIDim(), strings.TrimSpace(eta), ANSIReset())
-	}
-	return styled
-}
-
 // FormatApplyComplete returns the styled "Apply complete" message.
 func FormatApplyComplete() string {
 	return fmt.Sprintf("%s%s✓ Apply complete!%s", ANSIBold(), ANSIGreen(), ANSIReset())

@@ -48,9 +48,6 @@ func TestCallerFacingTemplatesNameThePersonNotTheMachine(t *testing.T) {
 		"apply plan lock": func(c string) string {
 			return RenderPlanComment(PlanCommentData{Database: "testapp", Environment: "staging", IsLocked: true, LockOwner: c, LockAcquired: "2026-06-04 12:00:00"})
 		},
-		"rollback lock not owned": func(c string) string {
-			return RenderRollbackLockNotOwned("testapp", "staging", c)
-		},
 		"rollback lock held after rollback": func(c string) string {
 			return RenderRollbackAlreadyRolledBackLockHeld("testapp", "staging", c, "")
 		},

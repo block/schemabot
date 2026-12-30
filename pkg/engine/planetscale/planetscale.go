@@ -582,19 +582,6 @@ func BuildResumeState(data ResumeData) (*engine.ResumeState, error) {
 	}, nil
 }
 
-// BuildControlResumeState encodes PlanetScale resume metadata for control
-// operations that act on an existing deploy request.
-func BuildControlResumeState(data ResumeData) (*engine.ResumeState, error) {
-	resumeState, err := BuildResumeState(data)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateControlResumeState("", resumeState); err != nil {
-		return nil, err
-	}
-	return resumeState, nil
-}
-
 func encodePSMetadata(m *psMetadata) (string, error) {
 	data, err := json.Marshal(m)
 	if err != nil {

@@ -702,15 +702,6 @@ func (ic *InstallationClient) storeAppSlug(slug string) {
 
 const githubSecondaryRateLimitMaxSleep = 5 * time.Second
 
-// NewRateLimitedTransport wraps base with GitHub secondary-rate-limit
-// handling (bounded sleep on a 403 secondary limit), matching the transport
-// every InstallationClient uses. Exposed for App-level clients built outside
-// this package that must issue GitHub calls at volume without tripping the
-// secondary limit.
-func NewRateLimitedTransport(base http.RoundTripper) http.RoundTripper {
-	return newGitHubRateLimitTransport(base)
-}
-
 // GitHub read retries are deliberately generous: transient edge failures
 // (5xx, empty-body 400s, dropped connections, short rate-limit windows) can
 // last several seconds, and a failed read on a webhook path surfaces to the

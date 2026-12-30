@@ -41,11 +41,6 @@ func NewFixer() *Fixer {
 	return &Fixer{config: DefaultFixerConfig()}
 }
 
-// NewFixerWithConfig creates a new Fixer with custom configuration.
-func NewFixerWithConfig(cfg FixerConfig) *Fixer {
-	return &Fixer{config: cfg}
-}
-
 // FixResult contains the result of fixing a single file.
 type FixResult struct {
 	Filename    string   // Original filename

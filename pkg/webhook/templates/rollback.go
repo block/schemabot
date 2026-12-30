@@ -645,15 +645,6 @@ func writeRejectedRollbackLabels(sb *strings.Builder, kept []*apitypes.RollbackK
 	writeRollbackList(sb, items, "")
 }
 
-// RenderRollbackLockNotOwned renders the message posted when rollback-confirm is
-// invoked against a lock held by a different caller.
-func RenderRollbackLockNotOwned(database, environment, lockOwner string) string {
-	return fmt.Sprintf("## Lock Not Owned\n\n"+
-		"**Database**: `%s` | **Environment**: `%s`\n\n"+
-		"The lock is held by %s, not this PR. Cannot confirm rollback.",
-		database, environment, CallerMarkdown(lockOwner))
-}
-
 // RenderRollbackAlreadyRolledBack renders the message posted when rollback-confirm
 // re-plans and finds no changes remain — typically because the rollback already
 // ran in a separate path.

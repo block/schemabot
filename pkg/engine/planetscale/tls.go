@@ -18,13 +18,6 @@ const mtlsConfigName = "planetscale"
 // Accessed from multiple goroutines (branch apply + vtgate progress polling).
 var mtlsRegistered atomic.Bool
 
-// TLSConfigName returns the Go MySQL driver TLS config name registered by
-// RegisterMTLS. Use this in DSN strings (e.g., "user:pass@tcp(host)/?tls=<name>")
-// for any connection that needs PlanetScale mTLS certificates.
-func TLSConfigName() string {
-	return mtlsConfigName
-}
-
 // MTLSConfig holds paths to the TLS certificates for mutual TLS authentication
 // with PlanetScale branch endpoints.
 type MTLSConfig struct {

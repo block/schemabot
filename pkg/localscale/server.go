@@ -176,8 +176,8 @@ type Config struct {
 	//   - "none" (default): plain TCP
 	//   - "tls": server-side TLS with self-signed certs (matches vanilla PlanetScale)
 	//   - "mtls": mutual TLS — server cert + client cert required
-	// The CA cert path is available via TLSCACertPath() for client config.
-	// Client cert/key paths are available via TLSClientCertPath()/TLSClientKeyPath() for mTLS.
+	// For client config, GET /admin/tls-certs returns the path and contents of
+	// the CA cert and, for mTLS, of the client cert and key.
 	BranchTLSMode string
 	// Artificial delays for realistic demo rendering. Zero means no delay.
 	BranchCreationDelay   time.Duration // Delay before branch snapshot starts
@@ -491,33 +491,6 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 }
 
 // URL returns the base URL of the fake API server for use with ps.WithBaseURL().
-// TLSCACertPath returns the path to the CA certificate PEM file for branch
-// proxy TLS verification. Clients use this to verify the server certificate.
-func (s *Server) TLSCACertPath() string {
-	if s.tlsBundle == nil {
-		return ""
-	}
-	return s.tlsBundle.CAPath
-}
-
-// TLSClientCertPath returns the path to the client certificate PEM file.
-// Only populated in mTLS mode.
-func (s *Server) TLSClientCertPath() string {
-	if s.tlsBundle == nil {
-		return ""
-	}
-	return s.tlsBundle.ClientCertPath
-}
-
-// TLSClientKeyPath returns the path to the client private key PEM file.
-// Only populated in mTLS mode.
-func (s *Server) TLSClientKeyPath() string {
-	if s.tlsBundle == nil {
-		return ""
-	}
-	return s.tlsBundle.ClientKeyPath
-}
-
 func (s *Server) URL() string {
 	return s.baseURL
 }
