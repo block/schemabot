@@ -345,8 +345,12 @@ declined or a schema change reconciliation refusal, is recorded on its row befor
 command answers), and a retry posts the
 recorded answer instead of running the command again (`runDurableCommandCore`,
 `pkg/webhook/issue_comment.go`).
-The acknowledgement of an accepted control command is recorded the same way once its post has
-failed (`postAcceptedAnswer`, `pkg/webhook/control.go`).
+The acknowledgement of an accepted control command that a driver runs (start, release, cutover,
+skip-revert and revert) is recorded the same way once its post has failed
+(`postAcceptedAnswer`, `pkg/webhook/control.go`). The re-drive does not post a recorded start
+acknowledgement once a stop has withdrawn that start and its withdrawal notice was posted
+(`startWithdrawnSinceAnswer`). Stop and cancel run on the request path, which nothing re-drives,
+so their acknowledgement is posted once (`requestPathIssueCommentCores`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
 

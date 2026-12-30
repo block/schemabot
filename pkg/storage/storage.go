@@ -1015,8 +1015,10 @@ type WebhookEventStore interface {
 	ClearCommandPlan(ctx context.Context, id int64, leaseToken string) error
 
 	// RecordCommandAnswer records the terminal answer a PR comment command
-	// decided on while driving this delivery. The caller records it before
-	// posting the answer, so an attempt that follows a failed post can post
+	// decided on while driving this delivery. The caller records a refusal
+	// before posting it, and the acknowledgement of a control command the
+	// service already carried out once its post has failed, so an attempt
+	// that follows a failed post can post
 	// the recorded answer instead of running the command again, which could
 	// reach a different answer once the state the command read has changed.
 	// FindNext and GetByDeliveryID return it as the event's CommandAnswer. A

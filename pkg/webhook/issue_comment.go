@@ -722,10 +722,11 @@ func (h *Handler) postComment(repo string, pr int, installationID int64, body st
 	h.postCommentBestEffortID(repo, pr, installationID, body)
 }
 
-// errAnswerNotPosted marks a durable command whose answer, a refusal or a
-// failure no retry could fix, did not reach the PR because GitHub refused the
-// post in a way a later request may clear. The command itself produced nothing
-// to redo, so the driver's re-drive exists only to post the answer again.
+// errAnswerNotPosted marks a durable command whose answer, a refusal, a
+// failure no retry could fix, or the acknowledgement of a control command the
+// service already carried out, did not reach the PR because GitHub refused the
+// post in a way a later request may clear. The command has nothing left to
+// redo, so the driver's re-drive exists only to post the answer again.
 var errAnswerNotPosted = errors.New("the command's answer was not posted to the pull request")
 
 // postTerminalAnswer posts the answer that ends a command and returns the
@@ -1342,6 +1343,11 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 // otherwise go ahead with what it refused.
 func (h *Handler) runDurableCommandCore(ctx context.Context, core issueCommentCommandCore, c durableCommand) (bool, error) {
 	if answer := c.result.Delivery.CommandAnswer; answer != "" {
+		if c.result.Action == action.Start && h.startWithdrawnSinceAnswer(ctx, c.result) {
+			h.logger.Info("not posting the recorded start acknowledgement: a stop withdrew the start since, and the PR already ends on the withdrawal notice",
+				"repo", c.repo, "pr", c.pr, "apply_id", c.result.ApplyID, "delivery_id", c.result.DeliveryID)
+			return false, nil
+		}
 		h.logger.Info("posting the answer an earlier attempt at this delivery recorded, instead of running the command again",
 			"repo", c.repo, "pr", c.pr, "command", c.result.Action, "delivery_id", c.result.DeliveryID)
 		return h.postTerminalAnswer(c.repo, c.pr, c.installationID, c.result, answer)

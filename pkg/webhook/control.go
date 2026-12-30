@@ -411,8 +411,11 @@ func (h *Handler) withPullRequestOverrideRequester(ctx context.Context, client *
 //     record are recorded on the delivery first, so the re-drive posts the
 //     recorded answer instead of running the command again
 //     (postRecordedAnswer, runDurableCommandCore). The acknowledgement of an
-//     accepted operation is recorded the same way once its post has failed
+//     accepted operation of a queued command (start, release, cutover,
+//     skip-revert, revert) is recorded the same way once its post has failed
 //     (postAcceptedAnswer), since the operation has already been carried out.
+//     Stop and cancel always run on the request path, which nothing
+//     re-drives, so their acknowledgement is posted once.
 //   - retry=false, err!=nil — a GitHub App resolution failure for the
 //     authorization client: a re-drive reproduces it and no PR comment could
 //     be posted, so the error is recorded on the delivery as its only triage
@@ -450,7 +453,9 @@ func (h *Handler) stopCommandCore(parent context.Context, repo string, pr int, i
 		"apply_status", resp.Status,
 		"stopped_count", resp.StoppedCount,
 		"skipped_count", resp.SkippedCount)
-	_, retry, err := h.postAcceptedAnswer(ctx, repo, pr, installationID, result, templates.RenderStopCommandAccepted(templates.StopCommandAcceptedData{
+	// Stop is never queued for a driver (requestPathIssueCommentCores), so
+	// nothing re-drives it and the acknowledgement is posted once.
+	h.postComment(repo, pr, installationID, templates.RenderStopCommandAccepted(templates.StopCommandAcceptedData{
 		ApplyID:      result.ApplyID,
 		Environment:  result.Environment,
 		RequestedBy:  requestedBy,
@@ -458,7 +463,7 @@ func (h *Handler) stopCommandCore(parent context.Context, repo string, pr int, i
 		StoppedCount: resp.StoppedCount,
 		SkippedCount: resp.SkippedCount,
 	}))
-	return retry, err
+	return false, nil
 }
 
 // cancelCommandCore runs a cancel command and returns its disposition for a
@@ -485,7 +490,9 @@ func (h *Handler) cancelCommandCore(parent context.Context, repo string, pr int,
 		"apply_status", resp.Status,
 		"cancelled_count", resp.CancelledCount,
 		"skipped_count", resp.SkippedCount)
-	_, retry, err := h.postAcceptedAnswer(ctx, repo, pr, installationID, result, templates.RenderCancelCommandAccepted(templates.CancelCommandAcceptedData{
+	// Cancel is never queued for a driver, so the acknowledgement is posted
+	// once, as stop's is.
+	h.postComment(repo, pr, installationID, templates.RenderCancelCommandAccepted(templates.CancelCommandAcceptedData{
 		ApplyID:        result.ApplyID,
 		Environment:    result.Environment,
 		DatabaseType:   apply.DatabaseType,
@@ -494,7 +501,7 @@ func (h *Handler) cancelCommandCore(parent context.Context, repo string, pr int,
 		CancelledCount: resp.CancelledCount,
 		SkippedCount:   resp.SkippedCount,
 	}))
-	return retry, err
+	return false, nil
 }
 
 // queuedStartWithoutSentTime reports whether a start command the durable
@@ -695,19 +702,69 @@ func (h *Handler) postControlAcknowledgement(ctx context.Context, repo string, p
 // finds the acknowledgement already on the PR (controlCommandAlreadyAnswered).
 // When the record cannot be written, the delivery stays retryable and the
 // re-drive runs the command again, which the commands that carry a command ID
-// answer from the request the first run recorded.
+// answer from the request the first run recorded. The service has already
+// acted, so the record is written even when the command's run was cancelled
+// since, as recordControlAcknowledged is; a lost lease still fails it.
 func (h *Handler) postAcceptedAnswer(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, body string) (int64, bool, error) {
 	commentID, retry, err := h.postTerminalAnswerID(repo, pr, installationID, result, body)
 	if !retry {
 		return commentID, false, nil
 	}
-	if recordErr := h.recordAnswerOnDelivery(ctx, result, body); recordErr != nil {
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandTimeout)
+	defer cancel()
+	if recordErr := h.recordAnswerOnDelivery(recordCtx, result, body); recordErr != nil {
 		h.logger.Warn("the accepted command's answer could not be recorded on the delivery; the re-drive runs the command again",
 			"repo", repo, "pr", pr, "command", result.Action, "apply_id", result.ApplyID, "environment", result.Environment,
 			"delivery_id", result.DeliveryID, "error", recordErr)
 		return 0, true, fmt.Errorf("%w (recording the answer on the delivery: %w)", err, recordErr)
 	}
 	return 0, true, err
+}
+
+// startWithdrawnSinceAnswer reports whether the PR already ends on the
+// withdrawal of the start whose acknowledgement result's delivery recorded: a
+// stop withdrew the start after its acknowledgement failed to post, and the
+// withdrawal notice was posted. Re-posting the acknowledgement then would
+// leave the PR on a promise to resume an apply that stays stopped, so the
+// re-drive posts nothing. Only the start request that settled carrying this
+// command counts, so a recorded refusal of a later start is still posted when
+// an earlier start was withdrawn. A failed read posts the recorded answer,
+// since a second answer is better than none.
+func (h *Handler) startWithdrawnSinceAnswer(ctx context.Context, result CommandResult) bool {
+	withdrawn, err := h.readStartWithdrawnSinceAnswer(ctx, result)
+	if err != nil {
+		h.logger.Warn("could not tell whether a stop withdrew the start since its answer was recorded; posting the recorded answer",
+			"apply_id", result.ApplyID, "environment", result.Environment, "delivery_id", result.DeliveryID, "error", err)
+		return false
+	}
+	return withdrawn
+}
+
+// readStartWithdrawnSinceAnswer reads what startWithdrawnSinceAnswer decides
+// from: the apply's start request, whether it settled carrying result's
+// command, and whether its withdrawal notice was posted.
+func (h *Handler) readStartWithdrawnSinceAnswer(ctx context.Context, result CommandResult) (bool, error) {
+	stor := h.service.Storage()
+	apply, err := stor.Applies().GetByApplyIdentifier(ctx, result.ApplyID)
+	if err != nil {
+		return false, fmt.Errorf("read apply %s: %w", result.ApplyID, err)
+	}
+	if apply == nil {
+		return false, fmt.Errorf("apply %s not found", result.ApplyID)
+	}
+	start, err := stor.ControlRequests().GetByOperation(ctx, apply.ID, storage.ControlOperationStart)
+	if err != nil {
+		return false, fmt.Errorf("read the start request of apply %s: %w", result.ApplyID, err)
+	}
+	carriesCommand, err := start.SettledByControlCommand(prControlCommandID(apply, result))
+	if err != nil || !carriesCommand {
+		return false, err
+	}
+	notice, _, err := decodePRNotice(start)
+	if err != nil {
+		return false, err
+	}
+	return notice.Withdrawn && notice.Notified, nil
 }
 
 // recordAnswerOnDelivery records body as the command's answer on the delivery
