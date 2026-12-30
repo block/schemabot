@@ -576,7 +576,10 @@ func (h *Handler) terminateStuckWebhookEvents(ctx context.Context, store storage
 //   - A command handed over to an apply, or one whose comment announces an
 //     automatic apply or is of unknown kind, may have created that apply. The
 //     apply's own comment answers the PR when it exists. When storage shows it
-//     was never created, the PR is told nothing ran.
+//     was never created, the PR is told nothing ran, unless a comment of
+//     unknown kind was recorded as posted with no hand-over: it may be a
+//     pending confirmation that is still confirmable, so the PR is told the
+//     outcome is unknown instead.
 //   - Anything else, including a command that recorded no progress, may have
 //     finished, so the PR is told the outcome is unknown.
 func (h *Handler) sweptCommandAnswerFor(ctx context.Context, event *storage.WebhookEvent) sweptCommandAnswer {
@@ -603,12 +606,16 @@ func (h *Handler) sweptCommandAnswerFor(ctx context.Context, event *storage.Webh
 	if stored {
 		return sweptAnswerNone
 	}
+	if postedCommentOfUnknownKind(progress) {
+		return sweptAnswerOutcomeUnknown
+	}
 	return sweptAnswerApplyNeverStarted
 }
 
 // sweptCommandApplyStored reports whether an apply was created against the
-// plan a swept command pinned, found the way a re-driven apply command finds
-// it: on the lock of the plan's database, under the recorded pin.
+// plan a swept command pinned: stored against the plan itself, as a
+// rollback-confirm's apply is, or found the way a re-driven apply command
+// finds it, on the lock of the plan's database under the recorded pin.
 func (h *Handler) sweptCommandApplyStored(ctx context.Context, progress *storage.WebhookCommandProgress) (bool, error) {
 	store := h.service.Storage()
 	plan, err := store.Plans().Get(ctx, progress.PlanID)
@@ -617,6 +624,16 @@ func (h *Handler) sweptCommandApplyStored(ctx context.Context, progress *storage
 	}
 	if plan == nil {
 		return false, fmt.Errorf("plan %s is not stored", progress.PlanID)
+	}
+	// A rollback pins its plan under a prefixed ID, so the pin lookup below
+	// does not find the apply its rollback-confirm created. That apply is
+	// stored against the plan itself, as an apply-confirm's is.
+	ran, err := store.Applies().GetByPlan(ctx, plan.ID)
+	if err != nil {
+		return false, fmt.Errorf("read the apply of plan %s: %w", progress.PlanID, err)
+	}
+	if ran != nil {
+		return true, nil
 	}
 	lock, err := store.Locks().Get(ctx, plan.Database, plan.DatabaseType)
 	if err != nil {

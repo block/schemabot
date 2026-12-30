@@ -34,6 +34,8 @@ CREATE TABLE webhook_events (
   command_answer text,
   command_answer_received_at timestamp DEFAULT NULL,
   command_answer_reopens bigint DEFAULT NULL,
+  command_comment_kind_plan_id varchar(255) DEFAULT NULL,
+  command_handed_over_plan_id varchar(255) DEFAULT NULL,
   PRIMARY KEY (id)
 );
 CREATE UNIQUE INDEX idx_webhook_events_provider_delivery ON webhook_events (provider, delivery_id);
