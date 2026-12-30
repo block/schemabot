@@ -1026,24 +1026,8 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 		}))
 		return false, nil
 	}
-	// The pending confirmation authorizes the environment it was planned for
-	// and nothing else: confirming it into another environment would dispatch
-	// there with no plan comment, no disclosure, and no ordering gate for that
-	// environment. The lock is kept, so the operator can still confirm the
-	// environment the plan was made for.
-	if confirmationPlanTargetsOtherEnvironment(storedPlan, environment) {
-		h.logger.Warn("apply-confirm rejected: pending confirmation was planned for another environment",
-			"repo", repo, "pr", pr, "database", database, "database_type", dbType,
-			"environment", environment, "plan_environment", storedPlan.Environment,
-			"pending_plan_id", existingLock.PendingPlanID, "requested_by", requestedBy)
-		h.postComment(repo, pr, installationID, templates.RenderConfirmationPlanForOtherEnvironment(templates.ConfirmationRefusalData{
-			RequestedBy:          requestedBy,
-			Database:             databaseName,
-			PlanEnvironment:      storedPlan.Environment,
-			RequestedEnvironment: environment,
-			Options:              applyCommandOptionsOf(result),
-		}))
-		return false, nil
+	if refused, retry, err := h.refuseConfirmationOfAnotherPlan(cmd, schemaResult, storedPlan); refused {
+		return retry, err
 	}
 	// Environment mismatch wins over stale-plan rejection because this outcome
 	// preserves the reviewed intent.
@@ -1074,6 +1058,50 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 			repo, pr, database, environment, context.Cause(parent))
 	}
 	return retry, answerErr
+}
+
+// refuseConfirmationOfAnotherPlan refuses an apply-confirm whose pending plan
+// is not the one its comment confirmed, and leaves the lock as it is, so the
+// operator can still confirm the plan the lock pins. It reports whether it
+// refused, with the answer's disposition.
+//
+// The pending confirmation authorizes the environment it was planned for and
+// nothing else: confirming it into another environment would dispatch there
+// with no plan comment, no disclosure, and no ordering gate for that
+// environment.
+//
+// A confirmation also consents only to a plan its author could have seen, so
+// it never confirms a plan pinned after the comment was written, as
+// rollback-confirm does (rollbackPlanPostdatesConfirmation). A durable
+// delivery can run long after its comment: when the post of a disclosure this
+// command made failed, another apply can post the same disclosure, pin its
+// plan and record its consent before the re-drive, and without this check the
+// old comment would run that plan, discarding a copy or running direct
+// changes nobody confirmed after the warning appeared.
+func (h *Handler) refuseConfirmationOfAnotherPlan(cmd applyAdmission, schemaResult *ghclient.SchemaRequestResult, plan *storage.Plan) (refused, retry bool, err error) {
+	attrs := []any{"repo", cmd.repo, "pr", cmd.pr, "database", schemaResult.Database, "database_type", schemaResult.Type,
+		"environment", cmd.environment, "pending_plan_id", plan.PlanIdentifier, "requested_by", cmd.requestedBy}
+	if confirmationPlanTargetsOtherEnvironment(plan, cmd.environment) {
+		h.logger.Warn("apply-confirm rejected: pending confirmation was planned for another environment",
+			append(attrs, "plan_environment", plan.Environment)...)
+		h.postComment(cmd.repo, cmd.pr, cmd.installationID, templates.RenderConfirmationPlanForOtherEnvironment(templates.ConfirmationRefusalData{
+			RequestedBy:          cmd.requestedBy,
+			Database:             cmd.database,
+			PlanEnvironment:      plan.Environment,
+			RequestedEnvironment: cmd.environment,
+			Options:              applyCommandOptionsOf(cmd.result),
+		}))
+		return true, false, nil
+	}
+	if !rollbackPlanPostdatesConfirmation(plan, cmd.result.RequestedAt) {
+		return false, false, nil
+	}
+	h.logger.Warn("apply-confirm refused: the pending plan was created after the confirmation was written; nothing ran and the pending confirmation is kept",
+		append(attrs, "plan_created_at", plan.CreatedAt, "command_requested_at", cmd.result.RequestedAt, "delivery_id", cmd.result.DeliveryID)...)
+	retry, err = h.postTerminalAnswer(cmd.repo, cmd.pr, cmd.installationID, cmd.result, h.commandErrorBody(action.ApplyConfirm, cmd.environment, cmd.requestedBy,
+		fmt.Sprintf(msgApplyConfirmPredatesPlan, ui.CodeSpan(cmd.environment),
+			ui.CodeSpan(templates.TenantCommand("schemabot "+action.ApplyConfirm, cmd.environment, h.deploymentTenant())))))
+	return true, retry, err
 }
 
 // disclosureDescribesThisApply returns the consent recorded on the pending

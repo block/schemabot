@@ -45,6 +45,11 @@ type refusedRedrive struct {
 	events storage.WebhookEventStore
 	core   issueCommentCommandCore
 	first  *storage.WebhookEvent
+	// requestedAt is when the command's comment was written. Every attempt at
+	// the delivery carries the same time, and the comment is written after the
+	// plan it confirms. Storage rounds a plan's time to the nearest second, and
+	// apply-confirm refuses a plan stored in its own comment's second or later.
+	requestedAt time.Time
 	// mux serves GitHub routes a test adds beyond the plan's.
 	mux *http.ServeMux
 }
@@ -103,7 +108,7 @@ func (r *refusedRedrive) attempt(t *testing.T, command string, claimed *storage.
 	return r.h.runDurableCommandCore(t.Context(), r.core, durableCommand{
 		repo: "octocat/hello-world", pr: 1, installationID: 12345, requestedBy: "testuser",
 		result: CommandResult{Action: command, Environment: "production", CommentID: 42,
-			DeliveryID: claimed.DeliveryID, Delivery: claimed, RequestedAt: time.Now(), SuppressRetryComments: true},
+			DeliveryID: claimed.DeliveryID, Delivery: claimed, RequestedAt: r.requestedAt, SuppressRetryComments: true},
 	})
 }
 
@@ -111,6 +116,7 @@ func (r *refusedRedrive) attempt(t *testing.T, command string, claimed *storage.
 // unposted and start no apply.
 func (r *refusedRedrive) refuseFirst(t *testing.T, command, dbName string) {
 	t.Helper()
+	r.requestedAt = time.Now().Add(2 * time.Second)
 	r.first = r.claim(t)
 	retry, err := r.attempt(t, command, r.first)
 	require.ErrorIs(t, err, errAnswerNotPosted)
