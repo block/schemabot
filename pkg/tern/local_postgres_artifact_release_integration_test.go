@@ -3,6 +3,7 @@
 package tern
 
 import (
+	"context"
 	"database/sql"
 	"log/slog"
 	"slices"
@@ -380,7 +381,79 @@ func TestLocalClientPostgresLeavesTheHelperOfAnExpiredApplyALaterApplyWasPlanned
 	require.NoError(t, err)
 	assert.Equal(t, 1, countLogMessagesContaining(logs,
 		`What the failed schema change left on the target was not reclaimed because `+later.ApplyId+` was created on the same target`),
-		"the apply log says the release left the helper and why")
+		"the apply log names the later apply, whether or not it still holds the target")
+	assert.Zero(t, countLogMessagesContaining(logs, `another schema change is running against the same target`),
+		"the check before the hold names the later apply, so the log does not fall back to the hold's refusal")
+}
+
+// laterApplyAfterFirstCheckStorage serves laterApplyAfterFirstCheckApplies as
+// the apply store.
+type laterApplyAfterFirstCheckStorage struct {
+	storage.Storage
+	applies *laterApplyAfterFirstCheckApplies
+}
+
+func (s *laterApplyAfterFirstCheckStorage) Applies() storage.ApplyStore { return s.applies }
+
+// laterApplyAfterFirstCheckApplies delegates to the real apply store. After
+// the first check for a later apply, it runs afterFirstCheck once.
+type laterApplyAfterFirstCheckApplies struct {
+	storage.ApplyStore
+	afterFirstCheck func(ctx context.Context)
+}
+
+func (s *laterApplyAfterFirstCheckApplies) GetNextOnDeployment(ctx context.Context, apply *storage.Apply, deployment string) (*storage.Apply, error) {
+	next, err := s.ApplyStore.GetNextOnDeployment(ctx, apply, deployment)
+	if hook := s.afterFirstCheck; hook != nil {
+		s.afterFirstCheck = nil
+		hook(ctx)
+	}
+	return next, err
+}
+
+// The same expired apply, with no later apply when the release first checks.
+// A later apply is created on the same target after that check and ends before
+// the release takes the hold, so the hold is free. The check under the hold
+// finds the later apply, leaves the helper it was planned against, and names
+// it in the apply log.
+func TestLocalClientPostgresChecksForALaterApplyAgainUnderTheHold(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	rig := expireSetNotNullAtTheHelperValidation(t, "expired_release_later_under_hold")
+	owed := owedRelease(t, rig)
+	var laterID string
+	applies := &laterApplyAfterFirstCheckApplies{ApplyStore: rig.stor.Applies(), afterFirstCheck: func(ctx context.Context) {
+		expired, err := rig.stor.Applies().Get(ctx, rig.apply.ID)
+		require.NoError(t, err)
+		later := *expired
+		later.ID = 0
+		later.ApplyIdentifier = "apply-later-" + rig.database
+		later.State = state.Apply.Completed
+		_, err = rig.stor.Applies().Create(ctx, &later)
+		require.NoError(t, err)
+		laterID = later.ApplyIdentifier
+	}}
+	client, err := NewLocalClient(LocalConfig{Database: rig.database, Type: storage.DatabaseTypePostgres, TargetDSN: rig.targetDSN,
+		SchemaOverrides: map[string]string{"logical": "public"}}, &laterApplyAfterFirstCheckStorage{Storage: rig.stor, applies: applies}, slog.Default())
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(client) })
+
+	claimed, err := rig.stor.ArtifactReleases().ClaimOwed(t.Context(), rig.apply.ID, owed.ApplyOperationID, time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	require.NoError(t, client.RetryArtifactRelease(t.Context(), claimed))
+
+	require.NotEmpty(t, laterID, "the release checked for a later apply before the hold")
+	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the release leaves what the later apply may expect")
+	release := onlyRelease(t, rig.stor, rig.apply.ID)
+	assert.Equal(t, storage.ArtifactReleaseAbandoned, release.Status)
+	assert.Contains(t, release.LastError, laterID)
+	logs, err := rig.stor.ApplyLogs().GetByApply(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
+		`What the failed schema change left on the target was not reclaimed because `+laterID+` was created on the same target`))
 }
 
 // The same expired apply, released through a client bound to another
