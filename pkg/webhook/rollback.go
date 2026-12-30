@@ -1131,7 +1131,9 @@ func isRollbackConfirmRejection(err error) bool {
 //     recorded on the delivery first (postRecordedAnswer) and the re-drive
 //     posts the recorded answer without running the command. The refusal of
 //     a check claim for the stored rollback apply is recorded too, since the
-//     apply can finish and its lock be released before the re-drive. The
+//     apply can finish and its lock be released before the re-drive. So is the
+//     nothing-left-to-roll-back answer, which follows a lock release that a
+//     re-drive must not repeat. The
 //     plan-predates-confirmation, unsafe-changes and --defer-cutover answers
 //     depend only on the pinned plan, and the already-confirmed answer on the
 //     apply that plan produced, so the re-drive runs the command again and
@@ -1330,9 +1332,11 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 				"database_type", dbType, "environment", environment,
 				"lock_owner", lockOwner, "pending_plan_id", existingLock.PendingPlanID)
 		}
-		h.postComment(repo, pr, installationID,
+		// The lock is released, so a re-drive would find no pinned rollback and
+		// answer that none is pending. The answer is recorded and a re-drive
+		// posts it as it is, without touching the lock again (AV-7).
+		return h.postRecordedAnswer(ctx, repo, pr, installationID, result,
 			templates.RenderRollbackAlreadyRolledBack(database, environment))
-		return false, nil
 	}
 
 	// A rollback runs its unsafe changes only with --allow-unsafe, like an
