@@ -77,12 +77,11 @@ func (h *Handler) fetchPRForReadyGate(ctx context.Context, client *ghclient.Inst
 
 // refusePRNotReadyToApply answers an apply from a PR that GitHub reports closed
 // or draft: it logs the refusal, posts the matching comment, and returns true.
-// It reads only the snapshot it is given, so the apply path can hold the final
-// PR read it takes after re-planning to the same rule as the command gate
-// (AZ-15): a PR closed or turned back to a draft while the re-plan ran must
-// not start the apply. The post is best effort, for a caller that has no
-// durable delivery to keep retryable; answerPRNotReadyToApply is the
-// retryable form.
+// The post is best effort, so a refusal GitHub fails to take is lost even on a
+// durable delivery. Its one caller is enforcePRReadyToApply, for an apply that
+// found the PR closed after planning (stopApplyOnClosedPR).
+// answerPRNotReadyToApply is the form that records the refusal and stays
+// retryable.
 func (h *Handler) refusePRNotReadyToApply(repo string, pr int, installationID int64, prInfo *ghclient.PullRequestInfo, commandName, environment, requestedBy string) bool {
 	body, notReady := prNotReadyToApplyAnswer(prInfo, environment, requestedBy)
 	if notReady == api.PRReady {
@@ -145,9 +144,10 @@ func (h *Handler) logPRNotReadyToApply(cmd applyGateCommand, notReady api.PRNotR
 // refused and answered the command. result.SuppressRetryComments silences the
 // verification-failure comments on durable attempts; refusals always comment
 // because they are the command's answer. A refusal that a durable attempt could
-// not post, and a later attempt may, is blocked with an error wrapping
-// errAnswerNotPosted, so a caller that sees an error returns it as retryable
-// whatever blocked says (AV-7).
+// not post, and a later attempt may, returns an error wrapping
+// errAnswerNotPosted. blocked is then true for the ready and fork refusals and
+// false for the actor refusal, so a caller that sees an error returns it as
+// retryable whatever blocked says (AV-7).
 func (h *Handler) enforcePRMayApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, database, dbType, requestedBy string, result CommandResult) (blocked bool, err error) {
 	cmd := applyGateCommand{repo: repo, pr: pr, installationID: installationID, name: commandName, environment: environment, database: database, requestedBy: requestedBy}
 	prInfo, err := h.fetchPRForReadyGate(ctx, client, cmd, result.SuppressRetryComments)

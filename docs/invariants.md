@@ -339,14 +339,17 @@ withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsum
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
 `ApplyStore.GetByLockAndPendingPlan`). A refusal that depends on state that can change, such as
 an environment-order block, an actor authorization refusal, the refusal of an apply from a draft,
-closed or fork pull request, a control command the service declined or a schema change
-reconciliation refusal, is recorded on its row before it is posted (`postRecordedAnswer`,
-`pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
+closed or fork pull request when the command is admitted, a control command the service declined
+or a schema change reconciliation refusal, is recorded on its row before it is posted
+(`postRecordedAnswer`, `pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
 `enforcePRCommandActorAuthorization`, `answerPRNotReadyToApply` and `answerForkPRApply` in
 `pkg/webhook/apply_gating.go`, `handleNoManagedSchemaChangesForCommand` and the control command
 answers), and a retry posts the recorded answer instead of running the command again
-(`runDurableCommandCore`,
-`pkg/webhook/issue_comment.go`).
+(`runDurableCommandCore`, `pkg/webhook/issue_comment.go`). Apply-confirm's refusal of a draft or
+closed pull request after its re-plan is recorded the same way (`applyAnswerer`,
+`pkg/webhook/apply_execute.go`). Two refusals are still posted best effort: the automatic apply's
+refusal after its re-plan, and the refusal of an apply that found its pull request closed after
+planning (`stopApplyOnClosedPR`, `pkg/webhook/apply_handlers.go`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
 
@@ -3106,8 +3109,8 @@ pull request closed without merging and unlock. *Enforced:* `NotReadyToApply` in
 `pkg/api/pr_admission.go`, which `enforcePRMayApply` in `pkg/webhook/apply_gating.go` checks before
 the apply and apply-confirm commands plan, from the admission both share (`admitApplyCommand` in
 `pkg/webhook/apply_admission.go`), and which
-`refusePRNotReadyToApply` checks on the final PR read in `pkg/webhook/apply_execute.go` after the
-re-plan.
+`executeApply` in `pkg/webhook/apply_execute.go` checks through `prNotReadyToApplyAnswer` on the
+final PR read after the re-plan.
 
 ### AZ-16: A pull request is planned on its own or applied only when its author is trusted
 
