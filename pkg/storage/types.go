@@ -4027,6 +4027,15 @@ type PlanComment struct {
 	// showed no notice.
 	BaseSchemaNotice bool
 
+	// PostingAt is the newest PostingAt of the plans the comment renders, as
+	// stamped before it posted. Those stamps are written one at a time per
+	// scope, so PostingAt orders the comments of one scope as they began
+	// posting, which their row IDs do not: a row is inserted when its GitHub
+	// request returns, and two requests can return in either order. Nil on a
+	// row an older SchemaBot recorded, or for a comment that renders no stored
+	// plan; such rows are ordered by ID.
+	PostingAt *time.Time
+
 	// MinimizedAt is set only after the GitHub minimize call succeeded. Nil
 	// means the comment was not minimized — including after a failed
 	// minimize, so the next supersede retries it.

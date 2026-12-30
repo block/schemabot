@@ -101,6 +101,7 @@ func TestPlanComments(t *testing.T, h Harness) {
 		assert.Equal(t, int64(100), comments[0].GitHubCommentID)
 		assert.Equal(t, "IC_node100", comments[0].GitHubNodeID)
 		assert.Nil(t, comments[0].MinimizedAt)
+		assert.Nil(t, comments[0].PostingAt, "a comment recorded without a posting stamp has none")
 		assert.NotZero(t, comments[0].CreatedAt)
 		assert.NotZero(t, comments[0].UpdatedAt)
 
@@ -166,6 +167,34 @@ func TestPlanComments(t *testing.T, h Harness) {
 		assert.False(t, comments[0].BaseSchemaNotice)
 		assert.Equal(t, withNotice.ID, comments[1].ID)
 		assert.True(t, comments[1].BaseSchemaNotice)
+	})
+
+	t.Run("PostingAt_RoundTripsToTheMicrosecond", func(t *testing.T) {
+		ctx := t.Context()
+		store := h.NewStorage(t)
+
+		// Two comments of one scope can begin posting microseconds apart, and
+		// the sweep orders them by these stamps, so the stored stamp keeps
+		// the microseconds the plan stamp carries.
+		postingAt := time.Date(2026, 12, 27, 10, 0, 0, 123456000, time.UTC)
+		stamped := &storage.PlanComment{
+			Repository:       "org/repo",
+			PullRequest:      42,
+			DatabaseName:     "orders",
+			DatabaseType:     "mysql",
+			EnvironmentScope: "staging",
+			HeadSHA:          "sha1",
+			GitHubCommentID:  100,
+			GitHubNodeID:     "IC_node100",
+			PostingAt:        &postingAt,
+		}
+		require.NoError(t, store.PlanComments().Insert(ctx, stamped))
+
+		comments, err := store.PlanComments().ListUnretiredForSlot(ctx, "org/repo", 42, "orders", "mysql")
+		require.NoError(t, err)
+		require.Len(t, comments, 1)
+		require.NotNil(t, comments[0].PostingAt)
+		assert.WithinDuration(t, postingAt, *comments[0].PostingAt, 500*time.Nanosecond, "the stored stamp keeps its microseconds")
 	})
 
 	t.Run("ListUnretiredForRepoPR", func(t *testing.T) {
