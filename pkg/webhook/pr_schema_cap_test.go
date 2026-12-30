@@ -41,6 +41,11 @@ type schemaCapTestFixture struct {
 	fileReads  atomic.Int64
 	// comments holds the bodies of the first PR comments posted.
 	comments chan string
+	// failPosts is how many of the next comment posts GitHub refuses with a
+	// 503, and posts counts every post, refused or not.
+	failPosts, posts atomic.Int32
+	// state is the state GitHub reports for the PR, "open" unless set.
+	state atomic.Value
 }
 
 type schemaCapTestStore struct {
@@ -81,6 +86,7 @@ func newSchemaCapTestFixture(t *testing.T, configs, local int, policy api.PRSche
 	f := &schemaCapTestFixture{Handler: h, client: client, mux: mux, settings: settings, plans: plans, comments: make(chan string, 8)}
 	f.head.Store("head")
 	f.base.Store("main")
+	f.state.Store("open")
 	f.defaultTip.Store("base")
 	h.transientPlanRetryDelay = time.Millisecond
 	drainWebhookWorkOnCleanup(t, h)
@@ -97,8 +103,8 @@ func newSchemaCapTestFixture(t *testing.T, configs, local int, policy api.PRSche
 		if f.labels.Load() {
 			labels = fmt.Sprintf(`[{"name":%q}]`, schemaCapTestLabel)
 		}
-		_, _ = fmt.Fprintf(w, `{"state":"open","user":{"login":"author"},"author_association":"MEMBER","head":{"sha":%q},"base":{"ref":%q,"sha":"base","repo":{"default_branch":"main"}},"labels":%s}`,
-			f.head.Load(), f.base.Load(), labels)
+		_, _ = fmt.Fprintf(w, `{"state":%q,"user":{"login":"author"},"author_association":"MEMBER","head":{"sha":%q},"base":{"ref":%q,"sha":"base","repo":{"default_branch":"main"}},"labels":%s}`,
+			f.state.Load(), f.head.Load(), f.base.Load(), labels)
 	})
 	mux.HandleFunc("GET "+repoPath+"/pulls/1/files", func(w http.ResponseWriter, _ *http.Request) {
 		f.fileReads.Add(1)
@@ -142,6 +148,12 @@ func newSchemaCapTestFixture(t *testing.T, configs, local int, policy api.PRSche
 			Body string `json:"body"`
 		}
 		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		f.posts.Add(1)
+		if f.failPosts.Load() > 0 {
+			f.failPosts.Add(-1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		select {
 		case f.comments <- body.Body:
 		default:

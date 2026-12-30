@@ -39,7 +39,8 @@ func (h *Handler) admitApplyCommand(ctx context.Context, client *ghclient.Instal
 
 	prSchema, err := h.admitPRSchemaCommand(ctx, client, a.repo, a.pr, prPlanDiscoveryKey{})
 	if isPRSchemaRefusal(err) {
-		return ctx, nil, false, nil
+		retry, answerErr := h.answerApplyPRSchemaRefusal(ctx, a, prSchema, err)
+		return ctx, nil, retry, answerErr
 	} else if err != nil {
 		h.postApplyCommandError(a, applyAdmissionFailedMessage(err))
 		return ctx, nil, true, fmt.Errorf("verify PR database limit for %s#%d: %w", a.repo, a.pr, err)
