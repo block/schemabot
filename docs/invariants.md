@@ -340,16 +340,17 @@ withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsum
 `ApplyStore.GetByLockAndPendingPlan`). A refusal that depends on state that can change, such as
 an environment-order block, an actor authorization refusal, the refusal of an apply from a draft,
 closed or fork pull request when the command is admitted, a control command the service declined
-or a schema change reconciliation refusal, is recorded on its row before it is posted
-(`postRecordedAnswer`, `pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
+or a schema change reconciliation refusal, is recorded on its row before it is posted, even when
+the command's run was cancelled or ran out of time (`postRecordedAnswer`,
+`pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
 `enforcePRCommandActorAuthorization`, `answerPRNotReadyToApply` and `answerForkPRApply` in
-`pkg/webhook/apply_gating.go`, `handleNoManagedSchemaChangesForCommand` and the control command
-answers), and a retry posts the recorded answer instead of running the command again
-(`runDurableCommandCore`, `pkg/webhook/issue_comment.go`). Apply-confirm's refusal of a draft or
-closed pull request after its re-plan is recorded the same way (`applyAnswerer`,
-`pkg/webhook/apply_execute.go`). Two refusals are still posted best effort: the automatic apply's
-refusal after its re-plan, and the refusal of an apply that found its pull request closed after
-planning (`stopApplyOnClosedPR`, `pkg/webhook/apply_handlers.go`).
+`pkg/webhook/apply_gating.go`, `handleNoManagedSchemaChangesForCommand`, the control command
+answers, and the apply-confirm answers `applyAnswerer` gives in `pkg/webhook/apply_execute.go`,
+the rollout refusals, the unsafe-change block and the refusal of a draft or closed pull request
+after its re-plan included), and a retry posts the recorded answer instead of running the command
+again (`runDurableCommandCore`, `pkg/webhook/issue_comment.go`). Two refusals are still posted best
+effort: the automatic apply's refusal after its re-plan, and the refusal of an apply that found
+its pull request closed after planning (`stopApplyOnClosedPR`, `pkg/webhook/apply_handlers.go`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
 

@@ -288,9 +288,9 @@ func (h *Handler) executeApply(
 	}
 
 	primaryTargetConverged := !planResp.HasChanges()
-	refuseRollout := func(reason string) {
+	refuseRollout := func(reason string) (bool, error) {
 		h.restoreApplyLock(ctx, pin, reason)
-		h.refusePendingRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged)
+		return h.refusePendingRollout(ctx, client, answers, schemaResult, planResp, rollout, primaryTargetConverged)
 	}
 	decision := rolloutDecision(rollout, rolloutPreview, planResp)
 	runsMemberWork := decision == api.RolloutRunsEveryTarget
@@ -329,7 +329,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", refusal.String())
 			h.restoreApplyLock(ctx, pin, "the other targets' work cannot run from this apply")
-			h.refuseRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged, memberWorkRefusalMessage(refusal))
+			retry, answerErr = h.refuseRollout(ctx, client, answers, schemaResult, planResp, rollout, primaryTargetConverged, memberWorkRefusalMessage(refusal))
 			return
 		}
 		// A primary plan the engine now blocks cannot run from any
@@ -383,7 +383,7 @@ func (h *Handler) executeApply(
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "reason", reason)
 			h.restoreApplyLock(ctx, pin, reason)
-			h.refuseRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, actionName, rollout, primaryTargetConverged, unconfirmedWorkMessage(rollout.work, reason))
+			retry, answerErr = h.refuseRollout(ctx, client, answers, schemaResult, planResp, rollout, primaryTargetConverged, unconfirmedWorkMessage(rollout.work, reason))
 			return
 		}
 		confirmedMemberWork = true
@@ -391,10 +391,14 @@ func (h *Handler) executeApply(
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 			"action", actionName, "plan_id", planResp.PlanID, "primary_target_converged", primaryTargetConverged, "pending_targets", rollout.work.names)
 	case api.RolloutBlocked:
-		refuseRollout("the rollout round could not confirm every target's plan")
+		// A target that could not be planned is blocked too, and a cancelled
+		// run fails that plan read.
+		retry, answerErr = answers.readFailed("rollout round", nil, func() (bool, error) {
+			return refuseRollout("the rollout round could not confirm every target's plan")
+		})
 		return
 	case api.RolloutPending:
-		refuseRollout("the rest of the rollout is not at the desired schema")
+		retry, answerErr = refuseRollout("the rest of the rollout is not at the desired schema")
 		return
 	case api.RolloutUpToDate:
 		lockReleased, _ := h.restoreApplyLock(ctx, pin, "no changes to apply")
@@ -417,10 +421,12 @@ func (h *Handler) executeApply(
 		if storedPlan == nil {
 			difference, changedTables, coverErr := h.service.ConfirmationCoversPrimaryTarget(ctx, confirm, rollout.work.members > 1)
 			if coverErr != nil {
-				h.logger.Error("apply-confirm rejected: could not load the confirmed plan, its round, or the re-plan to compare the primary target's work; the pending confirmation is preserved",
-					"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
-					"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "error", coverErr)
-				retry, answerErr = answers.commandError("SchemaBot could not verify the plan this confirmation covers, so nothing was applied. Retry the command, and see server logs if it persists.")
+				retry, answerErr = answers.readFailed("confirmed primary target read", coverErr, func() (bool, error) {
+					h.logger.Error("apply-confirm rejected: could not load the confirmed plan, its round, or the re-plan to compare the primary target's work; the pending confirmation is preserved",
+						"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
+						"pending_plan_id", expectedPendingPlanID, "plan_id", planResp.PlanID, "error", coverErr)
+					return answers.commandError("SchemaBot could not verify the plan this confirmation covers, so nothing was applied. Retry the command, and see server logs if it persists.")
+				})
 				return
 			}
 			if difference != api.WorkUnchanged {
@@ -636,7 +642,8 @@ func (h *Handler) executeApply(
 
 	// Block unsafe changes on confirm (re-plan may have detected new unsafe
 	// changes), on every target the apply runs.
-	if blocked := h.blockUnsafeWithoutOptIn(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, runsMemberWork, rolloutPreview); blocked {
+	if blocked, blockRetry, blockErr := h.blockUnsafeWithoutOptIn(ctx, client, answers, schemaResult, planResp, result, runsMemberWork, rolloutPreview); blocked {
+		retry, answerErr = blockRetry, blockErr
 		return
 	}
 
@@ -965,22 +972,26 @@ func targetPlanDriftEntries(was, is *storage.Plan, name string) []string {
 // pending confirmation for a retry. An automatic apply leaves the lock as it
 // found it, as its other failures past the hand-off do: the operator's
 // recovery is re-issuing the command. It returns the disposition of the answer.
+// A read the command's cancelled run failed is not answered (see
+// applyAnswerer.readFailed).
 func (h *Handler) rejectUnverifiedMemberWork(
 	ctx context.Context, answers applyAnswerer, pin applyLockPin, planID string,
 	what string, err error, unverified string,
 ) (retry bool, answerErr error) {
-	automatic := !answers.rerun
-	attrs := []any{"repo", answers.repo, "pr", answers.pr, "database", pin.database, "database_type", pin.dbType,
-		"environment", answers.environment, "plan_id", planID, "error", err}
-	if automatic {
-		h.logger.Error("automatic apply rejected: "+what+"; leaving the lock as the command found it",
-			append(attrs, "posted_plan_id", pin.planID)...)
-		h.restoreApplyLock(ctx, pin, what)
-	} else {
-		h.logger.Error("apply-confirm rejected: "+what+"; the pending confirmation is preserved",
-			append(attrs, "pending_plan_id", pin.planID)...)
-	}
-	return answers.commandError(unverifiedMemberWorkMessage(unverified, answers.environment, automatic))
+	return answers.readFailed(what, err, func() (bool, error) {
+		automatic := !answers.rerun
+		attrs := []any{"repo", answers.repo, "pr", answers.pr, "database", pin.database, "database_type", pin.dbType,
+			"environment", answers.environment, "plan_id", planID, "error", err}
+		if automatic {
+			h.logger.Error("automatic apply rejected: "+what+"; leaving the lock as the command found it",
+				append(attrs, "posted_plan_id", pin.planID)...)
+			h.restoreApplyLock(ctx, pin, what)
+		} else {
+			h.logger.Error("apply-confirm rejected: "+what+"; the pending confirmation is preserved",
+				append(attrs, "pending_plan_id", pin.planID)...)
+		}
+		return answers.commandError(unverifiedMemberWorkMessage(unverified, answers.environment, automatic))
+	})
 }
 
 // rejectBlockedChanges rejects an apply whose re-plan the engine blocks and
@@ -1033,6 +1044,24 @@ type applyAnswerer struct {
 	environment    string
 	requestedBy    string
 	rerun          bool
+}
+
+// readFailed gives answer for a read that failed, unless the command's run was
+// cancelled, by shutdown or lease loss. A cancelled run fails the read itself,
+// so the answer would say SchemaBot could not verify something nothing was
+// wrong with, and the answer is recorded, so the re-drive would only post it
+// again and the apply would never run. On a cancelled run readFailed answers
+// nothing, leaves the lock as it is and keeps the delivery retryable, so the
+// re-drive runs the command against reads that complete.
+func (a applyAnswerer) readFailed(site string, readErr error, answer func() (bool, error)) (retry bool, err error) {
+	run, cancelled := runCancelled(a.ctx)
+	if !cancelled {
+		return answer()
+	}
+	a.h.logger.Warn("apply stopped because the command's run was cancelled during a read; posting no answer, because the durable driver re-drives the command",
+		"repo", a.repo, "pr", a.pr, "environment", a.environment, "command", a.command, "delivery_id", a.result.DeliveryID,
+		"site", site, "cause", context.Cause(run), "error", readErr)
+	return true, fmt.Errorf("%s %s#%d environment %s: run cancelled during %s: %w", a.command, a.repo, a.pr, a.environment, site, context.Cause(run))
 }
 
 // commandError answers with a command-failure comment carrying detail.

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
@@ -43,6 +44,25 @@ type executeApplyAnswerStorage struct {
 func (s *executeApplyAnswerStorage) Locks() storage.LockStore { return s.locks }
 
 func (s *executeApplyAnswerStorage) WebhookEvents() storage.WebhookEventStore { return s.events }
+
+// Tasks finds no other pull request owning a table, and Freezes finds no
+// freeze, so an unsafe-changes refusal attributes its changes to nobody and
+// names no freeze.
+func (s *executeApplyAnswerStorage) Tasks() storage.TaskStore { return noTableOwnerTasks{} }
+
+func (s *executeApplyAnswerStorage) Freezes() storage.FreezeStore { return noFreezes{} }
+
+type noTableOwnerTasks struct{ storage.TaskStore }
+
+func (noTableOwnerTasks) FindTableOwners(context.Context, storage.TableRef) ([]storage.TableOwner, error) {
+	return nil, nil
+}
+
+type noFreezes struct{ storage.FreezeStore }
+
+func (noFreezes) List(context.Context, string, int) (*storage.FreezeListing, error) {
+	return &storage.FreezeListing{}, nil
+}
 
 // executeApplyAnswerSites are answers executeApply gives before it calls the
 // schema change engine. Each site prepares the fake GitHub server and the
@@ -205,6 +225,35 @@ func TestExecuteApplyRejectHelpersRecordTheirAnswer(t *testing.T) {
 			},
 			comment: "the plans this apply covers",
 		},
+		"a rollout whose other targets' work the apply cannot run": {
+			reject: func(run *executeApplyAnswerRun, answers applyAnswerer) (bool, error) {
+				schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "mysql", SchemaPath: "orders", HeadSHA: "abc123"}
+				return run.h.refuseRollout(t.Context(), run.client, answers, schema, &apitypes.PlanResponse{PlanID: "plan-after-retry"},
+					reviewDriftOutcome{}, false, "the confirmation does not cover the work the rollout would run")
+			},
+			comment: "the confirmation does not cover the work the rollout would run",
+		},
+		"a rollout with work pending that no plan covers": {
+			reject: func(run *executeApplyAnswerRun, answers applyAnswerer) (bool, error) {
+				schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "mysql", SchemaPath: "orders", HeadSHA: "abc123"}
+				return run.h.refusePendingRollout(t.Context(), run.client, answers, schema, &apitypes.PlanResponse{PlanID: "plan-after-retry"},
+					reviewDriftOutcome{}, false)
+			},
+			comment: "so nothing was applied",
+		},
+		"unsafe changes without --allow-unsafe": {
+			reject: func(run *executeApplyAnswerRun, answers applyAnswerer) (bool, error) {
+				schema := &ghclient.SchemaRequestResult{Database: "orders", Type: "mysql", SchemaPath: "orders", HeadSHA: "abc123"}
+				plan := &apitypes.PlanResponse{PlanID: "plan-after-retry", Changes: []*apitypes.SchemaChangeResponse{{
+					Namespace: "orders", TableChanges: []*apitypes.TableChangeResponse{{TableName: "users", ChangeType: "alter",
+						DDL: "ALTER TABLE `users` MODIFY `email` varchar(64)", IsUnsafe: true, UnsafeReason: "narrows a column"}},
+				}}}
+				blocked, retry, err := run.h.blockUnsafeWithoutOptIn(t.Context(), run.client, answers, schema, plan, answers.result, false, nil)
+				assert.True(t, blocked)
+				return retry, err
+			},
+			comment: "narrows a column",
+		},
 	}
 	for name, helper := range helpers {
 		t.Run(name, func(t *testing.T) {
@@ -227,6 +276,108 @@ func TestExecuteApplyRejectHelpersRecordTheirAnswer(t *testing.T) {
 			assert.Equal(t, run.events.recorded[0], requireComment(t, run.comments, "re-driven refusal"))
 		})
 	}
+}
+
+// A run stopped part-way, by a cancel or by its deadline, still records the
+// answer it gives, so the re-drive posts that answer and never runs the
+// confirmation again. Without the record, a re-drive would run the
+// confirmation and could start the apply below a comment saying nothing was
+// applied.
+func TestApplyAnswerOfAStoppedRunIsStillRecorded(t *testing.T) {
+	stops := map[string]func(t *testing.T) context.Context{
+		"cancelled": func(t *testing.T) context.Context {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			return ctx
+		},
+		"past its deadline": func(t *testing.T) context.Context {
+			ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+			t.Cleanup(cancel)
+			return ctx
+		},
+	}
+	for name, stopped := range stops {
+		t.Run(name, func(t *testing.T) {
+			run := newExecuteApplyAnswerRun(t, "the PR cannot be read", 1, false)
+			answers := applyAnswerer{h: run.h, ctx: stopped(t), repo: "octocat/hello-world", pr: 1, installationID: 12345,
+				result: run.command(true), command: action.ApplyConfirm, environment: "staging", requestedBy: "hubot", rerun: true}
+
+			retry, err := answers.commandError("SchemaBot could not verify the plan this confirmation covers, so nothing was applied.")
+
+			require.ErrorIs(t, err, errAnswerNotPosted)
+			assert.True(t, retry)
+			require.Len(t, run.events.recorded, 1, "the answer is recorded although the run was stopped")
+
+			ran, retry, err := run.reDrive(t)
+
+			require.NoError(t, err)
+			assert.False(t, retry)
+			assert.False(t, ran, "the re-drive posts the recorded answer and never runs the confirmation again")
+			assert.Contains(t, requireComment(t, run.comments, "re-driven answer"), "nothing was applied")
+		})
+	}
+}
+
+// cancelledRun is a command run context whose run was cancelled, as shutdown
+// or lease loss cancels a durable driver's run.
+func cancelledRun(t *testing.T) context.Context {
+	t.Helper()
+	parent, cancel := context.WithCancel(t.Context())
+	ctx := withRunParent(parent)
+	cancel()
+	return ctx
+}
+
+// A read that fails because the command's run was cancelled is not answered.
+// Answering would record "SchemaBot could not verify ..." for a confirmation
+// nothing was wrong with, and the re-drive would only post that again, so the
+// apply would never run. The delivery stays retryable instead, and the
+// re-drive runs the confirmation against reads that complete.
+func TestApplyReadFailureOfACancelledRunIsLeftToTheReDrive(t *testing.T) {
+	pin := applyLockPin{repo: "octocat/hello-world", pr: 1, database: "orders", dbType: "mysql", environment: "staging",
+		planID: "plan_confirm123", found: &storage.Lock{PendingPlanID: "plan_confirm123"}}
+	run := newExecuteApplyAnswerRun(t, "the PR cannot be read", 0, false)
+	answers := applyAnswerer{h: run.h, ctx: cancelledRun(t), repo: "octocat/hello-world", pr: 1, installationID: 12345,
+		result: run.command(true), command: action.ApplyConfirm, environment: "staging", requestedBy: "hubot", rerun: true}
+
+	retry, err := run.h.rejectUnverifiedMemberWork(answers.ctx, answers, pin, "plan-after-retry",
+		"could not verify that the reviewed plans cover the other targets' work", context.Canceled,
+		"the plans this apply covers")
+
+	assert.True(t, retry, "the re-drive runs the confirmation again")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotErrorIs(t, err, errAnswerNotPosted)
+	assert.Empty(t, run.events.recorded, "nothing is recorded for the re-drive to repeat")
+	assert.Zero(t, run.posts.Load(), "nothing is posted")
+
+	ran, _, err := run.reDrive(t)
+
+	require.NoError(t, err)
+	assert.True(t, ran, "the re-drive runs the confirmation")
+}
+
+// A cancelled run whose answer was recorded and posted is done: the answer is
+// the command's end, so the delivery completes instead of being re-driven to
+// post the same comment again. A cancelled run with no recorded answer may
+// have stopped partway, so its delivery stays retryable.
+func TestCancelledRunWithAPostedRecordedAnswerCompletesTheDelivery(t *testing.T) {
+	run := newExecuteApplyAnswerRun(t, "the PR cannot be read", 0, false)
+	ctx := cancelledRun(t)
+	answers := applyAnswerer{h: run.h, ctx: ctx, repo: "octocat/hello-world", pr: 1, installationID: 12345,
+		result: run.command(true), command: action.ApplyConfirm, environment: "staging", requestedBy: "hubot", rerun: true}
+
+	coreRetry, coreErr := answers.commandError("The comment this confirmation acts on is out of date, so nothing was applied.")
+	require.NoError(t, coreErr)
+	retry, err := run.h.cancelledRunOutcome(ctx, run.delivery, action.ApplyConfirm, coreRetry)
+
+	require.NoError(t, err)
+	assert.False(t, retry, "the answer landed, so the delivery is done")
+	assert.Equal(t, int32(1), run.posts.Load(), "the answer is posted once")
+
+	retry, err = run.h.cancelledRunOutcome(ctx, &storage.WebhookEvent{DeliveryID: "delivery-2"}, action.ApplyConfirm, false)
+
+	assert.True(t, retry, "a cancelled run with no recorded answer is re-driven")
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // An apply-confirm that stops on an answer before it calls the schema change
