@@ -170,15 +170,19 @@ func renderRollbackUnsafeChangesBlocked(data PlanCommentData, budget *ddlBlockBu
 }
 
 // RenderRollbackConfirmNoLock renders a message when rollback-confirm is run
-// without a held lock. Tenant is the deployment's own tenant; when set, the
-// suggested command carries it so pasting the hint addresses this deployment.
+// without a pending rollback plan. The PR can still hold the database lock, as
+// after SchemaBot withdrew a rollback plan nobody was shown, so the message
+// without a database also says how to release it. Tenant is the deployment's
+// own tenant; when set, the suggested commands carry it so pasting the hint
+// addresses this deployment.
 func RenderRollbackConfirmNoLock(database, environment, tenant string) string {
 	rollbackCmd := TenantCommand("schemabot rollback <apply-id>", environment, tenant)
 	if database == "" {
 		return fmt.Sprintf("## 🔒 No Lock Found\n\n"+
 			"**Environment**: `%s`\n\n"+
-			"No rollback lock is held by this PR. Run `%s` first to generate a rollback plan.",
-			environment, rollbackCmd)
+			"No rollback plan is pending for this PR. Run `%s` first to generate a rollback plan.\n\n"+
+			"If this PR still holds a database lock it no longer needs, run `%s` to release it.",
+			environment, rollbackCmd, AppendTenantFlag("schemabot unlock", tenant))
 	}
 	return fmt.Sprintf("## 🔒 No Lock Found\n\n"+
 		"**Database**: `%s` | **Environment**: `%s`\n\n"+

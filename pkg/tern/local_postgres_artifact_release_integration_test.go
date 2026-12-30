@@ -3,6 +3,7 @@
 package tern
 
 import (
+	"context"
 	"database/sql"
 	"log/slog"
 	"slices"
@@ -245,22 +246,29 @@ func TestLocalClientPostgresRetriesTheHelperDropAFailedApplyLeft(t *testing.T) {
 
 // An apply making users.name NOT NULL failed retryably at the helper's
 // validation, and a retryable failure keeps the helper for the resume. The
-// retry budget then ran out, and the operator settled the apply failed in
-// storage without a drive: the validation is failed, the two steps after it
-// are cancelled. The release the operator runs afterward drops the helper, so
-// NULL writes land again, as they would after a drive failed the apply.
+// retry budget then ran out, and the operator's expiry settled the apply
+// failed in storage without a drive: the validation is failed, the two steps
+// after it are cancelled. The same transaction recorded the release the
+// expiry owes. The reaper claims that row and runs it, which drops the helper,
+// so NULL writes land again, as they would after a drive failed the apply.
 func TestLocalClientPostgresReleasesTheHelperOfAnExpiredApply(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
 
 	rig := expireSetNotNullAtTheHelperValidation(t, "expired_release")
+	owed := owedRelease(t, rig)
+	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the expiry itself does not touch the target")
 
-	require.NoError(t, rig.client.ReleaseExpiredOperationArtifacts(t.Context(), rig.apply, expiredOperationID(t, rig)))
+	claimed, err := rig.stor.ArtifactReleases().ClaimOwed(t.Context(), rig.apply.ID, owed.ApplyOperationID, time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, claimed, "the reaper claims the row the expiry owes without waiting for its grace")
+	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), claimed))
 
 	assert.Zero(t, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the release drops the helper the expired apply left")
-	_, err := rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
+	_, err = rig.targetDB.ExecContext(t.Context(), `INSERT INTO public.users VALUES (3, NULL)`)
 	require.NoError(t, err, "a NULL write lands again, as it did before the apply")
+	assert.Equal(t, storage.ArtifactReleaseCompleted, onlyRelease(t, rig.stor, rig.apply.ID).Status)
 	logs, err := rig.stor.ApplyLogs().GetByApply(t.Context(), rig.apply.ID)
 	require.NoError(t, err)
 	assert.Equal(t, 1, countLogMessagesContaining(logs,
@@ -268,15 +276,83 @@ func TestLocalClientPostgresReleasesTheHelperOfAnExpiredApply(t *testing.T) {
 		"the apply log names the constraint the release removed")
 }
 
+// The same expired apply, but the process that expired it stopped before it
+// released anything, so no release ran in that process. The row the expiry
+// recorded is all that is left of the release, and it is enough: once its grace
+// passes, the artifact release retry pass claims it and runs the same release,
+// which drops the helper.
+func TestLocalClientPostgresReleasesTheHelperOfAnExpiredApplyAfterTheExpiringProcessStopped(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	rig := expireSetNotNullAtTheHelperValidation(t, "expired_release_crash")
+	owed := owedRelease(t, rig)
+	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "nothing ran after the expiry, so the helper is still on the table")
+	assert.True(t, owed.NextAttemptAt.After(time.Now()), "the retry pass leaves the row alone for its grace, so the expiring process can run it first")
+
+	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), rig.claim(t)))
+
+	assert.Zero(t, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the retry pass drops the helper the stopped process never released")
+	assert.Equal(t, storage.ArtifactReleaseCompleted, onlyRelease(t, rig.stor, rig.apply.ID).Status)
+}
+
+// The same expired apply, but an open transaction reads the table while the
+// first release runs, so the drop cannot get the lock it needs and the helper
+// stays. The release reached the table and named the helper, so it records
+// the helper and counts the attempt, as every release does. The retry then
+// drops the helper once the transaction ends.
+func TestLocalClientPostgresRecordsTheHelperAnExpiredApplysReleaseCouldNotDrop(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	rig := expireSetNotNullAtTheHelperValidation(t, "expired_release_blocked")
+	owed := owedRelease(t, rig)
+	reader, err := rig.targetDB.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reader.Rollback() })
+	_, err = reader.ExecContext(t.Context(), `SELECT count(*) FROM public.users`)
+	require.NoError(t, err)
+
+	claimed, err := rig.stor.ArtifactReleases().ClaimOwed(t.Context(), rig.apply.ID, owed.ApplyOperationID, time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), claimed))
+
+	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the helper stays while the reader holds the table")
+	release := pendingRelease(t, rig.stor, rig.apply.ID)
+	assert.Equal(t, storage.ArtifactReleaseOutcomeFailed, release.Outcome,
+		"once inspected, the row is the failed apply's release, which every instance retries")
+	assert.Equal(t, 1, release.Attempts, "the inspection counts as the first attempt, so the row is no longer owed")
+	assert.False(t, release.AwaitsFirstInspection())
+	require.Len(t, release.Remaining, 1)
+	assert.Equal(t, releaseRetryHelper, release.Remaining[0].Name)
+	assert.Equal(t, "public.users", release.Remaining[0].Table)
+	logs, err := rig.stor.ApplyLogs().GetByApply(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
+		`SchemaBot retries dropping users_name_not_null_check on public.users until the drop succeeds, starting in 1m0s`),
+		"the apply log says SchemaBot retries the drop")
+
+	require.NoError(t, reader.Rollback())
+	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), rig.claim(t)))
+
+	assert.Zero(t, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the retry drops the helper once the reader ends")
+	assert.Equal(t, storage.ArtifactReleaseCompleted, onlyRelease(t, rig.stor, rig.apply.ID).Status)
+}
+
 // The same expired apply, but another apply was created on the target after
 // the settlement freed it. That apply was planned against the table with the
-// helper on it, so the release leaves the helper and the apply log says why.
+// helper on it, so the release leaves the helper, records itself abandoned,
+// and the apply log says why.
 func TestLocalClientPostgresLeavesTheHelperOfAnExpiredApplyALaterApplyWasPlannedAgainst(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
 
 	rig := expireSetNotNullAtTheHelperValidation(t, "expired_release_later")
+	owed := owedRelease(t, rig)
 	plan, err := rig.client.Plan(t.Context(), &ternv1.PlanRequest{Database: rig.database, Type: storage.DatabaseTypePostgres,
 		SchemaFiles: map[string]*ternv1.SchemaFiles{"logical": {Files: map[string]string{
 			"users.sql": "CREATE TABLE users (id bigint PRIMARY KEY, name text NOT NULL);",
@@ -289,33 +365,124 @@ func TestLocalClientPostgresLeavesTheHelperOfAnExpiredApplyALaterApplyWasPlanned
 	require.NoError(t, err)
 	require.True(t, later.Accepted, later.ErrorMessage)
 
-	require.NoError(t, rig.client.ReleaseExpiredOperationArtifacts(t.Context(), rig.apply, expiredOperationID(t, rig)))
+	// The later apply is still active and holds the target. The release finds
+	// it before asking for the hold, leaves the helper it was planned against,
+	// and stops, rather than staying owed until that apply ends.
+	claimed, err := rig.stor.ArtifactReleases().ClaimOwed(t.Context(), rig.apply.ID, owed.ApplyOperationID, time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	require.NoError(t, rig.client.RetryArtifactRelease(t.Context(), claimed))
 
 	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the release leaves what the later apply may expect")
+	release := onlyRelease(t, rig.stor, rig.apply.ID)
+	assert.Equal(t, storage.ArtifactReleaseAbandoned, release.Status)
+	assert.Contains(t, release.LastError, later.ApplyId)
 	logs, err := rig.stor.ApplyLogs().GetByApply(t.Context(), rig.apply.ID)
 	require.NoError(t, err)
-	assert.Equal(t, 1, countLogMessagesContaining(logs, `What the failed schema change left on the target was not reclaimed because`),
-		"the apply log says the release left the helper")
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
+		`What the failed schema change left on the target was not reclaimed because `+later.ApplyId+` was created on the same target`),
+		"the apply log names the later apply, whether or not it still holds the target")
+	assert.Zero(t, countLogMessagesContaining(logs, `another schema change is running against the same target`),
+		"the check before the hold names the later apply, so the log does not fall back to the hold's refusal")
+}
+
+// laterApplyAfterFirstCheckStorage serves laterApplyAfterFirstCheckApplies as
+// the apply store.
+type laterApplyAfterFirstCheckStorage struct {
+	storage.Storage
+	applies *laterApplyAfterFirstCheckApplies
+}
+
+func (s *laterApplyAfterFirstCheckStorage) Applies() storage.ApplyStore { return s.applies }
+
+// laterApplyAfterFirstCheckApplies delegates to the real apply store. After
+// the first check for a later apply, it runs afterFirstCheck once.
+type laterApplyAfterFirstCheckApplies struct {
+	storage.ApplyStore
+	afterFirstCheck func(ctx context.Context)
+}
+
+func (s *laterApplyAfterFirstCheckApplies) GetNextOnDeployment(ctx context.Context, apply *storage.Apply, deployment string) (*storage.Apply, error) {
+	next, err := s.ApplyStore.GetNextOnDeployment(ctx, apply, deployment)
+	if hook := s.afterFirstCheck; hook != nil {
+		s.afterFirstCheck = nil
+		hook(ctx)
+	}
+	return next, err
+}
+
+// The same expired apply, with no later apply when the release first checks.
+// A later apply is created on the same target after that check and ends before
+// the release takes the hold, so the hold is free. The check under the hold
+// finds the later apply, leaves the helper it was planned against, and names
+// it in the apply log.
+func TestLocalClientPostgresChecksForALaterApplyAgainUnderTheHold(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	rig := expireSetNotNullAtTheHelperValidation(t, "expired_release_later_under_hold")
+	owed := owedRelease(t, rig)
+	var laterID string
+	applies := &laterApplyAfterFirstCheckApplies{ApplyStore: rig.stor.Applies(), afterFirstCheck: func(ctx context.Context) {
+		expired, err := rig.stor.Applies().Get(ctx, rig.apply.ID)
+		require.NoError(t, err)
+		later := *expired
+		later.ID = 0
+		later.ApplyIdentifier = "apply-later-" + rig.database
+		later.State = state.Apply.Completed
+		_, err = rig.stor.Applies().Create(ctx, &later)
+		require.NoError(t, err)
+		laterID = later.ApplyIdentifier
+	}}
+	client, err := NewLocalClient(LocalConfig{Database: rig.database, Type: storage.DatabaseTypePostgres, TargetDSN: rig.targetDSN,
+		SchemaOverrides: map[string]string{"logical": "public"}}, &laterApplyAfterFirstCheckStorage{Storage: rig.stor, applies: applies}, slog.Default())
+	require.NoError(t, err)
+	t.Cleanup(func() { utils.CloseAndLog(client) })
+
+	claimed, err := rig.stor.ArtifactReleases().ClaimOwed(t.Context(), rig.apply.ID, owed.ApplyOperationID, time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	require.NoError(t, client.RetryArtifactRelease(t.Context(), claimed))
+
+	require.NotEmpty(t, laterID, "the release checked for a later apply before the hold")
+	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the release leaves what the later apply may expect")
+	release := onlyRelease(t, rig.stor, rig.apply.ID)
+	assert.Equal(t, storage.ArtifactReleaseAbandoned, release.Status)
+	assert.Contains(t, release.LastError, laterID)
+	logs, err := rig.stor.ApplyLogs().GetByApply(t.Context(), rig.apply.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countLogMessagesContaining(logs,
+		`What the failed schema change left on the target was not reclaimed because `+laterID+` was created on the same target`))
 }
 
 // The same expired apply, released through a client bound to another
 // database, as a shared storage database's fallback client would be. The
-// release refuses the operation before it reads a task, and the helper stays
-// for the client that owns the target.
+// release refuses the operation before it reads a task and returns an error,
+// the helper stays, and the row stays owed so the client that owns the target
+// runs it once this claim passes.
 func TestLocalClientPostgresRefusesToReleaseAnExpiredApplyOutsideItsScope(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
 	}
 
 	rig := expireSetNotNullAtTheHelperValidation(t, "expired_release_scope")
+	owed := owedRelease(t, rig)
 	other, err := NewLocalClient(LocalConfig{Database: "another_database", Type: storage.DatabaseTypePostgres, TargetDSN: rig.targetDSN,
 		SchemaOverrides: map[string]string{"logical": "public"}}, rig.stor, slog.Default())
 	require.NoError(t, err)
 	t.Cleanup(func() { utils.CloseAndLog(other) })
 
-	err = other.ReleaseExpiredOperationArtifacts(t.Context(), rig.apply, expiredOperationID(t, rig))
+	claimed, err := rig.stor.ArtifactReleases().ClaimOwed(t.Context(), rig.apply.ID, owed.ApplyOperationID, time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	err = other.RetryArtifactRelease(t.Context(), claimed)
+
 	require.ErrorContains(t, err, "outside this client's database scope")
 	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "the helper stays for the client that owns the target")
+	stillOwed := onlyRelease(t, rig.stor, rig.apply.ID)
+	assert.Equal(t, storage.ArtifactReleasePending, stillOwed.Status, "a refusal does not abandon the release")
+	assert.True(t, stillOwed.AwaitsFirstInspection())
 }
 
 // The same expired apply, asked to release an operation its failed task does
@@ -328,33 +495,36 @@ func TestLocalClientPostgresReleasesOnlyTheNamedOperationsTasks(t *testing.T) {
 	}
 
 	rig := expireSetNotNullAtTheHelperValidation(t, "expired_release_other_operation")
-	require.NotZero(t, expiredOperationID(t, rig), "the failed task belongs to an operation")
+	owed := owedRelease(t, rig)
+	require.NotZero(t, owed.ApplyOperationID, "the failed task belongs to an operation")
 
-	require.NoError(t, rig.client.ReleaseExpiredOperationArtifacts(t.Context(), rig.apply, 0))
-	assert.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper), "no task of the named operation failed, so nothing is released")
-}
-
-// expiredOperationID is the operation the expired apply's failed task
-// belongs to.
-func expiredOperationID(t *testing.T, rig *releaseRetryRig) int64 {
-	t.Helper()
-	tasks, err := rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
+	tasks, err := rig.client.releaseOperationTasks(t.Context(), rig.apply, owed.ApplyOperationID+1)
 	require.NoError(t, err)
-	for _, task := range tasks {
-		if state.IsState(task.State, state.Task.Failed) {
-			return taskOperationID(task)
-		}
-	}
-	require.FailNow(t, "the expired apply has no failed task")
-	return 0
+	assert.Empty(t, tasks, "no task belongs to another operation, so nothing of it is released")
+	tasks, err = rig.client.releaseOperationTasks(t.Context(), rig.apply, owed.ApplyOperationID)
+	require.NoError(t, err)
+	assert.Len(t, tasks, 4, "the operation's own tasks are all read")
 }
 
-// expireSetNotNullAtTheHelperValidation puts a completed SET NOT NULL apply's
-// target and tasks as an expiry leaves them after a retryable failure at the
-// helper's validation: the helper is on the table, the first step is
-// completed, the validation is failed and the last two steps are cancelled.
-// The apply row keeps the state the drive stored, which the release does not
-// read.
+// owedRelease loads the one release the expiry recorded for the rig's apply
+// and checks it is the owed row: pending, naming no constraint, not yet looked
+// at, and not due before its grace has passed.
+func owedRelease(t *testing.T, rig *releaseRetryRig) *storage.ArtifactRelease {
+	t.Helper()
+	release := pendingRelease(t, rig.stor, rig.apply.ID)
+	require.True(t, release.AwaitsFirstInspection(), "the expiry records the release it owes, outcome %q, attempts %d", release.Outcome, release.Attempts)
+	assert.Empty(t, release.Remaining)
+	assert.Equal(t, storage.ArtifactReleaseOutcomeExpired, release.Outcome)
+	return release
+}
+
+// expireSetNotNullAtTheHelperValidation puts a completed SET NOT NULL apply
+// where an expiry finds it after a retryable failure at the helper's
+// validation, and expires it through the storage the reaper uses: the helper is
+// on the table, the first step is completed, the validation is failed
+// retryably, the last two steps are pending, and the apply's retry budget is
+// spent. The expiry settles the validation failed, cancels the last two steps,
+// and records the release it owes in the same transaction.
 func expireSetNotNullAtTheHelperValidation(t *testing.T, database string) *releaseRetryRig {
 	t.Helper()
 	rig, steps := completeSetNotNull(t, database)
@@ -363,14 +533,25 @@ func expireSetNotNullAtTheHelperValidation(t *testing.T, database string) *relea
 		require.NoError(t, err)
 	}
 	require.Equal(t, 1, checkConstraintCount(t, rig.targetDB, releaseRetryHelper))
+	cleanupArtifactReleases(t, rig.storageDSN)
 
 	tasks, err := rig.stor.Tasks().GetByApplyID(t.Context(), rig.apply.ID)
 	require.NoError(t, err)
 	require.Len(t, tasks, 4)
-	for i, settled := range []string{state.Task.Completed, state.Task.Failed, state.Task.Cancelled, state.Task.Cancelled} {
-		tasks[i].State = settled
+	for i, unsettled := range []string{state.Task.Completed, state.Task.FailedRetryable, state.Task.Pending, state.Task.Pending} {
+		tasks[i].State = unsettled
 		require.NoError(t, rig.stor.Tasks().Update(t.Context(), tasks[i]))
 	}
+	db, err := sql.Open("block-mysql", rig.storageDSN)
+	require.NoError(t, err)
+	defer utils.CloseAndLog(db)
+	_, err = db.ExecContext(t.Context(), "UPDATE applies SET state = ?, attempt = 1000 WHERE id = ?", state.Apply.FailedRetryable, rig.apply.ID)
+	require.NoError(t, err)
+
+	expired, err := rig.stor.Applies().ExpireRetryable(t.Context(), nil, 100)
+	require.NoError(t, err)
+	require.True(t, slices.ContainsFunc(expired, func(e *storage.RetryableApplyExpiration) bool { return e.Apply.ID == rig.apply.ID }),
+		"the expiry settles the rig's apply")
 	return rig
 }
 

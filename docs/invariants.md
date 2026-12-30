@@ -338,12 +338,18 @@ withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsum
 `pkg/storage/internal/sqlstore/locks.go`; `resumeApplyCommand`,
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
 `ApplyStore.GetByLockAndPendingPlan`). A refusal that depends on state that can change, such as
-an environment-order block, an actor authorization refusal or a control command the service
-declined, is recorded on its row before it is posted (`postRecordedAnswer`,
-`pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
-`enforcePRCommandActorAuthorization` and the control command answers), and a retry posts the
-recorded answer instead of running the command again (`runDurableCommandCore`,
-`pkg/webhook/issue_comment.go`).
+an environment-order block, an actor authorization refusal, the refusal of an apply from a draft,
+closed or fork pull request when the command is admitted, a control command the service declined
+or a schema change reconciliation refusal, is recorded on its row before it is posted
+(`postRecordedAnswer`, `pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
+`enforcePRCommandActorAuthorization`, `answerPRNotReadyToApply` and `answerForkPRApply` in
+`pkg/webhook/apply_gating.go`, `handleNoManagedSchemaChangesForCommand` and the control command
+answers), and a retry posts the recorded answer instead of running the command again
+(`runDurableCommandCore`, `pkg/webhook/issue_comment.go`). Apply-confirm's refusal of a draft or
+closed pull request after its re-plan is recorded the same way (`applyAnswerer`,
+`pkg/webhook/apply_execute.go`). Two refusals are still posted best effort: the automatic apply's
+refusal after its re-plan, and the refusal of an apply that found its pull request closed after
+planning (`stopApplyOnClosedPR`, `pkg/webhook/apply_handlers.go`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
 
@@ -733,7 +739,8 @@ automatic apply, which dispatches only after its pending changes are stored
 (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), and the merge-group check, which passes
 only when the queued pull request's stored check state passes and fails closed when that state is
 missing or the group names no pull request (`postMergeGroupChecks` in
-`pkg/webhook/merge_group_gate.go`). These guards apply to the state a
+`pkg/webhook/merge_group_gate.go`), whether a delivery or `checks backfill` posts it
+(`BackfillMergeQueueCheck` in `pkg/webhook/merge_group.go`). These guards apply to the state a
 fold observes; concurrent publication can leave stale success over a later blocker
 ([publication concurrency](check-runs.md#publication-concurrency)).
 
@@ -882,7 +889,8 @@ plan on the PR, which settles the row only on a no-op plan and leaves it blocked
 result (`settleRemovedSchemaRows` in `pkg/webhook/removed_schema_plan.go`).
 The same block holds a pull request in a merge queue: its merge-group check folds the stored rows
 and fails while a started apply's row is in progress or blocked
-(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`).
+(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`), on a `checks backfill`
+post as on a delivery (`BackfillMergeQueueCheck` in `pkg/webhook/merge_group.go`).
 
 ### MG-7: A completed rollback never shows green
 
@@ -1674,11 +1682,15 @@ claim is still the release's, and drops the constraint under the apply-target
 lock (`ClaimNext`, `RecordRetry` and `Settle`,
 `pkg/storage/internal/sqlstore/artifact_releases.go`; `RetryArtifactRelease`,
 `pkg/tern/local_artifact_release_retry.go`); and the release of the constraints
-an expired apply kept for a resume that never came, which the instance that won
-the expiry pass runs after it settles the apply or one deployment of a degraded
-rollout, for each operation on its own deployment's client, under the
-apply-target lock and only while no later apply exists on that deployment
-(`ReleaseExpiredOperationArtifacts`, `pkg/tern/local_expired_artifacts.go`;
+an expired apply kept for a resume that never came, which the expiry owes as a pending
+`artifact_releases` row written in the transaction that settles the apply or one deployment of a
+degraded rollout, so a reaper that stops after the commit cannot lose it
+(`commitOwingReleases`, `pkg/storage/internal/sqlstore/artifact_releases.go`). The instance that won
+the expiry pass claims the row at once (`ClaimOwed`) and runs it, and the artifact release retry pass
+claims it once its grace has passed (`ClaimNext`), so both run the same release
+(`RetryArtifactRelease`, `pkg/tern/local_artifact_release_retry.go`). That release runs for each
+operation on its own deployment's client, under the apply-target lock and only while no later apply
+exists on that deployment (`inspectExpiredRelease`, `pkg/tern/local_expired_artifacts.go`;
 `releaseExpiredApplyArtifacts`, `pkg/api/reaper.go`).
 
 ### OW-11: An apply records only a lock that is held when it is stored
@@ -2525,7 +2537,13 @@ A plan comment's post is recorded before it is made, so a post whose outcome was
 or a plan the PR showed that no tracked comment accounts for, also waits for confirmation
 (`planThisPRShowedBefore`, `visiblePlanCommentCovering`, `prRoundOtherTargetsChanged` and
 `planChangedSincePRPlanCause` in `pkg/webhook/apply_pr_plan_drift.go`, called from `applyCommandCore` in
-`pkg/webhook/apply_handlers.go`; `publishPlans` in `pkg/webhook/plan_comment_retire.go`).
+`pkg/webhook/apply_handlers.go`; `publishPlans` in `pkg/webhook/plan_comment_retire.go`, which
+records the posts of one PR, database and environment one at a time, in the order they begin,
+through `MarkPosting` and `MarkPostingUnlessNewerPosting` in `pkg/storage/internal/sqlstore/plans.go`).
+The comments of one head and environment are retired in that same order, whichever GitHub request
+returns first, so an older comment whose request returns last retires itself rather than the newer
+one (`planCommentPostedAfter` and `newerPlanCommentReplacing`, called from
+`retireSupersededPlanComments` in `pkg/webhook/plan_comment_retire.go`).
 The cross-deployment comparison a plan is reviewed against
 is a separate, earlier mechanism (`pkg/tern/change_set_compare.go`, applied on the review-drift
 and rollup paths). Rollback confirmation also re-checks the lock owner and pinned plan in the
@@ -2594,7 +2612,10 @@ those changes: when that comment cannot be posted, `rollback` withdraws its pin 
 unless a `rollback-confirm` already started an apply from the plan, which keeps the pin for that
 apply (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
 `LockStore.ClearPendingPlanID`, or `LockStore.ReleaseUnconsumedRollbackPin` when the command took
-the lock). A pending apply confirmation lasts only as long as its comment in
+the lock). A rollback delivery that ends at its attempt cap or in the stuck-processing sweep
+before its plan comment is recorded as posted withdraws the pin too, and keeps the lock
+(`withdrawEndedRollbackPin` in `pkg/webhook/rollback_ended_delivery.go`). A pending apply
+confirmation lasts only as long as its comment in
 the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
 posts that comment again from storage only when storage holds every statement and unsafe change
 apply-confirm would run, releasing the pin and answering that the plan is out of date otherwise
@@ -3094,8 +3115,8 @@ pull request closed without merging and unlock. *Enforced:* `NotReadyToApply` in
 `pkg/api/pr_admission.go`, which `enforcePRMayApply` in `pkg/webhook/apply_gating.go` checks before
 the apply and apply-confirm commands plan, from the admission both share (`admitApplyCommand` in
 `pkg/webhook/apply_admission.go`), and which
-`refusePRNotReadyToApply` checks on the final PR read in `pkg/webhook/apply_execute.go` after the
-re-plan.
+`executeApply` in `pkg/webhook/apply_execute.go` checks through `prNotReadyToApplyAnswer` on the
+final PR read after the re-plan.
 
 ### AZ-16: A pull request is planned on its own or applied only when its author is trusted
 

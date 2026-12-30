@@ -464,6 +464,11 @@ type ReleaseArtifactsResult struct {
 	// did not, with why. One that is still there goes on checking the
 	// application's writes.
 	RemainingIndexes []EngineIndex
+	// UnreadTables names each table whose constraints the release could not
+	// read, so it cannot say what that table still holds. Its
+	// RemainingConstraints for the table may name some constraints and miss
+	// others.
+	UnreadTables []string
 }
 
 // EngineIndex is an index a stopped schema change may have left on a live
@@ -515,11 +520,11 @@ func ReleaseCancelledArtifacts(ctx context.Context, eng Engine, req *ReleaseArti
 // the application's writes, the same cost a cancel would leave. The release
 // removes the constraints the failed apply added, as a cancel does.
 //
-// The release runs only where a drive settles the failure. An apply that
-// stops retrying because its retries or its freshness window ran out is
-// settled without a drive and keeps its constraints. Each is a step the
-// next apply's plan resumes from: it validates what the desired schema
-// keeps and drops what it does not.
+// A drive runs the release when it settles the failure. An apply that stops
+// retrying because its retries or its freshness window ran out is settled
+// without a drive, so the operator runs the same release after the
+// settlement, unless a later apply was created on the target, which may
+// expect the constraint.
 //
 // Row copies are out of scope: an engine may resume a failed apply's copy
 // from them, so a failure keeps them. Callers hold the same claim and

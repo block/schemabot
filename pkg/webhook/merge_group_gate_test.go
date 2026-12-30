@@ -307,3 +307,182 @@ func TestDurableMergeGroupDriverPostsFailingCheckForBlockedPullRequest(t *testin
 	require.Empty(t, store.failed)
 	assert.Equal(t, []int{7}, checks.queried)
 }
+
+// backfillGroupHead is the merge group head the merge queue lists for queued
+// pull request 7.
+var backfillGroupHead = ghclient.MergeQueueHead{
+	Ref: "gh-readonly-queue/main/pr-7-0a1b2c3d", BaseRef: "main", PR: 7, HeadSHA: "group-412",
+}
+
+// backfillQueuedGroup backfills the merge queue check of the group built for
+// queued pull request 7.
+func backfillQueuedGroup(t *testing.T, h *Handler, scope api.MergeQueueCheckScope) (string, error) {
+	t.Helper()
+	return h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, backfillGroupHead, scope)
+}
+
+// collectCreatedCheckRuns waits for count Check Runs the backfill created and
+// returns them by name.
+func collectCreatedCheckRuns(t *testing.T, created chan checkRunCapture, count int) map[string]checkRunCapture {
+	t.Helper()
+	got := map[string]checkRunCapture{}
+	for range count {
+		select {
+		case c := <-created:
+			assert.Equal(t, "group-412", c.HeadSHA)
+			assert.Equal(t, checkStatusCompleted, c.Status)
+			got[c.Name] = c
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "timed out waiting for the backfilled merge queue check run")
+		}
+	}
+	return got
+}
+
+// A checks backfill posts on a merge group head what the merge_group delivery
+// would post now: the outcome of the queued pull request's stored check state.
+// An operator backfills a group whose delivery was lost, and the pull request
+// may have turned blocking since it was queued (a re-plan, a started apply, a
+// result that needs action). That group must not read as passing, or the pull
+// request would merge, while a pull request whose state still passes keeps its
+// queue moving. The pull request comes from the branch name the merge queue
+// listing gave the head.
+func TestBackfillMergeQueueCheckFollowsQueuedPullRequestStoredState(t *testing.T) {
+	applying := storedDatabaseRow("production", checkStatusInProgress, "")
+	applying.ApplyID = 9
+	for name, tc := range map[string]struct {
+		rows           []*storage.Check
+		wantOutcome    string
+		wantConclusion string
+		wantSummary    string
+	}{
+		"stored state passes": {
+			rows: []*storage.Check{
+				storedAggregate("production", checkStatusCompleted, checkConclusionSuccess),
+				storedDatabaseRow("production", checkStatusCompleted, checkConclusionSuccess),
+			},
+			wantOutcome:    mergeQueuePostedPassing,
+			wantConclusion: checkConclusionSuccess,
+			wantSummary:    "pull request #7 passes",
+		},
+		"a database row that needs action": {
+			rows: []*storage.Check{
+				storedAggregate("production", checkStatusCompleted, checkConclusionSuccess),
+				storedDatabaseRow("production", checkStatusCompleted, checkConclusionActionRequired),
+			},
+			wantOutcome:    mergeQueuePostedFailing,
+			wantConclusion: checkConclusionFailure,
+			wantSummary:    "apply pending",
+		},
+		"a started apply that is still running": {
+			rows:           []*storage.Check{storedAggregate("production", checkStatusCompleted, checkConclusionSuccess), applying},
+			wantOutcome:    mergeQueuePostedFailing,
+			wantConclusion: checkConclusionFailure,
+			wantSummary:    "Apply in progress",
+		},
+		"no stored state at all": {
+			wantOutcome:    mergeQueuePostedFailing,
+			wantConclusion: checkConclusionFailure,
+			wantSummary:    "Push a commit to the pull request so SchemaBot records its check state",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &mergeGroupCheckStore{rows: tc.rows}
+			h, created, mux := mergeGroupTestHandlerWithStore(t, []string{"production"},
+				map[string]api.RepoConfig{"octocat/hello-world": {}}, store)
+			serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412")
+
+			outcome, err := backfillQueuedGroup(t, h, api.MergeQueueCheckScope{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantOutcome, outcome)
+
+			c := collectCreatedCheckRuns(t, created, 1)["SchemaBot (production)"]
+			assert.Equal(t, tc.wantConclusion, c.Conclusion)
+			require.NotNil(t, c.Output)
+			assert.Contains(t, c.Output.Summary, tc.wantSummary)
+			assert.Equal(t, []int{7}, store.queried, "the stored state read is the pull request the head's branch names")
+		})
+	}
+}
+
+// Each environment's check is decided on its own stored aggregate, so a pull
+// request whose staging check passes and whose production check does not gets
+// one passing and one failing check, and the outcome says both were posted.
+func TestBackfillMergeQueueCheckDecidesEachEnvironmentSeparately(t *testing.T) {
+	store := &mergeGroupCheckStore{rows: []*storage.Check{
+		storedAggregate("staging", checkStatusCompleted, checkConclusionSuccess),
+		storedAggregate("production", checkStatusCompleted, checkConclusionFailure),
+		storedDatabaseRow("staging", checkStatusCompleted, checkConclusionSuccess),
+		storedDatabaseRow("production", checkStatusCompleted, checkConclusionSuccess),
+	}}
+	h, created, mux := mergeGroupTestHandlerWithStore(t, []string{"staging", "production"},
+		map[string]api.RepoConfig{"octocat/hello-world": {}}, store)
+	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412")
+
+	outcome, err := backfillQueuedGroup(t, h, api.MergeQueueCheckScope{})
+	require.NoError(t, err)
+	assert.Equal(t, mergeQueuePostedMixed, outcome)
+
+	got := collectCreatedCheckRuns(t, created, 2)
+	assert.Equal(t, checkConclusionSuccess, got["SchemaBot (staging)"].Conclusion)
+	assert.Equal(t, checkConclusionFailure, got["SchemaBot (production)"].Conclusion)
+}
+
+// A head whose branch names no pull request fails closed, as a merge_group
+// delivery whose head_ref names none does: the check fails without reading any
+// stored state, and its summary says to queue the pull request again.
+func TestBackfillMergeQueueCheckFailsClosedWhenTheBranchNamesNoPullRequest(t *testing.T) {
+	for _, head := range []ghclient.MergeQueueHead{
+		{Ref: "gh-readonly-queue/main/group-7", BaseRef: "main", HeadSHA: "group-412"},
+		{HeadSHA: "group-412"},
+	} {
+		store := &mergeGroupCheckStore{rows: passingStoredAggregates()}
+		h, created, mux := mergeGroupTestHandlerWithStore(t, []string{"production"},
+			map[string]api.RepoConfig{"octocat/hello-world": {}}, store)
+		serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412")
+
+		outcome, err := h.BackfillMergeQueueCheck(t.Context(), "octocat/hello-world", 12345, head, api.MergeQueueCheckScope{})
+		require.NoError(t, err, head.Ref)
+		assert.Equal(t, mergeQueuePostedFailing, outcome, head.Ref)
+
+		c := collectCreatedCheckRuns(t, created, 1)["SchemaBot (production)"]
+		assert.Equal(t, checkConclusionFailure, c.Conclusion, head.Ref)
+		require.NotNil(t, c.Output, head.Ref)
+		assert.Contains(t, c.Output.Summary, "cannot tell which pull request this merge group was built for", head.Ref)
+		assert.Empty(t, store.queried, head.Ref)
+	}
+}
+
+// A stored-state read that fails posts nothing and fails the head, so the
+// merge group check stays absent rather than passing on state SchemaBot could
+// not read (MG-1).
+func TestBackfillMergeQueueCheckPostsNothingWhenStoredStateCannotBeRead(t *testing.T) {
+	store := &mergeGroupCheckStore{err: errors.New("storage unavailable")}
+	h, created, mux := mergeGroupTestHandlerWithStore(t, []string{"production"},
+		map[string]api.RepoConfig{"octocat/hello-world": {}}, store)
+	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412")
+
+	_, err := backfillQueuedGroup(t, h, api.MergeQueueCheckScope{})
+	require.ErrorContains(t, err, "read stored check state of queued octocat/hello-world#7")
+	assertCreatedCheckRuns(t, created)
+}
+
+// A check already on the head is left as it is even when the queued pull
+// request is blocking, and the backfill reads no stored state for it.
+func TestBackfillMergeQueueCheckLeavesAnExistingCheckWhenTheQueuedPullRequestBlocks(t *testing.T) {
+	store := &mergeGroupCheckStore{rows: []*storage.Check{
+		storedAggregate("production", checkStatusCompleted, checkConclusionSuccess),
+		storedDatabaseRow("production", checkStatusCompleted, checkConclusionActionRequired),
+	}}
+	h, created, mux := mergeGroupTestHandlerWithStore(t, []string{"production"},
+		map[string]api.RepoConfig{"octocat/hello-world": {}}, store)
+	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412", ghclient.CheckRunResult{
+		ID: 701, Name: "SchemaBot (production)", Status: "completed", Conclusion: "success",
+	})
+
+	outcome, err := backfillQueuedGroup(t, h, api.MergeQueueCheckScope{})
+	require.NoError(t, err)
+	assert.Equal(t, mergeQueueChecksAlreadyPresent, outcome)
+	assertCreatedCheckRuns(t, created)
+	assert.Empty(t, store.queried)
+}

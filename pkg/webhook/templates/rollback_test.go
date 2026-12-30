@@ -261,7 +261,8 @@ func TestRenderRollbackConfirmNoLockWithoutDatabase(t *testing.T) {
 	rendered := RenderRollbackConfirmNoLock("", "staging", "")
 	assert.Contains(t, rendered, "## 🔒 No Lock Found")
 	assert.Contains(t, rendered, "`staging`")
-	assert.Contains(t, rendered, "No rollback lock is held by this PR")
+	assert.Contains(t, rendered, "No rollback plan is pending for this PR")
+	assert.Contains(t, rendered, "`schemabot unlock`")
 	assert.Contains(t, rendered, "`schemabot rollback <apply-id> -e staging`")
 	assert.NotContains(t, rendered, "**Database**")
 }
@@ -274,6 +275,7 @@ func TestRenderRollbackConfirmNoLockTenant(t *testing.T) {
 
 	withoutDatabase := RenderRollbackConfirmNoLock("", "production", "acme")
 	assert.Contains(t, withoutDatabase, "`schemabot rollback <apply-id> -e production --tenant acme`")
+	assert.Contains(t, withoutDatabase, "`schemabot unlock --tenant acme`")
 }
 
 func TestRenderRollbackMissingApplyID(t *testing.T) {

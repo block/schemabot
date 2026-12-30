@@ -31,49 +31,105 @@ import (
 // and posts the single terminal answer instead; merit blocks always comment
 // because they are the command's answer.
 //
-// It returns the PR it fetched, so a caller with more gates to run, such as
-// enforcePRMayApply's trust check, judges the same fresh read instead of
-// fetching again.
-//
 // This is a safety re-check, so it bypasses the request-scoped PR-info cache:
 // discovery earlier in the same delivery may have cached the PR as open, and a
 // close, or a conversion to draft, landing between discovery and this gate
 // must still block the apply.
-func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, requestedBy string, suppressRetryComments bool) (prInfo *ghclient.PullRequestInfo, blocked bool, err error) {
-	prInfo, err = client.FetchPullRequestNoCache(ctx, repo, pr)
+func (h *Handler) enforcePRReadyToApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, requestedBy string, suppressRetryComments bool) (blocked bool, err error) {
+	cmd := applyGateCommand{repo: repo, pr: pr, installationID: installationID, name: commandName, environment: environment, requestedBy: requestedBy}
+	prInfo, err := h.fetchPRForReadyGate(ctx, client, cmd, suppressRetryComments)
+	if err != nil {
+		return false, err
+	}
+	return h.refusePRNotReadyToApply(repo, pr, installationID, prInfo, commandName, environment, requestedBy), nil
+}
+
+// applyGateCommand identifies the apply-family command the gates answer: the PR
+// it comes from, who ran it, and what it targets.
+type applyGateCommand struct {
+	repo           string
+	pr             int
+	installationID int64
+	name           string
+	environment    string
+	database       string
+	requestedBy    string
+}
+
+// fetchPRForReadyGate reads the PR fresh from GitHub for the ready-to-apply
+// gate. A failed read stops the command (fail closed) and is returned as an
+// error; unless a durable driver will retry it, the commenter is told to retry.
+func (h *Handler) fetchPRForReadyGate(ctx context.Context, client *ghclient.InstallationClient, cmd applyGateCommand, suppressRetryComments bool) (*ghclient.PullRequestInfo, error) {
+	prInfo, err := client.FetchPullRequestNoCache(ctx, cmd.repo, cmd.pr)
 	if err != nil {
 		h.logger.Error("failed to fetch PR state for the closed- and draft-PR apply gate; stopping the command",
-			"repo", repo, "pr", pr, "environment", environment, "command", commandName, "error", err)
+			"repo", cmd.repo, "pr", cmd.pr, "environment", cmd.environment, "command", cmd.name, "error", err)
 		// The raw error can carry internal detail (hosts, headers, newlines)
 		// that must not render in PR markdown; operators triage from the log
 		// line above.
 		if !suppressRetryComments {
-			h.postCommandError(repo, pr, installationID, commandName, environment, requestedBy, "Could not verify the pull request state, so the command was blocked. Retry, and see server logs if it persists.")
+			h.postCommandError(cmd.repo, cmd.pr, cmd.installationID, cmd.name, cmd.environment, cmd.requestedBy, "Could not verify the pull request state, so the command was blocked. Retry, and see server logs if it persists.")
 		}
-		return nil, false, fmt.Errorf("ready-to-apply gate fetch PR %s#%d: %w", repo, pr, err)
+		return nil, fmt.Errorf("ready-to-apply gate fetch PR %s#%d: %w", cmd.repo, cmd.pr, err)
 	}
-	return prInfo, h.refusePRNotReadyToApply(repo, pr, installationID, prInfo, commandName, environment, requestedBy), nil
+	return prInfo, nil
 }
 
 // refusePRNotReadyToApply answers an apply from a PR that GitHub reports closed
 // or draft: it logs the refusal, posts the matching comment, and returns true.
-// It reads only the snapshot it is given, so the apply path can hold the final
-// PR read it takes after re-planning to the same rule as the command gate
-// (AZ-15): a PR closed or turned back to a draft while the re-plan ran must
-// not start the apply.
+// The post is best effort, so a refusal GitHub fails to take is lost even on a
+// durable delivery. Its one caller is enforcePRReadyToApply, for an apply that
+// found the PR closed after planning (stopApplyOnClosedPR).
+// answerPRNotReadyToApply is the form that records the refusal and stays
+// retryable.
 func (h *Handler) refusePRNotReadyToApply(repo string, pr int, installationID int64, prInfo *ghclient.PullRequestInfo, commandName, environment, requestedBy string) bool {
-	notReady := pullRequestFacts(prInfo).NotReadyToApply()
+	body, notReady := prNotReadyToApplyAnswer(prInfo, environment, requestedBy)
+	if notReady == api.PRReady {
+		return false
+	}
+	h.postComment(repo, pr, installationID, body)
+	h.logPRNotReadyToApply(applyGateCommand{repo: repo, pr: pr, name: commandName, environment: environment, requestedBy: requestedBy}, notReady)
+	return true
+}
+
+// answerPRNotReadyToApply is refusePRNotReadyToApply for a command whose caller
+// returns the error to a durable driver. A PR that is closed or a draft is
+// refused through postRecordedAnswer: the author can reopen the PR or mark it
+// ready before a re-drive, and running the command again then would go ahead
+// with what the failed post was about to refuse. A durable attempt records the
+// refusal on the delivery before posting it, and the re-drive posts that
+// refusal instead of deciding again. blocked is true when the PR is refused,
+// and err wraps errAnswerNotPosted when a durable attempt could not post the
+// refusal and a later attempt may.
+func (h *Handler) answerPRNotReadyToApply(ctx context.Context, cmd applyGateCommand, prInfo *ghclient.PullRequestInfo, result CommandResult) (blocked bool, err error) {
+	body, notReady := prNotReadyToApplyAnswer(prInfo, cmd.environment, cmd.requestedBy)
+	if notReady == api.PRReady {
+		return false, nil
+	}
+	h.logPRNotReadyToApply(cmd, notReady)
+	if _, err := h.postRecordedAnswer(ctx, cmd.repo, cmd.pr, cmd.installationID, result, body); err != nil {
+		return true, fmt.Errorf("answer %s command from a PR that is not ready to apply %s#%d: %w", cmd.name, cmd.repo, cmd.pr, err)
+	}
+	return true, nil
+}
+
+// prNotReadyToApplyAnswer reads the PR's state and returns the comment that
+// refuses the apply it is in, or PRReady and no comment when the PR may apply.
+func prNotReadyToApplyAnswer(prInfo *ghclient.PullRequestInfo, environment, requestedBy string) (body string, notReady api.PRNotReady) {
+	notReady = pullRequestFacts(prInfo).NotReadyToApply()
 	switch notReady {
 	case api.PRReady:
-		return false
+		return "", notReady
 	case api.PRDraft:
-		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedDraftPR(environment, requestedBy))
+		return templates.RenderApplyBlockedDraftPR(environment, requestedBy), notReady
 	default:
-		h.postComment(repo, pr, installationID, templates.RenderApplyBlockedClosedPR(environment, requestedBy, notReady == api.PRMerged))
+		return templates.RenderApplyBlockedClosedPR(environment, requestedBy, notReady == api.PRMerged), notReady
 	}
+}
+
+func (h *Handler) logPRNotReadyToApply(cmd applyGateCommand, notReady api.PRNotReady) {
 	h.logger.Info("apply command rejected: PR is not open and ready for review",
-		"repo", repo, "pr", pr, "environment", environment, "command", commandName, "requested_by", requestedBy, "pr_state", string(notReady))
-	return true
+		"repo", cmd.repo, "pr", cmd.pr, "environment", cmd.environment, "command", cmd.name, "requested_by", cmd.requestedBy, "pr_state", string(notReady))
 }
 
 // enforcePRMayApply runs, in order, the gates every apply and apply-confirm
@@ -84,12 +140,21 @@ func (h *Handler) refusePRNotReadyToApply(repo string, pr int, installationID in
 // blocks the command.
 //
 // A failure to verify any gate stops the command and is returned as an error,
-// not a block, so a durable driver may re-drive it. blocked is true only when
-// a gate refused and answered the command. result.SuppressRetryComments
-// silences the verification-failure comments on durable attempts; refusals
-// always comment because they are the command's answer.
+// not a block, so a durable driver may re-drive it. blocked is true when a gate
+// refused and answered the command. result.SuppressRetryComments silences the
+// verification-failure comments on durable attempts; refusals always comment
+// because they are the command's answer. A refusal that a durable attempt could
+// not post, and a later attempt may, returns an error wrapping
+// errAnswerNotPosted. blocked is then true for the ready and fork refusals and
+// false for the actor refusal, so a caller that sees an error returns it as
+// retryable whatever blocked says (AV-7).
 func (h *Handler) enforcePRMayApply(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, database, dbType, requestedBy string, result CommandResult) (blocked bool, err error) {
-	prInfo, blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, commandName, environment, requestedBy, result.SuppressRetryComments)
+	cmd := applyGateCommand{repo: repo, pr: pr, installationID: installationID, name: commandName, environment: environment, database: database, requestedBy: requestedBy}
+	prInfo, err := h.fetchPRForReadyGate(ctx, client, cmd, result.SuppressRetryComments)
+	if err != nil {
+		return false, err
+	}
+	blocked, err = h.answerPRNotReadyToApply(ctx, cmd, prInfo, result)
 	if err != nil || blocked {
 		return blocked, err
 	}
@@ -100,13 +165,25 @@ func (h *Handler) enforcePRMayApply(ctx context.Context, client *ghclient.Instal
 	if blocked || pullRequestFacts(prInfo).FromTrustedSource() {
 		return blocked, nil
 	}
-	// The PR's schema files come from someone who cannot write to the
-	// repository, so SchemaBot runs them against a database only after the
-	// change is pushed to a branch of the repository.
+	return h.answerForkPRApply(ctx, cmd, prInfo, result)
+}
+
+// answerForkPRApply refuses an apply from a PR whose schema files come from
+// someone who cannot write to the repository: SchemaBot runs them against a
+// database only after the change is pushed to a branch of the repository. The
+// refusal depends on the author's association with the repository, which can
+// change before a re-drive, so it goes through postRecordedAnswer like the
+// other refusals that depend on state that can change. blocked is always true,
+// and err wraps errAnswerNotPosted when a durable attempt could not post the
+// refusal and a later attempt may.
+func (h *Handler) answerForkPRApply(ctx context.Context, cmd applyGateCommand, prInfo *ghclient.PullRequestInfo, result CommandResult) (blocked bool, err error) {
 	h.logger.Warn("apply command refused: the PR comes from a fork whose author is not an owner, member, or collaborator of the repository",
-		"repo", repo, "pr", pr, "environment", environment, "database", database, "command", commandName, "requested_by", requestedBy,
+		"repo", cmd.repo, "pr", cmd.pr, "environment", cmd.environment, "database", cmd.database, "command", cmd.name, "requested_by", cmd.requestedBy,
 		"author", prInfo.User, "author_association", prInfo.AuthorAssociation, "head_repo", prInfo.HeadRepo)
-	h.postComment(repo, pr, installationID, templates.RenderApplyBlockedForkPR(environment, requestedBy, forkPRData(prInfo)))
+	body := templates.RenderApplyBlockedForkPR(cmd.environment, cmd.requestedBy, forkPRData(prInfo))
+	if _, err := h.postRecordedAnswer(ctx, cmd.repo, cmd.pr, cmd.installationID, result, body); err != nil {
+		return true, fmt.Errorf("answer %s command from a fork PR %s#%d: %w", cmd.name, cmd.repo, cmd.pr, err)
+	}
 	return true, nil
 }
 
