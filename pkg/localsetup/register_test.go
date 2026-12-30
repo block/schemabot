@@ -12,7 +12,7 @@ import (
 	"github.com/block/schemabot/pkg/inventory"
 	"github.com/block/schemabot/pkg/localruntime"
 	"github.com/block/schemabot/pkg/secrets"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 func registration(t *testing.T, engine string) Registration {
