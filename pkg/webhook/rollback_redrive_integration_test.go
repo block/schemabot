@@ -569,27 +569,108 @@ func TestE2ERollbackPinReplacedBeforeThePostAnswersOutOfDate(t *testing.T) {
 	assert.Equal(t, newerPin, lock.PendingPlanID)
 }
 
-// The plan comment fails to post while the attempt still holds the delivery.
-// Nobody was shown the plan, so the pin is withdrawn, and the retry answers
-// that the plan is out of date, naming the failed post among the causes.
-func TestE2ERollbackFailedPostWithTheDeliveryHeldWithdrawsThePin(t *testing.T) {
-	f := newRollbackRedriveFixture(t, "webhook_rb_post_failed_held")
-	planHeading := "## Schema Rollback Plan"
-	f.result.FailCommentPostContaining.Store(&planHeading)
-	first := f.claim(t)
+// The rollback plan comment is not shown while the attempt still holds the
+// delivery: either GitHub refuses the comment, or the delivery's posting mark
+// cannot be written. Nobody was shown the plan, so the pin is withdrawn. The
+// delivery keeps its record, and the lock is as the withdrawal left it, so the
+// retry plans the rollback again and posts the new plan, instead of answering
+// that a plan nobody saw is out of date. A lock the PR already held keeps its
+// hold with the pin cleared, and the retry plans again on it too.
+func TestE2ERollbackPlanNotShownWithTheDeliveryHeldWithdrawsThePinAndPlansAgain(t *testing.T) {
+	failPost := func(f *rollbackRedriveFixture) {
+		planHeading := "## Schema Rollback Plan"
+		f.result.FailCommentPostContaining.Store(&planHeading)
+	}
+	for _, tc := range []struct {
+		name   string
+		dbName string
+		inject func(f *rollbackRedriveFixture)
+		prHeld bool
+	}{
+		{name: "the post fails", dbName: "webhook_rb_post_failed_held", inject: failPost},
+		{name: "the posting mark fails", dbName: "webhook_rb_mark_failed_held", inject: func(f *rollbackRedriveFixture) {
+			f.events.postingMarkErr = errors.New("storage unavailable")
+		}},
+		{name: "the post fails on a lock the PR already held", dbName: "webhook_rb_post_failed_pr_held", inject: failPost, prHeld: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRollbackRedriveFixture(t, tc.dbName)
+			if tc.prHeld {
+				require.NoError(t, f.svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
+					DatabaseName: f.dbName, DatabaseType: "mysql", Owner: rollbackRedriveOwner,
+					Repository: "octocat/hello-world", PullRequest: 1,
+				}))
+			}
+			tc.inject(f)
+			first := f.claim(t)
 
-	retry, err := f.rollback(t, first)
-	require.Error(t, err)
-	assert.True(t, retry)
-	assert.Nil(t, f.lock(t), "the pin whose comment failed is withdrawn with the lock the command took")
+			retry, err := f.rollback(t, first)
+			require.Error(t, err)
+			assert.True(t, retry)
+			if tc.prHeld {
+				withdrawn := f.lock(t)
+				require.NotNil(t, withdrawn, "the lock the PR already held stays held")
+				assert.Empty(t, withdrawn.PendingPlanID, "the pin whose comment was not shown is withdrawn")
+			} else {
+				assert.Nil(t, f.lock(t), "the pin whose comment was not shown is withdrawn with the lock the command took")
+			}
+			assert.NotNil(t, f.progress(t), "the delivery keeps its record of the withdrawn plan")
+			assert.Zero(t, f.postedPlanComments())
 
-	f.result.FailCommentPostContaining.Store(nil)
-	retry, err = f.rollback(t, f.redrive(t, first))
-	require.NoError(t, err)
-	assert.False(t, retry)
-	body := awaitCommentContaining(t, f.result, "no longer the pending rollback")
-	assert.Contains(t, body, "or its plan comment could not be posted")
-	assert.Zero(t, f.postedPlanComments())
+			f.result.FailCommentPostContaining.Store(nil)
+			retry, err = f.rollback(t, f.redrive(t, first))
+			require.NoError(t, err)
+			assert.False(t, retry)
+			awaitCommentContaining(t, f.result, "## Schema Rollback Plan")
+			assert.Equal(t, 1, f.postedPlanComments(), "the retry plans the rollback again and posts it")
+			assert.Zero(t, f.postedCommentsContaining("no longer the pending rollback"), "the retry does not answer from the withdrawn plan")
+			lock := f.lock(t)
+			require.NotNil(t, lock)
+			progress := f.progress(t)
+			require.NotNil(t, progress)
+			assert.Equal(t, rollbackPendingPlanID(progress.PlanID), lock.PendingPlanID, "the new plan is pinned and recorded")
+		})
+	}
+}
+
+// The rollback plan comment fails and its pin is withdrawn. Before the retry,
+// a newer command on the same PR and database pins its own plan. The retry is
+// the older command, so it does not plan again over the newer pin: it answers
+// that its plan is out of date, posts no plan, and leaves the newer pin for
+// that command's confirm.
+func TestE2ERollbackPlanNotShownThenANewerPinAnswersOutOfDate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		dbName   string
+		newerPin string
+	}{
+		{name: "a newer apply", dbName: "webhook_rb_withdrawn_newer_apply", newerPin: "plan-newer-apply"},
+		{name: "a newer rollback", dbName: "webhook_rb_withdrawn_newer_rb", newerPin: rollbackPendingPlanID("plan-newer-rollback")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRollbackRedriveFixture(t, tc.dbName)
+			planHeading := "## Schema Rollback Plan"
+			f.result.FailCommentPostContaining.Store(&planHeading)
+			first := f.claim(t)
+			_, err := f.rollback(t, first)
+			require.Error(t, err)
+			require.Nil(t, f.lock(t), "the pin whose comment was not shown is withdrawn")
+			require.NoError(t, f.svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
+				DatabaseName: f.dbName, DatabaseType: "mysql", Owner: rollbackRedriveOwner,
+				Repository: "octocat/hello-world", PullRequest: 1, PendingPlanID: tc.newerPin,
+			}))
+
+			f.result.FailCommentPostContaining.Store(nil)
+			retry, err := f.rollback(t, f.redrive(t, first))
+			require.NoError(t, err)
+			assert.False(t, retry)
+			awaitCommentContaining(t, f.result, "no longer the pending rollback")
+			assert.Zero(t, f.postedPlanComments(), "the older command posts no plan over the newer pin")
+			lock := f.lock(t)
+			require.NotNil(t, lock)
+			assert.Equal(t, tc.newerPin, lock.PendingPlanID, "the newer pin stays")
+		})
+	}
 }
 
 // The plan comment fails to post after another driver claimed the delivery.
@@ -835,10 +916,13 @@ func TestE2ERollbackFailedRecordAfterRollbackConfirmKeepsThePin(t *testing.T) {
 }
 
 // The lock changes while the first attempt plans, so it cannot pin its plan,
-// and GitHub then fails to take its answer. The re-drive answers from the
-// plan the first attempt recorded: it posts the answer, plans nothing, and
-// leaves the lock as the change left it instead of pinning over it.
-func TestE2ERollbackRedriveOfAFailedUnpinnedAnswerLeavesTheLock(t *testing.T) {
+// and GitHub then fails to take its answer. When a newer plan now pins the
+// lock, the re-drive answers from the plan the first attempt recorded: it
+// posts the answer, plans nothing, and leaves the newer pin. When the lock is
+// free by the re-drive, the delivery's record looks the same as one whose pin
+// was withdrawn before its plan comment posted, so the re-drive plans the
+// rollback again and pins it under the lock it takes.
+func TestE2ERollbackRedriveOfAFailedUnpinnedAnswerFollowsTheLock(t *testing.T) {
 	const otherOwner = "octocat/hello-world#2"
 	tests := []struct {
 		name string
@@ -851,8 +935,8 @@ func TestE2ERollbackRedriveOfAFailedUnpinnedAnswerLeavesTheLock(t *testing.T) {
 		failedAnswer string
 		// beforeRedrive runs after the first attempt and before the re-drive.
 		beforeRedrive func(t *testing.T, f *rollbackRedriveFixture)
-		// wantPin is the lock's pending plan ID after the re-drive, or "" for
-		// no lock.
+		// wantPin is the lock's pending plan ID after the re-drive. Nil means
+		// the lock is free by the re-drive, which plans the rollback again.
 		wantPin func(newerPin string) string
 	}{
 		{
@@ -884,7 +968,6 @@ func TestE2ERollbackRedriveOfAFailedUnpinnedAnswerLeavesTheLock(t *testing.T) {
 			},
 			failedAnswer:  "no longer the pending rollback",
 			beforeRedrive: func(*testing.T, *rollbackRedriveFixture) {},
-			wantPin:       func(string) string { return "" },
 		},
 		{
 			name: "lock held by another PR, released before the re-drive",
@@ -899,7 +982,6 @@ func TestE2ERollbackRedriveOfAFailedUnpinnedAnswerLeavesTheLock(t *testing.T) {
 			beforeRedrive: func(t *testing.T, f *rollbackRedriveFixture) {
 				require.NoError(t, f.svc.Storage().Locks().Release(t.Context(), f.dbName, "mysql", otherOwner))
 			},
-			wantPin: func(string) string { return "" },
 		},
 	}
 	for i, tt := range tests {
@@ -933,16 +1015,23 @@ func TestE2ERollbackRedriveOfAFailedUnpinnedAnswerLeavesTheLock(t *testing.T) {
 			require.NoError(t, err)
 			assert.False(t, retry)
 
+			if tt.wantPin == nil {
+				awaitCommentContaining(t, f.result, "## Schema Rollback Plan")
+				assert.Equal(t, plans+1, f.storedPlans(t), "the re-drive plans the rollback again")
+				assert.Equal(t, 1, f.postedPlanComments(), "the new plan is posted once")
+				assert.Zero(t, f.postedCommentsContaining("no longer the pending rollback"))
+				lock := f.lock(t)
+				require.NotNil(t, lock, "the re-drive takes the free lock")
+				assert.Equal(t, rollbackRedriveOwner, lock.Owner)
+				assert.NotEmpty(t, lock.PendingPlanID, "the re-drive pins its new plan")
+				return
+			}
 			awaitCommentContaining(t, f.result, "no longer the pending rollback")
 			assert.Equal(t, plans, f.storedPlans(t), "the re-drive plans nothing")
 			assert.Zero(t, f.postedPlanComments(), "no plan is posted")
-			if want := tt.wantPin(newerPin); want == "" {
-				assert.Nil(t, f.lock(t), "the re-drive does not take the lock")
-			} else {
-				lock := f.lock(t)
-				require.NotNil(t, lock)
-				assert.Equal(t, want, lock.PendingPlanID, "the re-drive leaves the newer pin")
-			}
+			lock := f.lock(t)
+			require.NotNil(t, lock)
+			assert.Equal(t, tt.wantPin(newerPin), lock.PendingPlanID, "the re-drive leaves the newer pin")
 		})
 	}
 }

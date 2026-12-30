@@ -198,8 +198,9 @@ func (h *Handler) rollbackCommandCore(parent context.Context, repo string, pr in
 	// An earlier attempt at this delivery already planned and pinned a
 	// rollback plan. Planning again would pin a second plan over whatever the
 	// lock holds now, which may be an operator's unlock or a newer command's
-	// pin, so the attempt resumes from what the earlier one recorded.
-	if result.Delivery != nil && result.Delivery.CommandProgress != nil {
+	// pin, so the attempt resumes from what the earlier one recorded, unless
+	// that attempt withdrew its unshown pin and nothing has taken its place.
+	if h.resumesRecordedRollback(ctx, apply, result) {
 		return h.resumeRollbackCommand(ctx, repo, pr, installationID, requestedBy, apply, result)
 	}
 
@@ -718,6 +719,10 @@ func (h *Handler) storedRollbackPlanComment(ctx context.Context, apply *storage.
 // says the attempt could not tell whether it recorded the pin. A lost lease
 // then keeps the pin only when the delivery records it, since otherwise no
 // attempt can find the pin.
+//
+// The delivery keeps its record of the withdrawn plan. The retry plans the
+// rollback again only while the lock is as the withdrawal left it (see
+// rollbackPlanWithdrawnUnshown), so a newer command's pin is never replaced.
 func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *storage.Lock, acquiredByCommand bool, delivery *storage.WebhookEvent, recordUncertain bool) error {
 	withdrawCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackLockReleaseTimeout)
 	defer cancel()
@@ -753,6 +758,52 @@ func (h *Handler) withdrawUndisclosedRollbackPin(ctx context.Context, pinned *st
 	}
 	h.logger.Info("withdrew the rollback pin after a failed plan comment, so rollback-confirm cannot run a plan that was never shown", attrs...)
 	return nil
+}
+
+// resumesRecordedRollback reports whether this attempt resumes from the plan
+// an earlier attempt at the delivery recorded, rather than planning the
+// rollback as a first attempt does.
+func (h *Handler) resumesRecordedRollback(ctx context.Context, apply *storage.Apply, result CommandResult) bool {
+	if result.Delivery == nil || result.Delivery.CommandProgress == nil {
+		return false
+	}
+	return !h.rollbackPlanWithdrawnUnshown(ctx, apply, result.Delivery.CommandProgress, result.DeliveryID)
+}
+
+// rollbackPlanWithdrawnUnshown reports whether the delivery's recorded plan
+// was withdrawn before anyone was shown it and nothing has taken its place, so
+// the retry may plan the rollback again: its plan comment was never recorded
+// as posted, no apply ran from the plan, and the lock is as the withdrawal
+// left it, either free or held by this PR with no pin. A lock pinned to
+// another plan, such as a newer command's, keeps the retry on the recorded
+// plan, which answers that the plan is out of date and leaves the newer pin.
+// A failed read also keeps it there, and the resume reports the failure.
+func (h *Handler) rollbackPlanWithdrawnUnshown(ctx context.Context, apply *storage.Apply, progress *storage.WebhookCommandProgress, deliveryID string) bool {
+	if progress.CommentPostedAt != nil {
+		return false
+	}
+	stor := h.service.Storage()
+	lock, err := stor.Locks().Get(ctx, apply.Database, apply.DatabaseType)
+	if err != nil || !rollbackLockAsWithdrawn(lock, progress) {
+		return false
+	}
+	plan, err := stor.Plans().Get(ctx, progress.PlanID)
+	if err != nil || plan == nil {
+		return false
+	}
+	if confirmed, err := stor.Applies().GetByPlan(ctx, plan.ID); err != nil || confirmed != nil {
+		return false
+	}
+	h.logger.Info("rollback delivery re-driven after its unshown plan was withdrawn and the lock is as the withdrawal left it; planning the rollback again",
+		append(apply.LogAttrs(), "command", action.Rollback, "plan_id", progress.PlanID, "delivery_id", deliveryID, "lock_present", lock != nil)...)
+	return true
+}
+
+// rollbackLockAsWithdrawn reports whether lock is in a state a withdrawal of
+// progress's pin leaves: released, or still held by the recorded owner with no
+// pin.
+func rollbackLockAsWithdrawn(lock *storage.Lock, progress *storage.WebhookCommandProgress) bool {
+	return lock == nil || (lock.Owner == progress.LockOwner && lock.PendingPlanID == "")
 }
 
 // rollbackPlanNotShownOutcome is the disposition for a rollback plan comment

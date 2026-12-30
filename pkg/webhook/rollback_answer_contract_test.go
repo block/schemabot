@@ -323,10 +323,11 @@ func rollbackAnswersOfAResumedDelivery() []rollbackAnswerCase {
 			want:    "is no longer the pending rollback",
 		},
 		{
-			name:    "a re-driven delivery whose lock no longer pins its plan",
+			name:    "a re-driven delivery whose lock a newer plan now pins",
 			command: rollbackResumeCommand,
 			storage: func() storage.Storage {
-				return rollbackResumeStorage(&rollbackTestLockStore{}, &storage.Plan{ID: 11, PlanIdentifier: "plan-rollback"})
+				newerPin := &storage.Lock{Owner: "octocat/hello-world#1", PendingPlanID: rollbackPendingPlanID("plan-newer")}
+				return rollbackResumeStorage(&rollbackTestLockStore{lock: newerPin}, &storage.Plan{ID: 11, PlanIdentifier: "plan-rollback"})
 			},
 			want: "is no longer the pending rollback",
 		},
