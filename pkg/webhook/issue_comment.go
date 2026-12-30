@@ -794,19 +794,30 @@ func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, 
 // the record would decide the command again. When the lease is gone, another
 // driver holds the delivery and is running the command from the top, so this
 // attempt posts nothing: its answer could contradict what that driver does.
+//
+// The record is written even when the command's context is cancelled or past
+// its deadline, as when a run is stopped part-way through: the answer may
+// already say that nothing happened, and a re-drive without the record would
+// decide the command again and could act on it.
 func (h *Handler) postRecordedAnswer(ctx context.Context, repo string, pr int, installationID int64, result CommandResult, body string) (bool, error) {
 	if delivery := result.Delivery; delivery != nil {
 		events := h.webhookEventStore()
 		if events == nil {
 			return h.answerNotRecorded(repo, pr, installationID, result, body, errNoWebhookEventStore)
 		}
-		if err := events.RecordCommandAnswer(ctx, delivery.ID, delivery.LeaseToken, body); err != nil {
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandAnswerRecordTimeout)
+		defer cancel()
+		if err := events.RecordCommandAnswer(recordCtx, delivery.ID, delivery.LeaseToken, body); err != nil {
 			return h.answerNotRecorded(repo, pr, installationID, result, body, err)
 		}
 		delivery.CommandAnswer = body
 	}
 	return h.postTerminalAnswer(repo, pr, installationID, result, body)
 }
+
+// commandAnswerRecordTimeout bounds the write that records a command's answer
+// on its delivery, which runs detached from the command's own context.
+const commandAnswerRecordTimeout = 5 * time.Second
 
 // errNoWebhookEventStore is why an answer is not recorded when SchemaBot has
 // no storage to record it in, as for the answer that says so.
@@ -1316,14 +1327,27 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 	if coreErr != nil {
 		return coreRetry, coreErr
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		// The run was cancelled (shutdown or lease loss) — the command may have
-		// stopped partway, so keep the delivery retryable instead of completing
-		// it. The cores bound their own work with a private timeout, so ctx here
-		// only carries the driver's run lifetime.
-		return true, fmt.Errorf("durable issue_comment delivery %s run cancelled during %s command: %w", event.DeliveryID, result.Action, ctxErr)
+	return h.cancelledRunOutcome(ctx, event, result.Action, coreRetry)
+}
+
+// cancelledRunOutcome is the disposition of a durable delivery whose command
+// core returned coreRetry with no error. A run cancelled (shutdown or lease loss)
+// may have stopped the command partway, so the delivery stays retryable instead
+// of completing. The one exception is a command whose answer is recorded on the
+// delivery and was posted: the answer is the command's end, and a re-drive
+// would only post the same comment again. The cores bound their own work with a
+// private timeout, so ctx here only carries the driver's run lifetime.
+func (h *Handler) cancelledRunOutcome(ctx context.Context, event *storage.WebhookEvent, command string, coreRetry bool) (bool, error) {
+	ctxErr := ctx.Err()
+	if ctxErr == nil {
+		return coreRetry, nil
 	}
-	return coreRetry, nil
+	if event.CommandAnswer != "" {
+		h.logger.Info("durable issue_comment delivery completed although its run was cancelled, because the command's recorded answer was posted",
+			"delivery_id", event.DeliveryID, "repo", event.Repository, "pr", event.PullRequest, "command", command, "cause", context.Cause(ctx))
+		return coreRetry, nil
+	}
+	return true, fmt.Errorf("durable issue_comment delivery %s run cancelled during %s command: %w", event.DeliveryID, command, ctxErr)
 }
 
 // runDurableCommandCore runs the command core for a claimed delivery, unless

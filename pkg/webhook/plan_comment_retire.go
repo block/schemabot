@@ -166,6 +166,7 @@ func (h *Handler) postTrackedPlanComment(repo string, pr int, installationID int
 		GitHubNodeID:     nodeID,
 		UpToDate:         slot.UpToDate,
 		BaseSchemaNotice: slot.BaseSchemaNotice,
+		PostingAt:        h.planCommentPostingStamp(ctx, slot.PlanIDs),
 	}
 	if err := h.service.Storage().PlanComments().Insert(ctx, posted); err != nil {
 		// The comment is live on GitHub either way, but without a row it can
@@ -201,7 +202,70 @@ func (h *Handler) retireSupersededPlanComments(ctx context.Context, client *ghcl
 			append(planCommentAttrs(posted), "error", err)...)
 		return
 	}
+	if newer := newerPlanCommentReplacing(priors, posted); newer != nil {
+		// The newer comment began posting after this one but its GitHub
+		// request returned first, so its row and its sweep came before this
+		// row existed. That sweep could not retire this comment, so this
+		// comment retires itself, and the newer plan stays the PR's answer.
+		h.logger.Info("retiring the plan comment just posted: a comment of the same head and environments began posting after it and is already recorded",
+			append(planCommentAttrs(posted), "newer_comment_id", newer.GitHubCommentID)...)
+		h.retireSupersededPlanCommentRows(ctx, client, []*storage.PlanComment{posted}, posted.HeadSHA, newer)
+		return
+	}
 	h.retireSupersededPlanCommentRows(ctx, client, priors, posted.HeadSHA, posted)
+}
+
+// planCommentPostingStamp returns the newest posting stamp of the plans a
+// comment rendered, read back after the post, or nil when none was stamped
+// or the plans cannot be read. A nil stamp orders the comment by its row ID,
+// as an older SchemaBot's rows are.
+func (h *Handler) planCommentPostingStamp(ctx context.Context, planIDs []string) *time.Time {
+	var newest *time.Time
+	for _, id := range planIDs {
+		if id == "" {
+			continue
+		}
+		plan, err := h.service.Storage().Plans().Get(ctx, id)
+		if err != nil {
+			h.logger.Warn("could not read a posted plan's posting stamp; its comment is ordered by when its record was written",
+				"plan_id", id, "error", err)
+			return nil
+		}
+		if plan != nil && plan.PostingAt != nil && (newest == nil || plan.PostingAt.After(*newest)) {
+			newest = plan.PostingAt
+		}
+	}
+	return newest
+}
+
+// planCommentPostedAfter reports whether comment a began posting after b.
+// Posting stamps decide when both comments carry one, since the stamps of one
+// scope are written one at a time. Otherwise the row IDs decide, which order
+// comments by when their GitHub requests returned.
+func planCommentPostedAfter(a, b *storage.PlanComment) bool {
+	if a.PostingAt != nil && b.PostingAt != nil && !a.PostingAt.Equal(*b.PostingAt) {
+		return a.PostingAt.After(*b.PostingAt)
+	}
+	return a.ID > b.ID
+}
+
+// newerPlanCommentReplacing returns a recorded comment that began posting
+// after posted, for the same head and environment scope, so it replaces
+// posted. Only stamped comments count: rows ordered by ID are recorded in the
+// order their sweeps run, so the later row's own sweep retires the earlier.
+func newerPlanCommentReplacing(priors []*storage.PlanComment, posted *storage.PlanComment) *storage.PlanComment {
+	if posted.PostingAt == nil {
+		return nil
+	}
+	for _, prior := range priors {
+		if prior.ID == posted.ID || prior.PostingAt == nil {
+			continue
+		}
+		if prior.HeadSHA == posted.HeadSHA && prior.EnvironmentScope == posted.EnvironmentScope && planCommentPostedAfter(prior, posted) {
+			return prior
+		}
+	}
+	return nil
 }
 
 // priorHeadPlanCommentNeedsReplacing reports whether this head's plan comment
@@ -488,12 +552,13 @@ func (h *Handler) retireSupersededPlanCommentRows(ctx context.Context, client *g
 		}
 		priorAttrs := planCommentAttrs(prior)
 		if posted != nil {
-			// A row inserted after the sweep's anchor belongs to a
-			// concurrently posted comment; that comment's own sweep sees this
-			// anchor as a prior and decides between them, so retiring it here
-			// would take both down. Anchors whose insert failed carry no ID
-			// and cannot order, so they retire nothing they cannot prove older.
-			if prior.ID > posted.ID {
+			// A comment that began posting after the sweep's anchor is newer
+			// and is never retired here: either its own sweep sees this
+			// anchor as a prior and decides between them, or this anchor's
+			// sweep retires the anchor itself (newerPlanCommentReplacing).
+			// Anchors whose insert failed carry no ID and cannot order, so
+			// they retire nothing they cannot prove older.
+			if planCommentPostedAfter(prior, posted) {
 				h.logger.Info("keeping plan comment expanded: it was posted after this sweep's anchor, so its own sweep decides between them", priorAttrs...)
 				continue
 			}
