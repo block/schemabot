@@ -184,8 +184,13 @@ func (h *Handler) executeApply(
 		h.restoreApplyLock(ctx, pin, "final PR freshness fetch failure")
 		return
 	}
-	if h.refusePRNotReadyToApply(repo, pr, installationID, freshPRInfo, actionName, environment, requestedBy) {
+	// A PR closed or turned back to a draft while the re-plan ran must not
+	// start the apply (AZ-15). The author can fix the PR before a re-drive,
+	// so the refusal goes through the answerer, which records it first.
+	if body, notReady := prNotReadyToApplyAnswer(freshPRInfo, environment, requestedBy); notReady != api.PRReady {
+		h.logPRNotReadyToApply(applyGateCommand{repo: repo, pr: pr, name: actionName, environment: environment, requestedBy: requestedBy}, notReady)
 		h.restoreApplyLock(ctx, pin, "the PR was closed or turned back to a draft before the apply ran")
+		retry, answerErr = answers.comment(body)
 		return
 	}
 	targetDecision, targetErr := h.evaluatePRTarget(ctx, client, repo, freshPRInfo)

@@ -844,7 +844,7 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 	h.logger.Info("apply stopped before anything ran because the PR closed while it was planned; its check state is not stored, the lock is released, and the PR's current state decides the answer",
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID)
 	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, "PR closed before the apply check state was stored")
-	_, blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, suppressRetryComments)
+	blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, suppressRetryComments)
 	if err != nil {
 		return true, fmt.Errorf("apply command answer for a PR closed during planning %s#%d: %w", repo, pr, err)
 	}

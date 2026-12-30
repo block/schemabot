@@ -106,7 +106,7 @@ func rollbackConfirmAnswerCases() map[string]rollbackConfirmAnswerCase {
 				return &rollbackConfirmTestStorage{locks: locks}, locks
 			},
 			command: durableRollbackConfirm(nil),
-			answer:  "No rollback lock is held by this PR.",
+			answer:  "No rollback plan is pending for this PR.",
 		},
 		"a pinned plan another owner holds": {
 			build: func() (storage.Storage, *rollbackConfirmTestLockStore) {
