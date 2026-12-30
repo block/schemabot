@@ -126,7 +126,7 @@ func TestImportName(t *testing.T) {
 		"google.golang.org/grpc":           "grpc",
 		"github.com/go-sql-driver/mysql":   "mysql",
 		"github.com/google/go-github/v68":  "github",
-		"gopkg.in/yaml.v3":                 "yaml",
+		"go.yaml.in/yaml/v3":               "yaml",
 		"github.com/aws/aws-sdk-go-v2/aws": "aws",
 	} {
 		assert.Equal(t, want, importName(importPath), importPath)
@@ -138,7 +138,7 @@ func TestDocRefsSkipsAnImportAlias(t *testing.T) {
 	problems := runTree(t, map[string]string{
 		"go.mod":               "module example.com/m\n",
 		"pkg/yamlx/yamlx.go":   "package yamlx\n\nfunc Load() {}\n",
-		"pkg/server/server.go": "package server\n\nimport yamlx \"gopkg.in/yaml.v3\"\n\nvar _ = yamlx.Marshal\n",
+		"pkg/server/server.go": "package server\n\nimport yamlx \"go.yaml.in/yaml/v3\"\n\nvar _ = yamlx.Marshal\n",
 		"docs/doc.md":          "`yamlx.Marshal`",
 	})
 	assert.Empty(t, problems)

@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/block/spirit/pkg/utils"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 // recordInitProfile names profile in dir's schemabot.yaml, so plan and apply
