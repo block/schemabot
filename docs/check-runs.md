@@ -497,6 +497,7 @@ the stored production aggregate has not been folded again since.
 | No stored state for the PR | Completed, failure. The summary says to push a commit, then queue the PR again. `checks backfill` cannot repair this: it skips a PR whose head already has its Check Run, even when storing the state failed. |
 | `head_ref` names no PR | Completed, failure. The summary says to remove the PR from the queue and add it again. The ref is in the server log. |
 | The stored state cannot be read | Nothing is published and the delivery fails, so it is retried (MG-1). |
+| With `skip_unrequired_branches` on, the PR targets a branch that does not require SchemaBot's check | Nothing is published, as nothing is published on the PR itself. `checks backfill` skips the group and says why. If SchemaBot cannot read the PR or the branch's rules, nothing is published and the delivery fails, so it is retried. |
 
 A check that does not pass is published as completed and failing, not as in
 progress. Nothing updates a merge-group check after its delivery, so an

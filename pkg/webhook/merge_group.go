@@ -303,13 +303,15 @@ func (h *Handler) mergeGroupCheckSkipReason(ctx context.Context, repo string, at
 }
 
 // BackfillMergeQueueCheck posts the merge-queue check on head for each target
-// in scope that the head is still missing, as the merge_group delivery for that
-// merge group would have: the outcome the PR-head aggregate fold gives the
-// pull request the merge group was built for, from its stored check state, and
-// a failing check when that state does not pass or the group names no pull
-// request (MG-1, MG-6). A check already on the head is left as it is, so the
-// backfill only fills gaps. The caller must have verified that head is a merge
-// group the queue is still testing.
+// in scope that the head is still missing. Each check it creates reports the
+// outcome the PR-head aggregate fold gives the pull request the merge group
+// was built for, from its stored check state, and fails when that state does
+// not pass or the group names no pull request (MG-1, MG-6). Unlike a
+// merge_group delivery, which updates a check already on the head, the
+// backfill leaves such a check as it is and only fills gaps. A queued pull
+// request whose target branch skip_unrequired_branches excludes gets no
+// check, as its merge_group delivery gives it none. The caller must have
+// verified that head is a merge group the queue is still testing.
 func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, installationID int64, head ghclient.MergeQueueHead, scope api.MergeQueueCheckScope) (string, error) {
 	repo = storage.CanonicalKey(repo)
 	headSHA := head.HeadSHA
@@ -336,6 +338,9 @@ func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, inst
 			"repo", repo, "head_sha", headSHA)
 		return "skipped: listen-only repository", nil
 	}
+	if posts.targetExcluded {
+		return mergeQueueTargetExcluded, nil
+	}
 	if posts.total() == 0 {
 		h.logger.Info("merge queue check backfill posted nothing: every check in scope is already on the merge group",
 			"repo", repo, "head_sha", headSHA, "environment", scope.Environment, "check_name", scope.CheckName)
@@ -351,6 +356,11 @@ func (h *Handler) BackfillMergeQueueCheck(ctx context.Context, repo string, inst
 // merge_group delivery.
 const mergeQueueChecksAlreadyPresent = "skipped: checks already present"
 
+// mergeQueueTargetExcluded is the outcome for a merge group whose queued pull
+// request targets a branch that does not require SchemaBot's check, with
+// skip_unrequired_branches on.
+const mergeQueueTargetExcluded = "skipped: the queued pull request targets a branch that does not require SchemaBot's check"
+
 // Outcomes for a merge group the backfill posted checks on. A check fails when
 // the queued pull request's stored check state does not pass, or when the
 // group names no pull request, so the group does not merge.
@@ -361,8 +371,11 @@ const (
 )
 
 // mergeQueuePosts counts the merge queue checks one backfill created.
+// targetExcluded is true when it created none because the queued pull request
+// targets a branch skip_unrequired_branches excludes.
 type mergeQueuePosts struct {
 	passing, failing int
+	targetExcluded   bool
 }
 
 func (p mergeQueuePosts) total() int {
@@ -409,23 +422,35 @@ func mergeGroupOfQueueHead(repo string, head ghclient.MergeQueueHead) mergeGroup
 // add a second one beside it. A stored check state that cannot be read is an
 // error, so no check is posted on state SchemaBot could not read (MG-1).
 func (h *Handler) postMissingMergeQueueChecks(ctx context.Context, client *ghclient.InstallationClient, group mergeGroup, scope api.MergeQueueCheckScope) (mergeQueuePosts, error) {
-	var posts mergeQueuePosts
-	operation := mergeGroupCheckContent().operation
 	targets, err := h.mergeQueueTargetsInScope(ctx, client, group, scope)
 	if err != nil {
-		return posts, err
+		return mergeQueuePosts{}, err
 	}
 	missing, err := h.mergeQueueTargetsMissingCheck(ctx, client, group, targets)
 	if err != nil {
-		return posts, err
+		return mergeQueuePosts{}, err
 	}
 	if len(missing) == 0 {
-		return posts, nil
+		return mergeQueuePosts{}, nil
 	}
-	queued, err := h.loadQueuedPullRequest(ctx, group)
+	return h.createMergeQueueChecks(ctx, client, group, missing)
+}
+
+// createMergeQueueChecks creates the merge queue check for each of missing on
+// the group's head, from the queued pull request's stored check state, and
+// counts them. A queued pull request whose target branch is excluded gets
+// none.
+func (h *Handler) createMergeQueueChecks(ctx context.Context, client *ghclient.InstallationClient, group mergeGroup, missing []aggregateCheckTarget) (mergeQueuePosts, error) {
+	var posts mergeQueuePosts
+	queued, err := h.loadQueuedPullRequest(ctx, client, group)
 	if err != nil {
 		return posts, err
 	}
+	if queued.targetExcluded {
+		posts.targetExcluded = true
+		return posts, nil
+	}
+	operation := mergeGroupCheckContent().operation
 	for _, target := range missing {
 		verdict := h.mergeGroupVerdictFor(ctx, queued, target)
 		if _, err := client.CreateCheckRun(ctx, group.repo, group.headSHA, mergeGroupCheckRunOptions(target, verdict)); err != nil {

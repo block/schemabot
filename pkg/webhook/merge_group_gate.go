@@ -7,6 +7,7 @@ import (
 
 	"github.com/block/schemabot/pkg/checkstate"
 	ghclient "github.com/block/schemabot/pkg/github"
+	"github.com/block/schemabot/pkg/metrics"
 	"github.com/block/schemabot/pkg/storage"
 )
 
@@ -19,10 +20,13 @@ type mergeGroup struct {
 
 // queuedPullRequest is the pull request a merge group was built for and its
 // stored check rows. number is 0 when the group's ref names no pull request.
+// targetExcluded is true when skip_unrequired_branches excludes the pull
+// request's target branch, so SchemaBot publishes no check for it.
 type queuedPullRequest struct {
-	repo   string
-	number int
-	rows   []*storage.Check
+	repo           string
+	number         int
+	rows           []*storage.Check
+	targetExcluded bool
 }
 
 // mergeGroupVerdict is what a queued pull request's stored check state says
@@ -57,9 +61,12 @@ func (h *Handler) postMergeGroupChecks(ctx context.Context, client *ghclient.Ins
 	if err != nil {
 		return err
 	}
-	queued, err := h.loadQueuedPullRequest(ctx, group)
+	queued, err := h.loadQueuedPullRequest(ctx, client, group)
 	if err != nil {
 		return err
+	}
+	if queued.targetExcluded {
+		return nil
 	}
 	for _, target := range targets {
 		verdict := h.mergeGroupVerdictFor(ctx, queued, target)
@@ -81,18 +88,60 @@ func (h *Handler) postMergeGroupChecks(ctx context.Context, client *ghclient.Ins
 // merge group's head_ref names. A ref that names none loads nothing and
 // returns number 0, which the verdict fails closed on. A failed read is an
 // error, so no check is published on state SchemaBot could not read.
-func (h *Handler) loadQueuedPullRequest(ctx context.Context, group mergeGroup) (queuedPullRequest, error) {
+//
+// A pull request whose target branch skip_unrequired_branches excludes loads
+// no rows and is marked targetExcluded. The PR-head publishers record no
+// check state for it, so a check here could only fail with a remedy that
+// cannot clear it, on a branch that does not require the check.
+func (h *Handler) loadQueuedPullRequest(ctx context.Context, client *ghclient.InstallationClient, group mergeGroup) (queuedPullRequest, error) {
 	number := ghclient.MergeQueuePRFromRef(group.headRef)
 	if number == 0 {
 		h.logger.Warn("merge_group head_ref names no pull request; the merge group check will fail closed",
 			"repo", group.repo, "head_sha", group.headSHA, "head_ref", group.headRef)
 		return queuedPullRequest{repo: group.repo}, nil
 	}
+	excluded, err := h.queuedPullRequestTargetExcluded(ctx, client, group, number)
+	if err != nil {
+		return queuedPullRequest{}, err
+	}
+	if excluded {
+		return queuedPullRequest{repo: group.repo, number: number, targetExcluded: true}, nil
+	}
 	rows, err := h.service.Storage().Checks().GetByPR(ctx, group.repo, number)
 	if err != nil {
 		return queuedPullRequest{}, fmt.Errorf("read stored check state of queued %s#%d for merge group %s: %w", group.repo, number, group.headSHA, err)
 	}
 	return queuedPullRequest{repo: group.repo, number: number, rows: rows}, nil
+}
+
+// queuedPullRequestTargetExcluded reports whether skip_unrequired_branches
+// excludes the target branch of queued pull request pr, as the PR-head
+// publishers decide it (evaluatePRTarget). With the setting off, no target is
+// excluded and nothing is read. A failed read is an error, so no check is
+// published until SchemaBot can tell whether the branch requires it.
+func (h *Handler) queuedPullRequestTargetExcluded(ctx context.Context, client *ghclient.InstallationClient, group mergeGroup, pr int) (bool, error) {
+	if !h.skipsUnrequiredBranches() {
+		return false, nil
+	}
+	info, err := client.FetchPullRequest(ctx, group.repo, pr)
+	if err != nil {
+		return false, fmt.Errorf("read queued %s#%d to check its target branch for merge group %s: %w", group.repo, pr, group.headSHA, err)
+	}
+	decision, err := h.evaluatePRTarget(ctx, client, group.repo, info)
+	if err != nil {
+		return false, fmt.Errorf("check the target branch of queued %s#%d for merge group %s: %w", group.repo, pr, group.headSHA, err)
+	}
+	if decision.Eligible {
+		return false, nil
+	}
+	h.logger.Info("merge group check not published: the queued pull request targets a branch that does not require SchemaBot's check",
+		"repo", group.repo, "pr", pr, "head_sha", group.headSHA, "head_ref", group.headRef, "effective_target", decision.Target)
+	metrics.RecordStatusCheckOperation(ctx, metrics.StatusCheckOperation{
+		Operation:  mergeGroupCheckContent().operation,
+		Repository: group.repo,
+		Status:     "skipped",
+	})
+	return true, nil
 }
 
 // mergeGroupVerdictFor decides whether the queued pull request, from its stored

@@ -486,3 +486,83 @@ func TestBackfillMergeQueueCheckLeavesAnExistingCheckWhenTheQueuedPullRequestBlo
 	assertCreatedCheckRuns(t, created)
 	assert.Empty(t, store.queried)
 }
+
+// skipUnrequiredMergeGroupHandler is a merge group handler with
+// skip_unrequired_branches on and no stored check state, on which pullRequest
+// answers the read of queued pull request 7. No branch other than the
+// default, main, requires SchemaBot's check.
+func skipUnrequiredMergeGroupHandler(t *testing.T, pullRequest http.HandlerFunc) (*Handler, chan checkRunCapture, *mergeGroupCheckStore) {
+	t.Helper()
+	store := &mergeGroupCheckStore{}
+	h, created, mux := mergeGroupTestHandlerWithStore(t, []string{"production"},
+		map[string]api.RepoConfig{"octocat/hello-world": {}}, store)
+	h.service.Config().SkipUnrequiredBranches = true
+	mux.HandleFunc("GET /repos/octocat/hello-world/pulls/7", pullRequest)
+	serveUnrequiredTarget(t, mux)
+	serveTrustedCheckRuns(t, mux, "octocat/hello-world", "group-412")
+	return h, created, store
+}
+
+// queuedPullRequestInto answers the read of queued pull request 7 with a pull
+// request into base, in a repository whose default branch is main.
+func queuedPullRequestInto(t *testing.T, base string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"head":  map[string]string{"sha": queuedPRHead, "ref": "topic"},
+			"base":  map[string]any{"ref": base, "repo": map[string]string{"default_branch": "main"}},
+			"state": "open",
+		}))
+	}
+}
+
+// failingPullRequestRead answers the read of queued pull request 7 with a 500.
+func failingPullRequestRead(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusInternalServerError)
+}
+
+// With skip_unrequired_branches on, a merge queue on a branch that does not
+// require SchemaBot's check gets no SchemaBot check, as the pull request
+// itself gets none. SchemaBot records no check state for such a pull request,
+// so a check here could only fail and tell the reader to push a commit, which
+// cannot clear it. A queued pull request into the default branch still gets a
+// failing check when it has no stored state, and a pull request SchemaBot
+// cannot read gets no check and fails the delivery, so it is retried.
+func TestMergeGroupCheckSkipsQueuedPullRequestsIntoExcludedBranches(t *testing.T) {
+	t.Run("target excluded", func(t *testing.T) {
+		h, created, store := skipUnrequiredMergeGroupHandler(t, queuedPullRequestInto(t, "release"))
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, buildMergeGroupWebhookRequestForRef(t, testMergeGroupRef))
+		require.Equal(t, http.StatusOK, rr.Code)
+		assertCreatedCheckRuns(t, created)
+		assert.Empty(t, store.queried, "no stored state is read for an excluded target")
+	})
+	t.Run("target served", func(t *testing.T) {
+		h, created, _ := skipUnrequiredMergeGroupHandler(t, queuedPullRequestInto(t, "main"))
+		c := postMergeGroupCheck(t, h, created, testMergeGroupRef)
+		assert.Equal(t, checkConclusionFailure, c.Conclusion)
+		require.NotNil(t, c.Output)
+		assert.Contains(t, c.Output.Summary, "SchemaBot has no stored check state for pull request #7")
+	})
+	t.Run("pull request cannot be read", func(t *testing.T) {
+		h, created, store := skipUnrequiredMergeGroupHandler(t, failingPullRequestRead)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, buildMergeGroupWebhookRequestForRef(t, testMergeGroupRef))
+		require.Equal(t, http.StatusInternalServerError, rr.Code)
+		assertCreatedCheckRuns(t, created)
+		assert.Empty(t, store.queried)
+	})
+}
+
+// A checks backfill posts no check on a merge group whose queued pull request
+// targets an excluded branch, and says why, rather than reporting the checks
+// as already present.
+func TestBackfillMergeQueueCheckSkipsQueuedPullRequestsIntoExcludedBranches(t *testing.T) {
+	h, created, store := skipUnrequiredMergeGroupHandler(t, queuedPullRequestInto(t, "release"))
+
+	outcome, err := backfillQueuedGroup(t, h, api.MergeQueueCheckScope{})
+
+	require.NoError(t, err)
+	assert.Equal(t, mergeQueueTargetExcluded, outcome)
+	assertCreatedCheckRuns(t, created)
+	assert.Empty(t, store.queried)
+}
