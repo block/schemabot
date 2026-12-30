@@ -61,8 +61,9 @@ type autoApplyComment struct {
 // retry and answerErr are the disposition of an answer executeApply stopped
 // on before it called the schema change engine, for the core to hand its
 // caller (see applyAnswerer). Apart from the answers it records (see
-// applyAnswerer.recorded), which are the refusals after the final PR read and
-// the unsafe changes refusal, they are set only on apply-confirm: a durable
+// applyAnswerer.recorded), which are the refusals after the final PR read, the
+// refusals of what the rollout has pending, the engine-blocked refusal and the
+// unsafe changes refusal, they are set only on apply-confirm: a durable
 // automatic apply is re-driven by resumeApplyCommand, which never runs
 // executeApply again, so its other answers are posted once and end the command.
 func (h *Handler) executeApply(
@@ -989,6 +990,11 @@ func (h *Handler) rejectUnverifiedMemberWork(
 // leaves the lock as the command found it: no retry of the command can
 // succeed, so a lock this command took is released rather than held until a
 // manual unlock. It returns the disposition of the answer.
+//
+// The answer is recorded rather than decided again on a re-drive: the engine's
+// refusal depends on the PR's schema files and the live tables, which can change
+// before the driver runs the command again, and running it then would go ahead
+// with what the failed post was about to refuse.
 func (h *Handler) rejectBlockedChanges(
 	ctx context.Context, answers applyAnswerer, schemaResult *ghclient.SchemaRequestResult,
 	planResp *apitypes.PlanResponse, rolloutPreview *templates.DeploymentDriftData, result CommandResult, pin applyLockPin,
@@ -999,7 +1005,7 @@ func (h *Handler) rejectBlockedChanges(
 	h.logger.Info("apply rejected: re-plan contains engine-blocked changes",
 		"repo", answers.repo, "pr", answers.pr, "database", schemaResult.Database, "database_type", schemaResult.Type,
 		"environment", answers.environment, "action", answers.command, "plan_id", planResp.PlanID)
-	retry, answerErr = answers.comment(templates.RenderBlockedChangesApplyRejected(commentData))
+	retry, answerErr = answers.recorded(ctx, templates.RenderBlockedChangesApplyRejected(commentData))
 	h.restoreApplyLock(ctx, pin, "engine-blocked changes rejection")
 	return retry, answerErr
 }

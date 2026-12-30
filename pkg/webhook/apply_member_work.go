@@ -86,19 +86,13 @@ func undisclosedDiscards(discarding, disclosed []storage.DisclosedCopy) int {
 // names that target the way the comment does.
 //
 // The apply does not run, and the check records what is pending so the PR
-// cannot merge as if every target were up to date (MG-12). The answer is
-// recorded rather than decided again on a re-drive: what the other targets have
-// pending can change before the driver runs the command again, and running it
-// then could start an apply the failed post was about to refuse. retry and err
-// are the disposition of the answer for the command core to hand its caller
-// (see applyAnswerer).
+// cannot merge as if every target were up to date (MG-12). retry and err are
+// the disposition of the answer for the command core to hand its caller (see
+// refuseRollout).
 func (h *Handler) refusePendingRollout(ctx context.Context, client *ghclient.InstallationClient, answers applyAnswerer, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, outcome reviewDriftOutcome, primaryTargetConverged bool) (retry bool, err error) {
 	refusal := rolloutRefusal{repo: answers.repo, pr: answers.pr, schemaResult: schemaResult, planResp: planResp, environment: answers.environment,
 		actionName: answers.command, outcome: outcome, primaryTargetConverged: primaryTargetConverged}
-	h.recordRolloutRefusal(ctx, client, refusal)
-	message := h.pendingRolloutRefusalMessage(refusal)
-	h.logRolloutRefusal(refusal, message)
-	return answers.recorded(ctx, h.commandErrorBody(answers.command, answers.environment, answers.requestedBy, message))
+	return h.refuseRollout(ctx, client, answers, refusal, h.pendingRolloutRefusalMessage(refusal))
 }
 
 // rolloutRefusal is what an apply refused for the rollout's pending work is
@@ -159,10 +153,15 @@ func qualifiedTargetName(member routing.ExecutionTarget) string {
 // recording what is pending on the check before answering with message. It
 // returns the disposition of the answer for the command core to hand its
 // caller (see applyAnswerer).
+//
+// The answer is recorded rather than decided again on a re-drive: what the
+// other targets have pending can change before the driver runs the command
+// again, and running it then could start an apply the failed post was about to
+// refuse.
 func (h *Handler) refuseRollout(ctx context.Context, client *ghclient.InstallationClient, answers applyAnswerer, refusal rolloutRefusal, message string) (retry bool, answerErr error) {
 	h.recordRolloutRefusal(ctx, client, refusal)
 	h.logRolloutRefusal(refusal, message)
-	return answers.commandError(message)
+	return answers.recorded(ctx, h.commandErrorBody(answers.command, answers.environment, answers.requestedBy, message))
 }
 
 // recordRolloutRefusal records what the rollout has pending on the check, so

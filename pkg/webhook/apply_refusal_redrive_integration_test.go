@@ -5,6 +5,8 @@ package webhook
 import (
 	"context"
 	"database/sql"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,8 +36,10 @@ type applyRefusalCase struct {
 	core issueCommentCommandCore
 	// heading is text only the refusal comment carries.
 	heading string
-	// keepsPin is true for an apply-confirm, whose refusal keeps the pending
-	// confirmation on the PR's lock for the retry the refusal asks for.
+	// keepsPin is true for a refusal that leaves a plan pinned on the PR's
+	// lock: an apply-confirm's, which keeps the pending confirmation for the
+	// retry the refusal asks for, and the unsafe changes refusal an automatic
+	// apply gives after its re-plan, which leaves the plan it posted pinned.
 	keepsPin bool
 }
 
@@ -55,7 +59,57 @@ func singleTargetService(liveSchema string) func(*testing.T, string) *api.Servic
 	}
 }
 
+// changedWhileStarting is a rollout whose target runs ddl out of band once the
+// apply command has taken the lock for the plan it posted, before the re-plan
+// the apply runs from.
+func changedWhileStarting(specs []deploymentSpec, planning api.MemberPlanning, target, ddl string) func(*testing.T, string) *api.Service {
+	return func(t *testing.T, dbName string) *api.Service {
+		t.Helper()
+		var hooked *afterLockStorage
+		svc := setupE2ERolloutServiceWithStorage(t, dbName, specs, planning, func(st storage.Storage) storage.Storage {
+			hooked = &afterLockStorage{Storage: st}
+			return hooked
+		})
+		db := openDriftDB(t, driftDSN(t, dbName+"_"+target))
+		hooked.onAcquire = func(*storage.Lock) {
+			_, err := db.ExecContext(t.Context(), ddl)
+			require.NoError(t, err)
+		}
+		return svc
+	}
+}
+
+// withDirectExecutionOff is setup on a server that never runs a change the
+// engine refuses as direct execution, so the engine's refusal blocks it.
+func withDirectExecutionOff(setup func(*testing.T, string) *api.Service) func(*testing.T, string) *api.Service {
+	return func(t *testing.T, dbName string) *api.Service {
+		t.Helper()
+		svc := setup(t, dbName)
+		svc.Config().DirectExecution = &api.DirectExecutionConfig{Enabled: false}
+		return svc
+	}
+}
+
+// reshapePrimaryKey widens the primary key of `users`, which bringing the table
+// back to a PR's schema has to undo.
+const reshapePrimaryKey = "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`, `name`)"
+
+// usersWithInvisibleNameIndexSchema is usersBaseSchema with an index on `name`
+// already made invisible, which a PR can drop without --allow-unsafe.
+const usersWithInvisibleNameIndexSchema = "CREATE TABLE `users` (\n" +
+	"  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n" +
+	"  `name` varchar(255) NOT NULL,\n" +
+	"  PRIMARY KEY (`id`),\n" +
+	"  KEY `idx_name` (`name`) /*!80000 INVISIBLE */\n" +
+	") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;"
+
 func applyRefusalCases() []applyRefusalCase {
+	return slices.Concat(applyCommandRefusalCases(), automaticApplyReplanRefusalCases(), applyConfirmRefusalCases())
+}
+
+// applyCommandRefusalCases are the refusals the apply command gives before it
+// takes the lock.
+func applyCommandRefusalCases() []applyRefusalCase {
 	return []applyRefusalCase{
 		{
 			// The PR drops a column the target still has, and the apply was not
@@ -68,24 +122,6 @@ func applyRefusalCases() []applyRefusalCase {
 			setup:   singleTargetService(usersWithLegacySchema),
 			core:    applyCore,
 			heading: "To proceed with these destructive changes",
-		},
-		{
-			// The PR drops the same column and the operator confirms the plan
-			// it showed without --allow-unsafe.
-			name:    "an apply-confirm with an unsafe change",
-			dbName:  "webhook_refusal_confirm_unsafe",
-			action:  action.ApplyConfirm,
-			command: "schemabot apply-confirm -e " + driftEnv,
-			files:   map[string]string{"users.sql": usersWithEmailSchema},
-			setup: func(t *testing.T, dbName string) *api.Service {
-				t.Helper()
-				svc := singleTargetService(usersWithLegacySchema)(t, dbName)
-				pinRolloutConfirmation(t, svc, dbName, nil)
-				return svc
-			},
-			core:     applyConfirmCore,
-			heading:  "To proceed with these destructive changes",
-			keepsPin: true,
 		},
 		{
 			// The PR widens the primary key, a change the schema change engine
@@ -105,6 +141,24 @@ func applyRefusalCases() []applyRefusalCase {
 			heading: "the engine refuses to execute",
 		},
 		{
+			// The primary target (eu) already has the PR's schema, and bringing
+			// us to it drops a column only us carries.
+			name:    "an apply whose unsafe change only another target's plan carries",
+			dbName:  "webhook_refusal_apply_member_unsafe",
+			action:  action.Apply,
+			command: "schemabot apply -e " + driftEnv,
+			files:   map[string]string{"users.sql": usersWithEmailSchema},
+			setup: func(t *testing.T, dbName string) *api.Service {
+				t.Helper()
+				return setupE2ERolloutService(t, dbName, []deploymentSpec{
+					{name: "eu", liveSchema: usersWithEmailSchema},
+					{name: "us", liveSchema: usersWithLegacySchema},
+				}, api.PlanIndependent)
+			},
+			core:    applyCore,
+			heading: "To proceed with these destructive changes",
+		},
+		{
 			// The target the apply does not name has drifted behind the primary
 			// target, so the rollout has work this apply cannot run.
 			name:    "an apply whose rollout has pending work",
@@ -121,6 +175,142 @@ func applyRefusalCases() []applyRefusalCase {
 			},
 			core:    applyCore,
 			heading: "could not confirm that the other targets do",
+		},
+	}
+}
+
+// automaticApplyReplanRefusalCases are the refusals the re-plan an automatic
+// apply runs from gives, after a target changes out of band once the apply
+// command has taken the lock.
+func automaticApplyReplanRefusalCases() []applyRefusalCase {
+	return []applyRefusalCase{
+		{
+			// The PR drops an index the target has already made invisible, so
+			// the apply runs without --allow-unsafe. The index is made visible
+			// again before the re-plan, so the same DROP INDEX is now unsafe.
+			name:    "an automatic apply whose re-plan finds an unsafe change",
+			dbName:  "webhook_refusal_auto_unsafe",
+			action:  action.Apply,
+			command: "schemabot apply -e " + driftEnv,
+			files:   map[string]string{"users.sql": usersBaseSchema},
+			setup: changedWhileStarting([]deploymentSpec{{name: "us", liveSchema: usersWithInvisibleNameIndexSchema}}, api.PlanIndependent,
+				"us", "ALTER TABLE `users` ALTER INDEX `idx_name` VISIBLE"),
+			core:     applyCore,
+			heading:  "To proceed with these destructive changes",
+			keepsPin: true,
+		},
+		{
+			// The PR adds a column, which the apply runs at once. Before the
+			// re-plan, the target's primary key is reshaped out of band, so the
+			// re-plan has to change it back, which the engine refuses.
+			name:    "an automatic apply whose re-plan the engine refuses",
+			dbName:  "webhook_refusal_auto_blocked",
+			action:  action.Apply,
+			command: "schemabot apply -e " + driftEnv,
+			files:   map[string]string{"users.sql": usersWithEmailSchema},
+			setup: withDirectExecutionOff(changedWhileStarting([]deploymentSpec{{name: "us", liveSchema: usersBaseSchema}}, api.PlanIndependent,
+				"us", reshapePrimaryKey)),
+			core:    applyCore,
+			heading: "the engine refuses to execute",
+		},
+		{
+			// The apply runs us's plan from a primary target (eu) that already
+			// has the PR's schema. Before the re-plan, eu's primary key is
+			// reshaped out of band, so the primary plan has to change it back,
+			// which the engine refuses.
+			name:    "an automatic apply whose primary re-plan in a rollout the engine refuses",
+			dbName:  "webhook_refusal_auto_rollout_blocked",
+			action:  action.Apply,
+			command: "schemabot apply -e " + driftEnv,
+			files:   map[string]string{"users.sql": usersWithEmailSchema},
+			setup: withDirectExecutionOff(changedWhileStarting([]deploymentSpec{
+				{name: "eu", liveSchema: usersWithEmailSchema},
+				{name: "us", liveSchema: usersBaseSchema},
+			}, api.PlanIndependent, "eu", reshapePrimaryKey)),
+			core:    applyCore,
+			heading: "the engine refuses to execute",
+		},
+		{
+			// Both targets mirror the primary target's plan. Before the re-plan,
+			// us gains a different `email` column out of band, so it no longer
+			// matches the primary target and the rollout cannot confirm it.
+			name:    "an automatic apply whose rollout cannot confirm every target after the plan was posted",
+			dbName:  "webhook_refusal_auto_pending",
+			action:  action.Apply,
+			command: "schemabot apply -e " + driftEnv,
+			files:   map[string]string{"users.sql": usersWithEmailSchema},
+			setup: changedWhileStarting([]deploymentSpec{
+				{name: "eu", liveSchema: usersBaseSchema},
+				{name: "us", liveSchema: usersBaseSchema},
+			}, api.PlanMirrored, "us", "ALTER TABLE `users` ADD COLUMN `email` varchar(16) DEFAULT NULL"),
+			core:    applyCore,
+			heading: "could not confirm the plan of every target",
+		},
+	}
+}
+
+// applyConfirmRefusalCases are the refusals the re-plan an apply-confirm runs
+// from gives.
+func applyConfirmRefusalCases() []applyRefusalCase {
+	return []applyRefusalCase{
+		{
+			// The PR drops a column the target still has, and the operator
+			// confirms the plan it showed without --allow-unsafe.
+			name:    "an apply-confirm with an unsafe change",
+			dbName:  "webhook_refusal_confirm_unsafe",
+			action:  action.ApplyConfirm,
+			command: "schemabot apply-confirm -e " + driftEnv,
+			files:   map[string]string{"users.sql": usersWithEmailSchema},
+			setup: func(t *testing.T, dbName string) *api.Service {
+				t.Helper()
+				svc := singleTargetService(usersWithLegacySchema)(t, dbName)
+				pinRolloutConfirmation(t, svc, dbName, nil)
+				return svc
+			},
+			core:     applyConfirmCore,
+			heading:  "To proceed with these destructive changes",
+			keepsPin: true,
+		},
+		{
+			// The operator confirms a plan that widens the primary key, a change
+			// the schema change engine refuses whatever flags the apply carries.
+			name:    "an apply-confirm whose re-plan the engine refuses",
+			dbName:  "webhook_refusal_confirm_blocked",
+			action:  action.ApplyConfirm,
+			command: "schemabot apply-confirm -e " + driftEnv,
+			files:   map[string]string{"users.sql": pkSwapSchema},
+			setup: func(t *testing.T, dbName string) *api.Service {
+				t.Helper()
+				svc := singleTargetService(pkNarrowSchema)(t, dbName)
+				svc.Config().DirectExecution = &api.DirectExecutionConfig{Enabled: false}
+				pinRolloutConfirmation(t, svc, dbName, map[string]string{"users.sql": pkSwapSchema})
+				return svc
+			},
+			core:     applyConfirmCore,
+			heading:  "the engine refuses to execute",
+			keepsPin: true,
+		},
+		{
+			// The operator confirms a plan whose primary target (eu) already
+			// has the PR's schema, while the other target (us) has drifted
+			// behind it, so the rollout has work this apply cannot run.
+			name:    "an apply-confirm whose rollout has pending work",
+			dbName:  "webhook_refusal_confirm_pending",
+			action:  action.ApplyConfirm,
+			command: "schemabot apply-confirm -e " + driftEnv,
+			files:   map[string]string{"users.sql": usersWithEmailSchema},
+			setup: func(t *testing.T, dbName string) *api.Service {
+				t.Helper()
+				svc := setupE2EReviewDriftService(t, dbName, []deploymentSpec{
+					{name: "eu", liveSchema: usersWithEmailSchema},
+					{name: "us", liveSchema: usersBaseSchema},
+				})
+				pinRolloutConfirmation(t, svc, dbName, nil)
+				return svc
+			},
+			core:     applyConfirmCore,
+			heading:  "could not confirm that the other targets do",
+			keepsPin: true,
 		},
 	}
 }
@@ -214,9 +404,11 @@ func (r *applyRefusalRun) requireNothingRan(t *testing.T) {
 // An operator's apply or apply-confirm ends in a refusal that depends on the
 // PR's schema files or on what the other targets have pending: an unsafe change
 // without --allow-unsafe, a change the engine refuses, or work on another
-// target the apply cannot run. GitHub fails to take the refusal with a 503, so
-// the durable delivery stays retryable instead of completing with nothing on
-// the PR. The author may change the PR before the driver re-drives the
+// target the apply cannot run. The apply command can refuse before it takes the
+// lock, and the re-plan an automatic apply or an apply-confirm runs from can
+// refuse after it. GitHub fails to take the refusal with a 503, so the durable
+// delivery stays retryable instead of completing with nothing on the PR. The
+// author may change the PR before the driver re-drives the
 // delivery, so the re-drive posts the refusal the first attempt recorded, once,
 // without running the command again, and nothing is applied.
 func TestE2EDurableApplyRefusalGitHubFailedToPostIsPostedOnReDrive(t *testing.T) {
@@ -240,8 +432,9 @@ func TestE2EDurableApplyRefusalGitHubFailedToPostIsPostedOnReDrive(t *testing.T)
 
 			require.NoError(t, err)
 			assert.False(t, retry, "the refusal landed, so the delivery is done")
-			posted := awaitAcceptedComment(t, run.result, tc.heading)
-			assert.Len(t, posted, 1, "the refusal is posted once")
+			refusals := slices.DeleteFunc(awaitAcceptedComment(t, run.result, tc.heading),
+				func(c postedComment) bool { return !strings.Contains(c.Body, tc.heading) })
+			assert.Len(t, refusals, 1, "the refusal is posted once")
 			assert.Equal(t, 1, executions, "the re-drive posts the recorded refusal and does not run the command again")
 			run.requireNothingRan(t)
 		})
