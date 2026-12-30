@@ -325,6 +325,17 @@ func interruptedApplyStillUnanswered(progress *storage.WebhookCommandProgress) b
 		progress.CommentPostedAt == nil
 }
 
+// postedCommentOfUnknownKind reports whether the earlier attempt recorded its
+// plan comment as posted, and handed nothing over, but its record does not say
+// which comment that was. A row an earlier release wrote reads this way, since
+// that release did not bind the comment kind to its plan. The PR shows the
+// comment, which may be a pending confirmation the operator can still confirm,
+// so a re-drive and the stuck-row sweep must not answer as if nothing was
+// shown.
+func postedCommentOfUnknownKind(progress *storage.WebhookCommandProgress) bool {
+	return progress.HandedOverAt == nil && !progress.CommentKind.Valid() && progress.CommentPostedAt != nil
+}
+
 // resumeApplyCommand drives an apply delivery an earlier attempt already
 // pinned and recorded. It never plans again, never pins, and never runs an
 // apply: the recorded plan is the only one this delivery may offer, and only
@@ -461,34 +472,7 @@ func (h *Handler) postStoredPendingConfirmation(ctx context.Context, client *ghc
 		return true, fmt.Errorf("apply command rebuild comment for recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
 	}
 	if !rebuildable {
-		// The comment disclosed what storage does not keep, so a rebuilt one
-		// would show less than apply-confirm runs. The pin does not outlive a
-		// comment nobody may have seen, so it is withdrawn. The lock stays
-		// held: a re-drive cannot tell whether the PR held it before the
-		// command, and a PR keeps a lock it held (OW-13). The record stays:
-		// without it a retry, or a re-drive after this attempt stops before
-		// the delivery completes, would plan from the top, and a plan with
-		// nothing to stop for runs as an automatic apply, which a late
-		// re-drive must never start without a human. With it, the next
-		// attempt finds the pin gone and answers out of date again, so a
-		// failed answer stays retryable. The operator is told to apply again.
-		h.logger.Warn("apply delivery re-driven, and the pending confirmation comment of its pinned plan cannot be rebuilt from storage; withdrawing the pin, keeping the PR's lock, and answering that the plan is out of date",
-			attrs...)
-		cleared, err := h.service.Storage().Locks().ClearPendingPlanID(ctx, &storage.Lock{DatabaseName: database, DatabaseType: dbType, Owner: progress.LockOwner, PendingPlanID: progress.PlanID}, nil)
-		if err != nil {
-			h.logger.Error("failed to withdraw the pin of a pending confirmation that cannot be rebuilt; the delivery stays retryable", append(attrs, "error", err)...)
-			return true, fmt.Errorf("apply command withdraw recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
-		}
-		if !cleared {
-			h.logger.Warn("pin of a pending confirmation that cannot be rebuilt was not withdrawn: the lock no longer pins this plan; the delivery stays retryable", attrs...)
-			return true, fmt.Errorf("apply command recorded plan %s %s#%d: its pending confirmation comment cannot be rebuilt from storage, and the lock no longer pins it", progress.PlanID, repo, pr)
-		}
-		// Folded before the answer, since nothing after the withdrawal
-		// returns to this path: a retry of a failed answer finds the pin
-		// gone and only answers again.
-		h.foldInterruptedAnnouncement(ctx, client, repo, interruptedAnnouncementID(progress), templates.RenderWithdrawnAutomaticApplyComment,
-			"under a headline that says to apply again", attrs)
-		return h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, environment, database, result)
+		return h.answerUnrebuildableConfirmation(ctx, client, repo, pr, installationID, requestedBy, schemaResult, result, attrs)
 	}
 	// The announcement's ID comes from the record this attempt was claimed
 	// with. The post's own posting mark clears it from storage.
@@ -508,6 +492,51 @@ func (h *Handler) postStoredPendingConfirmation(ctx context.Context, client *ghc
 		return templates.RenderInterruptedAutomaticApplyComment(templates.SupersededProgressData{Repo: repo, PR: pr, NewCommentID: confirmationID, PreviousBody: previousBody})
 	}, "under a pointer to its pending confirmation", foldAttrs)
 	return retry, nil
+}
+
+// answerUnrebuildableConfirmation answers a re-drive whose pending
+// confirmation cannot be rebuilt from storage, because the comment disclosed
+// what storage does not keep, so a rebuilt one would show less than
+// apply-confirm runs.
+//
+// A comment of unknown kind recorded as posted is on the PR already, and the
+// operator can still confirm it, so the re-drive keeps the pin and posts
+// nothing.
+//
+// Otherwise the pin does not outlive a comment nobody may have seen, so it is
+// withdrawn. The lock stays held: a re-drive cannot tell whether the PR held
+// it before the command, and a PR keeps a lock it held (OW-13). The record
+// stays: without it a retry, or a re-drive after this attempt stops before the
+// delivery completes, would plan from the top, and a plan with nothing to stop
+// for runs as an automatic apply, which a late re-drive must never start
+// without a human. With it, the next attempt finds the pin gone and answers
+// out of date again, so a failed answer stays retryable. The operator is told
+// to apply again.
+func (h *Handler) answerUnrebuildableConfirmation(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, requestedBy string, schemaResult *ghclient.SchemaRequestResult, result CommandResult, attrs []any) (bool, error) {
+	progress := result.Delivery.CommandProgress
+	database, dbType := schemaResult.Database, schemaResult.Type
+	if postedCommentOfUnknownKind(progress) {
+		h.logger.Info("apply delivery re-driven after a plan comment of unknown kind was posted, and its pending confirmation cannot be rebuilt from storage; completing without posting and keeping the pin, since the PR shows the posted comment",
+			append(attrs, "comment_id", progress.CommentID)...)
+		return false, nil
+	}
+	h.logger.Warn("apply delivery re-driven, and the pending confirmation comment of its pinned plan cannot be rebuilt from storage; withdrawing the pin, keeping the PR's lock, and answering that the plan is out of date",
+		attrs...)
+	cleared, err := h.service.Storage().Locks().ClearPendingPlanID(ctx, &storage.Lock{DatabaseName: database, DatabaseType: dbType, Owner: progress.LockOwner, PendingPlanID: progress.PlanID}, nil)
+	if err != nil {
+		h.logger.Error("failed to withdraw the pin of a pending confirmation that cannot be rebuilt; the delivery stays retryable", append(attrs, "error", err)...)
+		return true, fmt.Errorf("apply command withdraw recorded plan %s %s#%d: %w", progress.PlanID, repo, pr, err)
+	}
+	if !cleared {
+		h.logger.Warn("pin of a pending confirmation that cannot be rebuilt was not withdrawn: the lock no longer pins this plan; the delivery stays retryable", attrs...)
+		return true, fmt.Errorf("apply command recorded plan %s %s#%d: its pending confirmation comment cannot be rebuilt from storage, and the lock no longer pins it", progress.PlanID, repo, pr)
+	}
+	// Folded before the answer, since nothing after the withdrawal returns to
+	// this path: a retry of a failed answer finds the pin gone and only answers
+	// again.
+	h.foldInterruptedAnnouncement(ctx, client, repo, interruptedAnnouncementID(progress), templates.RenderWithdrawnAutomaticApplyComment,
+		"under a headline that says to apply again", attrs)
+	return h.answerApplyOutOfDate(repo, pr, installationID, requestedBy, result.Environment, database, result)
 }
 
 // interruptedAnnouncementID returns the GitHub ID of the comment that

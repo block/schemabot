@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -159,24 +160,33 @@ func (s *sweepLockStore) Get(_ context.Context, database, _ string) (*storage.Lo
 type sweepApplyStore struct {
 	storage.ApplyStore
 	applies map[string][]*storage.Apply
+	byPlan  map[int64]*storage.Apply
 }
 
 func (s *sweepApplyStore) GetByLockAndPendingPlan(_ context.Context, _ int64, pendingPlanID string) ([]*storage.Apply, error) {
 	return s.applies[pendingPlanID], nil
 }
 
+func (s *sweepApplyStore) GetByPlan(_ context.Context, planID int64) (*storage.Apply, error) {
+	return s.byPlan[planID], nil
+}
+
+// sweepPlanRowID is the storage ID of plan-1 in newSweepAnswerHandler.
+const sweepPlanRowID = 11
+
 // newSweepAnswerHandler builds a reconciler whose storage holds plan-1 for
-// database orders under a lock, and the applies given for that pin.
-func newSweepAnswerHandler(t *testing.T, store storage.WebhookEventStore, applies []*storage.Apply) (*Handler, *prCommentCapture) {
+// database orders under a lock, the applies given for that pin, and ran as
+// the apply stored against plan-1 itself, as a rollback-confirm's is.
+func newSweepAnswerHandler(t *testing.T, store storage.WebhookEventStore, applies []*storage.Apply, ran *storage.Apply) (*Handler, *prCommentCapture) {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ghc, mux := setupGitHubServer(t)
 	st := &durableWebhookTestStorage{
 		webhookEvents: store,
 		settings:      newMemorySettingsStore(),
-		plans:         &sweepPlanStore{plan: &storage.Plan{PlanIdentifier: "plan-1", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL}},
+		plans:         &sweepPlanStore{plan: &storage.Plan{ID: sweepPlanRowID, PlanIdentifier: "plan-1", Database: "orders", DatabaseType: storage.DatabaseTypeMySQL}},
 		locks:         &sweepLockStore{lock: &storage.Lock{ID: 5, DatabaseName: "orders", Owner: "octocat/hello-world#7", PendingPlanID: "plan-1"}},
-		applies:       &sweepApplyStore{applies: map[string][]*storage.Apply{"plan-1": applies}},
+		applies:       &sweepApplyStore{applies: map[string][]*storage.Apply{"plan-1": applies}, byPlan: map[int64]*storage.Apply{sweepPlanRowID: ran}},
 	}
 	service := api.New(st, &api.ServerConfig{}, nil, logger)
 	h := NewHandler(service, &fakeClientFactory{client: ghclient.NewInstallationClient(ghc, logger)}, nil, logger,
@@ -196,13 +206,39 @@ func TestWebhookReconcilerAnswersSweptCommandByItsRecordedProgress(t *testing.T)
 	at := time.Now().Add(-2 * time.Minute)
 	pin := storage.WebhookCommandPlan{PlanID: "plan-1", LockOwner: "octocat/hello-world#7"}
 	storedApply := []*storage.Apply{{ApplyIdentifier: "apply-1"}}
+	rollback := "schemabot rollback apply_abc123 -e staging"
 	tests := []struct {
 		name     string
+		command  string
 		progress *storage.WebhookCommandProgress
 		answer   string
 		applies  []*storage.Apply
+		ran      *storage.Apply
 		want     string
+		// heading names the command in the answer's heading; empty is Apply.
+		heading string
 	}{
+		// A row an earlier release wrote reads with an unknown kind and no
+		// hand-over. The posted comment may be a pending confirmation that is
+		// still confirmable, so the sweep does not say nothing ran.
+		{
+			name:     "an apply plan comment of unknown kind posted on the PR whose apply was never created",
+			progress: &storage.WebhookCommandProgress{WebhookCommandPlan: pin, CommentPostingAt: &at, CommentPostedAt: &at, CommentID: 42},
+			want:     sweptCommandOutcomeUnknownMessage,
+		},
+		{
+			name:     "a rollback plan comment of unknown kind posted on the PR whose rollback never ran",
+			command:  rollback,
+			progress: &storage.WebhookCommandProgress{WebhookCommandPlan: pin, CommentPostingAt: &at, CommentPostedAt: &at, CommentID: 42},
+			want:     sweptCommandOutcomeUnknownMessage,
+			heading:  "Rollback",
+		},
+		{
+			name:     "a rollback plan comment of unknown kind whose rollback-confirm created its apply",
+			command:  rollback,
+			progress: &storage.WebhookCommandProgress{WebhookCommandPlan: pin, CommentPostingAt: &at},
+			ran:      &storage.Apply{ApplyIdentifier: "apply-rollback-1"},
+		},
 		{
 			name:   "an environment-order block recorded before its post",
 			answer: "Apply Blocked: staging must finish first",
@@ -246,12 +282,13 @@ func TestWebhookReconcilerAnswersSweptCommandByItsRecordedProgress(t *testing.T)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			store := newRecordingWebhookEventStore()
-			event := stuckIssueCommentEvent("delivery-swept", "schemabot apply -e staging")
+			command := cmp.Or(tt.command, "schemabot apply -e staging")
+			event := stuckIssueCommentEvent("delivery-swept", command)
 			event.CommandProgress = tt.progress
 			event.CommandAnswer = tt.answer
 			_, err := store.Create(t.Context(), event)
 			require.NoError(t, err)
-			h, capture := newSweepAnswerHandler(t, store, tt.applies)
+			h, capture := newSweepAnswerHandler(t, store, tt.applies, tt.ran)
 
 			h.reconcileWebhookInbox(t.Context())
 
@@ -268,7 +305,7 @@ func TestWebhookReconcilerAnswersSweptCommandByItsRecordedProgress(t *testing.T)
 			case sweptApplyNeverStartedMessage:
 				assert.Contains(t, bodies[0], "Apply Failed")
 			default:
-				assert.Contains(t, bodies[0], "Apply Outcome Unknown")
+				assert.Contains(t, bodies[0], cmp.Or(tt.heading, "Apply")+" Outcome Unknown")
 			}
 		})
 	}

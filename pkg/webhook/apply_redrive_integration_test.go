@@ -1395,6 +1395,39 @@ func TestE2EApplyRedriveWithADisclosedCopyWithdrawsThePin(t *testing.T) {
 	assert.NotNil(t, f.progress(t), "the recorded plan stays, so a later attempt answers out of date rather than planning again")
 }
 
+// A release that did not bind the comment kind to its plan posted a pending
+// confirmation that disclosed an unfinished copy, recorded the post, and
+// stopped before the delivery completed. The re-drive reads the kind as
+// unknown and cannot rebuild the comment. The PR already shows the
+// confirmation, which the operator can still confirm, so the re-drive keeps
+// the pin, posts nothing, and completes, rather than answering that the plan
+// is out of date.
+func TestE2EApplyRedriveOfAPostedCommentOfUnknownKindKeepsThePin(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_unknown_posted")
+	first := f.firstAttemptPauses(t)
+	_, err := f.schemabot.ExecContext(t.Context(),
+		"UPDATE webhook_events SET command_comment_kind_plan_id = NULL WHERE delivery_id = ?", f.deliveryID)
+	require.NoError(t, err)
+	_, err = f.schemabot.ExecContext(t.Context(),
+		"UPDATE locks SET disclosed_copies = ? WHERE database_name = ?", `[{"namespace":"`+f.dbName+`","tables":["events"]}]`, f.dbName)
+	require.NoError(t, err)
+	progress := f.progress(t)
+	require.NotNil(t, progress)
+	require.Empty(t, progress.CommentKind, "the older release's row reads with an unknown kind")
+	require.NotNil(t, progress.CommentPostedAt)
+
+	retry, err := f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	assert.Equal(t, 1, f.pendingConfirmations(), "the re-drive posts nothing")
+	assert.Empty(t, f.result.comments, "the PR is not told the plan is out of date")
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, progress.PlanID, lock.PendingPlanID, "the pin stays for the confirmation the PR shows")
+	requireNoApplies(t, f.svc, f.dbName)
+}
+
 // An attempt pins a plan for apply-confirm and then fails to record that plan
 // on its delivery. No later attempt could find the pin, so the attempt
 // releases it and posts nothing, and the delivery stays retryable.
