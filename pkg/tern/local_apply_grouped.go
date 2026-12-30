@@ -1008,6 +1008,9 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 
 	// Log state transitions and track when waiting states are entered (for timeouts)
 	if newState != ps.lastTaskState {
+		// Read before this change is logged, so a claim's first tick finds
+		// the entries earlier claims wrote and not its own.
+		enteredAt := c.whenStateEntered(ctx, apply, ps, newState)
 		msg := fmt.Sprintf("State changed to %s", newState)
 		if result.Message != "" {
 			msg = fmt.Sprintf("State changed to %s (%s)", newState, result.Message)
@@ -1015,7 +1018,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 		c.logApplyEvent(ctx, apply.ID, nil, storage.LogLevelInfo, storage.LogEventStateTransition, storage.LogSourceSchemaBot,
 			msg, ps.lastTaskState, newState)
 		ps.lastTaskState = newState
-		ps.stateEnteredAt = now
+		ps.stateEnteredAt = enteredAt
 		ps.timeoutStop.reset()
 	}
 

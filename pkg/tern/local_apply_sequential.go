@@ -897,7 +897,9 @@ type atomicPollState struct {
 	controlReadOutage controlReadOutage
 
 	// stateEnteredAt tracks when the current waiting state was entered,
-	// used for timeout enforcement on deferred cutover and revert window.
+	// used for timeout enforcement on deferred cutover and revert window. For
+	// a deferred deploy or cutover, a claim's first tick takes it from the
+	// apply's timeline (whenStateEntered), so the wait spans drive claims.
 	stateEnteredAt time.Time
 
 	// timeoutStop remembers what the drive has already told the operator about

@@ -262,3 +262,171 @@ func TestTimedOutManualWaitLogsAnAcceptedStopOnce(t *testing.T) {
 	assert.Equal(t, 3, f.eng.stopCount, "the stop is sent at every tick until the engine stops")
 	assert.Equal(t, 1, strings.Count(logs.String(), "the engine accepted the stop for the timed-out wait"))
 }
+
+const day = 24 * time.Hour
+
+// recordedStateChange is a state change an earlier drive claim recorded on the
+// apply's timeline, ago before now.
+func recordedStateChange(oldState, newState string, ago time.Duration) *storage.ApplyLog {
+	return &storage.ApplyLog{
+		ApplyID:   12,
+		EventType: storage.LogEventStateTransition,
+		Message:   "State changed to " + newState,
+		OldState:  oldState,
+		NewState:  newState,
+		CreatedAt: time.Now().Add(-ago),
+	}
+}
+
+// newTimeoutStopClaim returns a tick fixture for a new drive claim, after a
+// restart or a lease handover, of an apply at the given manual wait: the poll
+// state has seen no state yet and counts no wait, and the apply's timeline
+// holds the state changes earlier claims recorded. The apply was created long
+// before any of them.
+func newTimeoutStopClaim(wait timeoutStopWait, timeline ...*storage.ApplyLog) *revertWindowTickFixture {
+	f := newTimeoutStopFixture(wait)
+	f.apply.CreatedAt = time.Now().Add(-30 * day)
+	f.logs.logs = timeline
+	f.ps = &atomicPollState{lastProgressLog: time.Now()}
+	return f
+}
+
+// An apply deferred its deploy or cutover 15 days ago, and the server
+// restarted 5 days ago. The new drive claim's first tick finds on the timeline
+// when the wait began, so it stops the apply and records the timeout at once
+// instead of counting another 14 days. SchemaBot recovering the apply and the
+// engine running again before it reported the wait again did not end it.
+func TestTimedOutManualWaitStopsOnTheFirstTickOfALaterClaim(t *testing.T) {
+	for _, wait := range timeoutStopWaits {
+		t.Run(wait.name, func(t *testing.T) {
+			f := newTimeoutStopClaim(wait,
+				recordedStateChange(state.Apply.Pending, state.Apply.Running, 16*day),
+				recordedStateChange(state.Task.Running, wait.taskState, 15*day),
+				recordedStateChange(wait.taskState, state.Task.Recovering, 5*day),
+				recordedStateChange("", state.Task.Running, 5*day),
+				recordedStateChange(state.Task.Running, wait.taskState, 5*day),
+			)
+
+			require.False(t, f.tick(t))
+
+			assert.Equal(t, 1, f.eng.stopCount, "the first tick stops the timed-out wait")
+			assert.Equal(t, 1, countLogMessagesContaining(f.logs.logs, "Waiting for "+wait.waitingFor+" timed out after"),
+				"the first tick records the timeout")
+		})
+	}
+}
+
+// An apply deferred its deploy or cutover a day ago. A new drive claim keeps
+// counting from then, so it sends no stop and records no timeout.
+func TestTimedOutManualWaitLaterClaimKeepsAYoungWait(t *testing.T) {
+	for _, wait := range timeoutStopWaits {
+		t.Run(wait.name, func(t *testing.T) {
+			entered := recordedStateChange(state.Task.Running, wait.taskState, day)
+			f := newTimeoutStopClaim(wait, recordedStateChange(state.Apply.Pending, state.Apply.Running, 2*day), entered)
+
+			f.tick(t)
+
+			assert.Zero(t, f.eng.stopCount)
+			assert.Zero(t, countLogMessagesContaining(f.logs.logs, "timed out after"))
+			assert.Equal(t, entered.CreatedAt, f.ps.stateEnteredAt, "the claim counts the wait from when it began")
+		})
+	}
+}
+
+// An operator stopped an apply that had waited 20 days and started it again,
+// and it has waited again for 2 days since. The stop ended the first wait, so
+// a new drive claim counts the second wait from its own start.
+func TestTimedOutManualWaitLaterClaimCountsOnlyTheCurrentWait(t *testing.T) {
+	for _, wait := range timeoutStopWaits {
+		t.Run(wait.name, func(t *testing.T) {
+			entered := recordedStateChange(state.Task.Running, wait.taskState, 2*day)
+			f := newTimeoutStopClaim(wait,
+				recordedStateChange(state.Task.Running, wait.taskState, 20*day),
+				recordedStateChange(wait.taskState, state.Task.Stopped, 3*day),
+				recordedStateChange(state.Task.Stopped, state.Task.Running, 3*day),
+				entered,
+			)
+
+			f.tick(t)
+
+			assert.Zero(t, f.eng.stopCount)
+			assert.Equal(t, entered.CreatedAt, f.ps.stateEnteredAt)
+		})
+	}
+}
+
+// failingListLogStore cannot read the apply's timeline.
+type failingListLogStore struct {
+	*mockApplyLogStore
+}
+
+func (s *failingListLogStore) List(context.Context, storage.ApplyLogFilter) ([]*storage.ApplyLog, error) {
+	return nil, errors.New("connection refused")
+}
+
+// When the timeline records no start for the wait, or cannot be read, a new
+// drive claim counts the wait from its first tick, so it sends no stop.
+func TestTimedOutManualWaitLaterClaimWithoutARecordedStartCountsFromItsFirstTick(t *testing.T) {
+	for _, wait := range timeoutStopWaits {
+		for _, timeline := range []struct {
+			name      string
+			configure func(*revertWindowTickFixture)
+		}{
+			{name: "no recorded start", configure: func(*revertWindowTickFixture) {}},
+			{name: "unreadable timeline", configure: func(f *revertWindowTickFixture) {
+				f.client.storage.(*exactProgressStorage).logs = &failingListLogStore{mockApplyLogStore: f.logs}
+			}},
+		} {
+			t.Run(wait.name+"/"+timeline.name, func(t *testing.T) {
+				f := newTimeoutStopClaim(wait)
+				timeline.configure(f)
+				before := time.Now()
+
+				f.tick(t)
+
+				assert.Zero(t, f.eng.stopCount)
+				assert.False(t, f.ps.stateEnteredAt.Before(before), "the wait counts from the claim's first tick")
+			})
+		}
+	}
+}
+
+// The wait began at the oldest entry entering it that no other state change
+// follows, apart from SchemaBot resuming the apply. Entries that name no new
+// state, and entries of other kinds, say nothing about the wait.
+func TestManualWaitStartOnTimeline(t *testing.T) {
+	wait := state.Task.WaitingForCutover
+	began := recordedStateChange(state.Task.Running, wait, 15*day)
+	timeout := recordedStateChange("", "", day)
+	progress := recordedStateChange("", state.Task.Stopped, day)
+	progress.EventType = storage.LogEventInfo
+
+	for _, tc := range []struct {
+		name     string
+		timeline []*storage.ApplyLog
+		want     time.Time
+	}{
+		{name: "empty timeline"},
+		{
+			name:     "a wait that began under an earlier claim",
+			timeline: []*storage.ApplyLog{began, timeout, progress, recordedStateChange("", wait, 3*day)},
+			want:     began.CreatedAt,
+		},
+		{
+			name: "the other manual wait is a different wait",
+			timeline: []*storage.ApplyLog{
+				recordedStateChange(state.Task.Running, state.Task.WaitingForDeploy, 20*day),
+				began,
+			},
+			want: began.CreatedAt,
+		},
+		{
+			name:     "the apply has left the wait",
+			timeline: []*storage.ApplyLog{began, recordedStateChange(wait, state.Task.CuttingOver, day)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, manualWaitStartOnTimeline(tc.timeline, wait))
+		})
+	}
+}
