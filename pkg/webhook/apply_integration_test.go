@@ -316,7 +316,7 @@ func TestApplyStoppedWhenPRClosedDuringPlanningAnswersItsCurrentState(t *testing
 			ic := ghclient.NewInstallationClient(client, testLogger())
 			h := NewHandler(svc, &fakeClientFactory{client: ic}, nil, testLogger(), WithInsecureSkipSignatureVerification())
 
-			retry, err := h.stopApplyOnClosedPR(t.Context(), ic, "octocat/hello-world", 1, 12345, database, "mysql", "staging", planID, "alice", false)
+			retry, err := h.stopApplyOnClosedPR(t.Context(), ic, "octocat/hello-world", 1, 12345, database, "mysql", "staging", planID, "alice", CommandResult{})
 			assert.Equal(t, tc.retryable, retry)
 			if tc.retryable {
 				require.Error(t, err)
