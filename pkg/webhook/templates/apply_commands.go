@@ -11,6 +11,7 @@ import (
 	"github.com/block/schemabot/pkg/caller"
 	"github.com/block/schemabot/pkg/glyph"
 	"github.com/block/schemabot/pkg/state"
+	"github.com/block/schemabot/pkg/webhook/action"
 )
 
 // ApplyLockConflictData contains data for apply lock conflict comments.
@@ -835,8 +836,14 @@ func RenderStaleSchemaRejection(data StaleSchemaRejectionData) string {
 	sb.WriteString("\n")
 	fmt.Fprintf(&sb, "Schema files were loaded at `%s`, but the current PR HEAD is `%s`. ", data.DiscoverySHA, data.CurrentSHA)
 	sb.WriteString("These files no longer match what is on the branch.\n\n")
-	sb.WriteString("Re-run the command to use the current HEAD:\n\n")
-	fmt.Fprintf(&sb, "```\nschemabot %s -e %s\n```\n", data.Action, data.Environment)
+	retryHint, retryCommand := "Re-run the command to use the current HEAD:", data.Action
+	if data.Action == action.ApplyConfirm {
+		// The pending confirmation is for a plan made at the older HEAD, which
+		// apply-confirm refuses as stale, so the reader plans again instead.
+		retryHint, retryCommand = "Run `apply` again to plan from the current HEAD, then confirm the new plan:", action.Apply
+	}
+	sb.WriteString(retryHint + "\n\n")
+	fmt.Fprintf(&sb, "```\nschemabot %s -e %s\n```\n", retryCommand, data.Environment)
 
 	if data.RequestedBy != "" {
 		fmt.Fprintf(&sb, "\n_Requested by @%s_\n", data.RequestedBy)

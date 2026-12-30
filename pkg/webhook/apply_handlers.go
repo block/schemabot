@@ -173,13 +173,15 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		}
 		return true, fmt.Errorf("apply command fetch PR for stale-schema check %s#%d: %w", repo, pr, prErr)
 	}
-	if rejected := h.assertSchemaStillCurrent(ctx, repo, pr, installationID, schemaResult, prInfo.HeadSHA, environment, requestedBy, action.Apply); rejected {
-		return false, nil
+	// The author can push before a re-drive, so a refusal is recorded and posted
+	// as it was decided rather than decided again.
+	if refusal := h.checkSchemaStillCurrent(ctx, schemaResult, prInfo.HeadSHA, schemaCurrencyCommand{repo: repo, pr: pr, environment: environment, requestedBy: requestedBy, action: action.Apply}); refusal != "" {
+		return h.postRecordedAnswer(ctx, repo, pr, installationID, result, refusal)
 	}
-	if rejected, gateErr := h.assertBaseSchemaStillCurrent(ctx, client, repo, pr, installationID, schemaResult, sharedSchemaPeers, prInfo, environment, requestedBy, action.Apply); gateErr != nil {
+	if refusal, gateErr := h.assertBaseSchemaStillCurrent(ctx, client, repo, pr, installationID, schemaResult, sharedSchemaPeers, prInfo, environment, requestedBy, action.Apply); gateErr != nil {
 		return true, fmt.Errorf("apply command base schema freshness gate %s#%d: %w", repo, pr, gateErr)
-	} else if rejected {
-		return false, nil
+	} else if refusal != "" {
+		return h.postRecordedAnswer(ctx, repo, pr, installationID, result, refusal)
 	}
 
 	// Generate plan
@@ -963,17 +965,17 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	// needs a rebase no matter who holds the lock. A rejection leaves the lock
 	// and its pending confirmation as they are (OW-13): confirming a stale
 	// plan again is rejected again, and the next apply pins a fresh plan.
-	if rejected := h.assertSchemaStillCurrent(ctx, repo, pr, installationID, schemaResult, confirmPRInfo.HeadSHA, environment, requestedBy, action.ApplyConfirm); rejected {
-		return false, nil
+	if refusal := h.checkSchemaStillCurrent(ctx, schemaResult, confirmPRInfo.HeadSHA, schemaCurrencyCommand{repo: repo, pr: pr, environment: environment, requestedBy: requestedBy, action: action.ApplyConfirm}); refusal != "" {
+		return h.postRecordedAnswer(ctx, repo, pr, installationID, result, refusal)
 	}
 	// A verification failure keeps the pending confirmation pinned: the plan
 	// is not known stale, and confirming again (or a durable re-drive)
 	// requires the lock, so releasing it would turn a transient GitHub read
 	// failure into a lost confirmation.
-	if rejected, gateErr := h.assertBaseSchemaStillCurrent(ctx, client, repo, pr, installationID, schemaResult, sharedSchemaPeers, confirmPRInfo, environment, requestedBy, action.ApplyConfirm); gateErr != nil {
+	if refusal, gateErr := h.assertBaseSchemaStillCurrent(ctx, client, repo, pr, installationID, schemaResult, sharedSchemaPeers, confirmPRInfo, environment, requestedBy, action.ApplyConfirm); gateErr != nil {
 		return true, fmt.Errorf("apply-confirm command base schema freshness gate %s#%d: %w", repo, pr, gateErr)
-	} else if rejected {
-		return false, nil
+	} else if refusal != "" {
+		return h.postRecordedAnswer(ctx, repo, pr, installationID, result, refusal)
 	}
 
 	if existingLock.Owner != lockOwner {
@@ -1039,8 +1041,8 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	}
 	// Environment mismatch wins over stale-plan rejection because this outcome
 	// preserves the reviewed intent.
-	if rejected := h.assertPlanStillCurrent(ctx, repo, pr, installationID, storedPlan, confirmPRInfo.HeadSHA, environment, requestedBy); rejected {
-		return false, nil
+	if refusal := h.assertPlanStillCurrent(ctx, repo, pr, storedPlan, confirmPRInfo.HeadSHA, environment, requestedBy); refusal != "" {
+		return h.postRecordedAnswer(ctx, repo, pr, installationID, result, refusal)
 	}
 
 	// Re-check environment ordering at confirm time, as the review and checks

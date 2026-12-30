@@ -29,6 +29,11 @@ import (
 //
 // Returns true to mean "rejected — caller must stop". Returns false when the
 // snapshot is still current and execution may proceed.
+//
+// The comment is posted best effort, which is right for a plan, since a plan is
+// never queued for the durable driver. A command a durable driver runs answers
+// through checkSchemaStillCurrent instead, so a post GitHub fails to take
+// keeps the delivery retryable.
 func (h *Handler) assertSchemaStillCurrent(
 	ctx context.Context,
 	repo string,
@@ -40,34 +45,62 @@ func (h *Handler) assertSchemaStillCurrent(
 	requestedBy string,
 	action string,
 ) bool {
-	if schema.HeadSHA == freshHeadSHA {
+	refusal := h.checkSchemaStillCurrent(ctx, schema, freshHeadSHA, schemaCurrencyCommand{
+		repo: repo, pr: pr, environment: environment, requestedBy: requestedBy, action: action,
+	})
+	if refusal == "" {
 		return false
+	}
+	h.postComment(repo, pr, installationID, refusal)
+	return true
+}
+
+// schemaCurrencyCommand names the command whose schema snapshot is being
+// checked, for the log line, the metric and the rejection comment.
+type schemaCurrencyCommand struct {
+	repo        string
+	pr          int
+	environment string
+	requestedBy string
+	action      string
+}
+
+// checkSchemaStillCurrent is the check behind assertSchemaStillCurrent. It logs
+// and counts a stale snapshot like it does, and returns the rejection comment
+// for the caller to post, or "" when the snapshot is still current. It posts
+// nothing, so a durable command can record the answer before posting it.
+func (h *Handler) checkSchemaStillCurrent(
+	ctx context.Context,
+	schema *ghclient.SchemaRequestResult,
+	freshHeadSHA string,
+	cmd schemaCurrencyCommand,
+) (refusal string) {
+	if schema.HeadSHA == freshHeadSHA {
+		return ""
 	}
 
 	h.logger.Warn("rejected: schema discovery stale, PR HEAD advanced",
-		"repo", repo,
-		"pr", pr,
-		"environment", environment,
+		"repo", cmd.repo,
+		"pr", cmd.pr,
+		"environment", cmd.environment,
 		"database", schema.Database,
 		"database_type", schema.Type,
 		"discovery_sha", schema.HeadSHA,
 		"current_sha", freshHeadSHA,
-		"action", action,
-		"requested_by", requestedBy,
+		"action", cmd.action,
+		"requested_by", cmd.requestedBy,
 	)
 
-	metrics.RecordSchemaFreshnessRejected(ctx, metricActionKey(action), environment)
+	metrics.RecordSchemaFreshnessRejected(ctx, metricActionKey(cmd.action), cmd.environment)
 
-	h.postComment(repo, pr, installationID, templates.RenderStaleSchemaRejection(templates.StaleSchemaRejectionData{
-		RequestedBy:  requestedBy,
+	return templates.RenderStaleSchemaRejection(templates.StaleSchemaRejectionData{
+		RequestedBy:  cmd.requestedBy,
 		Database:     schema.Database,
-		Environment:  environment,
+		Environment:  cmd.environment,
 		DiscoverySHA: schema.HeadSHA,
 		CurrentSHA:   freshHeadSHA,
-		Action:       action,
-	}))
-
-	return true
+		Action:       cmd.action,
+	})
 }
 
 // metricActionKey converts a command-line action ("apply-confirm") to the
@@ -91,11 +124,13 @@ func metricActionKey(action string) string {
 // the comparison stale as surely as a change to this database's own schema
 // makes its plan stale, and the apply is refused the same way.
 //
-// Returns rejected=true only for a verified stale branch. GitHub read
-// uncertainty stops the apply rather than silently bypassing the guard, and is
-// returned as an error, not a rejection: freshness could not be verified, so
-// the outcome is not the command's answer and a durable driver may re-drive
-// it.
+// Returns the rejection comment for the caller to answer with, only for a
+// verified stale branch, and "" otherwise. GitHub read uncertainty stops the
+// apply rather than silently bypassing the guard, and is returned as an error,
+// not a rejection: freshness could not be verified, so the outcome is not the
+// command's answer and a durable driver may re-drive it. The comment saying so
+// is posted here, best effort, because the error already keeps a durable
+// delivery retryable.
 func (h *Handler) assertBaseSchemaStillCurrent(
 	ctx context.Context,
 	client *ghclient.InstallationClient,
@@ -108,7 +143,7 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 	environment string,
 	requestedBy string,
 	action string,
-) (rejected bool, err error) {
+) (refusal string, err error) {
 	paths, peerOfPath := baseFreshnessPaths(schema, sharedSchemaPeers)
 	changed, changedLinkTargets, baseTipSHA, err := client.SchemaPathsChangedSinceMergeBase(ctx, repo, prInfo.BaseRef, prInfo.HeadSHA, paths)
 	if err != nil && len(changed) == 0 {
@@ -119,7 +154,7 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 			h.logger.Warn("base schema freshness check stopped because the command's run was cancelled; posting no rejection, because the durable driver re-drives the command",
 				"repo", repo, "pr", pr, "environment", environment, "database", schema.Database, "database_type", schema.Type,
 				"action", action, "cause", context.Cause(run), "error", err)
-			return false, fmt.Errorf("base schema freshness gate compare %s against %s tip for %s#%d: run cancelled: %w", schema.SchemaPath, prInfo.BaseRef, repo, pr, err)
+			return "", fmt.Errorf("base schema freshness gate compare %s against %s tip for %s#%d: run cancelled: %w", schema.SchemaPath, prInfo.BaseRef, repo, pr, err)
 		}
 		h.logger.Error("apply stopped: could not verify base schema freshness",
 			"repo", repo,
@@ -143,10 +178,10 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 			SchemaPath:        schema.SchemaPath,
 			VerificationError: true,
 		}))
-		return false, fmt.Errorf("base schema freshness gate compare %s against %s tip for %s#%d: %w", schema.SchemaPath, prInfo.BaseRef, repo, pr, err)
+		return "", fmt.Errorf("base schema freshness gate compare %s against %s tip for %s#%d: %w", schema.SchemaPath, prInfo.BaseRef, repo, pr, err)
 	}
 	if len(changed) == 0 {
-		return false, nil
+		return "", nil
 	}
 	if err != nil {
 		// A path already proven changed makes the branch stale, so the stale
@@ -175,15 +210,14 @@ func (h *Handler) assertBaseSchemaStillCurrent(
 		"requested_by", requestedBy,
 	)
 	metrics.RecordBaseSchemaFreshnessRejected(ctx, metricActionKey(action), environment, "stale")
-	h.postComment(repo, pr, installationID, templates.RenderBaseSchemaFreshnessRejection(templates.BaseSchemaFreshnessRejectionData{
+	return templates.RenderBaseSchemaFreshnessRejection(templates.BaseSchemaFreshnessRejectionData{
 		RequestedBy:      requestedBy,
 		Database:         schema.Database,
 		Environment:      environment,
 		SchemaPath:       shownPath,
 		LinkTarget:       shownLinkTarget,
 		SharedSchemaPeer: shownPeer,
-	}))
-	return true, nil
+	}), nil
 }
 
 // baseFreshnessPaths lists the paths an apply's base freshness check compares:

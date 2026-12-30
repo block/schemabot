@@ -24,16 +24,16 @@ func TestAssertPlanStillCurrent_MatchProceeds(t *testing.T) {
 		HeadSHA:        "sha-abc",
 	}
 
-	rejected := h.assertPlanStillCurrent(
+	refusal := h.assertPlanStillCurrent(
 		t.Context(),
-		"octocat/hello-world", 1, int64(12345),
+		"octocat/hello-world", 1,
 		plan,
 		"sha-abc",
 		"staging",
 		"alice",
 	)
 
-	assert.False(t, rejected, "matching SHAs must not reject")
+	assert.Empty(t, refusal, "matching SHAs must not reject")
 
 	select {
 	case body := <-comments:
@@ -55,16 +55,16 @@ func TestAssertPlanStillCurrent_EmptyHeadSHASkips(t *testing.T) {
 		// HeadSHA intentionally empty — legacy row created before the column existed.
 	}
 
-	rejected := h.assertPlanStillCurrent(
+	refusal := h.assertPlanStillCurrent(
 		t.Context(),
-		"octocat/hello-world", 1, int64(12345),
+		"octocat/hello-world", 1,
 		plan,
 		"current-sha",
 		"staging",
 		"alice",
 	)
 
-	assert.False(t, rejected, "legacy plan (empty HeadSHA) must skip rather than fail closed")
+	assert.Empty(t, refusal, "legacy plan (empty HeadSHA) must skip rather than fail closed")
 
 	select {
 	case body := <-comments:
@@ -73,7 +73,7 @@ func TestAssertPlanStillCurrent_EmptyHeadSHASkips(t *testing.T) {
 	}
 }
 
-func TestAssertPlanStillCurrent_MismatchRejectsAndPostsComment(t *testing.T) {
+func TestAssertPlanStillCurrent_MismatchReturnsTheRefusal(t *testing.T) {
 	h, comments, _ := newTestHandler(t)
 
 	plan := &storage.Plan{
@@ -86,30 +86,30 @@ func TestAssertPlanStillCurrent_MismatchRejectsAndPostsComment(t *testing.T) {
 		HeadSHA:        "plan-sha-abc",
 	}
 
-	rejected := h.assertPlanStillCurrent(
+	body := h.assertPlanStillCurrent(
 		t.Context(),
-		"octocat/hello-world", 1, int64(12345),
+		"octocat/hello-world", 1,
 		plan,
 		"current-sha-def",
 		"staging",
 		"alice",
 	)
 
-	require.True(t, rejected, "stored plan SHA differing from fresh HEAD must reject")
+	require.NotEmpty(t, body, "stored plan SHA differing from fresh HEAD must reject")
+	assert.Contains(t, body, "Rejected", "title should call out rejection")
+	assert.Contains(t, body, "the plan you confirmed is stale",
+		"comment must explain the cross-delivery failure mode, not just generic discovery staleness")
+	assert.Contains(t, body, "plan-sha-abc", "must include the stored plan SHA")
+	assert.Contains(t, body, "current-sha-def", "must include the current PR HEAD")
+	assert.Contains(t, body, "testdb", "must include database")
+	assert.Contains(t, body, "staging", "must include environment")
+	assert.Contains(t, body, "schemabot apply -e staging",
+		"retry hint must direct the user to re-run apply (a fresh plan is needed)")
+	assert.Contains(t, body, "alice", "must attribute the requester")
 
 	select {
-	case body := <-comments:
-		assert.Contains(t, body, "Rejected", "title should call out rejection")
-		assert.Contains(t, body, "the plan you confirmed is stale",
-			"comment must explain the cross-delivery failure mode, not just generic discovery staleness")
-		assert.Contains(t, body, "plan-sha-abc", "must include the stored plan SHA")
-		assert.Contains(t, body, "current-sha-def", "must include the current PR HEAD")
-		assert.Contains(t, body, "testdb", "must include database")
-		assert.Contains(t, body, "staging", "must include environment")
-		assert.Contains(t, body, "schemabot apply -e staging",
-			"retry hint must direct the user to re-run apply (a fresh plan is needed)")
-		assert.Contains(t, body, "alice", "must attribute the requester")
-	case <-time.After(2 * time.Second):
-		require.FailNow(t, "timed out waiting for rejection comment")
+	case posted := <-comments:
+		require.FailNow(t, fmt.Sprintf("the check posts nothing, the caller answers with it; got: %s", posted))
+	case <-time.After(100 * time.Millisecond):
 	}
 }

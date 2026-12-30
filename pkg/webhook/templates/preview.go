@@ -2678,6 +2678,19 @@ func PreviewCommentStaleSchemaRejected() string {
 	})
 }
 
+// PreviewCommentApplyConfirmStaleSchemaRejected renders the same rejection
+// for an apply-confirm, whose retry hint sends the reader to apply.
+func PreviewCommentApplyConfirmStaleSchemaRejected() string {
+	return RenderStaleSchemaRejection(StaleSchemaRejectionData{
+		RequestedBy:  previewRequestedBy,
+		Database:     "testapp",
+		Environment:  "staging",
+		DiscoverySHA: previewStaleSHA,
+		CurrentSHA:   previewHeadSHA,
+		Action:       action.ApplyConfirm,
+	})
+}
+
 // PreviewCommentStalePlanRejected renders a sample rejection for a confirmed
 // plan rendered against a commit that is no longer the PR HEAD.
 func PreviewCommentStalePlanRejected() string {
