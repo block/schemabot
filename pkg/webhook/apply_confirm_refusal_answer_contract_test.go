@@ -30,6 +30,11 @@ func applyConfirmRefusalCases() []applyConfirmRefusalCase {
 			comment: "No apply lock is held for this database.",
 		},
 		{
+			name:    "a lock that belongs to a rollback plan",
+			locks:   []*storage.Lock{applyConfirmContractLock("octocat/hello-world#1", rollbackPendingPlanPrefix+"abc")},
+			comment: "This lock belongs to a rollback plan.",
+		},
+		{
 			name:    "a pending confirmation whose plan cannot be loaded",
 			locks:   []*storage.Lock{applyConfirmContractLock("octocat/hello-world#1", "plan_gone")},
 			comment: "not backed by a plan SchemaBot can load",

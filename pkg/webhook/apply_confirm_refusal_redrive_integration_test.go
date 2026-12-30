@@ -15,8 +15,8 @@ import (
 )
 
 // An operator confirms production and SchemaBot refuses, because the pending
-// confirmation is missing, pins a plan it cannot load, or was planned for
-// staging. GitHub answers the refusal with a 503, and meanwhile a later apply
+// confirmation is missing, belongs to a rollback plan, pins a plan it cannot
+// load, or was planned for staging. GitHub answers the refusal with a 503, and meanwhile a later apply
 // pins a newer production plan on the lock, with staging clean. The first
 // attempt recorded its refusal on the delivery, so the durable driver's retry
 // posts that refusal once and starts no production apply: nobody confirmed the
@@ -33,6 +33,13 @@ func TestE2EApplyConfirmRefusalIsPostedOnRedriveAndStartsNoApply(t *testing.T) {
 			name: "no pending confirmation",
 			pin:  func(*testing.T, *api.Service, string) {},
 			want: "No apply lock is held for this database.",
+		},
+		{
+			name: "a lock that belongs to a rollback plan",
+			pin: func(t *testing.T, svc *api.Service, dbName string) {
+				acquireConfirmationLock(t, svc, dbName, storage.RollbackPendingPlanPrefix+dbName)
+			},
+			want: "This lock belongs to a rollback plan.",
 		},
 		{
 			name: "a plan that cannot be loaded",
@@ -60,7 +67,11 @@ func TestE2EApplyConfirmRefusalIsPostedOnRedriveAndStartsNoApply(t *testing.T) {
 			require.NoError(t, r.svc.Storage().Locks().ForceRelease(t.Context(), dbName, "mysql"))
 			tc.pin(t, r.svc, dbName)
 
+			pinnedBefore := pendingPlanOnLock(t, r.svc, dbName)
+
 			r.refuseFirst(t, action.ApplyConfirm, dbName)
+
+			assert.Equal(t, pinnedBefore, pendingPlanOnLock(t, r.svc, dbName), "the refusal leaves the lock's pending plan as it found it")
 
 			// A later apply pins a newer production plan, replacing whatever
 			// the refusal described.
@@ -83,6 +94,18 @@ func TestE2EApplyConfirmRefusalIsPostedOnRedriveAndStartsNoApply(t *testing.T) {
 			assert.Equal(t, second.CommandAnswer, awaitCommentContaining(t, r.result, tc.want), "the retry posts the refusal the first attempt decided")
 		})
 	}
+}
+
+// pendingPlanOnLock returns the plan the lock on dbName pins, or "" when no
+// lock is held.
+func pendingPlanOnLock(t *testing.T, svc *api.Service, dbName string) string {
+	t.Helper()
+	lock, err := svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
+	require.NoError(t, err)
+	if lock == nil {
+		return ""
+	}
+	return lock.PendingPlanID
 }
 
 // acquireConfirmationLock pins planID on this PR's lock for dbName, as an apply
