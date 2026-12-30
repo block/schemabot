@@ -71,6 +71,11 @@ func applyCheckUpdateFailedMessage(database, environment string, err error) stri
 	}
 }
 
+// msgApplyConfirmPredatesPlan is the PR comment line for an apply-confirm
+// written before the plan its lock now pins was created. It takes the
+// environment and the command that confirms the pending plan.
+const msgApplyConfirmPredatesPlan = "This apply-confirm was written before the plan now pending in %s was created, so it did not confirm that plan and nothing ran. The pending confirmation is kept. Review the plan's comment, then comment %s to run it."
+
 // applyConfirmPlanLoadFailedMessage is the PR comment line for an
 // apply-confirm that could not load the plan its pending lock points at. The
 // lock stays in place.

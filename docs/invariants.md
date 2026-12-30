@@ -2608,7 +2608,10 @@ rollback plan carries, a divergent shard's included, and sends `allow_unsafe` on
 is passed (`blockRollbackUnsafeWithoutOptIn` and `rollbackPlanUnsafeChanges` in
 `pkg/webhook/rollback.go`), and never confirms a rollback plan created after its comment was
 written, so a delivery that runs late carries neither its confirmation nor its opt-in to a plan
-pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`). The rollback pin lasts only as long as the plan comment that names
+pinned since (`rollbackPlanPostdatesConfirmation` in `pkg/webhook/rollback.go`), and the
+PR-comment `apply-confirm` likewise never confirms a plan created after its comment was written,
+so a delivery that runs late never carries consent to a discarded copy or a direct change
+disclosed since (`refuseConfirmationOfAnotherPlan` in `pkg/webhook/apply_handlers.go`). The rollback pin lasts only as long as the plan comment that names
 those changes: when that comment cannot be posted, `rollback` withdraws its pin before returning,
 unless a `rollback-confirm` already started an apply from the plan, which keeps the pin for that
 apply (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional

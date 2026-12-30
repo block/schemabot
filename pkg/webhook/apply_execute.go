@@ -1090,8 +1090,11 @@ func (a applyAnswerer) comment(body string) (retry bool, err error) {
 // downgradeFailed is the disposition of a stop-for-confirmation comment that
 // postAutoConfirmDowngrade could not post. The caller stops without moving the
 // pin, so a re-run of an apply-confirm reaches the same stop and posts the
-// comment again. An error that is not a post GitHub may clear, or a command
-// that is not re-run, ends the command, as it always has.
+// comment again. If another command pins a newer plan before the re-run, the
+// re-run is refused instead (refuseConfirmationOfAnotherPlan), because this
+// confirmation was written before that plan existed. An error that is not a
+// post GitHub may clear, or a command that is not re-run, ends the command, as
+// it always has.
 func (a applyAnswerer) downgradeFailed(err error) (retry bool, answerErr error) {
 	if !a.rerun || !errors.Is(err, errAnswerNotPosted) {
 		return false, nil
