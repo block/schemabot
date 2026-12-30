@@ -341,6 +341,10 @@ func (s *Service) runRetryableExpiryPass(ctx context.Context) {
 				"reason", expiration.Reason)...)
 		metrics.RecordOperatorResumeFailure(ctx, apply.Database, apply.Deployment, apply.Environment, string(expiration.Reason))
 		s.logApplyExpiration(ctx, apply, expiration.Reason)
+		// No drive holds an expired apply, so no drive runs the release a
+		// failed drive runs. It runs before the summary so the summary reads
+		// what the release did.
+		s.releaseExpiredApplyArtifacts(ctx, apply)
 		// Expiry is the transition that makes the apply terminal and no driver
 		// holds it, so this pass is the one that publishes the outcome to the
 		// PR and completes its Check Run. The log entry is appended first so
@@ -353,14 +357,38 @@ func (s *Service) runRetryableExpiryPass(ctx context.Context) {
 	s.expireDegradedRetries(ctx)
 }
 
+// releaseExpiredApplyArtifacts runs the releases an expired apply owes, such
+// as for a helper constraint a retryable failure kept for the resume that never
+// came. The expiry recorded one per operation in the transaction that settled
+// the apply (an apply with no operations has one for itself), so the release
+// survives this instance: it runs here at once, so the summary reads its
+// result, and the artifact release retry pass runs any that this pass could not.
+func (s *Service) releaseExpiredApplyArtifacts(ctx context.Context, apply *storage.Apply) {
+	for _, owed := range s.owedReleases(ctx, apply) {
+		s.runOwedRelease(ctx, apply, owed)
+	}
+}
+
+// releaseExpiredOperationArtifacts runs the release an expired operation of a
+// degraded rollout owes, as releaseExpiredApplyArtifacts does for an apply.
+func (s *Service) releaseExpiredOperationArtifacts(ctx context.Context, apply *storage.Apply, operationID int64) {
+	for _, owed := range s.owedReleases(ctx, apply) {
+		if owed.ApplyOperationID == operationID {
+			s.runOwedRelease(ctx, apply, owed)
+		}
+	}
+}
+
 // expireDegradedRetries settles the paused retry under a running_degraded
 // rollout once the rollout's retry budget or freshness window is spent. The
 // rollout itself stays as it is: it is a parent whose other deployments may
 // still be working, and the rollout projection derives its verdict and
 // publishes the terminal summary once its last row settles, as it would had a
 // drive settled that row. So unlike an expired apply, an expired operation
-// gets its log line, its metric, and its durable apply log entry here, and
-// nothing else.
+// gets its log line, its metric, its durable apply log entry, and the release
+// of what it left on its own deployment's target here, and nothing else. The
+// expiry recorded that release as owed when it settled the row, so it survives
+// this instance as well.
 func (s *Service) expireDegradedRetries(ctx context.Context) {
 	expired, err := s.storage.Applies().ExpireRetryableOperations(ctx, retryableExpiryBatch)
 
@@ -374,6 +402,7 @@ func (s *Service) expireDegradedRetries(ctx context.Context) {
 				"reason", expiration.Reason)...)
 		metrics.RecordOperatorResumeFailure(ctx, apply.Database, op.Deployment, apply.Environment, string(expiration.Reason))
 		s.logOperationExpiration(ctx, apply, op, expiration.Reason)
+		s.releaseExpiredOperationArtifacts(ctx, apply, op.ID)
 	}
 
 	s.recordSweepOutcome(ctx, degradedRetryExpirySweep, len(expired), err)

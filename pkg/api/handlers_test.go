@@ -80,6 +80,10 @@ func (noArtifactReleases) ClaimNext(context.Context, time.Duration) (*storage.Ar
 	return nil, nil
 }
 
+func (noArtifactReleases) ClaimOwed(context.Context, int64, int64, time.Duration) (*storage.ArtifactRelease, error) {
+	return nil, nil
+}
+
 func (noArtifactReleases) RecordRetry(context.Context, *storage.ArtifactRelease, []storage.ReleaseConstraint, string, time.Duration) (bool, error) {
 	return false, nil
 }

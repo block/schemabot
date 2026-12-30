@@ -51,6 +51,20 @@ type planCommentFakeGitHub struct {
 	// onDelete, when set before any request, runs as each comment delete
 	// arrives, before the fake records it.
 	onDelete func()
+	// beforeFirstCreate, when set before any request, runs once as the first
+	// comment create arrives, before the fake assigns its ID, so a test can
+	// post another comment while the first one is still in flight.
+	beforeFirstCreate func()
+}
+
+// takeBeforeFirstCreate returns the beforeFirstCreate hook and clears it, so
+// it runs for one create only.
+func (f *planCommentFakeGitHub) takeBeforeFirstCreate() func() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	hook := f.beforeFirstCreate
+	f.beforeFirstCreate = nil
+	return hook
 }
 
 func (f *planCommentFakeGitHub) createComment() (int64, string) {
@@ -164,6 +178,9 @@ func setupFakeGitHubForPlanComments(t *testing.T) (*ghclient.InstallationClient,
 	t.Cleanup(server.Close)
 
 	mux.HandleFunc("POST /repos/", func(w http.ResponseWriter, _ *http.Request) {
+		if hook := fake.takeBeforeFirstCreate(); hook != nil {
+			hook()
+		}
 		id, nodeID := fake.createComment()
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "node_id": nodeID})
@@ -1689,6 +1706,49 @@ func TestPlanCommentSweepSkipsRowsPostedAfterAnchor(t *testing.T) {
 	assert.Empty(t, fake.deletedCommentIDs(), "the concurrently posted newer comment must not be retired")
 	assert.Empty(t, fake.minimizedNodes())
 	assert.ElementsMatch(t, []string{"sha2", "sha3"}, unretiredHeads(t, st, repo, 42, "orders", "mysql"))
+}
+
+// Two plans of one head and environment begin posting one after the other.
+// The older plan's GitHub request is still in flight when the newer plan posts,
+// records its row and sweeps, so the older comment's row is written last and
+// gets the higher ID. Retirement follows when each comment began posting, not
+// row IDs: the older comment retires itself, and the newer plan's comment
+// stays the PR's answer, as the posting stamps an automatic apply reads say.
+func TestPlanCommentThatBeganPostingFirstNeverRetiresANewerOne(t *testing.T) {
+	const repo = "org/plan-retire-posting-order"
+	h, st, fake := setupPlanCommentHandler(t, repo, true)
+	for _, id := range []string{"plan_older", "plan_newer"} {
+		_, err := st.Plans().Create(t.Context(), &storage.Plan{
+			PlanIdentifier: id, Database: "orders", DatabaseType: "mysql",
+			Repository: repo, PullRequest: 42, Environment: "staging", HeadSHA: "sha2", CreatedAt: time.Now(),
+		})
+		require.NoError(t, err)
+	}
+	slot := func(planID string) planCommentSlot {
+		return planCommentSlot{Database: "orders", DatabaseType: "mysql", Environments: []string{"staging"}, HeadSHA: "sha2",
+			PlanIDs: []string{planID}}
+	}
+	fake.setCurrentHead("sha2")
+	fake.beforeFirstCreate = func() {
+		h.postTrackedPlanComment(repo, 42, 12345, slot("plan_newer"), "newer plan at sha2")
+	}
+
+	h.postTrackedPlanComment(repo, 42, 12345, slot("plan_older"), "older plan at sha2")
+
+	older, err := st.Plans().Get(t.Context(), "plan_older")
+	require.NoError(t, err)
+	newer, err := st.Plans().Get(t.Context(), "plan_newer")
+	require.NoError(t, err)
+	require.NotNil(t, older.PostingAt)
+	require.NotNil(t, newer.PostingAt)
+	require.True(t, newer.PostingAt.After(*older.PostingAt), "the newer plan began posting second")
+	assert.Equal(t, []int64{1002}, fake.deletedCommentIDs(),
+		"the older comment, whose request returned last, is the one retired")
+	assert.Empty(t, fake.minimizedNodes())
+	comments, err := st.PlanComments().ListUnretiredForSlot(t.Context(), repo, 42, "orders", "mysql")
+	require.NoError(t, err)
+	require.Len(t, comments, 1)
+	assert.Equal(t, int64(1001), comments[0].GitHubCommentID, "the newer plan's comment stays the PR's answer")
 }
 
 // replacementDecision asks the handler whether an auto-plan that would

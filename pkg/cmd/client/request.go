@@ -266,6 +266,9 @@ type APIError struct {
 	Blockers         []apitypes.ChangeGateBlocker
 	OverrideRequest  *apitypes.FreezeOverrideRequest
 	OverrideOnReason bool
+	// OverrideNotPermitted is set on a change_gate_refused start or cutover
+	// whose caller may not give an override reason, so none is offered.
+	OverrideNotPermitted bool
 
 	// LockHolder is set on a lock_in_use answer: the apply that kept the
 	// lock.
@@ -678,6 +681,7 @@ func parseAPIError(resp *http.Response, body []byte) *APIError {
 		apiErr.Blockers = errResp.Blockers
 		apiErr.OverrideRequest = errResp.OverrideRequest
 		apiErr.OverrideOnReason = errResp.OverrideOnReason
+		apiErr.OverrideNotPermitted = errResp.OverrideNotPermitted
 		apiErr.LockHolder = errResp.LockHolder
 		apiErr.Problems = errResp.Problems
 		apiErr.ProblemsOmitted = errResp.ProblemsOmitted

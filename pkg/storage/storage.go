@@ -774,18 +774,31 @@ type ArtifactReleaseStore interface {
 	// ErrArtifactReleaseRetryBusy reports that another instance holds it.
 	ClaimNext(ctx context.Context, hold time.Duration) (*ArtifactRelease, error)
 
+	// ClaimOwed claims the apply operation's release that an expiry owes and
+	// no release has inspected yet (ArtifactRelease.AwaitsFirstInspection),
+	// whether or not its next attempt is due, so the instance that ran the
+	// expiry can run the release at once. The claim moves the next attempt
+	// hold from now and gives the release a new claim token, as ClaimNext
+	// does. It returns nil when the operation has no such release, or when
+	// another claim on it is still held.
+	ClaimOwed(ctx context.Context, applyID, applyOperationID int64, hold time.Duration) (*ArtifactRelease, error)
+
 	// RecordRetry records that the claimed release's retry left remaining on
 	// the target, counting the attempt, storing lastError, ending the claim
-	// and setting the next attempt retryAfter from now. It reports whether
-	// the claim was still the release's, and changes nothing when it was
-	// not.
+	// and setting the next attempt retryAfter from now. A release with outcome
+	// ArtifactReleaseOutcomeExpired takes ArtifactReleaseOutcomeFailed, since
+	// the release that inspected its target was the failed apply's own. It
+	// reports whether the claim was still the release's, and changes nothing
+	// when it was not.
 	RecordRetry(ctx context.Context, claimed *ArtifactRelease, remaining []ReleaseConstraint, lastError string, retryAfter time.Duration) (bool, error)
 
 	// Settle ends the claimed release with status, which is
 	// ArtifactReleaseCompleted or ArtifactReleaseAbandoned, recording reason
-	// as its last error and clearing the remaining constraints only when the
-	// release completed. It reports whether the claim was still the
-	// release's, and changes nothing when it was not.
+	// as its last error. A completed release's remaining constraints are
+	// cleared, and an abandoned one stores claimed.Remaining, which a caller
+	// extends with constraints its release found before it stopped. It
+	// reports whether the claim was still the release's, and changes nothing
+	// when it was not.
 	Settle(ctx context.Context, claimed *ArtifactRelease, status ArtifactReleaseStatus, reason string) (bool, error)
 
 	// ListByApply returns the apply's releases, by operation.
@@ -1344,7 +1357,10 @@ type PlanStore interface {
 	// MarkPosting records that a PR comment rendering each of the plans is
 	// about to be posted, stamping PostingAt on those not yet shown. It runs
 	// before the post, so a comment that posts without ShownAt being recorded
-	// still leaves a record that it may have posted.
+	// still leaves a record that it may have posted. Records of plans of one
+	// repository, pull request, database, database type and environment, by
+	// this and by MarkPostingUnlessNewerPosting, run one at a time, so
+	// PostingAt orders them as they ran.
 	MarkPosting(ctx context.Context, planIdentifiers []string) error
 
 	// MarkPostingUnlessNewerPosting is MarkPosting for the comment of plan,

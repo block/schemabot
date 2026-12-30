@@ -155,6 +155,34 @@ func TestChangeGateRefusedTextNamesTheOverrideCommand(t *testing.T) {
 	assertNoTerminalControls(t, strings.Join(lines, "\n"))
 }
 
+// A caller who may not give an override reason is not offered one, from the
+// CLI or the watch: the refusal names what an override needs, and the CLI
+// says to wait for the freezes while the watch adds its own retry line.
+func TestChangeGateRefusedTextOffersNoOverrideTheCallerMayNotGive(t *testing.T) {
+	need := "Overriding a freeze in production needs a deployment write group, or an operator group of the database that covers production."
+	for _, tc := range []struct {
+		name    string
+		command string
+		want    []string
+	}{
+		{name: "cli", want: []string{need, "Run the same command again once these freezes end or are lifted."}},
+		{name: "watch", command: "schemabot start apply-1 -e production", want: []string{need}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := ChangeGateRefusedText(ChangeGateRefusedData{
+				Environment:          "production",
+				Operation:            "start",
+				Blockers:             []apitypes.ChangeGateBlocker{{ID: "freeze-abc", Reason: "SEV-1234"}},
+				OverrideCommand:      tc.command,
+				OverrideNotPermitted: true,
+			})
+
+			assert.Equal(t, tc.want, lines[2:])
+			assert.NotContains(t, strings.Join(lines, "\n"), "--override")
+		})
+	}
+}
+
 // A plan names the freezes in effect, then those scheduled with when they
 // start. Their IDs and reasons come from other people, so they print with
 // control runes removed.

@@ -79,8 +79,7 @@ func (h *Handler) postPlanCommandError(
 	h.postCommentBestEffortID(repo, pr, installationID, h.planCommandErrorBody(environment, requestedBy, databaseType, err))
 }
 
-// planCommandErrorBody renders the comment postPlanCommandError posts, for a
-// caller that posts it another way, such as an applyAnswerer.
+// planCommandErrorBody renders the comment postPlanCommandError posts.
 func (h *Handler) planCommandErrorBody(environment, requestedBy, databaseType string, err error) string {
 	problems, omitted := api.PlanRefusalProblems(err)
 	return templates.RenderGenericError(templates.SchemaErrorData{

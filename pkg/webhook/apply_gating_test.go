@@ -926,7 +926,7 @@ func TestEnforcePRReadyToApply(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
 			})
 
-			_, blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", durable)
+			blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", durable)
 			require.Error(t, err)
 			assert.False(t, blocked, "evaluation failure must not report a merit block")
 			if durable {
@@ -961,7 +961,7 @@ func TestEnforcePRReadyToApply(t *testing.T) {
 				h, installClient, mux, comments := newReadyGateHandler(t)
 				registerPRStateEndpoint(mux, tc.state, tc.merged, tc.draft)
 
-				_, blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", durable)
+				blocked, err := h.enforcePRReadyToApply(t.Context(), installClient, "octocat/hello-world", 1, 12345, "apply", "staging", "alice", durable)
 				require.NoError(t, err)
 				assert.Equal(t, tc.heading != "", blocked)
 				if tc.heading == "" {

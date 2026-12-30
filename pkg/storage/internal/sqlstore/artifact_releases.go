@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/block/schemabot/pkg/namedlock"
+	"github.com/block/schemabot/pkg/state"
 	"github.com/block/schemabot/pkg/storage"
 	"github.com/block/spirit/pkg/utils"
 )
@@ -84,12 +85,18 @@ func (s *artifactReleaseStore) RecordRetry(ctx context.Context, claimed *storage
 		return false, err
 	}
 	now := s.dialect.CurrentTimestamp(TimestampPrecisionDefault)
+	// A retry follows a release that inspected the target, so an expired
+	// row's outcome becomes the failed apply's: from here on it is that
+	// release's retry, which every instance, older ones included, re-runs
+	// and shows as a failed schema change's.
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE artifact_releases
 		SET remaining = ?, attempts = attempts + 1, last_error = ?, claim_token = NULL,
+			outcome = CASE WHEN outcome = ? THEN ? ELSE outcome END,
 			next_attempt_at = `+s.nextAttempt(retryAfter)+`, updated_at = `+now+`
 		WHERE apply_id = ? AND apply_operation_id = ? AND status = ? AND claim_token = ?`,
-		encoded, nullString(lastError), claimed.ApplyID, claimed.ApplyOperationID, storage.ArtifactReleasePending, claimed.ClaimToken)
+		encoded, nullString(lastError), storage.ArtifactReleaseOutcomeExpired, storage.ArtifactReleaseOutcomeFailed,
+		claimed.ApplyID, claimed.ApplyOperationID, storage.ArtifactReleasePending, claimed.ClaimToken)
 	if err != nil {
 		return false, fmt.Errorf("record artifact release retry for apply %d operation %d: %w", claimed.ApplyID, claimed.ApplyOperationID, err)
 	}
@@ -101,20 +108,27 @@ func (s *artifactReleaseStore) Settle(ctx context.Context, claimed *storage.Arti
 	if err := requireClaim(claimed, "settle"); err != nil {
 		return false, err
 	}
-	remaining := "remaining"
+	// A completed release left nothing. An abandoned one keeps the claimed
+	// row's constraints, which the caller may have extended with ones its
+	// release found before it stopped.
+	var remaining []storage.ReleaseConstraint
 	switch status {
 	case storage.ArtifactReleaseCompleted:
-		remaining = "'[]'"
 	case storage.ArtifactReleaseAbandoned:
+		remaining = claimed.Remaining
 	default:
 		return false, fmt.Errorf("settle artifact release for apply %d operation %d: status %q is not a settled status", claimed.ApplyID, claimed.ApplyOperationID, status)
+	}
+	encoded, err := encodeReleaseConstraints(claimed.ApplyID, remaining)
+	if err != nil {
+		return false, err
 	}
 	now := s.dialect.CurrentTimestamp(TimestampPrecisionDefault)
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE artifact_releases
-		SET status = ?, remaining = `+remaining+`, last_error = ?, claim_token = NULL, completed_at = `+now+`, updated_at = `+now+`
+		SET status = ?, remaining = ?, last_error = ?, claim_token = NULL, completed_at = `+now+`, updated_at = `+now+`
 		WHERE apply_id = ? AND apply_operation_id = ? AND status = ? AND claim_token = ?`,
-		status, nullString(reason), claimed.ApplyID, claimed.ApplyOperationID, storage.ArtifactReleasePending, claimed.ClaimToken)
+		status, encoded, nullString(reason), claimed.ApplyID, claimed.ApplyOperationID, storage.ArtifactReleasePending, claimed.ClaimToken)
 	if err != nil {
 		return false, fmt.Errorf("settle artifact release for apply %d operation %d as %s: %w", claimed.ApplyID, claimed.ApplyOperationID, status, err)
 	}
@@ -161,6 +175,42 @@ func (s *artifactReleaseStore) ClaimNext(ctx context.Context, hold time.Duration
 	return claimed[0], nil
 }
 
+// ClaimOwed claims one operation's uninspected expired release. The single
+// conditional UPDATE is the claim, so it needs no election: it cannot
+// interleave with ClaimNext's claim of the same row, since whichever UPDATE
+// runs second finds the row held and changes nothing.
+func (s *artifactReleaseStore) ClaimOwed(ctx context.Context, applyID, applyOperationID int64, hold time.Duration) (*storage.ArtifactRelease, error) {
+	if hold <= 0 {
+		return nil, fmt.Errorf("claim apply %d operation %d's owed artifact release: hold must be positive, got %s", applyID, applyOperationID, hold)
+	}
+	token := uuid.NewString()
+	now := s.dialect.CurrentTimestamp(TimestampPrecisionDefault)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE artifact_releases
+		SET claim_token = ?, next_attempt_at = `+s.nextAttempt(hold)+`, updated_at = `+now+`
+		WHERE apply_id = ? AND apply_operation_id = ? AND status = ? AND outcome = ? AND attempts = 0
+			AND (claim_token IS NULL OR next_attempt_at <= `+now+`)`,
+		token, applyID, applyOperationID, storage.ArtifactReleasePending, storage.ArtifactReleaseOutcomeExpired)
+	if err != nil {
+		return nil, fmt.Errorf("claim apply %d operation %d's owed artifact release for %s: %w", applyID, applyOperationID, hold, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("count claimed owed artifact release rows for apply %d operation %d: %w", applyID, applyOperationID, err)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	claimed, err := scanArtifactRelease(s.db.QueryRowContext(ctx, `
+		SELECT `+artifactReleaseColumns+`
+		FROM artifact_releases
+		WHERE apply_id = ? AND apply_operation_id = ? AND claim_token = ?`, applyID, applyOperationID, token))
+	if err != nil {
+		return nil, fmt.Errorf("read apply %d operation %d's claimed owed artifact release: %w", applyID, applyOperationID, err)
+	}
+	return claimed, nil
+}
+
 // nextDue returns the pending row whose next attempt has been due the
 // longest, or nil when none is due.
 func (s *artifactReleaseStore) nextDue(ctx context.Context) (*storage.ArtifactRelease, error) {
@@ -201,7 +251,78 @@ func (s *artifactReleaseStore) ListByApply(ctx context.Context, applyID int64) (
 
 // nextAttempt is the SQL for after from now at the database's clock.
 func (s *artifactReleaseStore) nextAttempt(after time.Duration) string {
-	return s.dialect.RelativeTime(TimestampPrecisionDefault, AfterCurrentTime, LiteralIntervalAmount(uint64(after.Microseconds())), IntervalMicrosecond)
+	return nextAttemptSQL(s.dialect, after)
+}
+
+func nextAttemptSQL(dialect Dialect, after time.Duration) string {
+	return dialect.RelativeTime(TimestampPrecisionDefault, AfterCurrentTime, LiteralIntervalAmount(uint64(after.Microseconds())), IntervalMicrosecond)
+}
+
+// owedReleaseKey is one apply operation an expiry failed a task of: the
+// operation (0 for an apply without operations) and the deployment its
+// release runs on.
+type owedReleaseKey struct {
+	applyID          int64
+	applyOperationID int64
+	deployment       string
+}
+
+// settledTasks names the tasks an expiry settled: those whose scopeColumn, a
+// column of the tasks table aliased t, is one of ids.
+type settledTasks struct {
+	dialect     Dialect
+	scopeColumn string
+	ids         []any
+}
+
+// commitOwingReleases records the releases an expiry owes as the last write
+// of its transaction and commits it. Writing them last leaves the expiry's
+// lock order as it was, and the releases and the settlement commit together
+// or not at all, so a crash cannot settle an apply without owing its release.
+func commitOwingReleases(ctx context.Context, tx *rebindTx, settled settledTasks) error {
+	if err := insertOwedReleases(ctx, tx, settled); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// insertOwedReleases records, in the expiry's own transaction, the release
+// owed for each operation that has a failed task among the settled tasks.
+// The row carries no constraint, since nothing has inspected the target,
+// and waits out ExpiredReleaseGrace so the instance that ran the expiry can
+// release first. An operation that already has a release keeps it as it is,
+// and the insert never fails the expiry: a duplicate key would abort the
+// whole PostgreSQL transaction, so the conflict is skipped in SQL.
+func insertOwedReleases(ctx context.Context, tx *rebindTx, settled settledTasks) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT t.apply_id, COALESCE(t.apply_operation_id, 0), COALESCE(o.deployment, a.deployment)
+		FROM tasks t
+		JOIN applies a ON a.id = t.apply_id
+		LEFT JOIN apply_operations o ON o.id = t.apply_operation_id
+		WHERE t.state = ? AND `+settled.scopeColumn+` IN (`+placeholders(len(settled.ids))+`)`,
+		append([]any{state.Task.Failed}, settled.ids...)...)
+	if err != nil {
+		return fmt.Errorf("find the operations an expiry owes a release: %w", err)
+	}
+	owed, err := scanRows(rows, func(row scanner) (owedReleaseKey, error) {
+		var key owedReleaseKey
+		return key, row.Scan(&key.applyID, &key.applyOperationID, &key.deployment)
+	})
+	utils.CloseAndLog(rows)
+	if err != nil {
+		return fmt.Errorf("read the operations an expiry owes a release: %w", err)
+	}
+	insert := settled.dialect.InsertIfAbsent([]string{"apply_id", "apply_operation_id"})
+	for _, key := range owed {
+		_, err := tx.ExecContext(ctx, `
+			INSERT`+insert.Modifier+` INTO artifact_releases (apply_id, apply_operation_id, deployment, outcome, status, remaining, attempts, next_attempt_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, '[]', 0, `+nextAttemptSQL(settled.dialect, storage.ExpiredReleaseGrace)+`, `+settled.dialect.CurrentTimestamp(TimestampPrecisionDefault)+`)`+insert.Suffix,
+			key.applyID, key.applyOperationID, key.deployment, storage.ArtifactReleaseOutcomeExpired, storage.ArtifactReleasePending)
+		if err != nil {
+			return fmt.Errorf("record the release owed for apply %d operation %d: %w", key.applyID, key.applyOperationID, err)
+		}
+	}
+	return nil
 }
 
 func requireClaim(claimed *storage.ArtifactRelease, action string) error {

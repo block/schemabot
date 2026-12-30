@@ -338,12 +338,19 @@ withdrawal holds so a displaced attempt leaves the pin for it: `withdrawUnconsum
 `pkg/storage/internal/sqlstore/locks.go`; `resumeApplyCommand`,
 `resumeUnconfirmedApply` and `recordAutomaticApplyPlan`, `pkg/webhook/apply_redrive.go`, over
 `ApplyStore.GetByLockAndPendingPlan`). A refusal that depends on state that can change, such as
-an environment-order block, an actor authorization refusal or a control command the service
-declined, is recorded on its row before it is posted (`postRecordedAnswer`,
+an environment-order block, an actor authorization refusal, the refusal of an apply from a draft,
+closed or fork pull request when the command is admitted, a control command the service declined
+or a schema change reconciliation refusal, is recorded on its row before it is posted, even when
+the command's run was cancelled or ran out of time (`postRecordedAnswer`,
 `pkg/webhook/issue_comment.go`, called from `postPriorEnvBlock`,
-`enforcePRCommandActorAuthorization` and the control command answers), and a retry posts the
-recorded answer instead of running the command again (`runDurableCommandCore`,
-`pkg/webhook/issue_comment.go`).
+`enforcePRCommandActorAuthorization`, `answerPRNotReadyToApply` and `answerForkPRApply` in
+`pkg/webhook/apply_gating.go`, `handleNoManagedSchemaChangesForCommand`, the control command
+answers, and the apply-confirm answers `applyAnswerer` gives in `pkg/webhook/apply_execute.go`,
+the rollout refusals, the unsafe-change block and the refusal of a draft or closed pull request
+after its re-plan included), and a retry posts the recorded answer instead of running the command
+again (`runDurableCommandCore`, `pkg/webhook/issue_comment.go`). Two refusals are still posted best
+effort: the automatic apply's refusal after its re-plan, and the refusal of an apply that found
+its pull request closed after planning (`stopApplyOnClosedPR`, `pkg/webhook/apply_handlers.go`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
 
@@ -733,7 +740,8 @@ automatic apply, which dispatches only after its pending changes are stored
 (`applyCommandCore` in `pkg/webhook/apply_handlers.go`), and the merge-group check, which passes
 only when the queued pull request's stored check state passes and fails closed when that state is
 missing or the group names no pull request (`postMergeGroupChecks` in
-`pkg/webhook/merge_group_gate.go`). These guards apply to the state a
+`pkg/webhook/merge_group_gate.go`), whether a delivery or `checks backfill` posts it
+(`BackfillMergeQueueCheck` in `pkg/webhook/merge_group.go`). These guards apply to the state a
 fold observes; concurrent publication can leave stale success over a later blocker
 ([publication concurrency](check-runs.md#publication-concurrency)).
 
@@ -882,7 +890,8 @@ plan on the PR, which settles the row only on a no-op plan and leaves it blocked
 result (`settleRemovedSchemaRows` in `pkg/webhook/removed_schema_plan.go`).
 The same block holds a pull request in a merge queue: its merge-group check folds the stored rows
 and fails while a started apply's row is in progress or blocked
-(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`).
+(`mergeGroupVerdictFor` in `pkg/webhook/merge_group_gate.go`), on a `checks backfill`
+post as on a delivery (`BackfillMergeQueueCheck` in `pkg/webhook/merge_group.go`).
 
 ### MG-7: A completed rollback never shows green
 
@@ -1320,18 +1329,27 @@ projection builds its children, with `RolloutHeldByResumableChild` (`pkg/state/a
 (`pkg/tern/control_requests.go`, reached from `pkg/api/control_handlers.go` and `pkg/tern/local_control.go`, through `RequestPendingSuperseding` in
 `pkg/storage/internal/sqlstore/control_requests.go`).
 
-### ST-11: An apply whose cutover can never run is ended, not left waiting
+### ST-11: An ended operation's waiting siblings are stopped, not left holding their targets
 
 When an apply holds its operations for a cutover that runs for all of them, and one operation ends
 before it gets there, by failing under a policy that halts the rollout or by waiting on a retry that
 will never come, SchemaBot ends the apply rather than leaving the rest holding their targets until
-the wait times out. It stops the others so each one saves its work, then settles the apply failed
-once nothing drives it, and each stopped operation records the operation it failed for. It does
-this only where a stop pauses the work: where a stop would end the change, the apply waits as
-before. An apply an operator already stopped or cancelled is left to that request.
+the wait times out. It does this only when every operation a stop still has to reach has an ended
+operation on its own deployment and target. Operations already stopped or waiting on a retry are
+not counted, and two targets that each have their own ended operation qualify together. It stops
+those operations so each one saves its work, then settles the apply failed once nothing drives
+it. Each stopped operation records the operation that ended its own deployment and target, or the
+one that ended the apply where its own has none. When an operation a stop still has to reach has
+no ended operation on its deployment and target, SchemaBot stops nothing, and the apply stays open
+until an operator cancels it. It stops operations only where a stop pauses the work: where a stop
+would end the change, the apply waits as before. An apply an operator already stopped or
+cancelled is left to that request.
 *Enforced:* the reaper's ended-operation pass and the stoppable types it passes
-(`runEndedOperationPass`, `endedOperationStoppableDatabaseTypes`, `pkg/api/reaper.go`), its two
-sweeps (`ListAppliesHeldByEndedOperation`, `SettleAppliesStoppedForEndedOperation`,
+(`runEndedOperationPass`, `endedOperationStoppableDatabaseTypes`, `pkg/api/reaper.go`), its list
+sweep, which matches only an apply where every operation a stop still has to reach has an ended
+operation on its own deployment and target (`ListAppliesHeldByEndedOperation`), its settle sweep,
+which takes only an apply carrying SchemaBot's own stop and names each stopped operation's ended
+operation (`SettleAppliesStoppedForEndedOperation`, `failStoppedForMemberFailure`, both in
 `pkg/storage/internal/sqlstore/ended_operation_applies.go`), and retry expiry leaving such an apply
 to the settle (`expireRetryable`, `pkg/storage/internal/sqlstore/applies.go`), pinned on both
 dialects by the storage parity suite (`pkg/storage/storagetest/ended_operation_applies.go`). The
@@ -1664,7 +1682,17 @@ release the elected retry pass claimed, records its outcome only while that
 claim is still the release's, and drops the constraint under the apply-target
 lock (`ClaimNext`, `RecordRetry` and `Settle`,
 `pkg/storage/internal/sqlstore/artifact_releases.go`; `RetryArtifactRelease`,
-`pkg/tern/local_artifact_release_retry.go`).
+`pkg/tern/local_artifact_release_retry.go`); and the release of the constraints
+an expired apply kept for a resume that never came, which the expiry owes as a pending
+`artifact_releases` row written in the transaction that settles the apply or one deployment of a
+degraded rollout, so a reaper that stops after the commit cannot lose it
+(`commitOwingReleases`, `pkg/storage/internal/sqlstore/artifact_releases.go`). The instance that won
+the expiry pass claims the row at once (`ClaimOwed`) and runs it, and the artifact release retry pass
+claims it once its grace has passed (`ClaimNext`), so both run the same release
+(`RetryArtifactRelease`, `pkg/tern/local_artifact_release_retry.go`). That release runs for each
+operation on its own deployment's client, under the apply-target lock and only while no later apply
+exists on that deployment (`inspectExpiredRelease`, `pkg/tern/local_expired_artifacts.go`;
+`releaseExpiredApplyArtifacts`, `pkg/api/reaper.go`).
 
 ### OW-11: An apply records only a lock that is held when it is stored
 
@@ -2510,7 +2538,13 @@ A plan comment's post is recorded before it is made, so a post whose outcome was
 or a plan the PR showed that no tracked comment accounts for, also waits for confirmation
 (`planThisPRShowedBefore`, `visiblePlanCommentCovering`, `prRoundOtherTargetsChanged` and
 `planChangedSincePRPlanCause` in `pkg/webhook/apply_pr_plan_drift.go`, called from `applyCommandCore` in
-`pkg/webhook/apply_handlers.go`; `publishPlans` in `pkg/webhook/plan_comment_retire.go`).
+`pkg/webhook/apply_handlers.go`; `publishPlans` in `pkg/webhook/plan_comment_retire.go`, which
+records the posts of one PR, database and environment one at a time, in the order they begin,
+through `MarkPosting` and `MarkPostingUnlessNewerPosting` in `pkg/storage/internal/sqlstore/plans.go`).
+The comments of one head and environment are retired in that same order, whichever GitHub request
+returns first, so an older comment whose request returns last retires itself rather than the newer
+one (`planCommentPostedAfter` and `newerPlanCommentReplacing`, called from
+`retireSupersededPlanComments` in `pkg/webhook/plan_comment_retire.go`).
 The cross-deployment comparison a plan is reviewed against
 is a separate, earlier mechanism (`pkg/tern/change_set_compare.go`, applied on the review-drift
 and rollup paths). Rollback confirmation also re-checks the lock owner and pinned plan in the
@@ -2579,7 +2613,10 @@ those changes: when that comment cannot be posted, `rollback` withdraws its pin 
 unless a `rollback-confirm` already started an apply from the plan, which keeps the pin for that
 apply (`withdrawUndisclosedRollbackPin` in `pkg/webhook/rollback.go`, over the conditional
 `LockStore.ClearPendingPlanID`, or `LockStore.ReleaseUnconsumedRollbackPin` when the command took
-the lock). A pending apply confirmation lasts only as long as its comment in
+the lock). A rollback delivery that ends at its attempt cap or in the stuck-processing sweep
+before its plan comment is recorded as posted withdraws the pin too, and keeps the lock
+(`withdrawEndedRollbackPin` in `pkg/webhook/rollback_ended_delivery.go`). A pending apply
+confirmation lasts only as long as its comment in
 the same way (`postPendingConfirmation` in `pkg/webhook/apply_redrive.go`), and a re-driven apply
 posts that comment again from storage only when storage holds every statement and unsafe change
 apply-confirm would run, releasing the pin and answering that the plan is out of date otherwise
@@ -2932,7 +2969,9 @@ wrote, and an approval comes from the identity domain the request was asked in: 
 subject approves a request from the CLI, and a GitHub team member approves a request from the pull
 request it names, which no other pull request shares. With no approver configured, nobody overrides
 alone, admins included. Which of the two kinds a server records is its override policy
-([freeze.md](freeze.md#choose-the-override-policy)).
+([freeze.md](freeze.md#choose-the-override-policy)). Under the reason policy only a caller allowed
+to apply in that environment may give a reason on a start or cutover, so a control grant never
+carries an override.
 A PR rollback is known by a `pinned_rollback` option the server records when it creates the apply.
 A rollback created by an earlier version has none, so a freeze holds its later start or cutover;
 lifting the freeze lets it through.
@@ -2963,7 +3002,9 @@ is stored by `overrideOnReason` through `CreateOnReason`, and the work it starts
 through `approvedOverridesForApply`; the policy is `FreezeConfig.OverrideOnReason`. Under approval,
 `requestOverride` records the request, and the approver rules are `AuthorizeFreezeApprove`
 (`pkg/api/freeze_authorization.go`), `handleFreezeOverrideApprove`, `ApprovePullRequestOverride`
-and `Approve` (`pkg/storage/internal/sqlstore/freeze_overrides.go`). A test
+and `Approve` (`pkg/storage/internal/sqlstore/freeze_overrides.go`). The control-group refusal is
+`AuthorizeControlOverride` (`pkg/api/direct_write_authorization.go`), called by `handleStart` and
+`handleCutover`. A test
 (`TestRestorePendingDropGoesThroughAFreeze`, `pkg/api/pending_drops_restore_test.go`) fails if a
 freeze ever holds a pending drop restore.
 
@@ -3075,8 +3116,8 @@ pull request closed without merging and unlock. *Enforced:* `NotReadyToApply` in
 `pkg/api/pr_admission.go`, which `enforcePRMayApply` in `pkg/webhook/apply_gating.go` checks before
 the apply and apply-confirm commands plan, from the admission both share (`admitApplyCommand` in
 `pkg/webhook/apply_admission.go`), and which
-`refusePRNotReadyToApply` checks on the final PR read in `pkg/webhook/apply_execute.go` after the
-re-plan.
+`executeApply` in `pkg/webhook/apply_execute.go` checks through `prNotReadyToApplyAnswer` on the
+final PR read after the re-plan.
 
 ### AZ-16: A pull request is planned on its own or applied only when its author is trusted
 

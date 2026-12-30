@@ -242,6 +242,12 @@ type ErrorResponse struct {
 	// server that predates the policy omits it, and always asks an approver.
 	OverrideOnReason bool `json:"override_on_reason,omitempty"`
 
+	// OverrideNotPermitted says the caller of a change_gate_refused start or
+	// cutover may not give an override reason, so the command repeated with
+	// --override is refused too: only the freeze ending lets it run. A server
+	// that predates it omits it.
+	OverrideNotPermitted bool `json:"override_not_permitted,omitempty"`
+
 	// LockHolder is the apply that kept a lock_in_use lock release from
 	// releasing the lock.
 	LockHolder *LockHolder `json:"lock_holder,omitempty"`
@@ -475,7 +481,7 @@ type ChecksBackfillSupport struct {
 	DeferSchemaPRs bool `json:"defer_schema_prs,omitempty"`
 	// MergeQueue means a scan request with merge_queue reports the merge
 	// groups missing a check, and a synthesize request with
-	// merge_queue_heads posts their passing checks.
+	// merge_queue_heads posts their checks.
 	MergeQueue bool `json:"merge_queue,omitempty"`
 }
 
@@ -533,10 +539,11 @@ type ChecksSynthesizeRequest struct {
 	// come back with RateLimited set. Zero turns the check off.
 	RateLimitFloorPercent int `json:"rate_limit_floor_percent,omitempty"`
 	// MergeQueueHeads are merge group head commits to post SchemaBot's
-	// passing merge-queue check on. The server lists the merge queue again
-	// and posts only on heads it is still testing, so a commit that is not a
-	// live merge group never gets a passing check. They are handled before
-	// PRs, since each one blocks the PRs queued behind it.
+	// merge-queue check on. The check passes only when the queued pull
+	// request's stored check state passes. The server lists the merge queue
+	// again and posts only on heads it is still testing, so a commit that is
+	// not a live merge group never gets a check. They are handled before PRs,
+	// since each one blocks the PRs queued behind it.
 	MergeQueueHeads []string `json:"merge_queue_heads,omitempty"`
 	// Environment and CheckName are the run's scope, as on the scan request.
 	// They limit the checks posted on MergeQueueHeads to the ones the scan

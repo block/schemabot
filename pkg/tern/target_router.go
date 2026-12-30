@@ -752,7 +752,7 @@ func (r *TargetRouter) RetryArtifactRelease(ctx context.Context, release *storag
 	defer r.release(gen)
 	retrier, ok := gen.client.(ArtifactReleaseRetrier)
 	if !ok {
-		return fmt.Errorf("route %s's artifact release retry: the target's client cannot retry artifact releases", apply.ApplyIdentifier)
+		return fmt.Errorf("route %s's artifact release retry: %w", apply.ApplyIdentifier, ErrArtifactReleaseNotLocal)
 	}
 	return retrier.RetryArtifactRelease(ctx, release)
 }

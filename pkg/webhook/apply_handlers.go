@@ -248,6 +248,12 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 	primaryTargetConverged := !planResp.HasChanges()
 	decision := rolloutDecision(rollout, rolloutPreview, planResp)
 	runsMemberWork := decision == api.RolloutRunsEveryTarget
+	// The apply command pins nothing before these refusals, so each is posted
+	// once (rerun is false): when GitHub fails to take the post, the delivery
+	// completes with no comment, and the operator's recovery is running apply
+	// again.
+	refusals := applyAnswerer{h: h, ctx: ctx, repo: repo, pr: pr, installationID: installationID, result: result,
+		command: action.Apply, environment: environment, requestedBy: requestedBy}
 	switch decision {
 	case api.RolloutRunsEveryTarget:
 		// Record the pending work on the check before anything else can end
@@ -278,8 +284,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			return true, fmt.Errorf("apply command member-work preflight %s#%d: %w", repo, pr, refusalErr)
 		}
 		if refusal.refuses() {
-			h.postRolloutRefusal(repo, pr, installationID, schemaResult, planResp, environment, requestedBy, action.Apply, rollout, primaryTargetConverged, memberWorkRefusalMessage(refusal))
-			return false, nil
+			return h.postRolloutRefusal(refusals, schemaResult, planResp, rollout, primaryTargetConverged, memberWorkRefusalMessage(refusal))
 		}
 		h.logger.Info("apply: other targets have plans of their own; the apply runs each of them",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
@@ -291,8 +296,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		// could run for it. Pending work on an empty primary plan cannot be
 		// shown on a comment rendering every target's plan, so there is nothing
 		// to confirm.
-		h.refusePendingRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, action.Apply, rollout, primaryTargetConverged)
-		return false, nil
+		return h.refusePendingRollout(ctx, client, refusals, schemaResult, planResp, rollout, primaryTargetConverged)
 	case api.RolloutRunsPrimary:
 		h.logger.Debug("apply: only the primary target's own plan runs",
 			"repo", repo, "pr", pr, "database", database, "environment", environment, "plan_id", planResp.PlanID)
@@ -390,8 +394,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 
 	// Block unsafe changes unless --allow-unsafe was specified, on every target
 	// the apply runs: one opt-in consents for all of them, as it does for one.
-	if blocked := h.blockUnsafeWithoutOptIn(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, runsMemberWork, rolloutPreview); blocked {
-		return false, nil
+	if blocked, retry, err := h.blockUnsafeWithoutOptIn(ctx, client, refusals, schemaResult, planResp, result, runsMemberWork, rolloutPreview); blocked {
+		return retry, err
 	}
 
 	if blocked, gateErr := h.enforcePRTarget(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, false, result.SuppressRetryComments); gateErr != nil {
@@ -842,7 +846,7 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 	h.logger.Info("apply stopped before anything ran because the PR closed while it was planned; its check state is not stored, the lock is released, and the PR's current state decides the answer",
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID)
 	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, "PR closed before the apply check state was stored")
-	_, blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, suppressRetryComments)
+	blocked, err := h.enforcePRReadyToApply(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, suppressRetryComments)
 	if err != nil {
 		return true, fmt.Errorf("apply command answer for a PR closed during planning %s#%d: %w", repo, pr, err)
 	}
@@ -901,10 +905,14 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 // the run was cancelled before the apply was dispatched: then it posted no
 // failure comment and the core reports retry=true, because the re-drive gives
 // the command's answer. A cancel that lands after the apply was stored leaves
-// the outcome terminal, so the stored apply is not re-driven. An answer that
-// executeApply stops on before the apply is dispatched, and that GitHub failed
-// to take, keeps the durable delivery retryable (AV-7): the re-run reaches the
-// same answer, because the pin stays on the lock.
+// the outcome terminal, so the stored apply is not re-driven. The refusals and
+// failures executeApply answers through applyAnswerer before the apply is
+// dispatched are recorded on the delivery before they are posted, so one
+// GitHub failed to take keeps the durable delivery retryable (AV-7), and the
+// re-drive posts that answer without running the confirmation again. The
+// comments that move the pending confirmation onto a new plan, such as a
+// disclosure of newly direct changes or of a copy the re-plan would discard,
+// are still posted once.
 //
 // The core logs each failure at its site, so the request path can discard
 // the result without losing observability.
