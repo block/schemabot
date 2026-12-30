@@ -667,11 +667,11 @@ var rdsRootPool = sync.OnceValues(func() (*x509.CertPool, error) {
 // and hostname, and sslmode=verify-ca checks the chain through pgx's custom
 // verification callback (which pgx also applies to sslmode=require when the
 // DSN names an sslrootcert, matching libpq). With no root certificate to check
-// against, that callback uses the system roots and checks the hostname too. require and prefer otherwise
-// encrypt without authenticating, allow's first attempt and disable carry no
-// TLS at all — trust pinned onto any of those modes is never consulted. The
-// DSN is normalized the same way Open normalizes it, so an RDS host with no
-// explicit sslmode is judged by the injected mode.
+// against, that callback uses the system roots and checks the hostname too.
+// require and prefer otherwise encrypt without authenticating, allow's first
+// attempt and disable carry no TLS at all — trust pinned onto any of those
+// modes is never consulted. The DSN is normalized the same way Open normalizes
+// it, so an RDS host with no explicit sslmode is judged by the injected mode.
 func VerifiesServerCertificate(dsn string) (bool, error) {
 	cfg, err := connectionConfig(dsn)
 	if err != nil {
