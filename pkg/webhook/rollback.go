@@ -1123,7 +1123,7 @@ func isRollbackConfirmRejection(err error) bool {
 //     (no pending rollback, a deterministic pinned-plan rejection, an
 //     authorization block on the merits, nothing left to roll back, unsafe
 //     changes refused without --allow-unsafe, or any other exit at or after
-//     the ExecuteApply dispatch).
+//     the ExecuteApply dispatch apart from the two retry=true ones below).
 //   - retry=true, err wrapping errAnswerNotPosted — a terminal answer that
 //     GitHub failed to take under the durable driver. The pinned-plan
 //     rejections, the no-lock answer and the restore-check refusals read
@@ -1146,12 +1146,15 @@ func isRollbackConfirmRejection(err error) bool {
 //     so the error is recorded on the delivery as its only triage trail
 //     rather than marking it completed.
 //
-// Every exit at or after the ExecuteApply call is terminal, except two: the
-// already-confirmed answer to a lost race that GitHub failed to take, above,
-// and a durable run cancelled (shutdown or lease loss) during or after the
-// dispatch, for which the core withholds the failure comment it would post and
-// reports retry=true. A re-drive never stores a second apply from the plan:
-// it finds the apply the plan produced and answers with it, and storage
+// Every exit at or after the ExecuteApply call is terminal, except three: the
+// already-confirmed answer to a lost race that GitHub failed to take, above;
+// the refusal of a check claim for the stored rollback apply that GitHub
+// failed to take, which is recorded first so the re-drive posts it and
+// dispatches nothing; and a durable run cancelled (shutdown or lease loss)
+// during or after the dispatch, for which the core withholds the failure
+// comment it would post and reports retry=true. A re-drive never stores a
+// second apply from the plan: it finds the apply the plan produced and
+// answers with it, and storage
 // refuses a second one in the transaction that creates it (ST-2). The pinned
 // lock is not released on failures where its intent is unchanged, so recovery
 // for those pre-acceptance failures is re-issuing rollback-confirm. If the
@@ -1420,8 +1423,10 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	}
 
 	// Every exit from here on is terminal for a durable driver unless its run
-	// was cancelled. ExecuteApply stores a pending apply for an operator driver
-	// to run; an error back from it does not prove nothing was stored (the
+	// was cancelled, or GitHub failed to take the recorded check-claim refusal
+	// (or the already-confirmed answer), which the re-drive posts.
+	// ExecuteApply stores a pending apply for an operator driver to run; an
+	// error back from it does not prove nothing was stored (the
 	// storage commit can be ambiguous), so the posted error is the answer and
 	// a re-issued rollback-confirm names the apply if one was stored. A
 	// dispatch rejected for a changed lock intent stored nothing, but the pin

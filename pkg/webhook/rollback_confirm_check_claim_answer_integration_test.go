@@ -3,6 +3,7 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -20,11 +21,14 @@ import (
 	"github.com/block/schemabot/pkg/webhook/action"
 )
 
-// failFirstCommentTransport answers the first comment post made once it is
-// armed with a 503 and sends every other request on.
+// failFirstCommentTransport answers the first comment post whose body contains
+// match, made once it is armed, with a 503, and sends every other request on.
+// Matching the body keeps another comment the running operator posts in the
+// meantime, such as the rollback's summary, from taking the 503.
 type failFirstCommentTransport struct {
 	armed  atomic.Bool
 	failed atomic.Bool
+	match  string
 	next   http.RoundTripper
 }
 
@@ -37,7 +41,11 @@ func (t *failFirstCommentTransport) RoundTrip(req *http.Request) (*http.Response
 	if !isCommentPost(req) || !t.armed.Load() {
 		return t.next.RoundTrip(req)
 	}
-	if !t.failed.CompareAndSwap(false, true) {
+	body, err := readAndRestoreBody(req)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.Contains(body, t.match) || !t.failed.CompareAndSwap(false, true) {
 		return t.next.RoundTrip(req)
 	}
 	return &http.Response{
@@ -47,6 +55,23 @@ func (t *failFirstCommentTransport) RoundTrip(req *http.Request) (*http.Response
 		Body:       io.NopCloser(strings.NewReader(`{"message":"post refused"}`)),
 		Request:    req,
 	}, nil
+}
+
+// readAndRestoreBody reads req's body and puts an unread copy back, so the
+// request can still be sent on.
+func readAndRestoreBody(req *http.Request) (string, error) {
+	if req.Body == nil {
+		return "", nil
+	}
+	raw, err := io.ReadAll(req.Body)
+	if err != nil {
+		return "", fmt.Errorf("read the body of %s %s: %w", req.Method, req.URL.Path, err)
+	}
+	if err := req.Body.Close(); err != nil {
+		return "", fmt.Errorf("close the body of %s %s: %w", req.Method, req.URL.Path, err)
+	}
+	req.Body = io.NopCloser(bytes.NewReader(raw))
+	return string(raw), nil
 }
 
 // A durable rollback-confirm stores its rollback apply, then refuses to claim
@@ -68,7 +93,7 @@ func TestE2EDurableRollbackConfirmCheckClaimRefusalSurvivesAFailedPost(t *testin
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	transport := &failFirstCommentTransport{next: http.DefaultTransport}
+	transport := &failFirstCommentTransport{match: "still shows the deployment drift found at review time", next: http.DefaultTransport}
 	client := newFakeGitHubClient(t, server.URL, gh.WithTransport(transport))
 	result := setupFakeGitHubForPlan(t, mux, map[string]string{
 		"users.sql": rollbackTestSchemaWithIndex,

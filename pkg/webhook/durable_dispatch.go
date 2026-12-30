@@ -897,7 +897,7 @@ func (h *Handler) postDurableCommandTerminalComment(event *storage.WebhookEvent,
 		// into an apply when the command runs against today's state.
 		message := "durable issue_comment delivery ended because GitHub refused the command's answer on every attempt. The PR got no answer, so redeliver it from GitHub once GitHub is reachable"
 		if event.CommandAnswer != "" {
-			message = "durable issue_comment delivery ended because GitHub refused the command's recorded answer on every attempt. The PR got no answer. A redelivery from GitHub runs the command again against current state instead of posting this answer, and that run can start the apply the answer refused. Post the answer from the delivery's command_answer column instead"
+			message = "durable issue_comment delivery ended because GitHub refused the command's recorded answer on every attempt. The PR got no answer. A redelivery from GitHub runs the command again against current state instead of posting this answer, and that run can reach a different outcome than this answer, such as starting an apply the answer refused or acting again on one it accepted. Post the answer from the delivery's command_answer column instead"
 		}
 		h.logger.Error(message,
 			"delivery_id", event.DeliveryID, "event", event.Event, "action", event.Action,
