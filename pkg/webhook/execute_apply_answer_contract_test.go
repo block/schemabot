@@ -61,6 +61,17 @@ var executeApplyAnswerSites = map[string]struct {
 		},
 		comment: "could not verify the current PR state",
 	},
+	// The re-plan succeeds, then the final read of the PR finds a draft.
+	"the PR turned back to a draft during the re-plan": {
+		prepare: func(mux *http.ServeMux, _ *api.ServerConfig) func(*Handler) {
+			mux.HandleFunc("GET /repos/octocat/hello-world/pulls/1", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"number":1,"state":"open","merged":false,"draft":true}`))
+			})
+			return func(*Handler) {}
+		},
+		comment: "Apply Blocked: PR Is a Draft",
+	},
 	// The PR database limit cannot be checked, which is not a refusal.
 	"the PR database limit cannot be verified": {
 		prepare: func(_ *http.ServeMux, cfg *api.ServerConfig) func(*Handler) {

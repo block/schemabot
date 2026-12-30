@@ -1,7 +1,9 @@
 package storagetest
 
 import (
+	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -248,7 +250,10 @@ func TestPlans(t *testing.T, h Harness) {
 
 		require.NoError(t, store.Plans().MarkPosting(ctx, nil))
 		require.NoError(t, store.Plans().ClearPosting(ctx, nil))
+		require.NoError(t, store.Plans().MarkPosting(ctx, []string{"plan_no_such_plan"}), "identifiers no plan carries record nothing")
 	})
+
+	t.Run("MarkPosting_RecordsPlansAcrossScopes", func(t *testing.T) { testMarkPostingRecordsPlansAcrossScopes(t, h) })
 
 	// A comment about an older plan is claimed as posting only while no newer
 	// primary plan of the same PR, database, database type and environment has
@@ -1121,4 +1126,39 @@ func planIdentifiers(plans []*storage.Plan) []string {
 		out = append(out, plan.PlanIdentifier)
 	}
 	return out
+}
+
+// testMarkPostingRecordsPlansAcrossScopes pins that a comment can render the
+// plans of several environments, each its own posting scope. Two such
+// comments recorded at once, naming the scopes in opposite orders, both
+// record every plan rather than wait on each other.
+func testMarkPostingRecordsPlansAcrossScopes(t *testing.T, h Harness) {
+	ctx := t.Context()
+	store := h.NewStorage(t)
+	for _, environment := range []string{"staging", "production"} {
+		_, err := store.Plans().Create(ctx, &storage.Plan{
+			PlanIdentifier: "plan_scopes_" + environment, Database: "orders", DatabaseType: "mysql",
+			Repository: "octocat/hello-world", PullRequest: 7, Environment: environment,
+			CreatedAt: time.Now().UTC().Truncate(time.Second),
+		})
+		require.NoError(t, err)
+	}
+	forward := []string{"plan_scopes_staging", "plan_scopes_production"}
+	backward := []string{"plan_scopes_production", "plan_scopes_staging"}
+	for round := range 20 {
+		require.NoError(t, store.Plans().ClearPosting(ctx, forward))
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		for i, ids := range [][]string{forward, backward} {
+			wg.Go(func() { errs[i] = store.Plans().MarkPosting(ctx, ids) })
+		}
+		wg.Wait()
+		require.NoError(t, errors.Join(errs...), "round %d", round)
+		for _, id := range forward {
+			plan, err := store.Plans().Get(ctx, id)
+			require.NoError(t, err)
+			require.NotNil(t, plan)
+			require.NotNil(t, plan.PostingAt, "round %d: plan %s is recorded as posting", round, id)
+		}
+	}
 }
