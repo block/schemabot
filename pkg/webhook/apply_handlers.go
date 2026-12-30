@@ -280,8 +280,11 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			return true, fmt.Errorf("apply command member-work preflight %s#%d: %w", repo, pr, refusalErr)
 		}
 		if refusal.refuses() {
-			h.postRolloutRefusal(repo, pr, installationID, schemaResult, planResp, environment, requestedBy, action.Apply, rollout, primaryTargetConverged, memberWorkRefusalMessage(refusal))
-			return false, nil
+			// The refusal depends on what the other targets have pending, which can
+			// change before a re-drive, so it is recorded rather than decided again.
+			return h.answerRolloutRefusal(ctx, answers, rolloutRefusal{repo: repo, pr: pr, schemaResult: schemaResult, planResp: planResp,
+				environment: environment, actionName: action.Apply, outcome: rollout, primaryTargetConverged: primaryTargetConverged},
+				memberWorkRefusalMessage(refusal))
 		}
 		h.logger.Info("apply: other targets have plans of their own; the apply runs each of them",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
@@ -329,9 +332,10 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		h.logger.Info("apply rejected: the multi-target rollout does not run what the command asked for",
 			"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 			"plan_id", planResp.PlanID, "targets", refused.Targets, "deployments", refused.Deployments, "defer_cutover", result.DeferCutover)
-		h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-			rolloutShapeRefusalMessage(refused, action.Apply, environment, h.deploymentTenant()))
-		return false, nil
+		// The shape the server config resolves to is read again on a re-drive, and a
+		// config change in between could admit what the failed post refused, so the
+		// refusal is recorded.
+		return answers.recordedError(ctx, rolloutShapeRefusalMessage(refused, action.Apply, environment, h.deploymentTenant()))
 	}
 
 	// Engine-blocked changes reject the apply before the unsafe gate: no flag
@@ -366,17 +370,13 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 			h.logger.Info("apply rejected: --defer-cutover on an apply whose every target runs only direct changes",
 				"repo", repo, "pr", pr, "database", database, "environment", environment,
 				"plan_id", planResp.PlanID, "runs_other_targets", runsMemberWork)
-			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-				msgDeferCutoverAllDirect)
-			return false, nil
+			return answers.recordedError(ctx, msgDeferCutoverAllDirect)
 		case errors.As(err, &refused):
 			h.logger.Info("apply rejected: --defer-cutover would keep more drivers waiting at the cutover than the apply can have",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,
 				"plan_id", planResp.PlanID, "operations", refused.Operations, "drivers", refused.Drivers,
 				"live_servers", refused.LiveServers, "max_drivers_per_apply", refused.PerApplyCap)
-			h.postCommandError(repo, pr, installationID, action.Apply, environment, requestedBy,
-				deferredCutoverCapacityMessage(refused, action.Apply, environment, h.deploymentTenant()))
-			return false, nil
+			return answers.recordedError(ctx, deferredCutoverCapacityMessage(refused, action.Apply, environment, h.deploymentTenant()))
 		default:
 			h.logger.Error("apply rejected: could not tell whether --defer-cutover is refused",
 				"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment,

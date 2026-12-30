@@ -177,15 +177,6 @@ func (h *Handler) recordRolloutRefusal(ctx context.Context, client *ghclient.Ins
 	}
 }
 
-// postRolloutRefusal tells the operator why an apply that cannot run what the
-// rollout has pending did not run. The caller has already recorded the pending
-// rollout on the check.
-func (h *Handler) postRolloutRefusal(repo string, pr int, installationID int64, schemaResult *ghclient.SchemaRequestResult, planResp *apitypes.PlanResponse, environment, requestedBy string, actionName string, outcome reviewDriftOutcome, primaryTargetConverged bool, message string) {
-	h.logRolloutRefusal(rolloutRefusal{repo: repo, pr: pr, schemaResult: schemaResult, planResp: planResp, environment: environment,
-		actionName: actionName, outcome: outcome, primaryTargetConverged: primaryTargetConverged}, message)
-	h.postCommandError(repo, pr, installationID, actionName, environment, requestedBy, message)
-}
-
 // logRolloutRefusal logs that an apply that cannot run what the rollout has
 // pending is refused.
 func (h *Handler) logRolloutRefusal(refusal rolloutRefusal, message string) {
