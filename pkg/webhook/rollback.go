@@ -1123,13 +1123,15 @@ func isRollbackConfirmRejection(err error) bool {
 //     (no pending rollback, a deterministic pinned-plan rejection, an
 //     authorization block on the merits, nothing left to roll back, unsafe
 //     changes refused without --allow-unsafe, or any other exit at or after
-//     the ExecuteApply dispatch).
+//     the ExecuteApply dispatch apart from the two retry=true ones below).
 //   - retry=true, err wrapping errAnswerNotPosted — a terminal answer that
 //     GitHub failed to take under the durable driver. The pinned-plan
 //     rejections, the no-lock answer and the restore-check refusals read
 //     locks or check rows that can change before the re-drive, so they are
 //     recorded on the delivery first (postRecordedAnswer) and the re-drive
-//     posts the recorded answer without running the command. The
+//     posts the recorded answer without running the command. The refusal of
+//     a check claim for the stored rollback apply is recorded too, since the
+//     apply can finish and its lock be released before the re-drive. The
 //     plan-predates-confirmation, unsafe-changes and --defer-cutover answers
 //     depend only on the pinned plan, and the already-confirmed answer on the
 //     apply that plan produced, so the re-drive runs the command again and
@@ -1144,12 +1146,15 @@ func isRollbackConfirmRejection(err error) bool {
 //     so the error is recorded on the delivery as its only triage trail
 //     rather than marking it completed.
 //
-// Every exit at or after the ExecuteApply call is terminal, except two: the
-// already-confirmed answer to a lost race that GitHub failed to take, above,
-// and a durable run cancelled (shutdown or lease loss) during or after the
-// dispatch, for which the core withholds the failure comment it would post and
-// reports retry=true. A re-drive never stores a second apply from the plan:
-// it finds the apply the plan produced and answers with it, and storage
+// Every exit at or after the ExecuteApply call is terminal, except three: the
+// already-confirmed answer to a lost race that GitHub failed to take, above;
+// the refusal of a check claim for the stored rollback apply that GitHub
+// failed to take, which is recorded first so the re-drive posts it and
+// dispatches nothing; and a durable run cancelled (shutdown or lease loss)
+// during or after the dispatch, for which the core withholds the failure
+// comment it would post and reports retry=true. A re-drive never stores a
+// second apply from the plan: it finds the apply the plan produced and
+// answers with it, and storage
 // refuses a second one in the transaction that creates it (ST-2). The pinned
 // lock is not released on failures where its intent is unchanged, so recovery
 // for those pre-acceptance failures is re-issuing rollback-confirm. If the
@@ -1418,8 +1423,10 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 	}
 
 	// Every exit from here on is terminal for a durable driver unless its run
-	// was cancelled. ExecuteApply stores a pending apply for an operator driver
-	// to run; an error back from it does not prove nothing was stored (the
+	// was cancelled, or GitHub failed to take the recorded check-claim refusal
+	// (or the already-confirmed answer), which the re-drive posts.
+	// ExecuteApply stores a pending apply for an operator driver to run; an
+	// error back from it does not prove nothing was stored (the
 	// storage commit can be ambiguous), so the posted error is the answer and
 	// a re-issued rollback-confirm names the apply if one was stored. A
 	// dispatch rejected for a changed lock intent stored nothing, but the pin
@@ -1536,9 +1543,12 @@ func (h *Handler) rollbackConfirmCommandCore(parent context.Context, repo string
 		if isApplyStartCheckRefusal(err) {
 			h.logger.Warn("rollback-confirm left the check as it is for the rollback apply because a review-time block refuses the claim",
 				append(apply.LogAttrs(), "command", action.RollbackConfirm, "error", err)...)
-			h.postCommandError(repo, pr, installationID, action.RollbackConfirm, environment, requestedBy,
-				rollbackCheckUpdateFailedMessage(err, database, environment))
-			return false, nil
+			// The rollback apply is stored and may finish, and its lock may be
+			// released, before a re-drive, which would then answer from that
+			// state. So the refusal is recorded and a re-drive posts it as it is
+			// (AV-7).
+			return h.postRecordedAnswer(ctx, repo, pr, installationID, result,
+				h.commandErrorBody(action.RollbackConfirm, environment, requestedBy, rollbackCheckUpdateFailedMessage(err, database, environment)))
 		}
 		// The apply is stored, so the re-drive finds it running and claims
 		// the check from stored state, as any later confirm of the plan does.
@@ -1641,8 +1651,9 @@ func (h *Handler) answerRollbackAlreadyConfirmed(ctx context.Context, repo strin
 // rollback apply an earlier confirm stored, before the already-confirmed answer
 // is posted, and reports whether the command stops with the returned
 // disposition. A run cancelled during the claim and a claim failure a retry can
-// get past are retryable. A claim a review-time block refuses is answered and
-// terminal. A claim that landed does not stop the command.
+// get past are retryable. A claim a review-time block refuses is answered, and
+// the answer is recorded so a re-drive of a post GitHub failed to take posts it
+// as it is. A claim that landed does not stop the command.
 func (h *Handler) claimCheckBeforeAlreadyConfirmedAnswer(ctx context.Context, existing *storage.Apply, result CommandResult, repair *rollbackStartRepair) (stop, retry bool, err error) {
 	confirm := repair.confirm
 	claimErr := h.claimCheckForRunningRollback(ctx, repair.client, confirm.repo, confirm.pr, confirm.environment, confirm.plan, existing)
@@ -1658,9 +1669,14 @@ func (h *Handler) claimCheckBeforeAlreadyConfirmedAnswer(ctx context.Context, ex
 	if isApplyStartCheckRefusal(claimErr) {
 		h.logger.Warn("rollback-confirm left the check as it is for the running rollback apply because a review-time block refuses the claim",
 			append(existing.LogAttrs(), "command", action.RollbackConfirm, "error", claimErr)...)
-		h.postCommandError(confirm.repo, confirm.pr, confirm.installationID, action.RollbackConfirm, confirm.environment, confirm.requestedBy,
-			rollbackCheckUpdateFailedMessage(claimErr, confirm.plan.Database, confirm.environment))
-		return true, false, nil
+		// Recorded for the same reason as the refusal after the apply is
+		// stored: by a re-drive the apply can have moved on, and running the
+		// command again would answer from that state instead of with this
+		// refusal (AV-7).
+		retry, err = h.postRecordedAnswer(ctx, confirm.repo, confirm.pr, confirm.installationID, result,
+			h.commandErrorBody(action.RollbackConfirm, confirm.environment, confirm.requestedBy,
+				rollbackCheckUpdateFailedMessage(claimErr, confirm.plan.Database, confirm.environment)))
+		return true, retry, err
 	}
 	h.logger.Error("rollback-confirm failed to mark the check in_progress for the running rollback apply; the command stays retryable and the next rollback-confirm of this plan claims it",
 		append(existing.LogAttrs(), "command", action.RollbackConfirm, "delivery_id", result.DeliveryID, "error", claimErr)...)

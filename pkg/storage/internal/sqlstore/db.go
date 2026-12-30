@@ -129,10 +129,23 @@ func (t *rebindTx) Rollback() error {
 
 // rebindConn wraps a pinned pool connection. It exists for the advisory-lock
 // flow, which holds a session-scoped lock on the pinned session and runs its
-// apply writes in transactions begun on that same session.
+// writes on that same session, so a caller holding the lock never waits for a
+// second connection from the pool.
 type rebindConn struct {
 	conn   *sql.Conn
 	binder binder
+}
+
+// ExecContext rebinds the query's placeholders and executes it on the pinned
+// connection.
+func (c *rebindConn) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return c.conn.ExecContext(ctx, c.binder.Rebind(query), args...)
+}
+
+// QueryRowContext rebinds the query's placeholders and runs it on the pinned
+// connection.
+func (c *rebindConn) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return c.conn.QueryRowContext(ctx, c.binder.Rebind(query), args...)
 }
 
 // BeginTx starts a transaction on the pinned connection, wrapped so statements
