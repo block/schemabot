@@ -129,6 +129,8 @@ github.com/block/mysql v1.11.1-block.1 h1:fiGhxwXF8JQ85J52cq/5VxFwuGSK5DxCmoy30b
 github.com/block/mysql v1.11.1-block.1/go.mod h1:wDg8WaLyE0hOWL/WteFihtvn6+Rm4vkeuFwiiggfvP4=
 github.com/block/pg-sprite v0.5.11 h1:FIkrIHO1DvEKt6/W55Yf7bys6mQ7p3/cqtzIuHXbfv4=
 github.com/block/pg-sprite v0.5.11/go.mod h1:2YYA73EkSI1BveAge3XWfocbfCf3ExMFUvKMW/Jz2vg=
+github.com/block/pg-sprite v0.5.13 h1:amBIBGomc4ieZ5VIh4865AjeOk/RKYI+AczfNYyLRrI=
+github.com/block/pg-sprite v0.5.13/go.mod h1:oXsBC72g9oR66cV5/wax28jD2SXVBvDRMun36jJsqBg=
 github.com/block/spirit v0.22.1-0.20261229135904-5bb1577940f9 h1:gUinMEqTCUgJHvcsMp01SktGJOc7SrGfKaeku6EDfEs=
 github.com/block/spirit v0.22.1-0.20261229135904-5bb1577940f9/go.mod h1:XFgjCtMOQ4ThIwCyya31VRc9eQzt0FnSnBxciRPW5n8=
 github.com/block/vitess v0.24.6 h1:1w+Vxk/b9z/dtSS1skATlL4CizPatq6skWYuxlC6ks0=

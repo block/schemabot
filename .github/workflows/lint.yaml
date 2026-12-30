@@ -26,7 +26,7 @@ jobs:
         if: github.event_name == 'pull_request'
         id: filter
         continue-on-error: true
-        uses: dorny/paths-filter@v3.0.3
+        uses: dorny/paths-filter@v3.0.4
         with:
           # The action's default quantifier ORs the patterns, and '**'
           # matches every file, so without 'every' this filter reports
@@ -91,11 +91,11 @@ jobs:
         run: echo "No non-markdown files changed; reporting success so the required check resolves."
       - name: Checkout code
         if: needs.changes.outputs.code == 'true'
-        uses: actions/checkout@v6.0.0
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
       - if: needs.changes.outputs.code == 'true'
-        uses: actions/setup-go@v6.1.0
+        uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -110,7 +110,7 @@ jobs:
           restore-keys: go-${{ runner.os }}-
       - name: golangci-lint (${{ matrix.name }})
         if: needs.changes.outputs.code == 'true'
-        uses: golangci/golangci-lint-action@v9.0.0
+        uses: golangci/golangci-lint-action@v9.3.0
         with:
           version: v2.16.0
           args: ${{ matrix.args }}
@@ -125,7 +125,7 @@ jobs:
       # lint step above leaving it there as a side effect.
       - name: golangci-lint (install for config verify)
         if: needs.changes.outputs.code == 'true' && matrix.name == 'default'
-        uses: golangci/golangci-lint-action@v9.0.0
+        uses: golangci/golangci-lint-action@v9.3.0
         with:
           version: v2.16.0
           install-only: true
