@@ -496,8 +496,7 @@ func (e *unplannedUnsafeTargetsError) Error() string {
 // unsafeConsentUnplannedTargets returns the targets an unplannedUnsafeTargetsError
 // names, or nil for any other error.
 func unsafeConsentUnplannedTargets(err error) []string {
-	var unplanned *unplannedUnsafeTargetsError
-	if errors.As(err, &unplanned) {
+	if unplanned, ok := errors.AsType[*unplannedUnsafeTargetsError](err); ok {
 		return unplanned.targets
 	}
 	return nil

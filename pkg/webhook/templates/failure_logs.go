@@ -352,8 +352,8 @@ func recentLogLinesWithinBudget(entries []LogEntryData, budget int) ([]string, i
 	}
 	var newestFirst []string
 	total := 0
-	for i := len(entries) - 1; i >= 0; i-- {
-		line := formatLogEntryLine(entries[i])
+	for _, entry := range slices.Backward(entries) {
+		line := formatLogEntryLine(entry)
 		if total+len(line)+1 > budget {
 			if len(newestFirst) == 0 {
 				newestFirst = append(newestFirst, truncateToBytes(line, budget-len("…")-1)+"…")

@@ -629,8 +629,7 @@ func followFailureOutcome(err error, failures int, pacing followPacing) (time.Du
 // judged by why its sources failed; any other failure is judged the way the
 // watches judge a failed fetch.
 func isRetryableFollowFailure(err error) bool {
-	var unreadable *deploymentSourcesUnreadableError
-	if errors.As(err, &unreadable) {
+	if unreadable, ok := errors.AsType[*deploymentSourcesUnreadableError](err); ok {
 		return !unreadable.permanent
 	}
 	return isRetryableFetchError(err)

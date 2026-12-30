@@ -119,8 +119,7 @@ func ControlOperationErrorCode(err error) string {
 	if _, code, ok := changeGateErrorStatus(err); ok {
 		return code
 	}
-	var httpErr *controlOperationHTTPError
-	if errors.As(err, &httpErr) {
+	if httpErr, ok := errors.AsType[*controlOperationHTTPError](err); ok {
 		return httpErr.code
 	}
 	return ""
@@ -227,8 +226,7 @@ func controlOperationHTTPStatus(err error) int {
 	if status, _, ok := changeGateErrorStatus(err); ok {
 		return status
 	}
-	var httpErr *controlOperationHTTPError
-	if errors.As(err, &httpErr) {
+	if httpErr, ok := errors.AsType[*controlOperationHTTPError](err); ok {
 		return httpErr.status
 	}
 	return http.StatusInternalServerError

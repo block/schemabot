@@ -1678,8 +1678,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBodyBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
+		if maxBytesErr, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			h.logger.Warn("webhook rejected: request body too large",
 				"delivery_id", unverifiedHeaderForLog(r.Header.Get(headerDeliveryID)),
 				"event", unverifiedHeaderForLog(r.Header.Get("X-GitHub-Event")),

@@ -418,8 +418,7 @@ func (f *flow) createTestRepo(app App) (TestRepo, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(f.ctx), testRepoTimeout)
 	defer cancel()
 	repo, err := f.cfg.TestRepo.Create(ctx, app.Owner)
-	var incomplete *IncompleteTestRepoError
-	if errors.As(err, &incomplete) {
+	if incomplete, ok := errors.AsType[*IncompleteTestRepoError](err); ok {
 		slog.Warn("created the test repository but could not finish it", "app", app.Slug, "repository", incomplete.Repo.FullName, "error", incomplete.Err)
 		return TestRepo{}, incomplete
 	}

@@ -318,12 +318,10 @@ func teamMembershipReadError(operation, org, slug string, err error) error {
 }
 
 func isTeamMembershipVisibilityError(err error) bool {
-	var rateLimitErr *gh.RateLimitError
-	if errors.As(err, &rateLimitErr) {
+	if _, ok := errors.AsType[*gh.RateLimitError](err); ok {
 		return false
 	}
-	var abuseRateLimitErr *gh.AbuseRateLimitError
-	if errors.As(err, &abuseRateLimitErr) {
+	if _, ok := errors.AsType[*gh.AbuseRateLimitError](err); ok {
 		return false
 	}
 	var responseErr *gh.ErrorResponse

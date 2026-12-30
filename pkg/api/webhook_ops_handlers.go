@@ -119,8 +119,7 @@ func (s *Service) extendWebhookOpsDeadline(w http.ResponseWriter, r *http.Reques
 // carrying addresses or credentials; the cause goes to the server log with the
 // operation, the repository, and attrs, the identifiers the caller has in scope.
 func (s *Service) writeWebhookOpsError(w http.ResponseWriter, operation, repo string, err error, attrs ...any) {
-	var reqErr *webhookOpsRequestError
-	if errors.As(err, &reqErr) {
+	if _, ok := errors.AsType[*webhookOpsRequestError](err); ok {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

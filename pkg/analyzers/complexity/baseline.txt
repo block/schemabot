@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 360 functions over the limit, 4445 branches over it in total. Both should only go down.
+# Progress: 360 functions over the limit, 4444 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -184,7 +184,7 @@ pkg/localscale/handlers_branches.go Server.snapshotBranch 18
 pkg/localscale/handlers_deploy.go Server.computeDeployRequestDiff 22
 pkg/localscale/handlers_deploy.go Server.executeDeployRequest 17
 pkg/localscale/handlers_deploy.go Server.handleCreateDeployRequest 16
-pkg/localscale/handlers_deploy.go Server.handleDeployDeployRequest 27
+pkg/localscale/handlers_deploy.go Server.handleDeployDeployRequest 26
 pkg/localscale/processor.go Server.processActiveDeployRequests 65
 pkg/localscale/processor.go deriveDeployState 30
 pkg/localscale/server.go New 51

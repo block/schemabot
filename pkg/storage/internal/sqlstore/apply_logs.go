@@ -300,9 +300,9 @@ func nextApplyLogPurgeCursor(after storage.ApplyLogPurgeCursor, pageApplies []st
 	if len(pageApplies) < limit {
 		return last
 	}
-	for i := len(pageApplies) - 1; i >= 0; i-- {
-		if pageApplies[i].ApplyID != last.ApplyID {
-			return pageApplies[i]
+	for _, pageApply := range slices.Backward(pageApplies) {
+		if pageApply.ApplyID != last.ApplyID {
+			return pageApply
 		}
 	}
 	return after

@@ -224,8 +224,7 @@ func NewSettledOutcomeError(msg string, args ...any) error {
 // AsSettledOutcome extracts the settled-outcome refusal from err's tree,
 // reporting whether one is present.
 func AsSettledOutcome(err error) (*SettledOutcomeError, bool) {
-	var settled *SettledOutcomeError
-	if errors.As(err, &settled) {
+	if settled, ok := errors.AsType[*SettledOutcomeError](err); ok {
 		return settled, true
 	}
 	return nil, false
@@ -294,8 +293,7 @@ func DeclinesRunningStepOnly(err error) bool {
 // err's tree, reporting whether one is present. Callers that only need the
 // boolean use IsUnsupportedOperation.
 func AsUnsupportedOperation(err error) (*UnsupportedOperationError, bool) {
-	var unsupported *UnsupportedOperationError
-	if errors.As(err, &unsupported) {
+	if unsupported, ok := errors.AsType[*UnsupportedOperationError](err); ok {
 		return unsupported, true
 	}
 	return nil, false

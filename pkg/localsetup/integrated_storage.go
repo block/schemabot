@@ -71,13 +71,11 @@ func PrepareIntegratedStorage(ctx context.Context, manager localruntime.Manager,
 // and is asked only when the database exists.
 func integratedStorageCreationError(err error, owner func() string) error {
 	message, fix := "could not create the schemabot database", ""
-	var my *mysql.MySQLError
-	var pg *pgconn.PgError
 	exists, denied := false, false
-	if errors.As(err, &my) {
+	if my, ok := errors.AsType[*mysql.MySQLError](err); ok {
 		exists = my.Number == 1007
 		denied = my.Number == 1044 || my.Number == 1045 || my.Number == 1142
-	} else if errors.As(err, &pg) {
+	} else if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
 		exists = pg.Code == "42P04"
 		denied = pg.Code == "42501"
 	}

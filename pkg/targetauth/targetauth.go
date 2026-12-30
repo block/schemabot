@@ -99,8 +99,7 @@ func Classify(err error) Classification {
 		}
 	}
 
-	var postgresErr *pgconn.PgError
-	if errors.As(err, &postgresErr) {
+	if postgresErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch postgresErr.Code {
 		case "28P01":
 			return AuthInvalidCredentials

@@ -150,8 +150,7 @@ func inconclusiveWhenSignInUnanswered(err error) error {
 // unanswered reports whether err is a call that got no HTTP answer at all,
 // such as a refused or reset connection or a timeout.
 func unanswered(err error) bool {
-	var transport *url.Error
-	if !errors.As(err, &transport) {
+	if _, ok := errors.AsType[*url.Error](err); !ok {
 		return false
 	}
 	var resp *github.ErrorResponse
@@ -362,8 +361,7 @@ func githubUnavailable(err error) bool {
 	// The App's installation token is minted and refreshed outside go-github,
 	// so a failure there arrives as ghinstallation's own error. A mint that
 	// got no answer sent no API request, so it cannot have posted anything.
-	var mint *ghinstallation.HTTPError
-	if errors.As(err, &mint) {
+	if mint, ok := errors.AsType[*ghinstallation.HTTPError](err); ok {
 		if mint.Response == nil {
 			return true
 		}

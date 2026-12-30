@@ -67,7 +67,8 @@ func TestGRPCClient_ReclaimedRetryableApplyShowsRunningAfterOnePoll(t *testing.T
 	defer func() {
 		stopDrive()
 		select {
-		case <-driveDone:
+		case err := <-driveDone:
+			t.Logf("the drive stopped after its context was cancelled: %v", err)
 		case <-time.After(observerPollDeadline):
 			t.Error("the drive did not stop after its context was cancelled")
 		}

@@ -3587,8 +3587,7 @@ func (s *Service) resumeClaimedApplyWithOptions(ctx context.Context, driverID in
 		}
 	})
 	if err != nil {
-		var drivePanic *panicsafe.Error
-		if errors.As(err, &drivePanic) {
+		if drivePanic, ok := errors.AsType[*panicsafe.Error](err); ok {
 			logger.Error("operator: engine drive panicked; the apply will be marked failed so it is not re-claimed and panicked again",
 				"state", apply.State,
 				"apply_operation_id", applyOperationID,

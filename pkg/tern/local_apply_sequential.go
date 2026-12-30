@@ -1354,8 +1354,7 @@ func (c *LocalClient) pollTaskToCompletion(ctx context.Context, apply *storage.A
 				// A permanent error can never succeed on retry, so fail immediately
 				// rather than waiting out the consecutive-error budget — matching the
 				// grouped poll.
-				var permanent *engine.PermanentError
-				if errors.As(err, &permanent) {
+				if _, ok := errors.AsType[*engine.PermanentError](err); ok {
 					logger.Error("progress check failed with permanent error",
 						"task_id", task.TaskIdentifier, "table", task.TableName, "error", err)
 					return c.failureVerdictAction(apply.ApplyIdentifier, task, c.markTaskFailed(ctx, apply, task, fmt.Sprintf("progress polling failed: %v", err)))

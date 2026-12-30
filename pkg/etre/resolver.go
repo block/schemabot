@@ -333,8 +333,7 @@ func (r *EtreResolver) probeCandidate(ctx context.Context, req inventory.Request
 // error stays in the server log and only a reason the probe wrote for display
 // is shown.
 func probeFailure(req inventory.Request, conn connection, err error) error {
-	var unsupported *inventory.UnsupportedServerError
-	if errors.As(err, &unsupported) {
+	if unsupported, ok := errors.AsType[*inventory.UnsupportedServerError](err); ok {
 		return fmt.Errorf("resolve target %q: writer candidate %s could not be probed: %s", req.Target, conn.entityID, unsupported.Reason)
 	}
 	return fmt.Errorf("resolve target %q: writer candidate %s could not be probed. See server logs", req.Target, conn.entityID)

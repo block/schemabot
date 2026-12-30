@@ -867,8 +867,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 			return true
 		}
 		// Permanent errors (e.g., deploy request not found) fail immediately.
-		var permanent *engine.PermanentError
-		if errors.As(err, &permanent) {
+		if _, ok := errors.AsType[*engine.PermanentError](err); ok {
 			logger.Error("progress check failed with permanent error",
 				append(apply.MutableLogAttrs(), "error", err)...)
 			ps.terminalErr = c.failApplyAndNotify(ctx, apply, tasks, fmt.Sprintf("progress polling failed: %v", err))
@@ -1096,8 +1095,7 @@ func (c *LocalClient) handleAtomicProgressTick(ctx context.Context, eng engine.E
 			// at waiting-for-deploy until something changes, so retrying every
 			// poll would only repeat the log line. Any other error is retried at
 			// the next progress tick.
-			var permanent *engine.PermanentError
-			if errors.As(err, &permanent) {
+			if _, ok := errors.AsType[*engine.PermanentError](err); ok {
 				if c.failPermanentDeployRefusal(ctx, logger, eng, apply, tasks, creds, resumeState, ps, err) {
 					return true
 				}
@@ -1787,8 +1785,7 @@ func (c *LocalClient) autoTriggerCutover(ctx context.Context, eng engine.Engine,
 		metrics.RecordAutoCutoverFailure(ctx, apply.Database, apply.Deployment, apply.Environment)
 		// Permanent rejections (e.g., the deploy request no longer exists) can
 		// never succeed on retry; fail the apply immediately.
-		var permanent *engine.PermanentError
-		if errors.As(err, &permanent) {
+		if _, ok := errors.AsType[*engine.PermanentError](err); ok {
 			logger.Error("auto-cutover failed with permanent error",
 				append(apply.MutableLogAttrs(), "error", err)...)
 			ps.terminalErr = c.failApplyAndNotify(ctx, apply, tasks, fmt.Sprintf("cutover failed: %v", err))

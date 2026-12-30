@@ -1506,8 +1506,7 @@ func blockMissingPrivilegesWithCheck(ctx context.Context, pool *pgxpool.Pool, da
 		if r == nil {
 			return nil, fmt.Errorf("check privileges for table %q: %w", report.Table, err)
 		}
-		var privilegeErr *preflight.PrivilegeError
-		if errors.As(err, &privilegeErr) {
+		if _, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 			// Missing access is a property of this tier alone: steps at the
 			// other tiers keep their own verdicts, from their own checks.
 			logFailedPrivilegeCheck(database, report, tier, err)
@@ -1595,8 +1594,7 @@ func blockOversizedTableWithCheck(ctx context.Context, pool *pgxpool.Pool, datab
 	// operator as the relation it is. The blocked-cause separator is the one
 	// delimiter decoded before rendering, so it is neutralized here.
 	reason := engine.SanitizeBlockedCause(singleLine(fmt.Sprintf("statement for table %s: %s", quoteName(report.Table), r.detail)))
-	var sizeErr *preflight.SizeError
-	if errors.As(err, &sizeErr) {
+	if sizeErr, ok := errors.AsType[*preflight.SizeError](err); ok {
 		if err := blockRewriteSteps(changes, reason, partitionedIndexBuildSteps(report), catalogOnlySteps(report), fullCopySteps(report)); err != nil {
 			if fullyBlocked {
 				slog.Warn("PostgreSQL table size check could not classify a blocked step; existing blocked plan verdicts remain unchanged",

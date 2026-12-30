@@ -33,8 +33,7 @@ const (
 // deployment was unreachable (a retryable transport condition) rather than a
 // policy, validation, or planning failure.
 func isTransientRemotePlanError(err error) bool {
-	var remoteErr *api.RemoteDeploymentUnavailableError
-	if errors.As(err, &remoteErr) {
+	if _, ok := errors.AsType[*api.RemoteDeploymentUnavailableError](err); ok {
 		return true
 	}
 	return grpcstatus.Code(err) == grpccodes.Unavailable

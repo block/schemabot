@@ -632,8 +632,7 @@ type initSchemaDriftError struct{ message string }
 func (err *initSchemaDriftError) Error() string { return err.message }
 
 func retainedInitError(ctx context.Context, err error) error {
-	var drift *initSchemaDriftError
-	if errors.As(err, &drift) {
+	if _, ok := errors.AsType[*initSchemaDriftError](err); ok {
 		return err
 	}
 	if initStoppedByOperator(ctx, err) {

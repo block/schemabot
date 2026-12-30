@@ -158,8 +158,7 @@ func (ic *InstallationClient) readWaitMetricContext(operation string) metrics.Gi
 
 func waitToRetryGitHubRead(ctx context.Context, sample metrics.GitHubClientMetricContext, delay time.Duration, readErr error) error {
 	reason := metrics.GitHubWaitReasonTransientError
-	var secondaryErr *gh.AbuseRateLimitError
-	if errors.As(readErr, &secondaryErr) {
+	if _, ok := errors.AsType[*gh.AbuseRateLimitError](readErr); ok {
 		reason = metrics.GitHubWaitReasonSecondaryLimit
 	}
 	start := time.Now()

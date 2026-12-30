@@ -211,8 +211,7 @@ func userFacingError(err error) string {
 	if resolveErr, ok := errors.AsType[*api.NamespaceResolutionError](err); ok {
 		return namespaceResolutionFailedMessage(resolveErr)
 	}
-	var remoteErr *api.RemoteDeploymentUnavailableError
-	if errors.As(err, &remoteErr) {
+	if remoteErr, ok := errors.AsType[*api.RemoteDeploymentUnavailableError](err); ok {
 		return userFacingRemoteUnavailableError(remoteErr.Deployment, remoteErr.Target)
 	}
 	if status.Code(err) == codes.Unavailable {

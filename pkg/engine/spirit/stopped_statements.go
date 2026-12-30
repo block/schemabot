@@ -45,8 +45,7 @@ func (e *Engine) noteStoppedStatement(logger *slog.Logger, database string, err 
 		return
 	}
 	stmt := unconfirmedStatement{database: database}
-	var cancelled *dbconn.CancelledStatementError
-	if errors.As(err, &cancelled) {
+	if cancelled, ok := errors.AsType[*dbconn.CancelledStatementError](err); ok {
 		stmt.connID = cancelled.ConnID
 	}
 	e.mu.Lock()

@@ -34,7 +34,7 @@ func tableSizePlanData(sizes []TableSizeData) PlanCommentData {
 
 func TestRenderPlanComment_TableSizes(t *testing.T) {
 	out := RenderPlanComment(tableSizePlanData([]TableSizeData{
-		{Table: "mutes", EstimatedBytes: previewBytes(1_130_000_000)},
+		{Table: "mutes", EstimatedBytes: new(int64(1_130_000_000))},
 	}))
 
 	assert.Contains(t, out, "📊 **Table sizes**:")
@@ -47,7 +47,7 @@ func TestRenderPlanComment_TableSizes(t *testing.T) {
 // the DDL rather than below the warnings, next to the plan summary.
 func TestRenderPlanComment_TableSizesRenderUnderDDL(t *testing.T) {
 	data := tableSizePlanData([]TableSizeData{
-		{Table: "mutes", EstimatedBytes: previewBytes(1_130_000_000)},
+		{Table: "mutes", EstimatedBytes: new(int64(1_130_000_000))},
 	})
 	data.LintViolations = []LintViolationData{
 		{Message: "Index should be invisible first", Table: "mutes", LinterName: "invisible_index_before_drop"},
@@ -89,7 +89,7 @@ func TestRenderPlanComment_PausedApplyKeepsTableSizes(t *testing.T) {
 
 func lockedTableSizePlanData(pendingConfirmation bool) PlanCommentData {
 	data := tableSizePlanData([]TableSizeData{
-		{Table: "mutes", EstimatedBytes: previewBytes(1_130_000_000)},
+		{Table: "mutes", EstimatedBytes: new(int64(1_130_000_000))},
 	})
 	data.IsLocked = true
 	data.LockOwner = "octocat/hello-world#1"
@@ -99,8 +99,8 @@ func lockedTableSizePlanData(pendingConfirmation bool) PlanCommentData {
 
 func TestRenderPlanComment_TableSizesSharded(t *testing.T) {
 	out := RenderPlanComment(tableSizePlanData([]TableSizeData{
-		{Table: "mutes", EstimatedBytes: previewBytes(23_400_000_000), ShardCount: 4},
-		{Table: "orders", EstimatedBytes: previewBytes(15_249_000), ShardCount: 1},
+		{Table: "mutes", EstimatedBytes: new(int64(23_400_000_000)), ShardCount: 4},
+		{Table: "orders", EstimatedBytes: new(int64(15_249_000)), ShardCount: 1},
 	}))
 
 	assert.Contains(t, out, "- `mutes`: ~23.4 GB across 4 shards\n")
@@ -109,7 +109,7 @@ func TestRenderPlanComment_TableSizesSharded(t *testing.T) {
 
 func TestRenderPlanComment_TableSizeUnavailableIsExplicit(t *testing.T) {
 	out := RenderPlanComment(tableSizePlanData([]TableSizeData{
-		{Table: "audits", EstimatedBytes: previewBytes(1_130_000_000)},
+		{Table: "audits", EstimatedBytes: new(int64(1_130_000_000))},
 		{Table: "mutes", ShardCount: 3},
 		{Table: "orders"},
 	}))
@@ -139,12 +139,12 @@ func TestRenderPlanComment_TableSizesQualifiedAcrossKeyspaces(t *testing.T) {
 			{
 				Keyspace:   "commerce",
 				Statements: []string{"ALTER TABLE `mutes` ADD INDEX `created_at`(`created_at`)"},
-				TableSizes: []TableSizeData{{Table: "mutes", EstimatedBytes: previewBytes(1_130_000_000)}},
+				TableSizes: []TableSizeData{{Table: "mutes", EstimatedBytes: new(int64(1_130_000_000))}},
 			},
 			{
 				Keyspace:   "commerce_sharded",
 				Statements: []string{"ALTER TABLE `customers` ADD COLUMN `tier` varchar(20)"},
-				TableSizes: []TableSizeData{{Table: "customers", EstimatedBytes: previewBytes(23_400_000_000), ShardCount: 2}},
+				TableSizes: []TableSizeData{{Table: "customers", EstimatedBytes: new(int64(23_400_000_000)), ShardCount: 2}},
 			},
 		},
 	}
@@ -162,13 +162,13 @@ func TestRenderPlanComment_TableSizesFoldAcrossSchemas(t *testing.T) {
 		return KeyspaceChangeData{Keyspace: name, Statements: []string{"ALTER TABLE `orders` ADD INDEX `created_at`(`created_at`)"}, TableSizes: sizes}
 	}
 	orders := func(bytes int64) TableSizeData {
-		return TableSizeData{Table: "orders", EstimatedBytes: previewBytes(bytes)}
+		return TableSizeData{Table: "orders", EstimatedBytes: new(bytes)}
 	}
 	data := PlanCommentData{
 		Database: "testapp", Environment: "staging", IsMySQL: true, DatabaseType: "mysql",
 		Changes: []KeyspaceChangeData{
 			schema("app_1", orders(2_000_000_000)),
-			schema("app_2", orders(5_000_000_000), TableSizeData{Table: "audits", EstimatedBytes: previewBytes(1_130_000_000)}),
+			schema("app_2", orders(5_000_000_000), TableSizeData{Table: "audits", EstimatedBytes: new(int64(1_130_000_000))}),
 			schema("app_3", orders(3_000_000_000)),
 		},
 	}
@@ -194,7 +194,7 @@ func sizedTables(bytesByTable map[string]int64, order []string) []TableSizeData 
 			sizes = append(sizes, TableSizeData{Table: name})
 			continue
 		}
-		sizes = append(sizes, TableSizeData{Table: name, EstimatedBytes: previewBytes(b)})
+		sizes = append(sizes, TableSizeData{Table: name, EstimatedBytes: new(b)})
 	}
 	return sizes
 }
@@ -337,7 +337,7 @@ func TestRenderPlanComment_TableSizesPastListedCapCountTablesWithoutEstimate(t *
 // them in. A multi-target line ranks by its total across targets.
 func TestCompareTableSizesLargestFirst(t *testing.T) {
 	sized := func(name string, bytes int64) tableSizeEntry {
-		return tableSizeEntry{name: name, size: TableSizeData{Table: name, EstimatedBytes: previewBytes(bytes)}}
+		return tableSizeEntry{name: name, size: TableSizeData{Table: name, EstimatedBytes: new(bytes)}}
 	}
 	big := sized("big", 10_000)
 	mid := sized("mid", 500)
@@ -372,7 +372,7 @@ func multiTargetSizePlanData(sizes []TargetTableSize) PlanCommentData {
 	changes := []KeyspaceChangeData{{
 		Keyspace:   "testapp",
 		Statements: []string{"ALTER TABLE `orders` ADD INDEX `created_at`(`created_at`)"},
-		TableSizes: []TableSizeData{{Table: "orders", EstimatedBytes: previewBytes(100_000)}},
+		TableSizes: []TableSizeData{{Table: "orders", EstimatedBytes: new(int64(100_000))}},
 	}}
 	return PlanCommentData{
 		Database:    "testapp",
@@ -391,7 +391,7 @@ func multiTargetSizePlanData(sizes []TargetTableSize) PlanCommentData {
 }
 
 func targetSize(target, table string, bytes int64) TargetTableSize {
-	return TargetTableSize{Target: target, Keyspace: "testapp", Size: TableSizeData{Table: table, EstimatedBytes: previewBytes(bytes)}}
+	return TargetTableSize{Target: target, Keyspace: "testapp", Size: TableSizeData{Table: table, EstimatedBytes: new(bytes)}}
 }
 
 func unsizedTarget(target, table string) TargetTableSize {

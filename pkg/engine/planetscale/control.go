@@ -322,8 +322,7 @@ func (e *Engine) Start(ctx context.Context, req *engine.ControlRequest) (*engine
 	// starting from stored state cannot widen the decision.
 	dr, deployErr := e.deployDeployRequest(ctx, client, credOrg(req.Credentials), req.Database, meta.DeployRequestID, meta.IsInstant, nil)
 	if deployErr != nil {
-		var permanent *engine.PermanentError
-		if errors.As(deployErr, &permanent) {
+		if _, ok := errors.AsType[*engine.PermanentError](deployErr); ok {
 			return nil, e.closeRefusedDeployRequest(ctx, client, credOrg(req.Credentials), req.Database, meta, deployErr)
 		}
 		return nil, deployErr
@@ -381,8 +380,7 @@ func (e *Engine) closeRefusedDeployRequest(ctx context.Context, client psclient.
 	}
 	refused.closeFailure = closeErr
 	refused.reason = refusedDeployRequestCloseFailed
-	var mayHaveBegun *deployMayHaveBegunError
-	if errors.As(closeErr, &mayHaveBegun) {
+	if _, ok := errors.AsType[*deployMayHaveBegunError](closeErr); ok {
 		refused.reason = refusedDeployRequestMayHaveDeployed
 	}
 	return &engine.PermanentError{Err: refused}

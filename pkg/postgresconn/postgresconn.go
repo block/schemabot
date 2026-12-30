@@ -520,8 +520,7 @@ func isAuthError(err error) bool {
 // *pgconn.ParseConfigError already redacts the password in its message but
 // can carry a *url.Error inside, so the chain is checked either way.
 func dsnParseError(err error) error {
-	var ue *url.Error
-	if errors.As(err, &ue) {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
 		return fmt.Errorf("parse PostgreSQL DSN: %w", ue.Err)
 	}
 	return fmt.Errorf("parse PostgreSQL DSN: %w", err)

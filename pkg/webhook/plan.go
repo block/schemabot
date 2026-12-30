@@ -1252,8 +1252,7 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 		return true, postErr
 	}
 
-	var dbNotFoundErr *ghclient.DatabaseNotFoundError
-	if errors.As(err, &dbNotFoundErr) {
+	if dbNotFoundErr, ok := errors.AsType[*ghclient.DatabaseNotFoundError](err); ok {
 		// A configured database that accepts no changes from this repository
 		// has no directory the scoped search may probe, so the miss is the
 		// server's policy, not a search result, and the comment says so
@@ -1269,8 +1268,7 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 		return answer(templates.RenderDatabaseNotFound(data))
 	}
 
-	var configNotAuthorizedErr *schemaConfigOutsideAllowedDirsError
-	if errors.As(err, &configNotAuthorizedErr) {
+	if configNotAuthorizedErr, ok := errors.AsType[*schemaConfigOutsideAllowedDirsError](err); ok {
 		data.DatabaseName = configNotAuthorizedErr.Database
 		data.SchemaPath = configNotAuthorizedErr.SchemaPath
 		// Another deployment serving a different environment may manage the
@@ -1297,8 +1295,7 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 	}
 
 	if errors.Is(err, ghclient.ErrMultipleConfigs) {
-		var multipleConfigsErr *ghclient.MultipleConfigsError
-		if errors.As(err, &multipleConfigsErr) {
+		if multipleConfigsErr, ok := errors.AsType[*ghclient.MultipleConfigsError](err); ok {
 			for _, candidate := range multipleConfigsErr.Candidates {
 				data.AvailableConfigs = append(data.AvailableConfigs, templates.AvailableConfigData{
 					Database:   candidate.Database,
@@ -1314,8 +1311,7 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 		return answer(templates.RenderMultipleConfigs(data))
 	}
 
-	var notRegisteredErr *databaseNotRegisteredError
-	if errors.As(err, &notRegisteredErr) {
+	if notRegisteredErr, ok := errors.AsType[*databaseNotRegisteredError](err); ok {
 		for _, cfg := range notRegisteredErr.Configs {
 			data.UnregisteredConfigs = append(data.UnregisteredConfigs, templates.UnregisteredSchemaConfigData{
 				Database:   cfg.Database,
@@ -1340,8 +1336,7 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 		return answer(templates.RenderDatabaseNotRegistered(data))
 	}
 
-	var dbNotConfiguredErr *api.DatabaseNotConfiguredError
-	if errors.As(err, &dbNotConfiguredErr) {
+	if dbNotConfiguredErr, ok := errors.AsType[*api.DatabaseNotConfiguredError](err); ok {
 		// The registry miss may name a database discovered from the PR's own
 		// config rather than the -d value (which an unscoped command leaves
 		// empty), so the comment, the log, and the metric all carry the one
@@ -1369,8 +1364,7 @@ func (h *Handler) handleSchemaRequestError(repo string, pr int, installationID i
 		return false, nil
 	}
 
-	var envNotConfiguredErr *environmentNotConfiguredError
-	if errors.As(err, &envNotConfiguredErr) {
+	if _, ok := errors.AsType[*environmentNotConfiguredError](err); ok {
 		h.logger.Warn("schema request: environment not configured on this server", logFields...)
 		metrics.RecordSchemaRequestError(ctx, repo, commandName, databaseName, environment, "environment_not_configured")
 		data.ErrorDetail = userFacingError(err)

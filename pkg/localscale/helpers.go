@@ -36,8 +36,7 @@ func newHTTPError(code int, format string, args ...any) *httpError {
 // writeHTTPError writes an HTTP error response from an error. If the error is
 // an *httpError, uses its status code; otherwise defaults to 500.
 func (s *Server) writeHTTPError(w http.ResponseWriter, err error) {
-	var he *httpError
-	if errors.As(err, &he) {
+	if he, ok := errors.AsType[*httpError](err); ok {
 		s.writeError(w, he.code, "%s", he.msg)
 	} else {
 		s.writeError(w, http.StatusInternalServerError, "%v", err)

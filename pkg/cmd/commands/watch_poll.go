@@ -165,12 +165,10 @@ func isRetryableFetchError(err error) bool {
 	if isPermanentClientSideFailure(err) {
 		return false
 	}
-	var connErr *client.ConnectionError
-	if errors.As(err, &connErr) {
+	if _, ok := errors.AsType[*client.ConnectionError](err); ok {
 		return true
 	}
-	var apiErr *client.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*client.APIError](err); ok {
 		if apiErr.ErrorCode != "" {
 			return apitypes.IsRetryableErrorCode(apiErr.ErrorCode)
 		}
@@ -181,8 +179,7 @@ func isRetryableFetchError(err error) bool {
 	// server shutting down mid-response. The client marks it by type, since
 	// the cause depends on the protocol in use. Failures to send the request
 	// arrive as a ConnectionError above.
-	var readErr *client.ResponseReadError
-	if errors.As(err, &readErr) {
+	if _, ok := errors.AsType[*client.ResponseReadError](err); ok {
 		return true
 	}
 	var netErr net.Error

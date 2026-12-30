@@ -82,12 +82,10 @@ func identifiedConnectionFailure(err error) (string, bool) {
 	if errors.Is(err, context.Canceled) {
 		return "the connection check was cancelled", true
 	}
-	var pgError *pgconn.PgError
-	if errors.As(err, &pgError) {
+	if pgError, ok := errors.AsType[*pgconn.PgError](err); ok {
 		return identifiedPostgresFailure(err, pgError.Code)
 	}
-	var mysqlError *mysql.MySQLError
-	if errors.As(err, &mysqlError) {
+	if mysqlError, ok := errors.AsType[*mysql.MySQLError](err); ok {
 		switch mysqlError.Number {
 		case mysqlAccessDenied:
 			return "the server denied access for that user and password. Check them in the connection string", true
@@ -108,8 +106,7 @@ func identifiedConnectionFailure(err error) (string, bool) {
 	if errors.Is(err, syscall.ECONNREFUSED) {
 		return "the server refused the connection. Check that the database is running and that the host and port are right", true
 	}
-	var dns *net.DNSError
-	if errors.As(err, &dns) {
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		return "the database hostname could not be resolved. Check the host in the connection string and your network connection", true
 	}
 	return "", false
@@ -198,16 +195,13 @@ func connectionFailureReason(err error) string {
 	if errors.Is(err, syscall.ECONNREFUSED) {
 		return "the server refused the connection"
 	}
-	var dns *net.DNSError
-	if errors.As(err, &dns) {
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		return "the database hostname could not be resolved"
 	}
-	var mysqlError *mysql.MySQLError
-	if errors.As(err, &mysqlError) {
+	if mysqlError, ok := errors.AsType[*mysql.MySQLError](err); ok {
 		return fmt.Sprintf("database error %d", mysqlError.Number)
 	}
-	var pgError *pgconn.PgError
-	if errors.As(err, &pgError) {
+	if pgError, ok := errors.AsType[*pgconn.PgError](err); ok {
 		// SQLSTATE contains five ASCII letters or digits.
 		if len(pgError.Code) == 5 {
 			for _, r := range pgError.Code {

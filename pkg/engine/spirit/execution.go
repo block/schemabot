@@ -360,8 +360,7 @@ func privilegeFailure(refusal, err error) error {
 		return nil
 	}
 	message := refusal.Error()
-	var missing *check.MissingReferencesError
-	if errors.As(refusal, &missing) {
+	if missing, ok := errors.AsType[*check.MissingReferencesError](refusal); ok {
 		message = fmt.Sprintf("`%s`: %s", missing.Table, refusalReason(refusal))
 	}
 	return &engine.PermanentError{Err: &engine.OperatorMessage{Message: message, Err: refusal}}

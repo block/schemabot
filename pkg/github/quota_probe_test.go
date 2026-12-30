@@ -575,8 +575,7 @@ func TestRateLimitReadReachesGitHubAfterQuotaExhaustion(t *testing.T) {
 		if resp != nil {
 			require.NoError(t, resp.Body.Close())
 		}
-		var quotaErr *github_primary_ratelimit.RateLimitReachedError
-		if errors.As(err, &quotaErr) {
+		if quotaErr, ok := errors.AsType[*github_primary_ratelimit.RateLimitReachedError](err); ok {
 			require.NoError(t, quotaErr.Response.Body.Close())
 		}
 		return err
