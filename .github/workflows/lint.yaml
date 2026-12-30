@@ -112,40 +112,29 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         uses: golangci/golangci-lint-action@v9.0.0
         with:
-          version: v2.11.4
+          version: v2.16.0
           args: ${{ matrix.args }}
           working-directory: ${{ matrix.dir || '.' }}
-          # The action's built-in config-verify downloads the config JSON
-          # schema from golangci-lint.run on every run, so a transient network
-          # failure on the runner fails this merge-gating job with no lint
-          # findings. Disable it here; the hermetic step below runs the same
-          # check against the vendored copy of the schema instead.
-          verify: false
           # The action saves its own analysis cache after the run. Only pushes
           # to main save it, for the reason test.yaml gives for the Go cache:
           # a pull request or merge queue ref's copy is readable only from
           # that ref and draws on the same quota as main's entry.
           skip-save-cache: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
-      # Expose the pinned golangci-lint binary on PATH for the verify step
-      # below via the action's documented install-only contract, instead of
-      # relying on the lint step above leaving it there as a side effect.
+      # Expose the pinned golangci-lint binary on PATH for the steps below via
+      # the action's documented install-only contract, instead of relying on the
+      # lint step above leaving it there as a side effect.
       - name: golangci-lint (install for config verify)
         if: needs.changes.outputs.code == 'true' && matrix.name == 'default'
         uses: golangci/golangci-lint-action@v9.0.0
         with:
-          version: v2.11.4
+          version: v2.16.0
           install-only: true
-      # Validate .golangci.yaml against the vendored schema so the check is
-      # hermetic (no remote fetch). The vendored file must be refreshed when
-      # the golangci-lint version above moves to a new minor. The hidden
-      # --schema flag is removed in v2.12+, which embeds the schema in the
-      # binary — on that upgrade, delete this step and the vendored file and
-      # re-enable the action's built-in verify.
-      - name: golangci-lint config verify (vendored schema)
+      # The lint step above verifies .golangci.yaml. This verifies the second
+      # config. Both checks use the schema embedded in the binary, so neither
+      # depends on the network.
+      - name: golangci-lint config verify (test-only config)
         if: needs.changes.outputs.code == 'true' && matrix.name == 'default'
-        run: |
-          golangci-lint config verify --schema .github/golangci.v2.11.jsonschema.json
-          golangci-lint config verify --schema .github/golangci.v2.11.jsonschema.json --config .golangci.test-only-code.yaml
+        run: golangci-lint config verify --config .golangci.test-only-code.yaml
       # The default config counts a call from a test as a use. This pass reads
       # production files alone, so an unexported function that only tests call
       # fails here. Exported functions always count as used.

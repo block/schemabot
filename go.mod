@@ -2,6 +2,8 @@ module github.com/block/schemabot
 
 go 1.26.12
 
+toolchain go1.27.5
+
 require (
 	charm.land/bubbles/v2 v2.2.2
 	charm.land/bubbletea/v2 v2.4.2

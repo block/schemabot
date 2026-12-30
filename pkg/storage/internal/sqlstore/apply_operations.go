@@ -1771,9 +1771,9 @@ func redispatchRecoveryWindowSQL(cutoff string) (string, []any) {
 		(a.state = ? AND a.updated_at >= ` + cutoff + `)
 		OR (a.state = ? AND apply_operations.updated_at >= ` + cutoff + `)
 	)`, []any{
-			state.Apply.FailedRetryable, retryableRecoveryFreshnessDays,
-			state.Apply.RunningDegraded, retryableRecoveryFreshnessDays,
-		}
+		state.Apply.FailedRetryable, retryableRecoveryFreshnessDays,
+		state.Apply.RunningDegraded, retryableRecoveryFreshnessDays,
+	}
 }
 
 // driverCapClause renders the fan-out cap predicate and returns it with its

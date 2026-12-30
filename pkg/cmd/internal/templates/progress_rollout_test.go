@@ -993,13 +993,13 @@ func TestWriteProgress_TableByTableRolloutCountsTargets(t *testing.T) {
 	row := func(target, table, opState, status string, copied int64) (ProgressOperation, TableProgress) {
 		percent := int(copied * 100 / 1000)
 		return ProgressOperation{
-				Deployment: "prod", Target: target, OperationKey: target + "/" + table, OperationKind: storage.ApplyOperationKindWork,
-				State: opState, CutoverPolicy: storage.CutoverPolicyParallel, OnFailure: storage.OnFailureContinue, RolloutStep: step[table],
-			}, TableProgress{
-				Deployment: "prod", Target: target, Namespace: "orders", TableName: table, ChangeType: "alter",
-				DDL: "ALTER TABLE `" + table + "` ADD COLUMN `region` varchar(32)", Status: status,
-				RowsCopied: copied, RowsTotal: 1000, PercentComplete: percent,
-			}
+			Deployment: "prod", Target: target, OperationKey: target + "/" + table, OperationKind: storage.ApplyOperationKindWork,
+			State: opState, CutoverPolicy: storage.CutoverPolicyParallel, OnFailure: storage.OnFailureContinue, RolloutStep: step[table],
+		}, TableProgress{
+			Deployment: "prod", Target: target, Namespace: "orders", TableName: table, ChangeType: "alter",
+			DDL: "ALTER TABLE `" + table + "` ADD COLUMN `region` varchar(32)", Status: status,
+			RowsCopied: copied, RowsTotal: 1000, PercentComplete: percent,
+		}
 	}
 	data := ProgressData{ApplyID: "apply-7f3c", Database: "orders", Environment: "production", Engine: "Spirit", State: state.Apply.Running}
 	for _, r := range [][2]any{
