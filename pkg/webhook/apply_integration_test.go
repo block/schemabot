@@ -2393,7 +2393,8 @@ func TestE2EApplyConfirmRejectsWhenHEADAdvanced(t *testing.T) {
 		assert.Contains(t, body, "new commits since discovery")
 		assert.Contains(t, body, "abc123", "must show discovery SHA")
 		assert.Contains(t, body, "newsha456", "must show current SHA")
-		assert.Contains(t, body, "schemabot apply-confirm -e staging", "retry hint must show full retry command")
+		assert.Contains(t, body, "schemabot apply -e staging", "retry hint must send the reader to plan again with apply")
+		assert.NotContains(t, body, "schemabot apply-confirm", "confirming the stale plan again is refused, so the hint must not suggest it")
 		assert.NotContains(t, body, "Schema Change Status", "apply must not have started")
 		assert.NotContains(t, body, "Schema Change Applied", "apply must not have completed")
 	case <-time.After(30 * time.Second):

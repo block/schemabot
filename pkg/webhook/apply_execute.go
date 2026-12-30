@@ -61,7 +61,8 @@ type autoApplyComment struct {
 // retry and answerErr are the disposition of an answer executeApply stopped
 // on before it called the schema change engine, for the core to hand its
 // caller (see applyAnswerer). Apart from the recorded answers after the final
-// PR read (see applyAnswerer.recorded), they are set only on apply-confirm: a
+// PR read (see applyAnswerer.recorded) and a base schema freshness check that
+// could not be verified, they are set only on apply-confirm: a
 // durable automatic apply is re-driven by resumeApplyCommand, which never runs
 // executeApply again, so its other answers are posted once and end the command.
 func (h *Handler) executeApply(
@@ -208,14 +209,18 @@ func (h *Handler) executeApply(
 	// executeApply runs past the durable hand-off boundary, so a verification
 	// failure and a verified-stale rejection both stop the apply here and put
 	// the lock back the way the command found it. A verification failure is
-	// posted by the gate and keeps a durable delivery retryable through its
-	// error. The user's recovery is re-issuing the command.
+	// posted by the gate, best effort, and its error keeps a durable delivery
+	// retryable, as the gate's error does before the hand-off: a re-drive of an
+	// apply-confirm checks freshness again, and a re-drive of an automatic
+	// apply answers from its record. The user's recovery is re-issuing the
+	// command.
 	baseRefusal, freshnessErr := h.assertBaseSchemaStillCurrent(ctx, client, repo, pr, installationID, schemaResult, sharedSchemaPeers, freshPRInfo, environment, requestedBy, actionName)
 	if freshnessErr != nil {
 		if stoppedByCancelledRun("base schema freshness check", freshnessErr) {
 			return
 		}
 		h.restoreApplyLock(ctx, pin, "final base-schema freshness verification failure")
+		retry, answerErr = true, fmt.Errorf("%s %s#%d environment %s final base schema freshness gate: %w", actionName, repo, pr, environment, freshnessErr)
 		return
 	}
 	if baseRefusal != "" {

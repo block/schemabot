@@ -73,7 +73,8 @@ func TestAssertSchemaStillCurrent_MismatchRejectsAndPostsComment(t *testing.T) {
 		assert.Contains(t, body, "current-sha", "must include current SHA")
 		assert.Contains(t, body, "testdb", "must include database")
 		assert.Contains(t, body, "staging", "must include environment")
-		assert.Contains(t, body, "schemabot apply-confirm -e staging", "retry hint must use the action and env")
+		assert.Contains(t, body, "schemabot apply -e staging", "an apply-confirm's retry hint must send the reader to plan again with apply")
+		assert.NotContains(t, body, "schemabot apply-confirm", "confirming the stale plan again is refused, so the hint must not suggest it")
 		assert.Contains(t, body, "alice", "must attribute the requester")
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "timed out waiting for rejection comment")

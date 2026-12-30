@@ -460,6 +460,9 @@ func previewCommentApplyFlowAllOutput() {
 			fmt.Print(webhooktemplates.PreviewCommentBaseSchemaFreshnessRejectedSharedSchemaPeer())
 		}},
 		{"APPLY BLOCKED: SCHEMA STALE (NEW COMMITS)", func() { fmt.Print(webhooktemplates.PreviewCommentStaleSchemaRejected()) }},
+		{"APPLY-CONFIRM BLOCKED: SCHEMA STALE (NEW COMMITS)", func() {
+			fmt.Print(webhooktemplates.PreviewCommentApplyConfirmStaleSchemaRejected())
+		}},
 		{"APPLY BLOCKED: CONFIRMED PLAN STALE", func() { fmt.Print(webhooktemplates.PreviewCommentStalePlanRejected()) }},
 		{"APPLY-CONFIRM REFUSED: PLAN IS FOR ANOTHER ENVIRONMENT", func() {
 			fmt.Print(webhooktemplates.PreviewCommentConfirmationPlanForOtherEnvironment())
