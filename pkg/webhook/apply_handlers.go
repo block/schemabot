@@ -245,6 +245,8 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		return true, rollout.admissionErr
 	}
 
+	answers := applyAnswerer{h: h, repo: repo, pr: pr, installationID: installationID, result: result,
+		command: action.Apply, environment: environment, requestedBy: requestedBy}
 	primaryTargetConverged := !planResp.HasChanges()
 	decision := rolloutDecision(rollout, rolloutPreview, planResp)
 	runsMemberWork := decision == api.RolloutRunsEveryTarget
@@ -291,8 +293,7 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		// could run for it. Pending work on an empty primary plan cannot be
 		// shown on a comment rendering every target's plan, so there is nothing
 		// to confirm.
-		h.refusePendingRollout(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, action.Apply, rollout, primaryTargetConverged)
-		return false, nil
+		return h.refusePendingRollout(ctx, client, answers, schemaResult, planResp, rollout, primaryTargetConverged)
 	case api.RolloutRunsPrimary:
 		h.logger.Debug("apply: only the primary target's own plan runs",
 			"repo", repo, "pr", pr, "database", database, "environment", environment, "plan_id", planResp.PlanID)
@@ -343,8 +344,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 		narrowPlanComment(&commentData, planResp, result.Target)
 		h.logger.Info("apply rejected: plan contains engine-blocked changes",
 			"repo", repo, "pr", pr, "database", database, "environment", environment)
-		h.postComment(repo, pr, installationID, templates.RenderBlockedChangesApplyRejected(commentData))
-		return false, nil
+		// The engine's refusal depends on the PR's schema files, which the author
+		// can change before a re-drive, so it is recorded rather than decided again.
+		return answers.recorded(ctx, templates.RenderBlockedChangesApplyRejected(commentData))
 	}
 
 	// A refused --defer-cutover is refused before the lock is taken, so the
@@ -390,8 +392,9 @@ func (h *Handler) applyCommandCore(parent context.Context, repo string, pr int, 
 
 	// Block unsafe changes unless --allow-unsafe was specified, on every target
 	// the apply runs: one opt-in consents for all of them, as it does for one.
-	if blocked := h.blockUnsafeWithoutOptIn(ctx, client, repo, pr, installationID, schemaResult, planResp, environment, requestedBy, result, runsMemberWork, rolloutPreview); blocked {
-		return false, nil
+	if blocked, unsafeRetry, unsafeErr := h.blockUnsafeWithoutOptIn(ctx, client, answers,
+		unsafeChangesGate{schemaResult: schemaResult, planResp: planResp, result: result, runsMemberWork: runsMemberWork, rolloutPreview: rolloutPreview}); blocked {
+		return unsafeRetry, unsafeErr
 	}
 
 	if blocked, gateErr := h.enforcePRTarget(ctx, client, repo, pr, installationID, action.Apply, environment, requestedBy, false, result.SuppressRetryComments); gateErr != nil {
