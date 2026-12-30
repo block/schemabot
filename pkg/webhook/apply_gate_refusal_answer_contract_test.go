@@ -52,6 +52,7 @@ func (p gateTestPR) response() map[string]any {
 type applyGateAnswerFixture struct {
 	h        *Handler
 	client   *ghclient.InstallationClient
+	mux      *http.ServeMux
 	pr       *atomic.Pointer[gateTestPR]
 	comments chan string
 	posts    *atomic.Int32
@@ -61,6 +62,7 @@ func newApplyGateAnswerFixture(t *testing.T, pr gateTestPR, events storage.Webho
 	t.Helper()
 	client, mux := setupGitHubServer(t)
 	f := &applyGateAnswerFixture{
+		mux:      mux,
 		pr:       &atomic.Pointer[gateTestPR]{},
 		comments: make(chan string, 4),
 		posts:    &atomic.Int32{},
