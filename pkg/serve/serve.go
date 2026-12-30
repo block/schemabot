@@ -1345,8 +1345,9 @@ func (s *Server) Handler() http.Handler {
 
 	authedHandler := withMatchedRoute(mux, s.authz.Middleware(mux))
 
-	// Wrap with OTel HTTP instrumentation for automatic request duration,
-	// request body size, and response body size metrics.
+	// Wrap with OTel HTTP instrumentation for automatic request duration
+	// metrics. Its body size metrics are off unless the environment names them
+	// in OTEL_GO_X_HTTP_METRICS_OPTIN.
 	metricHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		labeler, _ := otelhttp.LabelerFromContext(r.Context())
 		labeler.Add(metrics.EnvironmentAttribute(""))

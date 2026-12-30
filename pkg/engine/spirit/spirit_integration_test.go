@@ -3006,7 +3006,6 @@ func TestNewSpiritMigrationRunSettings(t *testing.T) {
 	m := eng.newSpiritMigration(host, username, password, database, "ALTER TABLE t1 ADD COLUMN c1 INT")
 	assert.Equal(t, DefaultCheckpointMaxAge, m.CheckpointMaxAge)
 	assert.False(t, m.SkipAutoscaling, "autoscaling is Spirit's default and stays on")
-	assert.False(t, m.LegacyChecksum, "the copy is verified under Spirit's default lockless checksum")
 	assert.Equal(t, DefaultThreads, m.Threads, "copier threads carry the engine setting")
 	assert.Equal(t, DefaultLockWaitTimeout, m.LockWaitTimeout, "the cutover lock wait carries the engine setting")
 	assert.Equal(t, spiritflags.DefaultWriteThreads, m.WriteThreads,
