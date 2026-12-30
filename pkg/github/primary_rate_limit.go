@@ -44,6 +44,14 @@ func IsPrimaryRateLimitError(err error) bool {
 	return ok
 }
 
+// IsRateLimitError reports whether err is a GitHub rate limit, primary or
+// secondary. Either one means GitHub is refusing the installation's requests
+// for now, so a caller with more requests queued for the installation holds
+// them back rather than sending each one to be refused.
+func IsRateLimitError(err error) bool {
+	return IsPrimaryRateLimitError(err) || isGitHubSecondaryRateLimited(err)
+}
+
 // reportedResetTime reports whether resetAt is a reset time GitHub reported.
 // A missing or unreadable X-RateLimit-Reset header comes through as the zero
 // time or the Unix epoch.

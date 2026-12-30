@@ -201,7 +201,11 @@ func (h *Handler) showRollbackRestoreBlock(ctx context.Context, confirm rollback
 	if err != nil {
 		return fmt.Errorf("read the pull request head to publish the blocked check: %w", err)
 	}
-	if !h.foldAggregateForApplyOutcome(publishHeadCtx(ctx, latest, prInfo), client, confirm.repo, confirm.pr, aggregatePublishSHA(check, prInfo), confirm.environment) {
+	shown, err := h.foldAggregateForApplyOutcome(publishHeadCtx(ctx, latest, prInfo), client, confirm.repo, confirm.pr, aggregatePublishSHA(check, prInfo), confirm.environment)
+	if err != nil {
+		return fmt.Errorf("publish the blocked check: %w", err)
+	}
+	if !shown {
 		return errors.New("the aggregate Check Run does not show the blocked check")
 	}
 	h.clearOutcomePublishToken(ctx, check, applyCheckLogFields(latest, "rollback restore"))

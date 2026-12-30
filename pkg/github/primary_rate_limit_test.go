@@ -98,6 +98,31 @@ func TestPrimaryRateLimitResetAtWithoutReportedReset(t *testing.T) {
 	}
 }
 
+// A caller holding back an installation's requests sees both rate limits as
+// one, inside the wrapping its own layers and the read retry add. GitHub being
+// unavailable and the quota reserve are not rate limits GitHub answered with.
+func TestIsRateLimitError(t *testing.T) {
+	reset := strconv.FormatInt(time.Now().Add(40*time.Minute).Unix(), 10)
+	retryAfter := time.Minute
+	serverError := &gh.ErrorResponse{Response: &http.Response{StatusCode: http.StatusBadGateway}}
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"primary from the rate limit transport": {err: rateLimitedPullRequestRead(t, newGitHubRateLimitTransport(http.DefaultTransport), reset), want: true},
+		"primary from go-github":                {err: rateLimitedPullRequestRead(t, http.DefaultTransport, reset), want: true},
+		"secondary after the read retry":        {err: classifyGitHubAPIError(&gh.AbuseRateLimitError{RetryAfter: &retryAfter}), want: true},
+		"server error":                          {err: classifyGitHubAPIError(serverError), want: false},
+		"quota reserve":                         {err: &QuotaReservedError{ResetAt: time.Now().Add(time.Hour)}, want: false},
+		"plain error":                           {err: errors.New("boom"), want: false},
+		"nil":                                   {err: nil, want: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsRateLimitError(fmt.Errorf("publish the outcome: %w", tc.err)))
+		})
+	}
+}
+
 // Only the primary rate limit reports a reset time. A secondary rate limit
 // clears on its own within seconds and is retried by the read retry.
 func TestPrimaryRateLimitResetAtIgnoresOtherErrors(t *testing.T) {
