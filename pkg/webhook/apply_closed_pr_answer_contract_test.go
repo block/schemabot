@@ -36,6 +36,29 @@ type closedPRAnswerStorage struct {
 
 func (s *closedPRAnswerStorage) Locks() storage.LockStore { return s.locks }
 
+// newClosedPRAnswerFixture is newApplyGateAnswerFixture with closedPRAnswerStorage,
+// and returns the count of lock releases.
+func newClosedPRAnswerFixture(t *testing.T, pr gateTestPR, events storage.WebhookEventStore, failures int) (*applyGateAnswerFixture, *atomic.Int32) {
+	t.Helper()
+	f := newApplyGateAnswerFixture(t, pr, events, failures)
+	released := &atomic.Int32{}
+	service := api.New(&closedPRAnswerStorage{
+		priorEnvAnswerStorage: priorEnvAnswerStorage{events: events},
+		locks:                 &releaseCountingLocks{released: released},
+	}, &api.ServerConfig{}, nil, testLogger())
+	t.Cleanup(func() { utils.CloseAndLog(service) })
+	f.h.service = service
+	return f, released
+}
+
+// closedPRDurableResult is a durable attempt's CommandResult for an apply.
+func closedPRDurableResult() CommandResult {
+	result := CommandResult{Action: action.Apply, Environment: "staging", SuppressRetryComments: true}
+	result.Delivery = &storage.WebhookEvent{ID: 7, DeliveryID: "delivery-1", LeaseToken: "token-7"}
+	result.DeliveryID = result.Delivery.DeliveryID
+	return result
+}
+
 // An apply whose PR closed while it was planned is answered with the refusal
 // for the PR's state. The lock the plan pinned is released, so a re-drive
 // cannot run the apply again. GitHub answers the refusal comment with a 503 on
@@ -56,22 +79,12 @@ func TestStopApplyOnClosedPRAnswerIsPostedNotDecidedAgainOnReDrive(t *testing.T)
 	} {
 		t.Run(name, func(t *testing.T) {
 			events := &answerRecordingEvents{}
-			f := newApplyGateAnswerFixture(t, tc.pr, events, 1)
-			released := &atomic.Int32{}
-			service := api.New(&closedPRAnswerStorage{
-				priorEnvAnswerStorage: priorEnvAnswerStorage{events: events},
-				locks:                 &releaseCountingLocks{released: released},
-			}, &api.ServerConfig{}, nil, testLogger())
-			t.Cleanup(func() { utils.CloseAndLog(service) })
-			f.h.service = service
+			f, released := newClosedPRAnswerFixture(t, tc.pr, events, 1)
 
 			core := func(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
 				return h.stopApplyOnClosedPR(ctx, f.client, c.repo, c.pr, c.installationID, "orders", storage.DatabaseTypeMySQL, "staging", "plan-1", c.requestedBy, c.result)
 			}
-			result := CommandResult{Action: action.Apply, Environment: "staging", SuppressRetryComments: true}
-			result.Delivery = &storage.WebhookEvent{ID: 7, DeliveryID: "delivery-1", LeaseToken: "token-7"}
-			result.DeliveryID = result.Delivery.DeliveryID
-			c := durableCommand{repo: "octocat/hello-world", pr: 1, installationID: 12345, requestedBy: "alice", result: result}
+			c := durableCommand{repo: "octocat/hello-world", pr: 1, installationID: 12345, requestedBy: "alice", result: closedPRDurableResult()}
 
 			retry, err := f.h.runDurableCommandCore(t.Context(), core, c)
 			require.ErrorIs(t, err, errAnswerNotPosted)
@@ -91,4 +104,24 @@ func TestStopApplyOnClosedPRAnswerIsPostedNotDecidedAgainOnReDrive(t *testing.T)
 			assert.EqualValues(t, 1, released.Load(), "the re-drive does not run the command again")
 		})
 	}
+}
+
+// A shutdown or lost lease cancels the run just as the apply finds the PR
+// closed. The apply still releases its lock, reads the PR and records its
+// answer: a re-drive that found no recorded answer would decide again, and
+// would apply if the author reopened the PR meanwhile.
+func TestStopApplyOnClosedPRRecordsItsAnswerAfterTheRunIsCancelled(t *testing.T) {
+	events := &answerRecordingEvents{}
+	f, released := newClosedPRAnswerFixture(t, gateTestPR{state: "closed"}, events, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	retry, err := f.h.stopApplyOnClosedPR(ctx, f.client, "octocat/hello-world", 1, 12345, "orders", storage.DatabaseTypeMySQL, "staging", "plan-1", "alice", closedPRDurableResult())
+
+	require.NoError(t, err)
+	assert.False(t, retry)
+	assert.EqualValues(t, 1, released.Load(), "the lock the plan pinned is released")
+	require.Len(t, events.recorded, 1, "the answer is recorded on the delivery")
+	assert.Contains(t, events.recorded[0], "Apply Blocked: PR Is Closed")
+	assert.Equal(t, events.recorded[0], requireComment(t, f.comments, "closed PR answer"))
 }

@@ -852,12 +852,12 @@ func TestEnforcePassingChecks(t *testing.T) {
 	})
 }
 
-// TestEnforcePRReadyToApply pins the ready-to-apply gate's disposition: a PR
+// TestEnforcePRMayApplyReadyGate pins the ready-to-apply gate's disposition: a PR
 // fetch failure is a gate evaluation error (not blocked, error returned so
 // the command is retryable), a closed or draft PR is a merit block (blocked,
 // no error), and an open PR that is ready for review passes. The evaluation-failure comment must carry
 // retry guidance without leaking raw GitHub error text into PR markdown.
-func TestEnforcePRReadyToApply(t *testing.T) {
+func TestEnforcePRMayApplyReadyGate(t *testing.T) {
 	newReadyGateHandler := func(t *testing.T) (*Handler, *ghclient.InstallationClient, *http.ServeMux, chan string) {
 		t.Helper()
 		client, mux := setupGitHubServer(t)

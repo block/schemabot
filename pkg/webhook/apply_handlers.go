@@ -830,6 +830,10 @@ func (h *Handler) storeGateRefusedApplyCheck(ctx context.Context, client *ghclie
 	return nil
 }
 
+// closedPRAnswerTimeout bounds stopApplyOnClosedPR's lock release, PR read and
+// answer record, which run on after the command's run is cancelled.
+const closedPRAnswerTimeout = 30 * time.Second
+
 // stopApplyOnClosedPR answers an apply whose check state store found the PR
 // closed. The ready-to-apply gate passed earlier in the command, so the PR closed
 // while the apply was being planned. Nothing has run yet: the lock this plan
@@ -842,7 +846,16 @@ func (h *Handler) storeGateRefusedApplyCheck(ctx context.Context, client *ghclie
 // re-drive posts the recorded answer instead of deciding again. A PR that is
 // open and ready for review again by the time the answer is read stays
 // retryable.
+//
+// Once the lock is released, the answer must be recorded before the run may
+// stop: a re-drive that finds no recorded answer decides again, and applies if
+// the PR was reopened meanwhile. So the release, the PR read and the record
+// run under closedPRAnswerTimeout instead of the run's context, and a
+// shutdown or lost lease that cancels the run does not cut them short. A lost
+// lease still posts nothing: the record checks the lease and fails.
 func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, database, dbType, environment, planID, requestedBy string, result CommandResult) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closedPRAnswerTimeout)
+	defer cancel()
 	h.logger.Info("apply stopped before anything ran because the PR closed while it was planned; its check state is not stored, the lock is released, and the PR's current state decides the answer",
 		"repo", repo, "pr", pr, "database", database, "database_type", dbType, "environment", environment, "plan_id", planID)
 	h.releaseApplyLockIfIntentUnchanged(ctx, repo, pr, database, dbType, environment, planID, "PR closed before the apply check state was stored")
