@@ -495,12 +495,6 @@ func (m WatchModel) handleEnterKey() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// WatchApplyProgressTUI uses Bubbletea to display progress.
-func WatchApplyProgressTUI(endpoint, database, environment string, allowControlActions bool) error {
-	model := NewWatchModel(endpoint, database, environment, allowControlActions)
-	return runWatchModel(model)
-}
-
 // watchControlledApply is the interactive watch of an apply: the one apply
 // and rollback open in the interactive format, and the one start and release
 // follow by default. It needs a terminal, so it is a variable that tests can

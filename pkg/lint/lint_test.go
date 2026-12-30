@@ -246,21 +246,6 @@ func TestPlanChangesConcurrent(t *testing.T) {
 	}
 }
 
-func TestToEngineWarnings(t *testing.T) {
-	results := []Result{
-		{Table: "users", Column: "email", Linter: "unsafe", Message: "DROP COLUMN", Severity: "error", IsUnsafe: true},
-		{Table: "orders", Linter: "primary_key", Message: "INT PK", Severity: "warning", IsUnsafe: false},
-	}
-
-	warnings := ToEngineWarnings(results)
-
-	require.Len(t, warnings, 2)
-
-	assert.Equal(t, "users", warnings[0].Table)
-	assert.Equal(t, "email", warnings[0].Column)
-	assert.Equal(t, "orders", warnings[1].Table)
-}
-
 // A declared column written as `boolean NOT NULL DEFAULT FALSE` is stored by
 // MySQL as `tinyint(1) NOT NULL DEFAULT '0'`, so the planner has to read the
 // keyword and the integer as the same default. Reading them as different is the
@@ -489,10 +474,6 @@ func TestLintSchema_CarriesTheLinterSuggestion(t *testing.T) {
 	require.Len(t, results, 1)
 	assert.Equal(t, "primary_key", results[0].Linter)
 	assert.Equal(t, `Change column "id" to a supported column type ("BIGINT", "BINARY", "VARBINARY")`, results[0].Suggestion)
-
-	warnings := ToEngineWarnings(results)
-	require.Len(t, warnings, 1)
-	assert.Equal(t, results[0].Suggestion, warnings[0].Suggestion, "the advice survives the engine conversion")
 }
 
 // Not every linter offers advice. A finding without it is reported the same

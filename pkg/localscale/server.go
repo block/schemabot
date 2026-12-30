@@ -491,33 +491,6 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 }
 
 // URL returns the base URL of the fake API server for use with ps.WithBaseURL().
-// TLSCACertPath returns the path to the CA certificate PEM file for branch
-// proxy TLS verification. Clients use this to verify the server certificate.
-func (s *Server) TLSCACertPath() string {
-	if s.tlsBundle == nil {
-		return ""
-	}
-	return s.tlsBundle.CAPath
-}
-
-// TLSClientCertPath returns the path to the client certificate PEM file.
-// Only populated in mTLS mode.
-func (s *Server) TLSClientCertPath() string {
-	if s.tlsBundle == nil {
-		return ""
-	}
-	return s.tlsBundle.ClientCertPath
-}
-
-// TLSClientKeyPath returns the path to the client private key PEM file.
-// Only populated in mTLS mode.
-func (s *Server) TLSClientKeyPath() string {
-	if s.tlsBundle == nil {
-		return ""
-	}
-	return s.tlsBundle.ClientKeyPath
-}
-
 func (s *Server) URL() string {
 	return s.baseURL
 }

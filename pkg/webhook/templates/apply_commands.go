@@ -407,30 +407,6 @@ func RenderApplyStarted(data ApplyStatusCommentData) string {
 	return sb.String()
 }
 
-// RenderApplyCompleted renders a comment when an apply finishes successfully.
-func RenderApplyCompleted(data ApplyStatusCommentData) string {
-	data.State = "completed"
-	return RenderApplyStatusComment(data)
-}
-
-// RenderApplyFailed renders a comment when an apply fails.
-func RenderApplyFailed(data ApplyStatusCommentData) string {
-	data.State = "failed"
-	return RenderApplyStatusComment(data)
-}
-
-// RenderApplyWaitingForCutover renders a comment when row copy is complete.
-func RenderApplyWaitingForCutover(data ApplyStatusCommentData) string {
-	data.State = "waiting_for_cutover"
-	return RenderApplyStatusComment(data)
-}
-
-// RenderApplyStopped renders a comment when an apply is stopped.
-func RenderApplyStopped(data ApplyStatusCommentData) string {
-	data.State = "stopped"
-	return RenderApplyStatusComment(data)
-}
-
 // UnlockedAppliedChange is the schema changes the released lock's holding PR
 // applied and still has on the database. The lock kept other PRs from
 // applying while those changes were not on the default branch; without it,

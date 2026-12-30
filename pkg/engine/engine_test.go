@@ -111,36 +111,6 @@ func TestState_IsTerminal(t *testing.T) {
 	}
 }
 
-func TestEncodeDecodeResumeState(t *testing.T) {
-	rs := &ResumeState{
-		MigrationContext: "schemabot:task-abc",
-		Metadata:         `{"branch":"tern-mydb-abc12345","deploy_request_id":42}`,
-	}
-
-	encoded, err := EncodeResumeState(rs)
-	require.NoError(t, err)
-
-	decoded := DecodeResumeState(encoded)
-	require.NotNil(t, decoded)
-	assert.Equal(t, rs.MigrationContext, decoded.MigrationContext)
-	assert.Equal(t, rs.Metadata, decoded.Metadata)
-}
-
-func TestDecodeResumeState_Empty(t *testing.T) {
-	assert.Nil(t, DecodeResumeState(""))
-}
-
-func TestDecodeResumeState_SpiritUUID(t *testing.T) {
-	// Spirit stores a plain UUID string as EngineMigrationID, not JSON.
-	// DecodeResumeState should return nil for non-JSON strings.
-	assert.Nil(t, DecodeResumeState("abc12345-6789-0def-1234-567890abcdef"))
-}
-
-func TestDecodeResumeState_EmptyFields(t *testing.T) {
-	// JSON with zero-value fields should return nil (not a useful ResumeState).
-	assert.Nil(t, DecodeResumeState(`{"MigrationContext":"","Metadata":""}`))
-}
-
 func TestPlanResult_HasErrors(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -186,12 +156,6 @@ func TestPlanResult_Warnings(t *testing.T) {
 	assert.Len(t, warnings, 2)
 	assert.Equal(t, "warn1", warnings[0].Message)
 	assert.Equal(t, "info1", warnings[1].Message)
-}
-
-func TestEncodeResumeState_Nil(t *testing.T) {
-	encoded, err := EncodeResumeState(nil)
-	require.NoError(t, err)
-	assert.Equal(t, "", encoded)
 }
 
 func TestIsRetryable(t *testing.T) {

@@ -1,5 +1,5 @@
 # Functions over cyclomatic complexity 15, with their current complexity.
-# Progress: 360 functions over the limit, 4445 branches over it in total. Both should only go down.
+# Progress: 359 functions over the limit, 4444 branches over it in total. Both should only go down.
 # Columns: file, function, complexity. Regenerate with:
 #   go test ./pkg/analyzers/complexity -update
 cmd/localscale/main.go seedSchemaDir 21
@@ -122,7 +122,6 @@ pkg/ddl/format.go formatCreateIndex 17
 pkg/ddl/new_object_set.go ParseNewObjectSet 28
 pkg/ddl/object_changes.go alterSpecObjectChanges 25
 pkg/ddl/object_changes.go postgresStatementParser.ObjectChanges 21
-pkg/ddl/postgres_parser.go PostgresAddColumnManualReason 16
 pkg/ddl/postgres_parser.go classifyPostgresNode 20
 pkg/ddl/table_change.go specElements 17
 pkg/e2eutil/localscale.go LocalScaleCleanupSchema 16

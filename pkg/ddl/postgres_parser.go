@@ -247,79 +247,6 @@ func (postgresStatementParser) SynthesizeAddColumn(createTableDDL, columnName st
 	return ddl, nil
 }
 
-// PostgresAddColumnManualReason reports why adding the named column from a
-// CREATE TABLE declaration to a populated table needs manual remediation,
-// or "" when the synthesized ADD COLUMN is metadata-only and safe to run
-// automatically. The bar is cost, not acceptance: a shape is safe only when
-// the ALTER TABLE touches no existing row and builds nothing proportional to
-// the table, because it runs under ACCESS EXCLUSIVE and a lock timeout bounds
-// only the wait to acquire that lock, never the work done while holding it.
-// The decision reads the column's parsed type name and constraint list:
-//
-//   - Generated, identity, and serial columns rewrite the whole table while
-//     PostgreSQL computes values for existing rows. A serial type carries no
-//     constraint in the parse tree — PostgreSQL expands it into NOT NULL and
-//     a sequence-backed DEFAULT only during analysis — so it is recognized
-//     by its type name.
-//   - NOT NULL without a DEFAULT needs a backfill — the server would reject
-//     the ADD COLUMN outright on a populated table.
-//   - A DEFAULT whose expression is not provably non-volatile (a constant,
-//     a SQL value function such as CURRENT_TIMESTAMP, a pg_catalog-qualified
-//     call such as pg_catalog.now(), or a cast of one of these) fails
-//     closed: the parse tree cannot see function volatility, and a volatile
-//     default rewrites the whole table. An unqualified now() is refused
-//     because a search_path that names pg_catalog after another schema
-//     could resolve it to a volatile user function there.
-//   - UNIQUE builds a unique index over every existing row inside the same
-//     ALTER TABLE, even though the new column is NULL in all of them.
-//   - REFERENCES is metadata-only while the column has no DEFAULT — the
-//     server skips validation because every existing row reads NULL. With a
-//     DEFAULT, the server validates every existing row against the referenced
-//     table.
-//   - Constraint shapes not explicitly known to be safe fail closed.
-func PostgresAddColumnManualReason(createTableDDL, columnName string) (string, error) {
-	_, _, columnNode, err := postgresCreateTableColumn(createTableDDL, columnName)
-	if err != nil {
-		return "", err
-	}
-	column := columnNode.GetColumnDef()
-	if postgresSerialType(column.GetTypeName()) {
-		return "definition is serial, which fills every existing row from a sequence and rewrites the whole table under an exclusive lock. Add it manually", nil
-	}
-
-	var notNull, hasDefault, constantDefault, foreignKey bool
-	for _, node := range column.GetConstraints() {
-		constraint := node.GetConstraint()
-		switch constraint.GetContype() {
-		case pgproto.ConstrType_CONSTR_NOTNULL:
-			notNull = true
-		case pgproto.ConstrType_CONSTR_DEFAULT:
-			hasDefault = true
-			constantDefault = postgresNonVolatileDefault(constraint.GetRawExpr(), column.GetTypeName())
-		case pgproto.ConstrType_CONSTR_GENERATED, pgproto.ConstrType_CONSTR_IDENTITY:
-			return "definition is generated or identity, which rewrites the whole table under an exclusive lock. Add it manually", nil
-		case pgproto.ConstrType_CONSTR_UNIQUE:
-			return "definition is UNIQUE, which builds a unique index over the whole table under an exclusive lock. Add it manually or ship the index as a standalone CREATE INDEX, which builds the same index under a SHARE lock that keeps reads flowing and within the startup timeout", nil
-		case pgproto.ConstrType_CONSTR_FOREIGN:
-			foreignKey = true
-		case pgproto.ConstrType_CONSTR_NULL:
-			// Explicit NULL is the default nullability; nothing to do.
-		default:
-			return fmt.Sprintf("definition has constraint %s, which is not safe for automatic convergence. Add it manually", constraint.GetContype().String()), nil
-		}
-	}
-	if hasDefault && !constantDefault {
-		return "definition has a DEFAULT expression whose volatility cannot be proven from the statement alone, and a volatile default rewrites the whole table under an exclusive lock. Add it manually or ship the column with a constant DEFAULT or a schema-qualified one such as pg_catalog.now()", nil
-	}
-	if foreignKey && hasDefault {
-		return "definition is a FOREIGN KEY with a DEFAULT, which validates every existing row against the referenced table under an exclusive lock. Add it manually or ship the column nullable with no DEFAULT (the reference alone is metadata-only)", nil
-	}
-	if notNull && !hasDefault {
-		return "definition is NOT NULL without a DEFAULT. Add it manually or ship the column with a DEFAULT", nil
-	}
-	return "", nil
-}
-
 // postgresSerialType reports whether a column's type name is one of the
 // serial pseudo-types, which PostgreSQL expands into a sequence-backed
 // DEFAULT nextval(...) during analysis rather than in the parse tree. It
@@ -339,131 +266,19 @@ func postgresSerialType(typeName *pgproto.TypeName) bool {
 	}
 }
 
-// postgresStableTimeFunctions are the built-in functions PostgreSQL marks
-// STABLE that return the transaction or statement start time. A DEFAULT that
-// calls one is evaluated once by ADD COLUMN and stored in the catalog, with
-// no table rewrite. clock_timestamp() is VOLATILE and is deliberately absent.
-var postgresStableTimeFunctions = map[string]bool{
-	"now":                   true,
-	"transaction_timestamp": true,
-	"statement_timestamp":   true,
-}
-
-// postgresNonVolatileDefault reports whether a column's DEFAULT is provably
-// non-volatile from its parse tree, so ADD COLUMN evaluates it once instead
-// of rewriting the table. A constant, or a cast of one, keeps its existing
-// verdict. A time value (a SQL value function such as CURRENT_TIMESTAMP, or a
-// pg_catalog-qualified call to one of postgresStableTimeFunctions) also
-// passes, but only while every conversion it goes through is one PostgreSQL
-// defines as non-volatile: each cast it is wrapped in, and the implicit
-// conversion into the column's type, must target a type in
-// postgresTimeConversionTargets. A conversion to any other type, such as a
-// user type whose cast function may be VOLATILE, cannot be proven safe
-// without catalog access, so it reports false.
-//
-// It reads only names, never the catalog, so it cannot see a domain's
-// constraints: a constrained domain rewrites the table on ADD COLUMN even
-// for a constant DEFAULT, and the constant verdict here does not cover that.
-// A time value on a domain column is refused, since a domain is not one of
-// postgresTimeConversionTargets.
-func postgresNonVolatileDefault(expr *pgproto.Node, columnType *pgproto.TypeName) bool {
-	nonVolatile, constant := postgresNonVolatileExpression(expr)
-	if !nonVolatile {
-		return false
-	}
-	return constant || postgresTimeConversionTarget(columnType)
-}
-
-// postgresNonVolatileExpression reports whether expr is provably
-// non-volatile, and whether it is a constant, possibly cast. A time value
-// passes only through casts to postgresTimeConversionTargets. Every other
-// function call reports false — the parse tree carries no volatility
-// information, so an arbitrary function cannot be proven safe.
-func postgresNonVolatileExpression(expr *pgproto.Node) (nonVolatile, constant bool) {
+// postgresConstantExpression reports whether expr is a constant, possibly
+// cast. PostgreSQL evaluates it once for ADD COLUMN and stores the result in
+// the catalog. Every other expression reports false, function calls included,
+// because the parse tree carries no volatility information.
+func postgresConstantExpression(expr *pgproto.Node) bool {
 	switch x := expr.GetNode().(type) {
 	case *pgproto.Node_AConst:
-		return true, true
+		return true
 	case *pgproto.Node_TypeCast:
-		nonVolatile, constant = postgresNonVolatileExpression(x.TypeCast.GetArg())
-		if !nonVolatile || constant {
-			return nonVolatile, constant
-		}
-		return postgresTimeConversionTarget(x.TypeCast.GetTypeName()), false
-	case *pgproto.Node_SqlvalueFunction:
-		return true, false
-	case *pgproto.Node_FuncCall:
-		return postgresStableTimeCall(x.FuncCall), false
-	default:
-		return false, false
-	}
-}
-
-// postgresTimeConversionTargets are the built-in types a timestamp converts
-// to through a conversion PostgreSQL marks STABLE or IMMUTABLE, never
-// VOLATILE. The names are the catalog names the parser reports: `timestamp`,
-// `time`, `varchar`, and `char` come back as pg_catalog.timestamp,
-// pg_catalog.time, pg_catalog.varchar, and pg_catalog.bpchar.
-var postgresTimeConversionTargets = map[string]bool{
-	"timestamp":   true,
-	"timestamptz": true,
-	"date":        true,
-	"time":        true,
-	"timetz":      true,
-	"text":        true,
-	"varchar":     true,
-	"bpchar":      true,
-}
-
-// postgresTimeConversionTarget reports whether typeName is one of
-// postgresTimeConversionTargets, unqualified or qualified with pg_catalog,
-// and not an array. Any other schema qualifier is refused. The unqualified
-// spelling is accepted, unlike an unqualified now(), because it is how schema
-// files declare a timestamptz or date column, and refusing it would refuse
-// them all; a user type can take its place only when search_path lists
-// pg_catalog after that type's schema.
-func postgresTimeConversionTarget(typeName *pgproto.TypeName) bool {
-	if typeName == nil || len(typeName.GetArrayBounds()) > 0 || typeName.GetSetof() || typeName.GetPctType() {
-		return false
-	}
-	parts := typeName.GetNames()
-	switch len(parts) {
-	case 1:
-		return postgresTimeConversionTargets[parts[0].GetString_().GetSval()]
-	case 2:
-		return parts[0].GetString_().GetSval() == "pg_catalog" &&
-			postgresTimeConversionTargets[parts[1].GetString_().GetSval()]
+		return postgresConstantExpression(x.TypeCast.GetArg())
 	default:
 		return false
 	}
-}
-
-// postgresStableTimeCall reports whether call is a plain, argument-free call
-// to one of postgresStableTimeFunctions, qualified with pg_catalog. A window (OVER), FILTER, DISTINCT, VARIADIC, `*`, ORDER BY, or
-// WITHIN GROUP decoration is refused: none applies to these functions, and
-// accepting a shape the server would treat differently is how a wrong verdict
-// slips in. An unqualified now() is refused: it is looked up through
-// search_path when the statement runs, and the parse tree cannot see the
-// session's search_path. PostgreSQL searches pg_catalog first unless
-// search_path names it after another schema, which could then resolve now()
-// to a volatile user function of the same name.
-func postgresStableTimeCall(call *pgproto.FuncCall) bool {
-	if !postgresPlainCallWithoutArguments(call) {
-		return false
-	}
-	parts := call.GetFuncname()
-	if len(parts) != 2 || parts[0].GetString_().GetSval() != "pg_catalog" {
-		return false
-	}
-	return postgresStableTimeFunctions[parts[1].GetString_().GetSval()]
-}
-
-// postgresPlainCallWithoutArguments reports whether call is written as
-// name() with nothing inside the parentheses and nothing after them.
-func postgresPlainCallWithoutArguments(call *pgproto.FuncCall) bool {
-	hasArguments := len(call.GetArgs()) > 0 || call.GetAggStar() ||
-		call.GetAggDistinct() || call.GetFuncVariadic() || len(call.GetAggOrder()) > 0
-	hasTrailingClause := call.GetOver() != nil || call.GetAggFilter() != nil || call.GetAggWithinGroup()
-	return !hasArguments && !hasTrailingClause
 }
 
 // CreateIndex implements StatementParser using the parsed IndexStmt. Any
@@ -582,7 +397,7 @@ func addColumnScalesWithTableSize(col *pgproto.ColumnDef) bool {
 			return true
 		case pgproto.ConstrType_CONSTR_DEFAULT:
 			hasDefault = true
-			if _, constant := postgresNonVolatileExpression(constraint.GetRawExpr()); !constant {
+			if !postgresConstantExpression(constraint.GetRawExpr()) {
 				return true
 			}
 		case pgproto.ConstrType_CONSTR_FOREIGN:

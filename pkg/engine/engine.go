@@ -11,7 +11,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -1746,33 +1745,6 @@ type ControlResult struct {
 	// apitypes.ParseResumeWindow); the caller persists it on the apply
 	// operation, since the engine is no longer polled once the change stops.
 	Metadata map[string]string
-}
-
-// EncodeResumeState serializes a ResumeState to JSON for storage in Task.EngineMigrationID.
-// Returns empty string for nil input.
-func EncodeResumeState(rs *ResumeState) (string, error) {
-	if rs == nil {
-		return "", nil
-	}
-	data, err := json.Marshal(rs)
-	return string(data), err
-}
-
-// DecodeResumeState deserializes a ResumeState from Task.EngineMigrationID.
-// Returns nil for empty strings and for Spirit's plain-string migration UUIDs
-// (which aren't valid JSON or lack PlanetScale fields).
-func DecodeResumeState(encoded string) *ResumeState {
-	if encoded == "" {
-		return nil
-	}
-	var rs ResumeState
-	if err := json.Unmarshal([]byte(encoded), &rs); err != nil {
-		return nil
-	}
-	if rs.MigrationContext == "" && rs.Metadata == "" {
-		return nil
-	}
-	return &rs
 }
 
 // Config holds common configuration for engines.

@@ -40,13 +40,6 @@ func ContainerPort(ctx context.Context, c testcontainers.Container, port string)
 	return result, err
 }
 
-// ContainerEndpoint returns the endpoint for a container, retrying on transient Docker failures.
-func ContainerEndpoint(ctx context.Context, c testcontainers.Container, proto string) (string, error) {
-	return retryContainerOp(ctx, "Endpoint", func() (string, error) {
-		return c.Endpoint(ctx, proto)
-	})
-}
-
 // ContainerConnectionString returns the connection string for a database
 // container, retrying on transient Docker failures.
 func ContainerConnectionString(ctx context.Context, c interface {

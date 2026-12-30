@@ -406,14 +406,6 @@ func TestRenderRollbackNothingToDo(t *testing.T) {
 	assert.Contains(t, rendered, "before apply `apply-xyz`")
 }
 
-func TestRenderRollbackLockNotOwned(t *testing.T) {
-	rendered := RenderRollbackLockNotOwned("testapp", "production", "block/other#7")
-	assert.Contains(t, rendered, "## Lock Not Owned")
-	assert.Contains(t, rendered, "`testapp`")
-	assert.Contains(t, rendered, "`production`")
-	assert.Contains(t, rendered, "held by `block/other#7`, not this PR")
-}
-
 func TestRenderRollbackAlreadyRolledBack(t *testing.T) {
 	rendered := RenderRollbackAlreadyRolledBack("testapp", "staging")
 	assert.Contains(t, rendered, "## Already Rolled Back")
@@ -523,7 +515,6 @@ func TestRollbackTemplates_NoStrayWhitespace(t *testing.T) {
 		"BlockedByLockPR":           RenderRollbackBlockedByLock("d", "e", "o", "r", 1, "", LockedDatabaseApply{}),
 		"BlockedByLockOwner":        RenderRollbackBlockedByLock("d", "e", "o", "", 0, "", LockedDatabaseApply{}),
 		"NothingToDo":               RenderRollbackNothingToDo("d", "e", "a", "schemabot", RollbackKeptData{}),
-		"LockNotOwned":              RenderRollbackLockNotOwned("d", "e", "o"),
 		"AlreadyRolledBack":         RenderRollbackAlreadyRolledBack("d", "e"),
 		"AlreadyRolledBackLockHeld": RenderRollbackAlreadyRolledBackLockHeld("d", "e", "o", ""),
 		"NotAccepted":               RenderRollbackNotAccepted("d", "e", "x"),
