@@ -33,6 +33,11 @@ func TestMySQLDialectIndexHint(t *testing.T) {
 	assert.Equal(t, " FORCE INDEX (`idx_database_env_deployment`)", MySQLDialect{}.IndexHint("idx_database_env_deployment"))
 }
 
+func TestMySQLDialectOrderIndexHint(t *testing.T) {
+	assert.Equal(t, " /*+ ORDER_INDEX(`merge_gate_requests` `idx_merge_gate_created_id`) */",
+		MySQLDialect{}.OrderIndexHint("merge_gate_requests", "idx_merge_gate_created_id"))
+}
+
 func TestMySQLDialectBinaryEquals(t *testing.T) {
 	assert.Equal(t, "owner COLLATE utf8mb4_0900_bin = ?", MySQLDialect{}.BinaryEquals("owner"))
 	assert.Equal(t, "pending_plan_id COLLATE utf8mb4_0900_bin = ?", MySQLDialect{}.BinaryEquals("pending_plan_id"))
@@ -357,6 +362,10 @@ func TestPostgresDialectJSONBooleanIsTrueRejectsNonIdentifierKey(t *testing.T) {
 
 func TestPostgresDialectIndexHint(t *testing.T) {
 	assert.Empty(t, PostgresDialect{}.IndexHint("idx_database_env_deployment"))
+}
+
+func TestPostgresDialectOrderIndexHint(t *testing.T) {
+	assert.Empty(t, PostgresDialect{}.OrderIndexHint("merge_gate_requests", "idx_merge_gate_requests_created_id"))
 }
 
 // The PostgreSQL joined UPDATE moves the join condition into the WHERE clause

@@ -24,3 +24,4 @@ CREATE TABLE merge_gate_requests (
 CREATE UNIQUE INDEX idx_merge_gate_requests_apply ON merge_gate_requests (apply_id);
 CREATE INDEX idx_merge_gate_requests_claimable ON merge_gate_requests (state, retry_after, lease_expires_at, created_at);
 CREATE INDEX idx_merge_gate_requests_target ON merge_gate_requests (environment, database_type, database_name, state);
+CREATE INDEX idx_merge_gate_requests_created_id ON merge_gate_requests (created_at, id);

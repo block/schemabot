@@ -118,6 +118,36 @@ func mergeGateClaimableArgs() []any {
 	}
 }
 
+// claimNextQuery selects the id of the oldest claimable request and locks it,
+// skipping rows a peer's claim holds. Bind it with mergeGateClaimableArgs.
+//
+// The ORDER BY must walk the index on (created_at, id) rather than sort. The
+// claimable predicate ORs across states, so no state-prefixed index serves the
+// ordering. On InnoDB a sort runs under FOR UPDATE and locks every claimable
+// row before LIMIT 1 applies, so a peer's concurrent claim skips them all and
+// finds nothing: merge gate work runs one request at a time across the fleet.
+// The index alone does not fix that, because MySQL's planner still prefers a
+// table scan or the claimable index plus a sort, so the MySQL query also hints
+// the ordering index. The hint is ignored, not an error, on a database that
+// lacks the index, which then falls back to the sort. PostgreSQL locks rows
+// only after the sort, so it locks one row either way; there the index spares
+// the sort itself.
+//
+// The walk starts at the oldest row and evaluates the predicate per row, so a
+// claim reads past every finished request before the first claimable one. A
+// driver claims only when it is woken or its poll timer fires, so that walk is
+// cheaper than a fleet that drives one request at a time.
+func (s *mergeGateRequestStore) claimNextQuery() string {
+	return `
+		SELECT` + s.dialect.OrderIndexHint("merge_gate_requests", "idx_merge_gate_created_id") + ` id
+		FROM merge_gate_requests
+		WHERE ` + s.mergeGateClaimablePredicate() + `
+		ORDER BY created_at, id
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED
+	`
+}
+
 func (s *mergeGateRequestStore) ClaimNext(ctx context.Context, owner string, leaseDuration time.Duration) (*storage.MergeGateRequest, error) {
 	if owner == "" {
 		return nil, fmt.Errorf("merge gate claim owner is required")
@@ -132,14 +162,7 @@ func (s *mergeGateRequestStore) ClaimNext(ctx context.Context, owner string, lea
 	defer rollbackTx(ctx, tx, "claim merge gate request")
 
 	var id int64
-	err = tx.QueryRowContext(ctx, `
-		SELECT id
-		FROM merge_gate_requests
-		WHERE `+s.mergeGateClaimablePredicate()+`
-		ORDER BY created_at, id
-		LIMIT 1
-		FOR UPDATE SKIP LOCKED
-	`, mergeGateClaimableArgs()...).Scan(&id)
+	err = tx.QueryRowContext(ctx, s.claimNextQuery(), mergeGateClaimableArgs()...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
