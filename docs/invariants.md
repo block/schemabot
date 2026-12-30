@@ -350,6 +350,12 @@ closed pull request after its re-plan is recorded the same way (`applyAnswerer`,
 `pkg/webhook/apply_execute.go`). Two refusals are still posted best effort: the automatic apply's
 refusal after its re-plan, and the refusal of an apply that found its pull request closed after
 planning (`stopApplyOnClosedPR`, `pkg/webhook/apply_handlers.go`).
+The acknowledgement of an accepted control command that a driver runs (start, release, cutover,
+skip-revert and revert) is recorded on its row once its post has failed, and a retry posts it
+(`postAcceptedAnswer`, `pkg/webhook/control.go`). The re-drive does not post a recorded start
+acknowledgement once a stop has withdrawn that start and its withdrawal notice was posted
+(`startWithdrawnSinceAnswer`). Stop and cancel run on the request path, which nothing re-drives,
+so their acknowledgement is posted once (`requestPathIssueCommentCores`).
 
 ### AV-8: Untrusted text never reaches PR or check markdown raw
 

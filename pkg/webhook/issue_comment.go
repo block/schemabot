@@ -722,10 +722,11 @@ func (h *Handler) postComment(repo string, pr int, installationID int64, body st
 	h.postCommentBestEffortID(repo, pr, installationID, body)
 }
 
-// errAnswerNotPosted marks a durable command whose answer, a refusal or a
-// failure no retry could fix, did not reach the PR because GitHub refused the
-// post in a way a later request may clear. The command itself produced nothing
-// to redo, so the driver's re-drive exists only to post the answer again.
+// errAnswerNotPosted marks a durable command whose answer, a refusal, a
+// failure no retry could fix, or the acknowledgement of a control command the
+// service already carried out, did not reach the PR because GitHub refused the
+// post in a way a later request may clear. The command has nothing left to
+// redo, so the driver's re-drive exists only to post the answer again.
 var errAnswerNotPosted = errors.New("the command's answer was not posted to the pull request")
 
 // postTerminalAnswer posts the answer that ends a command and returns the
@@ -756,9 +757,16 @@ var errAnswerNotPosted = errors.New("the command's answer was not posted to the 
 // RecordCommandAnswer before posting it: runDurableCommandCore then posts the
 // recorded answer without running the command.
 func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, result CommandResult, body string) (retry bool, err error) {
-	postErr := h.postCommentReportingError(repo, pr, installationID, body)
+	_, retry, err = h.postTerminalAnswerID(repo, pr, installationID, result, body)
+	return retry, err
+}
+
+// postTerminalAnswerID is postTerminalAnswer for a caller that records the
+// posted comment's ID, which is zero when no comment landed.
+func (h *Handler) postTerminalAnswerID(repo string, pr int, installationID int64, result CommandResult, body string) (commentID int64, retry bool, err error) {
+	commentID, postErr := h.postCommentReportingID(repo, pr, installationID, body)
 	if postErr == nil {
-		return false, nil
+		return commentID, false, nil
 	}
 	attrs := []any{
 		"repo", repo, "pr", pr, "installation_id", installationID, "command", result.Action,
@@ -768,19 +776,19 @@ func (h *Handler) postTerminalAnswer(repo string, pr int, installationID int64, 
 	switch {
 	case errors.Is(postErr, ghclient.ErrListenOnlyRepository):
 		h.logger.Info("answer not posted: repository is listen-only", attrs...)
-		return false, nil
+		return 0, false, nil
 	case !result.SuppressRetryComments:
 		h.logger.Error("failed to post the command's answer; nothing retries a command run synchronously",
 			append(attrs, "error", postErr)...)
-		return false, nil
+		return 0, false, nil
 	case answerPostMayClear(postErr):
 		h.logger.Warn("the command's answer was not posted and will be posted again when the delivery is re-driven",
 			append(attrs, "error", postErr)...)
-		return true, fmt.Errorf("%w: %w", errAnswerNotPosted, postErr)
+		return 0, true, fmt.Errorf("%w: %w", errAnswerNotPosted, postErr)
 	default:
 		h.logger.Error("GitHub rejected the command's answer and would reject it again; the delivery completes with no answer on the PR",
 			append(attrs, "error", postErr)...)
-		return false, nil
+		return 0, false, nil
 	}
 }
 
@@ -1335,6 +1343,11 @@ func (h *Handler) processDurableIssueComment(ctx context.Context, event *storage
 // otherwise go ahead with what it refused.
 func (h *Handler) runDurableCommandCore(ctx context.Context, core issueCommentCommandCore, c durableCommand) (bool, error) {
 	if answer := c.result.Delivery.CommandAnswer; answer != "" {
+		if c.result.Action == action.Start && h.startWithdrawnSinceAnswer(ctx, c.result) {
+			h.logger.Info("not posting the recorded start acknowledgement: a stop withdrew the start since, and the PR already ends on the withdrawal notice",
+				"repo", c.repo, "pr", c.pr, "apply_id", c.result.ApplyID, "delivery_id", c.result.DeliveryID)
+			return false, nil
+		}
 		h.logger.Info("posting the answer an earlier attempt at this delivery recorded, instead of running the command again",
 			"repo", c.repo, "pr", c.pr, "command", c.result.Action, "delivery_id", c.result.DeliveryID)
 		return h.postTerminalAnswer(c.repo, c.pr, c.installationID, c.result, answer)
