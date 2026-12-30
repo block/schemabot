@@ -314,7 +314,7 @@ func (s *removedSchemaScenario) planCommand(t *testing.T) {
 	client, err := s.h.clientForRepo("octocat/hello-world", 0)
 	require.NoError(t, err)
 	handled, err := s.h.handleNoManagedSchemaChangesForCommand(t.Context(), client, "octocat/hello-world", 1, 0,
-		action.Plan, "staging", "", "octocat")
+		"staging", "", "octocat", CommandResult{Action: action.Plan})
 	require.NoError(t, err)
 	require.True(t, handled)
 	s.h.DrainInProcessWebhookWork(t.Context())

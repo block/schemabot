@@ -24,7 +24,22 @@ type schemaChangeReconciliationRecord struct {
 	apply *storage.Apply
 }
 
-func (h *Handler) handleNoManagedSchemaChangesForCommand(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, commandName, environment, databaseName, requestedBy string) (bool, error) {
+// handleNoManagedSchemaChangesForCommand answers a command on a PR that holds
+// no current SchemaBot input, and reports whether it answered. cmd is the
+// command being run, and cmd.Action names it. A durable attempt records the
+// reconciliation refusal and has the driver re-drive the delivery when GitHub
+// fails to take it. A non-nil error stops the command, whether the work or the
+// post failed.
+//
+// The refusal depends on the PR's files and on stored check state, both of
+// which can change before a re-drive, so it goes through postRecordedAnswer:
+// the re-drive posts the refusal the first attempt decided instead of running
+// the command against what the PR holds by then (RV-3, AV-7).
+//
+// The checks-refreshed answers of a plan stay best effort. A plan command is
+// never queued for the driver, so nothing re-drives them.
+func (h *Handler) handleNoManagedSchemaChangesForCommand(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, environment, databaseName, requestedBy string, cmd CommandResult) (bool, error) {
+	commandName := cmd.Action
 	files, err := client.FetchPRFiles(ctx, repo, pr)
 	if err != nil {
 		return false, fmt.Errorf("fetch PR files before %s: %w", commandName, err)
@@ -56,13 +71,13 @@ func (h *Handler) handleNoManagedSchemaChangesForCommand(ctx context.Context, cl
 			"repo", repo, "pr", pr, "environment", environment,
 			"database", databaseName, "action", commandName,
 			"record_count", len(records))
-		h.postComment(repo, pr, installationID, templates.RenderSchemaChangeReconciliationRequired(templates.SchemaChangeReconciliationData{
+		_, answerErr := h.postRecordedAnswer(ctx, repo, pr, installationID, cmd, templates.RenderSchemaChangeReconciliationRequired(templates.SchemaChangeReconciliationData{
 			Tenant:      h.deploymentTenant(),
 			RequestedBy: requestedBy,
 			Timestamp:   templates.NowFunc().UTC().Format("2006-01-02 15:04:05"),
 			Items:       schemaChangeReconciliationItems(records),
 		}))
-		return true, nil
+		return true, answerErr
 	}
 
 	// With no current SchemaBot inputs and no apply-owned state, a plan

@@ -703,7 +703,7 @@ func TestHandleRollbackConfirmCommandAllowsAuthorizedActor(t *testing.T) {
 
 	body := requireComment(t, comments, "rollback-confirm no-lock comment")
 	assert.Contains(t, body, "No Lock Found")
-	assert.Contains(t, body, "No rollback lock is held by this PR")
+	assert.Contains(t, body, "No rollback plan is pending for this PR")
 	assert.NotContains(t, body, "is not authorized")
 }
 

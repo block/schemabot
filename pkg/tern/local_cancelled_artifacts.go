@@ -172,7 +172,7 @@ type artifactRelease struct {
 
 var (
 	cancelledRelease = artifactRelease{outcome: "cancelled", release: engine.ReleaseCancelledArtifacts}
-	failedRelease    = artifactRelease{outcome: "failed", release: engine.ReleaseFailedArtifacts}
+	failedRelease    = artifactRelease{outcome: storage.ArtifactReleaseOutcomeFailed, release: engine.ReleaseFailedArtifacts}
 )
 
 // releaseFailedApplyArtifacts removes the constraints an apply that failed for
@@ -186,8 +186,40 @@ var (
 // dropping, is recorded as the operation's pending release, which the
 // operator retries until the constraint is gone, as it does after a cancel.
 func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, failedTask *storage.Task) {
+	c.releaseFailedApply(ctx, failedApplyRelease{apply: apply, tasks: tasks, failedTask: failedTask, kind: failedRelease})
+}
+
+// failedApplyRelease is one failed task's release of its table's artifacts.
+// kind is the release to run, so a caller can add a check that runs under the
+// hold on the target.
+type failedApplyRelease struct {
+	apply      *storage.Apply
+	tasks      []*storage.Task
+	failedTask *storage.Task
+	kind       artifactRelease
+}
+
+// releaseFailedApply releases one failed task's table, records the
+// constraints it could not drop as the operation's pending release, and logs
+// what stopped it.
+func (c *LocalClient) releaseFailedApply(ctx context.Context, release failedApplyRelease) {
+	remaining, err := c.releaseFailedTable(ctx, release)
+	if len(remaining) > 0 {
+		c.recordPendingRelease(ctx, release.apply, taskOperationID(release.failedTask), release.kind, remaining, err)
+	}
+	if err != nil {
+		c.logSkippedArtifactRelease(ctx, release.apply, release.kind, err)
+	}
+}
+
+// releaseFailedTable runs the failed apply's release for release.failedTask's
+// table and returns the constraints it found and could not drop, with the
+// error that stopped it. A task that has not failed, and an engine that
+// strands nothing on failure, release nothing and return neither.
+func (c *LocalClient) releaseFailedTable(ctx context.Context, release failedApplyRelease) ([]engine.EngineConstraint, error) {
+	apply, tasks, failedTask, kind := release.apply, release.tasks, release.failedTask, release.kind
 	if failedTask == nil || !state.IsState(failedTask.State, state.Task.Failed) {
-		return
+		return nil, nil
 	}
 	eng := c.getEngine()
 	if _, ok := eng.(engine.FailedArtifactReleaser); !ok {
@@ -195,7 +227,7 @@ func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *st
 		// and keeps a failed apply's row copy for its resume.
 		c.logger.Debug("failed schema change leaves nothing this engine releases",
 			append(apply.LogAttrs(), "engine_type", c.config.Type)...)
-		return
+		return nil, nil
 	}
 	history, err := c.taskHistory(ctx, apply, tasks)
 	if err != nil {
@@ -203,8 +235,7 @@ func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *st
 		// proof is a completed step a resumed drive may not carry. Without the
 		// stored steps the release cannot tell the apply's constraints from the
 		// table's own, so it keeps every one.
-		c.logSkippedArtifactRelease(ctx, apply, failedRelease, err)
-		return
+		return nil, err
 	}
 	var sameTable []*storage.Task
 	for _, task := range history {
@@ -212,13 +243,7 @@ func (c *LocalClient) releaseFailedApplyArtifacts(ctx context.Context, apply *st
 			sameTable = append(sameTable, task)
 		}
 	}
-	remaining, err := c.releaseArtifacts(ctx, eng, apply, sameTable, failedRelease)
-	if len(remaining) > 0 {
-		c.recordPendingRelease(ctx, apply, taskOperationID(failedTask), failedRelease, remaining, err)
-	}
-	if err != nil {
-		c.logSkippedArtifactRelease(ctx, apply, failedRelease, err)
-	}
+	return c.releaseArtifacts(ctx, eng, apply, sameTable, kind)
 }
 
 // taskHistory returns every task the apply stored, with the drive's own
@@ -346,6 +371,19 @@ func (e *artifactReleaseError) Error() string {
 
 func (e *artifactReleaseError) Unwrap() error { return e.err }
 
+// engineReleaseError is a release error the engine returned after it ran on
+// the target. readEveryTable says the engine read the constraints of every
+// table it was given, so the constraints it reports leaving are all the
+// release left, even though a drop failed.
+type engineReleaseError struct {
+	err            error
+	readEveryTable bool
+}
+
+func (e *engineReleaseError) Error() string { return e.err.Error() }
+
+func (e *engineReleaseError) Unwrap() error { return e.err }
+
 // releaseNamespaceArtifacts reclaims one schema's artifacts and records what it
 // dropped, so an operator can answer "what happened to my copy" from the pull
 // request timeline rather than a server-log dig. It reports whether anything
@@ -406,7 +444,7 @@ func (c *LocalClient) releaseNamespaceArtifacts(ctx context.Context, eng engine.
 		c.markRemovedConstraintTasks(ctx, physical, artifacts.adders, result)
 	}
 	if err != nil {
-		return reclaimed, remaining, err
+		return reclaimed, remaining, &engineReleaseError{err: err, readEveryTable: result != nil && len(result.UnreadTables) == 0}
 	}
 	if !reclaimed {
 		// The release looks only for what its engine reclaims, so finding
@@ -938,7 +976,10 @@ func (c *LocalClient) logSkippedArtifactRelease(ctx context.Context, apply *stor
 // skippedArtifactReleaseReason states why a release left artifacts behind, in
 // the terms an operator acts on.
 func skippedArtifactReleaseReason(err error) string {
+	var superseded *releaseSupersededError
 	switch {
+	case errors.As(err, &superseded):
+		return superseded.Error() + ", and it was planned against the table with the constraint on it"
 	case errors.Is(err, storage.ErrActiveApplyExists):
 		return "another schema change is running against the same target and may own the copy"
 	case errors.Is(err, errTaskHistoryUnread):

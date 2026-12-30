@@ -2090,6 +2090,16 @@ type Apply struct {
 	ExpectedLockOwner     string
 	ExpectedPendingPlanID string
 
+	// PlanCommentID points to plan_comments.id: the plan comment the PR
+	// showed for the apply's database and environment when the apply was
+	// made, which is the plan the apply acted on. It is written when the apply
+	// is created and never changed. Zero (stored as NULL) means not recorded:
+	// the apply was made by a release that did not record it, by a path that
+	// does not act on a PR's plan comment, or while the PR showed no such
+	// comment. Plan comment clean-up then falls back to recorded times to tell
+	// which comment the apply acted on.
+	PlanCommentID int64
+
 	// PlanID points to plans.id.
 	PlanID int64
 
@@ -2349,6 +2359,26 @@ const (
 	ArtifactReleaseAbandoned ArtifactReleaseStatus = "abandoned"
 )
 
+const (
+	// ArtifactReleaseOutcomeExpired is the outcome of a release an expiry
+	// owes. Operator recovery settled the apply, or one deployment of a
+	// degraded rollout, failed with no drive, and the release a failed drive
+	// runs has not run for it yet or has left constraints behind.
+	ArtifactReleaseOutcomeExpired = "expired"
+
+	// ArtifactReleaseOutcomeFailed is the outcome of the release a failed
+	// apply runs. An expired release takes it once its first release has
+	// inspected the target and left constraints for a retry, since that
+	// release is the failed apply's own (RecordRetry).
+	ArtifactReleaseOutcomeFailed = "failed"
+
+	// ExpiredReleaseGrace is how long after an expiry the release it owes
+	// stays out of the artifact release retry pass. The expiring instance
+	// runs the release itself straight away, so the retry pass only takes
+	// the row when that instance died or could not run it.
+	ExpiredReleaseGrace = 5 * time.Minute
+)
+
 // ArtifactRelease is one row in artifact_releases: the release of one apply
 // operation's artifacts, or of the apply's own when it has no operations.
 type ArtifactRelease struct {
@@ -2378,6 +2408,16 @@ type ArtifactRelease struct {
 	CompletedAt   *time.Time
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+}
+
+// AwaitsFirstInspection reports whether an expiry owes this release and no
+// release has finished inspecting the target for it. Such a row names no
+// constraint because nothing has looked yet, so its empty list does not say
+// the target is clean. The first release that inspects every table counts
+// the attempt, which is what tells this row from one that recorded what it
+// left.
+func (r *ArtifactRelease) AwaitsFirstInspection() bool {
+	return r.Status == ArtifactReleasePending && r.Outcome == ArtifactReleaseOutcomeExpired && r.Attempts == 0
 }
 
 // ReleaseConstraint is a constraint an artifact release left on a live table.
