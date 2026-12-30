@@ -747,7 +747,7 @@ inside the boot's budget is one to run ahead of the roll with `storage apply`
 schema](#deploying-a-release-that-changes-the-storage-schema)), which has an
 hour and does not block writes either.
 
-`storage plan` names whichever indexes this database actually needs; the five
+`storage plan` names whichever indexes this database actually needs; the six
 below are the ones a long-lived MySQL database is most likely to be missing:
 
 ```sql
@@ -755,16 +755,20 @@ ALTER TABLE `plans` ADD INDEX `idx_created_at` (`created_at`);
 ALTER TABLE `apply_operations` ADD INDEX `idx_created_id` (`created_at`, `id`);
 ALTER TABLE `apply_operations` ADD INDEX `idx_external_id` (`external_id`);
 ALTER TABLE `webhook_events` ADD INDEX `idx_created_id` (`created_at`, `id`);
+ALTER TABLE `merge_gate_requests` ADD INDEX `idx_merge_gate_created_id` (`created_at`, `id`);
 ALTER TABLE `applies` ADD INDEX `idx_database_environment_created_id` (`database_name`, `environment`, `created_at`, `id`);
 ```
 
 Being without them costs: listing recent plans becomes a full scan plus a top-N
 sort, and every driver claim or webhook claim sorts the full claimable set
-before taking one row. Without the `external_id` index, naming the schema change
-that holds a database, behind a refused apply, scans the whole operation history
-for one remote identifier. Without the `applies` index, asking for a database's
-logs without naming an apply either sorts every apply of that database or reads
-every newer apply of other databases before reaching its newest one.
+before taking one row. Without the `merge_gate_requests` index, a merge gate
+claim locks every queued request while it takes one, so other instances find
+nothing to claim and merge gate work runs one request at a time. Without the
+`external_id` index, naming the schema change that holds a database, behind a
+refused apply, scans the whole operation history for one remote identifier.
+Without the `applies` index, asking for a database's logs without naming an
+apply either sorts every apply of that database or reads every newer apply of
+other databases before reaching its newest one.
 `apply_operations` and `webhook_events` both grow without bound, and
 `webhook_events` has no retention sweep, so that is where to start.
 

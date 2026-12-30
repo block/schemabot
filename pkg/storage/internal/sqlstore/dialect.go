@@ -63,6 +63,13 @@ type Dialect interface {
 	// placed immediately after a table name or alias; dialects without index-hint
 	// syntax return an empty string.
 	IndexHint(index string) string
+	// OrderIndexHint returns an optional optimizer hint asking the planner to
+	// produce a query's ORDER BY by walking index on table rather than by
+	// sorting. The returned text includes any required leading whitespace and
+	// is placed immediately after the SELECT keyword. Unlike IndexHint, a hint
+	// naming an index the table lacks is ignored rather than failing the query.
+	// Dialects without optimizer-hint syntax return an empty string.
+	OrderIndexHint(table, index string) string
 	// BinaryEquals returns a predicate that is true only when column's stored
 	// value equals the single bound placeholder byte-for-byte. Opaque identity
 	// values such as lock owners compare byte-wise by contract, so dialects
@@ -310,6 +317,12 @@ func (MySQLDialect) IndexHint(index string) string {
 	return " FORCE INDEX (`" + strings.ReplaceAll(index, "`", "``") + "`)"
 }
 
+// OrderIndexHint returns a MySQL ORDER_INDEX optimizer hint for the named
+// table and index.
+func (MySQLDialect) OrderIndexHint(table, index string) string {
+	return " /*+ ORDER_INDEX(`" + strings.ReplaceAll(table, "`", "``") + "` `" + strings.ReplaceAll(index, "`", "``") + "`) */"
+}
+
 // BinaryEquals compares under the binary collation: the schema's table default
 // is accent- and case-insensitive utf8mb4_0900_ai_ci, under which
 // differently-spelled opaque values would match.
@@ -555,6 +568,11 @@ func (PostgresDialect) JSONBooleanIsTrue(expression string, path []string) strin
 // IndexHint returns an empty string: PostgreSQL has no index-hint syntax and
 // relies on the planner to choose the access path.
 func (PostgresDialect) IndexHint(string) string { return "" }
+
+// OrderIndexHint returns an empty string: PostgreSQL has no optimizer-hint
+// syntax, and it locks rows only after sorting them, so a sorted claim still
+// locks a single row.
+func (PostgresDialect) OrderIndexHint(string, string) string { return "" }
 
 // BinaryEquals returns plain equality: PostgreSQL's deterministic collations
 // already compare equality byte-for-byte.

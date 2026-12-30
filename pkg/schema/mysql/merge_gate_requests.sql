@@ -22,5 +22,6 @@ CREATE TABLE `merge_gate_requests` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `idx_merge_gate_apply` (`apply_id`),
   KEY `idx_merge_gate_claimable` (`state`,`retry_after`,`lease_expires_at`,`created_at`),
-  KEY `idx_merge_gate_target` (`environment`,`database_type`,`database_name`,`state`)
+  KEY `idx_merge_gate_target` (`environment`,`database_type`,`database_name`,`state`),
+  KEY `idx_merge_gate_created_id` (`created_at`,`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
