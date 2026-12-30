@@ -229,11 +229,15 @@ func (a applyAdmission) gateError(gate string, err error) error {
 }
 
 // answerApplyLockConflict says another PR holds the database's lock, as the
-// command's answer. It returns the command's result: a durable run whose
-// comment GitHub failed to take is retried to post it again.
+// command's answer, and returns the command's result. The other PR can release
+// the lock before a re-drive, and running the command again then would apply,
+// or confirm a plan pinned after this command, while the PR may already show
+// this refusal. So a durable run records the refusal on the delivery before it
+// posts it (AV-7), and when GitHub fails to take the post, the re-drive posts
+// the recorded text without running the command again.
 func (h *Handler) answerApplyLockConflict(ctx context.Context, a applyAdmission, lock *storage.Lock, dbType string) (retry bool, err error) {
 	h.logger.Info(a.action+" blocked by lock conflict", "repo", a.repo, "pr", a.pr, "database", lock.DatabaseName, "lock_owner", lock.Owner)
-	return h.postTerminalAnswer(a.repo, a.pr, a.installationID, a.result, templates.RenderApplyBlockedByOtherPR(templates.ApplyLockConflictData{
+	retry, err = h.postRecordedAnswer(ctx, a.repo, a.pr, a.installationID, a.result, templates.RenderApplyBlockedByOtherPR(templates.ApplyLockConflictData{
 		Database:     lock.DatabaseName,
 		DatabaseType: dbType,
 		Environment:  a.environment,
@@ -246,4 +250,5 @@ func (h *Handler) answerApplyLockConflict(ctx context.Context, a applyAdmission,
 		Tenant:       h.deploymentTenant(),
 		LockedApply:  h.lockedDatabaseApplyForComment(ctx, a.repo, a.pr, a.environment, lock),
 	}))
+	return retry, a.gateError("lock conflict answer", err)
 }
