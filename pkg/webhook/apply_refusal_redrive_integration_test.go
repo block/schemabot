@@ -5,6 +5,8 @@ package webhook
 import (
 	"context"
 	"database/sql"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,6 +39,8 @@ type applyRefusalCase struct {
 	// keepsPin is true for an apply-confirm, whose refusal keeps the pending
 	// confirmation on the PR's lock for the retry the refusal asks for.
 	keepsPin bool
+	// deferCutover is true for a command typed with --defer-cutover.
+	deferCutover bool
 }
 
 func applyCore(ctx context.Context, h *Handler, c durableCommand) (bool, error) {
@@ -56,6 +60,12 @@ func singleTargetService(liveSchema string) func(*testing.T, string) *api.Servic
 }
 
 func applyRefusalCases() []applyRefusalCase {
+	return slices.Concat(applyGateRefusalCases(), applyRolloutRefusalCases(), applyRolloutShapeRefusalCases())
+}
+
+// applyGateRefusalCases are the refusals of a plan's own changes and of the
+// work another target has pending.
+func applyGateRefusalCases() []applyRefusalCase {
 	return []applyRefusalCase{
 		{
 			// The PR drops a column the target still has, and the apply was not
@@ -125,6 +135,121 @@ func applyRefusalCases() []applyRefusalCase {
 	}
 }
 
+// applyRolloutRefusalCases are the refusals of work on another target the
+// apply cannot run, and of a --defer-cutover with nothing to defer or no driver
+// to wait for it.
+func applyRolloutRefusalCases() []applyRefusalCase {
+	return []applyRefusalCase{
+		{
+			// The target the apply does not name has the change, and us, the other
+			// target, needs a change its engine refuses, which this apply cannot run.
+			name:    "an apply whose other target has a change its engine refuses",
+			dbName:  "webhook_refusal_apply_member_work",
+			action:  action.Apply,
+			command: "schemabot apply -e " + driftEnv,
+			files:   map[string]string{"users.sql": pkSwapSchema},
+			setup: func(t *testing.T, dbName string) *api.Service {
+				t.Helper()
+				svc := setupE2ERolloutService(t, dbName, []deploymentSpec{
+					{name: "eu", liveSchema: strings.TrimSuffix(pkSwapSchema, ";")},
+					{name: "us", liveSchema: strings.TrimSuffix(pkNarrowSchema, ";")},
+				}, api.PlanIndependent)
+				svc.Config().DirectExecution = &api.DirectExecutionConfig{Enabled: false}
+				return svc
+			},
+			core:    applyCore,
+			heading: "This PR cannot apply every target",
+		},
+		{
+			// The only change the apply would run is us's native DDL, which has no
+			// cutover for --defer-cutover to defer.
+			name:    "an apply with --defer-cutover whose every change runs directly",
+			dbName:  "webhook_refusal_apply_defer_direct",
+			action:  action.Apply,
+			command: "schemabot apply -e " + driftEnv + " --defer-cutover",
+			files:   map[string]string{"users.sql": pkSwapSchema},
+			setup: func(t *testing.T, dbName string) *api.Service {
+				t.Helper()
+				return setupE2ERolloutService(t, dbName, []deploymentSpec{
+					{name: "eu", liveSchema: strings.TrimSuffix(pkSwapSchema, ";"), engineMetadata: directPolicyMetadata},
+					{name: "us", liveSchema: usersPreReshapeSchema, engineMetadata: directPolicyMetadata},
+				}, api.PlanIndependent)
+			},
+			core:         applyCore,
+			heading:      "has no effect on this plan",
+			deferCutover: true,
+		},
+		{
+			// us has a cutover for --defer-cutover to defer, and no SchemaBot server
+			// running drivers has checked in, so no driver could wait at it.
+			name:    "an apply with --defer-cutover that no live driver could wait for",
+			dbName:  "webhook_refusal_apply_defer_capacity",
+			action:  action.Apply,
+			command: "schemabot apply -e " + driftEnv + " --defer-cutover",
+			files:   map[string]string{"users.sql": usersWithTenantIndexSchema},
+			setup: func(t *testing.T, dbName string) *api.Service {
+				t.Helper()
+				usersWithTenantIndexLive := strings.Replace(strings.TrimSuffix(usersWithTenantIndexSchema, ";"),
+					"  PRIMARY KEY (`id`,`tenant_id`),\n", "  PRIMARY KEY (`id`),\n", 1)
+				return setupE2ERolloutService(t, dbName, []deploymentSpec{
+					{name: "eu", liveSchema: usersWithTenantIndexLive, engineMetadata: directPolicyMetadata},
+					{name: "us", liveSchema: strings.TrimSuffix(pkSwapSchema, ";")},
+				}, api.PlanIndependent)
+			},
+			core:         applyCore,
+			heading:      "defer its cutover: no SchemaBot server running drivers has checked in",
+			deferCutover: true,
+		},
+	}
+}
+
+// applyRolloutShapeRefusalCases are the refusals of a rollout shape the apply
+// does not support.
+func applyRolloutShapeRefusalCases() []applyRefusalCase {
+	return []applyRefusalCase{
+		{
+			// One deployment rolls out to two targets, and each cuts over as its
+			// table finishes, so --defer-cutover has no meaning there.
+			name:    "an apply with --defer-cutover to more than one target",
+			dbName:  "webhook_refusal_apply_shape_defer",
+			action:  action.Apply,
+			command: "schemabot apply -e " + driftEnv + " --defer-cutover",
+			files:   map[string]string{"users.sql": usersWithEmailSchema},
+			setup: func(t *testing.T, dbName string) *api.Service {
+				t.Helper()
+				svc := setupE2ERolloutService(t, dbName, []deploymentSpec{
+					{name: "eu", liveSchema: usersBaseSchema},
+					{name: "us", liveSchema: usersBaseSchema},
+				}, api.PlanIndependent)
+				return rolloutServiceWithTargets(t, svc, dbName, []string{"eu"}, map[string][]string{"eu": {"orders-001", "orders-002"}})
+			},
+			core:         applyCore,
+			heading:      "is not supported on an apply to more than one target",
+			deferCutover: true,
+		},
+		{
+			// An apply to more than one deployment, one of which has two targets, is
+			// refused whatever options it carries.
+			name:    "an apply to more than one deployment",
+			dbName:  "webhook_refusal_apply_shape_deployments",
+			action:  action.Apply,
+			command: "schemabot apply -e " + driftEnv,
+			files:   map[string]string{"users.sql": usersWithEmailSchema},
+			setup: func(t *testing.T, dbName string) *api.Service {
+				t.Helper()
+				svc := setupE2ERolloutService(t, dbName, []deploymentSpec{
+					{name: "eu", liveSchema: usersBaseSchema},
+					{name: "us", liveSchema: usersBaseSchema},
+				}, api.PlanIndependent)
+				return rolloutServiceWithTargets(t, svc, dbName, []string{"eu", "us"},
+					map[string][]string{"eu": {"orders-001", "orders-002"}, "us": {"orders-003"}})
+			},
+			core:    applyCore,
+			heading: "An apply to more than one deployment is not supported yet",
+		},
+	}
+}
+
 // applyRefusalRun is one command, ready to be driven from a claimed delivery.
 type applyRefusalRun struct {
 	svc       *api.Service
@@ -183,7 +308,7 @@ func (r *applyRefusalRun) claimNext(t *testing.T) *storage.WebhookEvent {
 // does, and counts how often the command itself ran.
 func (r *applyRefusalRun) attempt(t *testing.T, claimed *storage.WebhookEvent, durable bool, executions *int) (bool, error) {
 	t.Helper()
-	result := CommandResult{Action: r.tc.action, Environment: driftEnv, SuppressRetryComments: durable}
+	result := CommandResult{Action: r.tc.action, Environment: driftEnv, SuppressRetryComments: durable, DeferCutover: r.tc.deferCutover}
 	if durable {
 		result.DeliveryID = claimed.DeliveryID
 		result.Delivery = claimed
@@ -213,8 +338,9 @@ func (r *applyRefusalRun) requireNothingRan(t *testing.T) {
 
 // An operator's apply or apply-confirm ends in a refusal that depends on the
 // PR's schema files or on what the other targets have pending: an unsafe change
-// without --allow-unsafe, a change the engine refuses, or work on another
-// target the apply cannot run. GitHub fails to take the refusal with a 503, so
+// without --allow-unsafe, a change the engine refuses, work on another target
+// the apply cannot run, a --defer-cutover with nothing to defer or no driver to
+// wait for it, or a rollout shape the apply does not support. GitHub fails to take the refusal with a 503, so
 // the durable delivery stays retryable instead of completing with nothing on
 // the PR. The author may change the PR before the driver re-drives the
 // delivery, so the re-drive posts the refusal the first attempt recorded, once,
