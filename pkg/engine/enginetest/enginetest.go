@@ -294,7 +294,7 @@ func fixtureField[T any](t *testing.T, h Harness, c contractCase) T {
 	field := reflect.ValueOf(h).FieldByName(c.harnessField)
 	require.True(t, field.IsValid() && field.CanInterface(),
 		"case %q must name an exported Harness field, %q is missing or unexported", c.name, c.harnessField)
-	fixture, ok := field.Interface().(T)
+	fixture, ok := reflect.TypeAssert[T](field)
 	require.True(t, ok, "case %q Harness field %q has type %s, not the fixture type its runner requires", c.name, c.harnessField, field.Type())
 	return fixture
 }

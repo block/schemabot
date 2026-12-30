@@ -184,7 +184,7 @@ pkg/localscale/handlers_branches.go Server.snapshotBranch 18
 pkg/localscale/handlers_deploy.go Server.computeDeployRequestDiff 22
 pkg/localscale/handlers_deploy.go Server.executeDeployRequest 17
 pkg/localscale/handlers_deploy.go Server.handleCreateDeployRequest 16
-pkg/localscale/handlers_deploy.go Server.handleDeployDeployRequest 27
+pkg/localscale/handlers_deploy.go Server.handleDeployDeployRequest 26
 pkg/localscale/processor.go Server.processActiveDeployRequests 65
 pkg/localscale/processor.go deriveDeployState 30
 pkg/localscale/server.go New 51

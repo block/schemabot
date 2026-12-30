@@ -227,8 +227,7 @@ func (c nativeApply) markSingleTransactionStep() {
 // cannot be a row fault.
 func (c nativeApply) failedStep(err error) failedStep {
 	step := failedStep{schema: c.namespace, table: c.table, sql: c.sql, validates: c.validates}
-	var preflighted *preflightedStepError
-	if errors.As(err, &preflighted) {
+	if preflighted, ok := errors.AsType[*preflightedStepError](err); ok {
 		step.partitioned = preflighted.partitioned
 	}
 	return step
@@ -864,16 +863,14 @@ func classifyApplyFailure(err error, step failedStep) applyFailure {
 	if detail, committed := committedCreatePrefixDetail(err, table); committed {
 		return applyFailure{detail: led(detail), committedPrefix: true}
 	}
-	var partitionedBoundErr *partitionedIndexBoundError
-	if errors.As(err, &partitionedBoundErr) {
+	if partitionedBoundErr, ok := errors.AsType[*partitionedIndexBoundError](err); ok {
 		// A partitioned build keeps the partitions it finished, so a run
 		// that finished at least one (a run that finished none is refused
 		// above) spends its retry on the partitions left rather than
 		// starting over.
 		return applyFailure{detail: led(partitionedBoundErr.Error() + ". The retry resumes from the partitions already built"), retryable: true}
 	}
-	var budgetErr *executor.BudgetError
-	if errors.As(err, &budgetErr) {
+	if budgetErr, ok := errors.AsType[*executor.BudgetError](err); ok {
 		return applyFailure{
 			detail:     led(budgetErr.Error() + ". Retry once lock contention subsides"),
 			retryable:  true,
@@ -1886,15 +1883,13 @@ func refusalForCause(err error, table string) *refusal {
 	// schema is refused by the create itself, as the plan refuses it. The
 	// file has to change, or the object has to move, so a retry of the same
 	// create is refused the same way.
-	var nonExtensionErr *schemadiff.NonExtensionObjectError
-	if errors.As(err, &nonExtensionErr) {
+	if nonExtensionErr, ok := errors.AsType[*schemadiff.NonExtensionObjectError](err); ok {
 		return &refusal{reason: "non-extension-object",
 			cause: fmt.Sprintf("table %s uses %s in extension schema %s, which no extension installs",
 				quotedTable(table), nonExtensionErr.Object, quoteName(nonExtensionErr.Schema)),
 			remedy: "move the object out of that schema, or stop listing the schema as an extension schema, then " + replanRemedy}
 	}
-	var privilegeErr *preflight.PrivilegeError
-	if errors.As(err, &privilegeErr) {
+	if privilegeErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 		object := "on table " + quotedTable(table)
 		if privilegeErr.Tier == preflight.TierCreateTable {
 			// The create tier's grant is schema-scoped: the table does not
@@ -1917,8 +1912,7 @@ func refusalForCause(err error, table string) *refusal {
 	// reproduces the verdict. A build the bound ended refuses too once the
 	// engine has dealt with its leftover: the retry would rebuild under the
 	// same bound and run past it again. Every other member is operational.
-	var invalidErr *executor.InvalidIndexError
-	if errors.As(err, &invalidErr) {
+	if invalidErr, ok := errors.AsType[*executor.InvalidIndexError](err); ok {
 		cleanup := ownLeftoverCleanupOf(err, invalidErr)
 		r, _ := refusalForOutcome(invalidErr.Code(), table)
 		if r == nil && boundOverrunCleanedUp(invalidErr, cleanup) {
@@ -1938,13 +1932,11 @@ func refusalForCause(err error, table string) *refusal {
 	// A table another apply is changing is refused before anything runs.
 	// The holder finishes or is stopped where it runs, and the same apply
 	// then proceeds.
-	var lockedErr *tableLockedError
-	if errors.As(err, &lockedErr) {
+	if lockedErr, ok := errors.AsType[*tableLockedError](err); ok {
 		return &refusal{reason: "table-locked-by-another-apply", cause: lockedErr.Error(),
 			remedy: "wait for that apply to finish, or stop it where it runs, then apply again"}
 	}
-	var boundErr *concurrentIndexBoundError
-	if errors.As(err, &boundErr) {
+	if boundErr, ok := errors.AsType[*concurrentIndexBoundError](err); ok {
 		return &refusal{reason: "concurrent-index-bound-exceeded", cause: boundErr.Error(),
 			remedy: fmt.Sprintf("raise %s and re-run", concurrentIndexBoundOption)}
 	}
@@ -1952,8 +1944,7 @@ func refusalForCause(err error, table string) *refusal {
 	// spends the same bound on the same scan. The constraint stays NOT VALID
 	// and checks new writes, and the remedy names the option that grants
 	// more time.
-	var validationErr *validationBoundError
-	if errors.As(err, &validationErr) {
+	if validationErr, ok := errors.AsType[*validationBoundError](err); ok {
 		return &refusal{reason: "validation-bound-exceeded", cause: validationErr.Error(),
 			remedy: fmt.Sprintf("raise %s and re-run", validationBoundOption)}
 	}
@@ -1969,27 +1960,23 @@ func refusalForCause(err error, table string) *refusal {
 	// A cancelled concurrent drop can leave the index invalid, which no plan
 	// drops, so the refusal names the index and the drop to finish by hand.
 	// Decided before the budget arm, which would hide the index.
-	var dropInterruptedErr *indexDropInterruptedError
-	if errors.As(err, &dropInterruptedErr) {
+	if dropInterruptedErr, ok := errors.AsType[*indexDropInterruptedError](err); ok {
 		return indexDropInterruptedRefusal(dropInterruptedErr, table)
 	}
 	var budgetErr *executor.BudgetError
 	if errors.As(err, &budgetErr) && budgetErr.Cause == executor.CauseStatement {
 		return &refusal{reason: "not-native-safe-budget-exceeded", cause: budgetErr.Error()}
 	}
-	var partitionErr *preflight.UnsupportedPartitionedParentError
-	if errors.As(err, &partitionErr) {
+	if partitionErr, ok := errors.AsType[*preflight.UnsupportedPartitionedParentError](err); ok {
 		// The typed error's message is a fixed English sentence with no
 		// interpolated identifiers or server text — a deliberate pg-sprite
 		// property — so rendering it verbatim is safe by construction.
 		return &refusal{reason: "unsupported-partitioned-parent", cause: partitionErr.Error()}
 	}
-	var proofErr *catalogOnlyProofError
-	if errors.As(err, &proofErr) {
+	if proofErr, ok := errors.AsType[*catalogOnlyProofError](err); ok {
 		return catalogOnlyProofRefusal(proofErr, table)
 	}
-	var sizeErr *preflight.SizeError
-	if errors.As(err, &sizeErr) {
+	if sizeErr, ok := errors.AsType[*preflight.SizeError](err); ok {
 		return tableTooLargeRefusal(sizeErr)
 	}
 	// Decided before the bare table sentinels below: the unverified-create
@@ -2022,12 +2009,10 @@ func refusalForCause(err error, table string) *refusal {
 	if preflight.IsNameOccupied(err) {
 		return createCollisionRefusal(table)
 	}
-	var mismatchErr *executor.CreateNameMismatchError
-	if errors.As(err, &mismatchErr) {
+	if mismatchErr, ok := errors.AsType[*executor.CreateNameMismatchError](err); ok {
 		return createNameMismatchRefusal(createNameMismatchCause(table, mismatchErr, sequenceStepClause(err)))
 	}
-	var ownerMismatchErr *executor.CreateOwnerMismatchError
-	if errors.As(err, &ownerMismatchErr) {
+	if ownerMismatchErr, ok := errors.AsType[*executor.CreateOwnerMismatchError](err); ok {
 		return createOwnerMismatchRefusal(table, ownerMismatchErr)
 	}
 	if errors.Is(err, preflight.ErrCreateOwnerNotFound) {
@@ -3578,8 +3563,7 @@ func cleanupCancelledConcurrentIndex(ctx context.Context, pool *pgxpool.Pool, ch
 		executor.ConcurrentBudget{CallerOwned: true})
 	if cleanupErr != nil {
 		existing := invalidErr
-		var cleanupVerdict *executor.InvalidIndexError
-		if errors.As(cleanupErr, &cleanupVerdict) {
+		if cleanupVerdict, ok := errors.AsType[*executor.InvalidIndexError](cleanupErr); ok {
 			existing = cleanupVerdict
 		}
 		logger.Error("PostgreSQL operator cancel could not remove the invalid index left by the concurrent build",
@@ -3720,8 +3704,7 @@ func dropOwnLeftoverIndex(ctx context.Context, pool *pgxpool.Pool, change native
 		// writes. A failure typed without an index leaves where it is
 		// uncertain.
 		outcome := &ownLeftoverCleanupError{err: buildErr, verdict: invalidErr, onPartition: partition != ""}
-		var cleanupVerdict *executor.InvalidIndexError
-		if errors.As(cleanupErr, &cleanupVerdict) {
+		if cleanupVerdict, ok := errors.AsType[*executor.InvalidIndexError](cleanupErr); ok {
 			outcome.existing = cleanupVerdict
 			logger.Error("PostgreSQL could not remove the invalid index a concurrent build left after "+failure+"; it still checks every write",
 				"namespace", change.namespace, "table", change.table,
@@ -4149,8 +4132,7 @@ func recoveryLead(err error) string {
 	if !errors.As(err, &recoveryErr) {
 		return ""
 	}
-	var ownVerdict *executor.InvalidIndexError
-	if errors.As(recoveryErr.err, &ownVerdict) {
+	if _, ok := errors.AsType[*executor.InvalidIndexError](recoveryErr.err); ok {
 		return ""
 	}
 	return fmt.Sprintf("recovering abandoned invalid index %s.%s failed: ",

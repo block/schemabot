@@ -171,10 +171,6 @@ func (s *Server) handleDeployDeployRequest(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Simulate PlanetScale's approval requirement when configured per-database.
-	backend, backendErr := s.backendFor(org, database)
-	if backendErr != nil {
-		return newHTTPError(http.StatusNotFound, "%v", backendErr)
-	}
 	if backend.requireApproval {
 		return newHTTPError(http.StatusForbidden, "Deploy request must be approved before deploying.")
 	}

@@ -797,8 +797,7 @@ func (ic *InstallationClient) AppSlug() string {
 
 // IsNotFoundError checks if an error is a GitHub API 404 Not Found error.
 func IsNotFoundError(err error) bool {
-	var ghErr *gh.ErrorResponse
-	if errors.As(err, &ghErr) {
+	if ghErr, ok := errors.AsType[*gh.ErrorResponse](err); ok {
 		return ghErr.Response != nil && ghErr.Response.StatusCode == http.StatusNotFound
 	}
 	return false

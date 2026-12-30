@@ -1450,8 +1450,7 @@ func (h *Handler) unlockCommandCore(parent context.Context, issuedAt time.Time, 
 	var refusals []string
 	for _, lock := range locks {
 		err := h.service.Storage().Locks().ReleaseByIDIfUnused(ctx, lock.ID, lock.DatabaseName, lock.DatabaseType, lock.Owner, lock.PendingPlanID)
-		var inUseErr *storage.LockInUseError
-		if errors.As(err, &inUseErr) {
+		if inUseErr, ok := errors.AsType[*storage.LockInUseError](err); ok {
 			// An apply recording this lock row has not settled, so the lock
 			// still protects it. This is the command's answer for this lock,
 			// not a failure to retry.

@@ -415,8 +415,7 @@ func (c *LocalClient) startDeferredDeploy(ctx context.Context, apply *storage.Ap
 	c.observeOperationDispatch(ctx)
 	result, err := eng.Start(withDriveWorkOwner(ctx), controlReq)
 	if err != nil {
-		var permanent *engine.PermanentError
-		if errors.As(err, &permanent) {
+		if _, ok := errors.AsType[*engine.PermanentError](err); ok {
 			// The caller settles a permanent refusal the way the automatic
 			// start does, so it gets what that needs alongside the engine's
 			// refusal, unwrapped so the failure message reads as the engine's.
@@ -3076,8 +3075,7 @@ func (c *LocalClient) driveFinalizerToTerminal(ctx context.Context, eng engine.E
 			ResumeState: resumeState,
 		})
 		if err != nil {
-			var permanent *engine.PermanentError
-			if errors.As(err, &permanent) {
+			if _, ok := errors.AsType[*engine.PermanentError](err); ok {
 				return "", fmt.Errorf("group_finalizer progress poll failed permanently: %w", err)
 			}
 			consecutiveErrors++
@@ -3800,8 +3798,7 @@ func (c *LocalClient) pauseForReplanFailure(ctx context.Context, apply *storage.
 // over it and the error is returned for the drive to report.
 func (c *LocalClient) handleGroupedResumeFailure(ctx context.Context, apply *storage.Apply, tasks []*storage.Task, err error) error {
 	logger := c.logger.With(apply.IdentityLogAttrs()...)
-	var reconcileErr *postTerminalReconcileError
-	if errors.As(err, &reconcileErr) {
+	if _, ok := errors.AsType[*postTerminalReconcileError](err); ok {
 		logger.Warn("grouped resume stored the apply's terminal outcome but could not reconcile after it; the stored outcome stands, no failure is recorded over it, and the current apply owner will exit with the error",
 			append(apply.MutableLogAttrs(), "error", err)...)
 		return err

@@ -1100,8 +1100,7 @@ func (g *GitHubConfig) ResolveAppID() (int64, error) {
 		// strconv's error quotes the input; keep only its cause so the
 		// resolved value never reaches a log line or startup error.
 		cause := err
-		var numErr *strconv.NumError
-		if errors.As(err, &numErr) {
+		if numErr, ok := errors.AsType[*strconv.NumError](err); ok {
 			cause = numErr.Err
 		}
 		return 0, fmt.Errorf("%s must be a positive integer, or 0 for no App: %w (%w)", setting, ErrInvalidGitHubAppID, cause)

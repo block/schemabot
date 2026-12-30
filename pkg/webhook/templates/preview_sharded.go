@@ -526,7 +526,7 @@ func PreviewCommentShardedPlanDivergent() string {
 			Keyspace:   "cdb_resolute_sharded",
 			Statements: []string{idx},
 			TableSizes: []TableSizeData{
-				{Table: "mutes", EstimatedBytes: previewBytes(22_800_000_000), ShardCount: 4},
+				{Table: "mutes", EstimatedBytes: new(int64(22_800_000_000)), ShardCount: 4},
 			},
 			Shards: []KeyspaceShardChange{
 				{Shard: "-40", Statements: []string{idx}},
@@ -641,7 +641,7 @@ func PreviewCommentShardedPlanPartiallyApplied() string {
 			// change spans three shards.
 			TableSizes: []TableSizeData{
 				{Table: "mutes", ShardCount: 3},
-				{Table: "outcomes", EstimatedBytes: previewBytes(4_210_000_000), ShardCount: 3},
+				{Table: "outcomes", EstimatedBytes: new(int64(4_210_000_000)), ShardCount: 3},
 			},
 			Shards: []KeyspaceShardChange{
 				{Shard: "-40", Satisfied: true},

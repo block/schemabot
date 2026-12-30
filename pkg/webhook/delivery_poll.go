@@ -363,8 +363,7 @@ func (p *DeliveryPoller) handle(ctx context.Context, d *gh.HookDelivery) {
 // logPermanentFailure logs a delivery that is not tried again. A contained
 // panic is logged with its stack and counted (AV-5).
 func (p *DeliveryPoller) logPermanentFailure(attrs []any, err error) {
-	var recovered *panicsafe.Error
-	if errors.As(err, &recovered) {
+	if recovered, ok := errors.AsType[*panicsafe.Error](err); ok {
 		p.logger.Error("handling a delivery from the GitHub App's delivery log panicked; it is not tried again",
 			append(attrs, "panic", fmt.Sprint(recovered.Value), "stack", string(recovered.Stack))...)
 		metrics.RecordRecoveredPanic(p.handlerCtx, "polled_delivery")

@@ -931,8 +931,7 @@ func isRetryablePSError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var psErr *ps.Error
-	if errors.As(err, &psErr) {
+	if psErr, ok := errors.AsType[*ps.Error](err); ok {
 		switch psErr.Code {
 		case ps.ErrRetry, ps.ErrInternal, ps.ErrResponseMalformed:
 			return true
@@ -950,15 +949,13 @@ func isRetryablePSError(err error) bool {
 // not its error shape as ErrInternal. A not-found, permission or
 // invalid-request answer is not an outage.
 func isProviderOutage(err error) bool {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if _, ok := errors.AsType[*url.Error](err); ok {
 		return true
 	}
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
-	var psErr *ps.Error
-	if errors.As(err, &psErr) {
+	if psErr, ok := errors.AsType[*ps.Error](err); ok {
 		switch psErr.Code {
 		case ps.ErrRetry, ps.ErrInternal, ps.ErrResponseMalformed:
 			return true

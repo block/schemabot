@@ -378,8 +378,7 @@ func run(ctx context.Context, env []string, args ...string) ([]byte, error) {
 	cmd.Env = append(os.Environ(), env...)
 	output, err := cmd.Output()
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			detail := strings.TrimSpace(string(exitErr.Stderr))
 			// Docker may repeat environment arguments in a diagnostic. Never expose credentials.
 			for _, entry := range env {

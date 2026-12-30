@@ -1304,8 +1304,8 @@ func TestTerminalStatusAndSummaryCommentTitlesAreDistinct(t *testing.T) {
 		},
 	}
 
-	statusTitle := strings.SplitN(RenderApplyStatusComment(data), "\n", 2)[0]
-	summaryTitle := strings.SplitN(RenderApplySummaryComment(data), "\n", 2)[0]
+	statusTitle, _, _ := strings.Cut(RenderApplyStatusComment(data), "\n")
+	summaryTitle, _, _ := strings.Cut(RenderApplySummaryComment(data), "\n")
 
 	assert.Equal(t, "## Schema Change Status — Staging", statusTitle)
 	assert.Equal(t, "## ❌ Schema Change Failed — Staging", summaryTitle)

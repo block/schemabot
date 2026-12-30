@@ -449,8 +449,7 @@ func (e applyOutOfScopeError) Unwrap() error { return e.error }
 // stays Internal, which the caller reads as an unknown outcome, because a
 // storage failure can come after the request was recorded.
 func cutoverErrorCode(err error) codes.Code {
-	var outOfScope applyOutOfScopeError
-	if errors.As(err, &outOfScope) {
+	if _, ok := errors.AsType[applyOutOfScopeError](err); ok {
 		return codes.FailedPrecondition
 	}
 	return applyLookupErrorCode(err)

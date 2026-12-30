@@ -166,8 +166,7 @@ func decodeStrictJSONBody(r *http.Request, dest any) error {
 // tells the caller the limit so they can shrink the payload; every other
 // decode failure gets a 400 with invalid_request and the decoder's error.
 func (s *Service) writeBodyDecodeError(w http.ResponseWriter, err error) {
-	var maxBytesErr *http.MaxBytesError
-	if errors.As(err, &maxBytesErr) {
+	if maxBytesErr, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		s.writeError(w, http.StatusRequestEntityTooLarge,
 			fmt.Sprintf("request body exceeds the %d MiB limit. Reduce the payload size", maxBytesErr.Limit>>20))
 		return

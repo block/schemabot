@@ -169,8 +169,7 @@ func createTestSecret(t *testing.T, client *secretsmanager.Client, name, value s
 		Name:         aws.String(name),
 		SecretString: aws.String(value),
 	})
-	var exists *types.ResourceExistsException
-	if !errors.As(err, &exists) {
+	if _, ok := errors.AsType[*types.ResourceExistsException](err); !ok {
 		require.NoError(t, err, "create secret %s", name)
 		return
 	}

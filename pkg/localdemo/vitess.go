@@ -270,7 +270,9 @@ func abandonPull(pulled <-chan error, cancel context.CancelFunc) error {
 	default:
 	}
 	cancel()
-	<-pulled
+	if err := <-pulled; err != nil {
+		slog.Debug("the abandoned cluster image download stopped", "error", err)
+	}
 	return nil
 }
 

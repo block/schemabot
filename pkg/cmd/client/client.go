@@ -952,8 +952,7 @@ func ReleaseLock(endpoint, database, dbType, owner string) error {
 		"owner":         owner,
 	})
 	if err != nil {
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
+		if apiErr, ok := errors.AsType[*APIError](err); ok {
 			// A 403 can also be an authorization denial naming the groups
 			// that would grant access, so only the ownership error code maps
 			// to ErrLockNotOwned; other denials surface the server's message.

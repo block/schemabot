@@ -60,16 +60,14 @@ func (h *Handler) silentUnownedSchemaOnAggregateFanOut(repo, environment string,
 	if config.AggregateRoleForRepo(repo) == "" {
 		return false
 	}
-	var notRegistered *databaseNotRegisteredError
-	if errors.As(err, &notRegistered) {
+	if _, ok := errors.AsType[*databaseNotRegisteredError](err); ok {
 		answers, _ := answersForUnregisteredDatabase(config, environment)
 		return !answers
 	}
 	if !isSchemaUnownedByDeploymentError(err) {
 		return false
 	}
-	var outsideAllowedDirs *schemaConfigOutsideAllowedDirsError
-	if errors.As(err, &outsideAllowedDirs) {
+	if outsideAllowedDirs, ok := errors.AsType[*schemaConfigOutsideAllowedDirsError](err); ok {
 		return h.schemaUnderExpectedParticipant(config, repo, outsideAllowedDirs.SchemaPath)
 	}
 	return true
@@ -194,8 +192,7 @@ func (h *Handler) silentUnresolvedDatabaseOnParticipantFanOut(repo string, err e
 // fan-out both are silently skipped rather than reported. Anything else is a
 // real failure and must still surface.
 func isSchemaUnownedByDeploymentError(err error) bool {
-	var notOwned *schemaConfigOutsideAllowedDirsError
-	if errors.As(err, &notOwned) {
+	if _, ok := errors.AsType[*schemaConfigOutsideAllowedDirsError](err); ok {
 		return true
 	}
 	var notConfigured *api.DatabaseNotConfiguredError
@@ -595,8 +592,7 @@ func (h *Handler) unownedDiscoveredConfigsError(repo, environment string, config
 		if h.silentUnownedSchemaOnAggregateFanOut(repo, environment, err) {
 			continue
 		}
-		var one *databaseNotRegisteredError
-		if errors.As(err, &one) {
+		if one, ok := errors.AsType[*databaseNotRegisteredError](err); ok {
 			if notRegistered == nil {
 				notRegistered = &databaseNotRegisteredError{}
 			}
@@ -609,8 +605,7 @@ func (h *Handler) unownedDiscoveredConfigsError(repo, environment string, config
 	if answered == nil {
 		return h.unownedDiscoveredConfigError(repo, configs[0].Config, configs[0].SchemaDir)
 	}
-	var first *databaseNotRegisteredError
-	if errors.As(answered, &first) {
+	if _, ok := errors.AsType[*databaseNotRegisteredError](answered); ok {
 		return notRegistered
 	}
 	return answered

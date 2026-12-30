@@ -478,7 +478,6 @@ func TestTenantScopedWorkCommandRouting(t *testing.T) {
 	})
 }
 
-//go:fix inline
 func TestRespondToUnscoped(t *testing.T) {
 	falseVal := false
 	trueVal := true

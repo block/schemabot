@@ -243,8 +243,7 @@ func testRepoSummary(saved githubmanifest.Saved) string {
 // testRepoFailure says why there is no usable test repository, naming one
 // that GitHub created but setup could not finish.
 func testRepoFailure(err error) string {
-	var incomplete *githubmanifest.IncompleteTestRepoError
-	if errors.As(err, &incomplete) {
+	if incomplete, ok := errors.AsType[*githubmanifest.IncompleteTestRepoError](err); ok {
 		return fmt.Sprintf("Test repository %s was created, but setting it up failed: %v\nAdd your schema files under schema/ there yourself, or delete it on GitHub.\n", incomplete.Repo.URL, incomplete.Err)
 	}
 	return "No test repository: " + err.Error() + "\n"

@@ -155,8 +155,7 @@ func enumTypeRefusal(err error, typeName string) *refusal {
 	if enumErr.typeName != "" {
 		typeName = enumErr.typeName
 	}
-	var privilegeErr *preflight.PrivilegeError
-	if errors.As(err, &privilegeErr) {
+	if privilegeErr, ok := errors.AsType[*preflight.PrivilegeError](err); ok {
 		verb := "alter"
 		if enumErr.create {
 			verb = "create"

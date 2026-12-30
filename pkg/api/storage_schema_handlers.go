@@ -333,8 +333,7 @@ func storageSchemaTargetFault(status int, format string, args ...any) error {
 // is these logs.
 func (s *Service) refuseStorageSchemaTarget(w http.ResponseWriter, operation, deployment, environment string, err error) {
 	status := http.StatusBadRequest
-	var fault *storageSchemaTargetError
-	if errors.As(err, &fault) {
+	if fault, ok := errors.AsType[*storageSchemaTargetError](err); ok {
 		status = fault.status
 	}
 	attrs := []any{

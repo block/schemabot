@@ -95,8 +95,7 @@ func readPartitionRoots(ctx context.Context, pool *pgxpool.Pool, namespace strin
 func refusedTables(refusals []error) map[string]bool {
 	refused := make(map[string]bool, len(refusals))
 	for _, err := range refusals {
-		var refusal *tableRefusal
-		if errors.As(err, &refusal) {
+		if refusal, ok := errors.AsType[*tableRefusal](err); ok {
 			refused[refusal.table] = true
 		}
 	}

@@ -488,8 +488,7 @@ func (ic *InstallationClient) graphQLListDirectoriesSplitting(ctx context.Contex
 // way a smaller batch can avoid: GitHub gave up on the query (a 5xx) or the
 // request timed out before it answered.
 func isGraphQLTimeoutClassError(err error) bool {
-	var statusErr *graphQLStatusError
-	if errors.As(err, &statusErr) {
+	if statusErr, ok := errors.AsType[*graphQLStatusError](err); ok {
 		return statusErr.code >= http.StatusInternalServerError
 	}
 	if errors.Is(err, context.DeadlineExceeded) {

@@ -775,8 +775,7 @@ func (h *Handler) matchReviewGateCodeowners(ctx context.Context, client *ghclien
 
 	matchPath := path.Join(schemaPath, ".schema")
 	owners, err := ghclient.MatchCodeownersPath(ruleset, matchPath)
-	var unmatchable *ghclient.UnmatchableCodeownersRuleError
-	if errors.As(err, &unmatchable) {
+	if unmatchable, ok := errors.AsType[*ghclient.UnmatchableCodeownersRuleError](err); ok {
 		// The panic value and stack identify the rule; they stay in the log,
 		// where the triage identifiers are, and never reach the PR.
 		h.logger.Error("review gate: CODEOWNERS holds a rule the parser cannot match; the gate fails closed until the rule is fixed",

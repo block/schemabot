@@ -59,7 +59,7 @@ func previewPlanData() PlanCommentData {
 					"ALTER TABLE `products` ADD INDEX `idx_category_price` (`category`, `price`);",
 				},
 				TableSizes: []TableSizeData{
-					{Table: "products", EstimatedBytes: previewBytes(1_130_000_000)},
+					{Table: "products", EstimatedBytes: new(int64(1_130_000_000))},
 				},
 			},
 		},
@@ -371,13 +371,6 @@ func PreviewCommentPlanDropTablesUnmatched() string {
 	})
 }
 
-// previewBytes returns a pointer to a sample byte estimate.
-//
-//go:fix inline
-func previewBytes(n int64) *int64 {
-	return new(n)
-}
-
 // PreviewCommentPlanColumnOnlyAlter renders a sample plan whose only alter
 // adds a plain column — a metadata-only change whose cost doesn't scale with
 // the table — so the comment carries no table-size section.
@@ -461,8 +454,8 @@ func PreviewCommentPlanCollationChanges() string {
 				"ALTER TABLE `customers` MODIFY COLUMN `handle` varchar(64) COLLATE utf8mb4_bin NOT NULL;",
 			},
 			TableSizes: []TableSizeData{
-				{Table: "products", EstimatedBytes: previewBytes(1_130_000_000)},
-				{Table: "customers", EstimatedBytes: previewBytes(2_900_000_000)},
+				{Table: "products", EstimatedBytes: new(int64(1_130_000_000))},
+				{Table: "customers", EstimatedBytes: new(int64(2_900_000_000))},
 			},
 			CollationChanges: []CollationChangeData{
 				{
@@ -500,7 +493,7 @@ func PreviewCommentPlanAcrossSchemas() string {
 				"ALTER TABLE `orders` ADD INDEX `idx_created_at` (`created_at`);",
 				"ALTER TABLE `flags` ADD COLUMN `rollout_pct` int NOT NULL DEFAULT 0;",
 			},
-			TableSizes: []TableSizeData{{Table: "orders", EstimatedBytes: previewBytes(orderSizes[i])}},
+			TableSizes: []TableSizeData{{Table: "orders", EstimatedBytes: new(orderSizes[i])}},
 		}
 		if i < 3 {
 			ks.Statements = append(ks.Statements, "ALTER TABLE `notes` MODIFY COLUMN `body` text COLLATE utf8mb4_0900_ai_ci;")
@@ -579,7 +572,7 @@ func PreviewCommentPlanManyTables() string {
 		statements = append(statements, "ALTER TABLE `"+t.table+"` ADD INDEX `idx_tenant_id` (`tenant_id`);")
 		size := TableSizeData{Table: t.table}
 		if t.bytes > 0 {
-			size.EstimatedBytes = previewBytes(t.bytes)
+			size.EstimatedBytes = new(t.bytes)
 		}
 		sizes = append(sizes, size)
 	}
@@ -1806,8 +1799,8 @@ func PreviewCommentPlanRolloutPrimaryTargetTableSizes() string {
 				"ALTER TABLE `users` ADD INDEX `idx_email` (`email`);",
 			},
 			TableSizes: []TableSizeData{
-				{Table: "orders", EstimatedBytes: previewBytes(610_000_000)},
-				{Table: "users", EstimatedBytes: previewBytes(95_000_000)},
+				{Table: "orders", EstimatedBytes: new(int64(610_000_000))},
+				{Table: "users", EstimatedBytes: new(int64(95_000_000))},
 			},
 		}},
 		DeploymentDrift: &DeploymentDriftData{
@@ -2706,7 +2699,7 @@ func samplePlanChanges() []KeyspaceChangeData {
 				"ALTER TABLE `products` ADD INDEX `idx_category_price` (`category`, `price`);",
 			},
 			TableSizes: []TableSizeData{
-				{Table: "products", EstimatedBytes: previewBytes(1_130_000_000)},
+				{Table: "products", EstimatedBytes: new(int64(1_130_000_000))},
 			},
 		},
 	}

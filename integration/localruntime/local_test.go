@@ -176,7 +176,8 @@ func startLocal(t *testing.T, binary, config, token string) *localProcess {
 		if !p.stopped {
 			require.NoError(t, cmd.Process.Kill())
 			select {
-			case <-p.done:
+			case err := <-p.done:
+				t.Logf("killed local child exited: %v", err)
 			case <-time.After(runtimeDeadline):
 				require.FailNow(t, "local child did not exit")
 			}

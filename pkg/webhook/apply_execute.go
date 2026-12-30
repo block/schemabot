@@ -1165,8 +1165,7 @@ func dispatchErrorMessage(err error, msgs dispatchMessages) string {
 	if errors.Is(err, storage.ErrLockIntentChanged) {
 		return msgs.lockIntentChanged
 	}
-	var featureErr *api.UnsupportedFeatureError
-	if errors.As(err, &featureErr) {
+	if featureErr, ok := errors.AsType[*api.UnsupportedFeatureError](err); ok {
 		parts := []string{featureErr.Error() + "."}
 		if remedy := unsupportedFeatureRemedy(featureErr.Feature, msgs); remedy != "" {
 			parts = append(parts, remedy)

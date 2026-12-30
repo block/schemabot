@@ -650,8 +650,7 @@ func readBounded(body io.Reader, limit int64) ([]byte, bool, error) {
 // reported, because transport classification reads its text: a DNS or dial
 // failure underneath still names the host or address it tried to reach.
 func rawRequestError(verb, method, endpoint string, err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		err = &url.Error{Op: urlErr.Op, URL: endpoint, Err: urlErr.Err}
 	}
 	return fmt.Errorf("%s %s %s request: %w", verb, method, endpoint, err)

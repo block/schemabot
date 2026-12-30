@@ -65,8 +65,7 @@ func (h *Handler) verifySharedSchemaIgnoreLists(ctx context.Context, client *ghc
 	}
 
 	err = config.CheckSharedSchemaIgnoreLists(ctx, environment, sharedSchemaSideOf(schemaResult), peerSides, h.service)
-	var mismatch *api.SharedSchemaIgnoreListsError
-	if errors.As(err, &mismatch) {
+	if _, ok := errors.AsType[*api.SharedSchemaIgnoreListsError](err); ok {
 		h.logger.Warn("schema files and ignore_tables disagree with a database sharing the same schema; the environment is refused until they agree",
 			"repo", repo, "pr", pr, "head_sha", schemaResult.HeadSHA, "database", schemaResult.Database, "database_type", schemaResult.Type,
 			"environment", environment, "peer_databases", peers, "error", err)
@@ -247,8 +246,7 @@ func (h *Handler) enforceSharedSchemaIgnoreLists(ctx context.Context, client *gh
 	if err == nil {
 		return peerInputs, false, nil
 	}
-	var mismatch *api.SharedSchemaIgnoreListsError
-	if errors.As(err, &mismatch) {
+	if _, ok := errors.AsType[*api.SharedSchemaIgnoreListsError](err); ok {
 		h.postCommandError(repo, pr, installationID, commandName, environment, requestedBy, userFacingError(err))
 		return nil, true, nil
 	}

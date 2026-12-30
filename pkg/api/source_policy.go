@@ -33,8 +33,7 @@ func (e *SourcePolicyError) Error() string {
 }
 
 func sourcePolicyReason(err error) string {
-	var policyErr *SourcePolicyError
-	if errors.As(err, &policyErr) {
+	if policyErr, ok := errors.AsType[*SourcePolicyError](err); ok {
 		return policyErr.Reason
 	}
 	return SourcePolicyReasonUnknown

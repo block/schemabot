@@ -205,7 +205,7 @@ func TestRenderPlanComment_CollationChangesPlacement(t *testing.T) {
 		Table: "notes", Column: "body", From: "utf8mb4_general_ci", To: "utf8mb4_bin",
 		Case: engine.ComparisonBecomesSensitive, TrailingSpaces: engine.ComparisonUnchanged,
 	}))
-	data.Changes[0].TableSizes = []TableSizeData{{Table: "notes", EstimatedBytes: previewBytes(1_130_000_000)}}
+	data.Changes[0].TableSizes = []TableSizeData{{Table: "notes", EstimatedBytes: new(int64(1_130_000_000))}}
 	out := RenderPlanComment(data)
 
 	sizesAt := strings.Index(out, "📊 **Table sizes**")
