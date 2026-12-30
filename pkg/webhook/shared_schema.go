@@ -240,22 +240,30 @@ func peerConfigOutsideRepository(err error) bool {
 // for the same reason; refusing the apply keeps a completed apply from storing
 // a passing row over it. A mismatch is answered on the PR and returns blocked;
 // a failure to read the other database returns the error, so the command fails
-// closed and can be retried. On success it returns the inputs of the databases
-// it compared with, for the apply's base freshness checks.
-func (h *Handler) enforceSharedSchemaIgnoreLists(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, environment, requestedBy, commandName string, schemaResult *ghclient.SchemaRequestResult, suppressRetryComments bool) ([]sharedSchemaPeerInputs, bool, error) {
+// closed and can be retried. A mismatch whose comment GitHub failed to take, on
+// a durable attempt, is returned as an error wrapping errAnswerNotPosted so the
+// driver re-drives the command to post it again (AV-7). Nothing records the
+// mismatch on the delivery, because it depends on another database's
+// configuration: the re-drive compares the databases again and answers with what
+// they say then. On success it returns the inputs of the databases it compared
+// with, for the apply's base freshness checks.
+func (h *Handler) enforceSharedSchemaIgnoreLists(ctx context.Context, client *ghclient.InstallationClient, repo string, pr int, installationID int64, environment, requestedBy, commandName string, schemaResult *ghclient.SchemaRequestResult, result CommandResult) ([]sharedSchemaPeerInputs, bool, error) {
 	peerInputs, err := h.verifySharedSchemaIgnoreLists(ctx, client, repo, pr, environment, commandName, schemaResult, nil)
 	if err == nil {
 		return peerInputs, false, nil
 	}
 	var mismatch *api.SharedSchemaIgnoreListsError
 	if errors.As(err, &mismatch) {
-		h.postCommandError(repo, pr, installationID, commandName, environment, requestedBy, userFacingError(err))
+		body := h.commandErrorBody(commandName, environment, requestedBy, userFacingError(err))
+		if retry, answerErr := h.postTerminalAnswer(repo, pr, installationID, result, body); retry {
+			return nil, false, fmt.Errorf("answer shared schema ignore_tables mismatch %s#%d: %w", repo, pr, answerErr)
+		}
 		return nil, true, nil
 	}
 	h.logger.Error("shared schema ignore_tables check could not complete; the command is refused",
 		"repo", repo, "pr", pr, "head_sha", schemaResult.HeadSHA, "database", schemaResult.Database, "database_type", schemaResult.Type,
 		"environment", environment, "command", commandName, "error", err)
-	if !suppressRetryComments {
+	if !result.SuppressRetryComments {
 		h.postCommandError(repo, pr, installationID, commandName, environment, requestedBy, userFacingError(err))
 	}
 	return nil, false, err
