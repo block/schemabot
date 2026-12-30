@@ -4,6 +4,7 @@ package webhook
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,7 +16,8 @@ import (
 )
 
 // An operator confirms production and SchemaBot refuses, because the pending
-// confirmation is missing, pins a plan it cannot load, or was planned for
+// confirmation is missing, the lock pins a rollback plan or belongs to another
+// PR, or the confirmation pins a plan it cannot load or was planned for
 // staging. GitHub answers the refusal with a 503, and meanwhile a later apply
 // pins a newer production plan on the lock, with staging clean. The first
 // attempt recorded its refusal on the delivery, so the durable driver's retry
@@ -35,9 +37,23 @@ func TestE2EApplyConfirmRefusalIsPostedOnRedriveAndStartsNoApply(t *testing.T) {
 			want: "No apply lock is held for this database.",
 		},
 		{
+			name: "a lock that pins this PR's rollback plan",
+			pin: func(t *testing.T, svc *api.Service, dbName string) {
+				acquireLock(t, svc, prLock(dbName, 1, rollbackPendingPlanPrefix+dbName+"_rollback"))
+			},
+			want: "This lock belongs to a rollback plan.",
+		},
+		{
+			name: "a lock another PR holds",
+			pin: func(t *testing.T, svc *api.Service, dbName string) {
+				acquireLock(t, svc, prLock(dbName, 2, ""))
+			},
+			want: "**Locked by**: [octocat/hello-world#2]",
+		},
+		{
 			name: "a plan that cannot be loaded",
 			pin: func(t *testing.T, svc *api.Service, dbName string) {
-				acquireConfirmationLock(t, svc, dbName, dbName+"_missing_plan")
+				acquireLock(t, svc, prLock(dbName, 1, dbName+"_missing_plan"))
 			},
 			want: "not backed by a plan SchemaBot can load",
 		},
@@ -45,7 +61,7 @@ func TestE2EApplyConfirmRefusalIsPostedOnRedriveAndStartsNoApply(t *testing.T) {
 			name: "a plan made for another environment",
 			pin: func(t *testing.T, svc *api.Service, dbName string) {
 				seedConfirmationPlan(t, svc, dbName, dbName+"_staging_plan", "staging")
-				acquireConfirmationLock(t, svc, dbName, dbName+"_staging_plan")
+				acquireLock(t, svc, prLock(dbName, 1, dbName+"_staging_plan"))
 			},
 			want: "The pending confirmation is for `staging`, not `production`.",
 		},
@@ -69,7 +85,7 @@ func TestE2EApplyConfirmRefusalIsPostedOnRedriveAndStartsNoApply(t *testing.T) {
 			if !errors.Is(err, storage.ErrLockNotFound) {
 				require.NoError(t, err)
 			}
-			acquireConfirmationLock(t, r.svc, dbName, dbName+"_p2")
+			acquireLock(t, r.svc, prLock(dbName, 1, dbName+"_p2"))
 			require.NoError(t, r.events.Release(t.Context(), r.first.ID, r.first.LeaseToken))
 
 			second := r.claim(t)
@@ -85,12 +101,38 @@ func TestE2EApplyConfirmRefusalIsPostedOnRedriveAndStartsNoApply(t *testing.T) {
 	}
 }
 
-// acquireConfirmationLock pins planID on this PR's lock for dbName, as an apply
-// that stopped for confirmation does.
-func acquireConfirmationLock(t *testing.T, svc *api.Service, dbName, planID string) {
-	t.Helper()
-	require.NoError(t, svc.Storage().Locks().Acquire(t.Context(), &storage.Lock{
+// An apply to production is refused because another PR holds the database's
+// lock, and GitHub answers the refusal with a 503. The other PR releases the
+// lock before the durable driver retries. The first attempt recorded its
+// refusal on the delivery, so the retry posts that refusal once and does not
+// plan or apply again: the PR may already show the refusal (AV-7).
+func TestE2EApplyLockConflictIsPostedOnRedriveAndStartsNoApply(t *testing.T) {
+	dbName := "apply_lock_conflict_redrive"
+	r := newRefusedRedrive(t, action.Apply, dbName, func(svc *api.Service) {
+		seedCheck(t, svc, dbName, "staging", "success")
+	})
+	acquireLock(t, r.svc, prLock(dbName, 2, ""))
+
+	r.refuseFirst(t, action.Apply, dbName)
+	require.NoError(t, r.svc.Storage().Locks().ForceRelease(t.Context(), dbName, "mysql"))
+
+	r.redriveAfterRepin(t, action.Apply, dbName, "**Locked by**: [octocat/hello-world#2]")
+
+	lock, err := r.svc.Storage().Locks().Get(t.Context(), dbName, "mysql")
+	require.NoError(t, err)
+	assert.Nil(t, lock, "the retry took no lock and pinned no plan")
+}
+
+// prLock is the lock pr holds on dbName with planID pinned, as an apply that
+// stopped for confirmation leaves it. An empty planID pins nothing.
+func prLock(dbName string, pr int, planID string) *storage.Lock {
+	return &storage.Lock{
 		DatabaseName: dbName, DatabaseType: "mysql", Repository: "octocat/hello-world",
-		PullRequest: 1, Owner: "octocat/hello-world#1", PendingPlanID: planID,
-	}))
+		PullRequest: pr, Owner: fmt.Sprintf("octocat/hello-world#%d", pr), PendingPlanID: planID,
+	}
+}
+
+func acquireLock(t *testing.T, svc *api.Service, lock *storage.Lock) {
+	t.Helper()
+	require.NoError(t, svc.Storage().Locks().Acquire(t.Context(), lock))
 }

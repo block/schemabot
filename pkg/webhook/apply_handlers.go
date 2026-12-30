@@ -906,11 +906,12 @@ func (h *Handler) stopApplyOnClosedPR(ctx context.Context, client *ghclient.Inst
 // to take, keeps the durable delivery retryable (AV-7): the re-run reaches the
 // same answer, because the pin stays on the lock.
 //
-// The refusals about the pending confirmation itself (no lock, a plan that
-// cannot be loaded, a plan made for another environment) describe the lock as
-// this attempt saw it, and a re-run could see a lock another command pinned in
-// between. They are recorded on the delivery before they are posted
-// (answerApplyConfirmRefusal), so a re-drive posts the recorded refusal without
+// The refusals about the pending confirmation itself (no lock, a rollback
+// lock, a lock another PR holds, a plan that cannot be loaded, a plan made for
+// another environment) describe the lock as this attempt saw it, and a re-run
+// could see a lock another command pinned in between. They are recorded on the
+// delivery before they are posted (answerApplyConfirmRefusal and
+// answerApplyLockConflict), so a re-drive posts the recorded refusal without
 // running the command again.
 //
 // The core logs each failure at its site, so the request path can discard
@@ -960,9 +961,7 @@ func (h *Handler) applyConfirmCommandCore(parent context.Context, repo string, p
 	if isSamePRRollbackLock(existingLock, lockOwner) {
 		h.logger.Info("apply-confirm rejected: lock belongs to rollback plan", "repo", repo, "pr", pr,
 			"database", database, "environment", environment, "pending_plan_id", existingLock.PendingPlanID)
-		h.postCommandError(repo, pr, installationID, action.ApplyConfirm, environment, requestedBy,
-			"This lock belongs to a rollback plan. Use `schemabot rollback-confirm` to execute it, or `schemabot unlock` to cancel it.")
-		return false, nil
+		return h.answerApplyConfirmRollbackLock(ctx, cmd)
 	}
 
 	// Freshness rejections outrank the lock-conflict comment: a stale branch

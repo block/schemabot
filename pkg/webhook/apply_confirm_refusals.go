@@ -25,6 +25,13 @@ func (h *Handler) answerApplyConfirmNoLock(ctx context.Context, a applyAdmission
 	return h.answerApplyConfirmRefusal(ctx, a, templates.RenderApplyConfirmNoLock(database, a.environment))
 }
 
+// answerApplyConfirmRollbackLock says the PR's lock pins a rollback plan, which
+// rollback-confirm runs and apply-confirm never does.
+func (h *Handler) answerApplyConfirmRollbackLock(ctx context.Context, a applyAdmission) (retry bool, err error) {
+	return h.answerApplyConfirmRefusal(ctx, a, h.commandErrorBody(a.action, a.environment, a.requestedBy,
+		"This lock belongs to a rollback plan. Use `schemabot rollback-confirm` to execute it, or `schemabot unlock` to cancel it."))
+}
+
 // answerApplyConfirmPlanUnavailable says the plan the pending confirmation
 // pins can no longer be loaded.
 func (h *Handler) answerApplyConfirmPlanUnavailable(ctx context.Context, a applyAdmission) (retry bool, err error) {
