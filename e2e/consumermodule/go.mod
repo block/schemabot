@@ -19,26 +19,26 @@ require (
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/alecthomas/kong v1.17.0 // indirect
-	github.com/aws/aws-sdk-go-v2 v1.49.1 // indirect
-	github.com/aws/aws-sdk-go-v2/config v1.33.26 // indirect
-	github.com/aws/aws-sdk-go-v2/credentials v1.21.11 // indirect
-	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.13 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.16 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.16 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.16 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.28 // indirect
-	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.16 // indirect
-	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.52.1 // indirect
-	github.com/aws/aws-sdk-go-v2/service/signin v1.15.0 // indirect
-	github.com/aws/aws-sdk-go-v2/service/sqs v1.53.3 // indirect
-	github.com/aws/aws-sdk-go-v2/service/sso v1.40.0 // indirect
-	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.45.0 // indirect
-	github.com/aws/aws-sdk-go-v2/service/sts v1.56.1 // indirect
-	github.com/aws/smithy-go v1.29.0 // indirect
+	github.com/aws/aws-sdk-go-v2 v1.51.4 // indirect
+	github.com/aws/aws-sdk-go-v2/config v1.34.5 // indirect
+	github.com/aws/aws-sdk-go-v2/credentials v1.22.5 // indirect
+	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.19 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.22 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.22 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.22 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.34 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.22 // indirect
+	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.53.5 // indirect
+	github.com/aws/aws-sdk-go-v2/service/signin v1.16.5 // indirect
+	github.com/aws/aws-sdk-go-v2/service/sqs v1.55.5 // indirect
+	github.com/aws/aws-sdk-go-v2/service/sso v1.41.5 // indirect
+	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.5 // indirect
+	github.com/aws/aws-sdk-go-v2/service/sts v1.57.5 // indirect
+	github.com/aws/smithy-go v1.33.1 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/block/mysql v1.11.1-block.1 // indirect
 	github.com/block/pg-sprite v0.5.11 // indirect
-	github.com/block/spirit v0.21.1-0.20261221021955-6574945cd4f4 // indirect
+	github.com/block/spirit v0.22.1-0.20261229135904-5bb1577940f9 // indirect
 	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
@@ -48,7 +48,7 @@ require (
 	github.com/go-jose/go-jose/v4 v4.1.9 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
-	github.com/go-mysql-org/go-mysql v1.17.0 // indirect
+	github.com/go-mysql-org/go-mysql v1.17.1 // indirect
 	github.com/goccy/go-json v0.10.6 // indirect
 	github.com/gofri/go-github-ratelimit/v2 v2.0.2 // indirect
 	github.com/golang-jwt/jwt/v4 v4.5.2 // indirect
@@ -60,15 +60,15 @@ require (
 	github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect
-	github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0 // indirect
+	github.com/grpc-ecosystem/grpc-gateway/v2 v2.35.0 // indirect
 	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
 	github.com/hmarr/codeowners v1.2.1 // indirect
 	github.com/jackc/pgio v1.0.0 // indirect
 	github.com/jackc/pglogrepl v0.0.0-20261204222550-53adf47f3b05 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
-	github.com/jackc/pgx/v5 v5.13.0 // indirect
-	github.com/jackc/puddle/v2 v2.2.3 // indirect
+	github.com/jackc/pgx/v5 v5.14.1 // indirect
+	github.com/jackc/puddle/v2 v2.2.4 // indirect
 	github.com/klauspost/compress v1.20.4 // indirect
 	github.com/lmittmann/tint v1.1.3 // indirect
 	github.com/mattn/go-isatty v0.0.21 // indirect
@@ -83,14 +83,14 @@ require (
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
 	github.com/prometheus/client_golang v1.25.0 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
-	github.com/prometheus/common v0.74.0 // indirect
+	github.com/prometheus/common v0.75.0 // indirect
 	github.com/prometheus/otlptranslator v1.0.0 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
 	github.com/shopspring/decimal v1.4.0 // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
 	github.com/square/etre v0.16.1 // indirect
 	github.com/tetratelabs/wazero v1.12.0 // indirect
-	github.com/wasilibs/go-pgquery v0.0.0-20261201015026-6cf36888cb11 // indirect
+	github.com/wasilibs/go-pgquery v0.0.0-20261224024513-1076f2164d90 // indirect
 	github.com/wasilibs/wazero-helpers v0.0.0-20250123031827-cd30c44769bb // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/otel v1.48.0 // indirect
@@ -116,8 +116,8 @@ require (
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
-	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20261221170044-6871568f69e5 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261221170044-6871568f69e5 // indirect
 	google.golang.org/grpc v1.86.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect

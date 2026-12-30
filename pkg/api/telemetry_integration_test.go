@@ -26,6 +26,8 @@ import (
 // several API endpoints, then scrapes /metrics and verifies that HTTP server
 // metrics appear in the Prometheus text output.
 func TestMetricsAfterRequests(t *testing.T) {
+	// otelhttp records body sizes only when the environment asks for them.
+	t.Setenv("OTEL_GO_X_HTTP_METRICS_OPTIN", "http.server.request.body.size,http.server.response.body.size")
 	ctx := t.Context()
 
 	dsn := newStorageDatabaseWithSchema(t).DSN

@@ -223,6 +223,8 @@ func TestRecordPlanMetric(t *testing.T) {
 }
 
 func TestOtelHTTPMetrics(t *testing.T) {
+	// otelhttp records body sizes only when the environment asks for them.
+	t.Setenv("OTEL_GO_X_HTTP_METRICS_OPTIN", "http.server.request.body.size,http.server.response.body.size")
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	prevMP := otel.GetMeterProvider()

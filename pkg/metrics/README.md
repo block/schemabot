@@ -668,8 +668,15 @@ The `otelhttp` middleware automatically produces standard HTTP metrics for every
 | Metric | Type | Attributes | Description |
 |---|---|---|---|
 | `http.server.request.duration` | Histogram | environment, http.request.method, http.response.status_code, http.route | Request latency by method, status code, and route |
-| `http.server.request.body.size` | Histogram | environment | Request body sizes |
-| `http.server.response.body.size` | Histogram | environment | Response body sizes |
+| `http.server.request.body.size` | Histogram | environment | Request body sizes. Off by default. |
+| `http.server.response.body.size` | Histogram | environment | Response body sizes. Off by default. |
+
+The middleware records the two body size metrics only when the server's
+environment names them:
+
+```bash
+OTEL_GO_X_HTTP_METRICS_OPTIN=http.server.request.body.size,http.server.response.body.size
+```
 
 SchemaBot attaches `environment="unknown"` to these process-wide HTTP metrics
 because routing-level request metrics do not belong to one schema change
