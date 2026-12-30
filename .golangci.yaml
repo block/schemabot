@@ -131,6 +131,13 @@ linters:
         linters:
           - forbidigo
         text: mysqlconn.Open or postgresconn.Open
+      # go-github marks this field deprecated because GitHub drops it from the
+      # Events API. SchemaBot reads it from the pull request API, which is the
+      # replacement the notice names, so tests set it on their fixtures.
+      - path: _test\.go$
+        linters:
+          - staticcheck
+        text: PullRequest\)\.AuthorAssociation is deprecated
 formatters:
   enable:
     - gofmt

@@ -48,12 +48,12 @@ func applyAltering(applyID, applyState, database, environment string, rowID, pla
 		})
 	}
 	return &storage.Apply{
-			ID: rowID, ApplyIdentifier: applyID, PlanID: planID, State: applyState,
-			Database: database, DatabaseType: storage.DatabaseTypeMySQL, Environment: environment, Deployment: DefaultDeployment,
-		}, &storage.Plan{
-			ID: planID, Database: database, DatabaseType: storage.DatabaseTypeMySQL, Environment: environment,
-			Namespaces: map[string]*storage.NamespacePlanData{database: {Tables: changes}},
-		}
+		ID: rowID, ApplyIdentifier: applyID, PlanID: planID, State: applyState,
+		Database: database, DatabaseType: storage.DatabaseTypeMySQL, Environment: environment, Deployment: DefaultDeployment,
+	}, &storage.Plan{
+		ID: planID, Database: database, DatabaseType: storage.DatabaseTypeMySQL, Environment: environment,
+		Namespaces: map[string]*storage.NamespacePlanData{database: {Tables: changes}},
+	}
 }
 
 // planWithDropTables plans payments in staging with the drop list, against the
