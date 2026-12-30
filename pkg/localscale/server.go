@@ -176,8 +176,8 @@ type Config struct {
 	//   - "none" (default): plain TCP
 	//   - "tls": server-side TLS with self-signed certs (matches vanilla PlanetScale)
 	//   - "mtls": mutual TLS — server cert + client cert required
-	// The CA cert path is available via TLSCACertPath() for client config.
-	// Client cert/key paths are available via TLSClientCertPath()/TLSClientKeyPath() for mTLS.
+	// For client config, GET /admin/tls-certs returns the path and contents of
+	// the CA cert and, for mTLS, of the client cert and key.
 	BranchTLSMode string
 	// Artificial delays for realistic demo rendering. Zero means no delay.
 	BranchCreationDelay   time.Duration // Delay before branch snapshot starts
