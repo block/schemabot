@@ -318,7 +318,12 @@ fails naming the key and its remedy.
 release does not drive is put back for a release that does rather than completed unrun
 (`processDurableIssueComment` in `pkg/webhook/issue_comment.go`, `commandNotDrivenIsDeferred` in
 `pkg/webhook/durable_dispatch.go`), which
-`TestDurableIssueCommentDriverLeavesCommandsItDoesNotDriveForANewerRelease` pins.
+`TestDurableIssueCommentDriverLeavesCommandsItDoesNotDriveForANewerRelease` pins; and in a
+delivery's command record, where each comment kind and hand-over is stored with the plan it was
+written for and read as unset under any other plan or none, so an older release that rewrites the
+plan without clearing them leaves no mark on a plan it was not written for
+(`webhookCommandRecord.progress`, `pkg/storage/internal/sqlstore/webhook_events.go`), which
+`TestWebhookCommandMarksBoundToPlan` pins.
 
 That inbox path is a deliberate, bounded weakening of the rule: a queued command that no running
 release drives within a bounded time after receipt ends `failed` and is logged for redelivery,

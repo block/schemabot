@@ -1251,6 +1251,121 @@ func TestE2EApplyRedriveOfARecordWithNoCommentKindAsksForConfirmation(t *testing
 	assert.Equal(t, progress.PlanID, lock.PendingPlanID, "the re-drive leaves the pin as it is")
 }
 
+// unknownKindHeading is the heading of the pending confirmation a re-drive
+// posts when the record does not say which comment the PR shows.
+const unknownKindHeading = "could not tell which comment about this plan reached the PR"
+
+// olderReleaseReplansForConfirmation stands in for a release that does not
+// bind a delivery's comment kind and hand-over to their plan, driving the
+// fixture's delivery after its automatic apply stopped: the target changes,
+// the release plans again, pins the new plan and posts it as a pending
+// confirmation, then records that plan and its post on the delivery the way
+// it knows, leaving the kind and hand-over the automatic apply wrote. A
+// second delivery of the same command makes and posts the plan, since a
+// release that plans the same way would, and a statement then writes the
+// record as that release does. It returns the new plan's ID.
+func (f *applyRedriveFixture) olderReleaseReplansForConfirmation(t *testing.T) string {
+	t.Helper()
+	ctx := t.Context()
+	_, err := f.target.ExecContext(ctx, "ALTER TABLE `events` MODIFY COLUMN `actor_id` bigint unsigned NOT NULL COMMENT 'who acted'")
+	require.NoError(t, err, "change the target outside SchemaBot")
+	event := durableIssueCommentEvent("schemabot apply -e staging")
+	event.DeliveryID = f.deliveryID + "-replan"
+	event.PullRequest = 1
+	event.Payload = durableIssueCommentPayloadOnPR("schemabot apply -e staging", 1)
+	inserted, err := f.events.Create(ctx, event)
+	require.NoError(t, err)
+	require.True(t, inserted)
+	claimed, err := f.events.FindNext(ctx, "older-release/webhook-driver-0", time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	require.Equal(t, event.DeliveryID, claimed.DeliveryID)
+	retry, err := f.apply(t, claimed)
+	require.NoError(t, err)
+	require.False(t, retry)
+	awaitCommentContaining(t, f.result, pendingConfirmationFooter)
+	replanned, err := f.events.GetByDeliveryID(ctx, storage.ProviderGitHub, event.DeliveryID)
+	require.NoError(t, err)
+	require.NotNil(t, replanned.CommandProgress)
+	confirmation := replanned.CommandProgress
+	require.NotZero(t, confirmation.CommentID, "the pending confirmation was posted")
+
+	_, err = f.schemabot.ExecContext(ctx, `UPDATE webhook_events
+		SET command_plan_id = ?, command_comment_posting_at = NOW(), command_comment_posted_at = NOW(), command_comment_id = ?
+		WHERE delivery_id = ?`, confirmation.PlanID, confirmation.CommentID, f.deliveryID)
+	require.NoError(t, err)
+	return confirmation.PlanID
+}
+
+// An automatic apply announces itself, records its hand-over, and stops
+// before the apply is stored. A release that does not bind those marks to
+// their plan then drives the delivery: it plans again, the new plan needs
+// apply-confirm, and it records and posts that plan without clearing the
+// automatic apply's kind and hand-over. The re-drive does not read those
+// marks as the new plan's. It does not call the new plan an interrupted
+// automatic apply or fold the confirmation the PR shows as an announcement.
+// It asks for apply-confirm as for a record of unknown kind, and runs
+// nothing.
+func TestE2EApplyRedriveIgnoresMarksAnOlderReleaseLeftFromAnEarlierPlan(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_stale_marks")
+	edits := f.serveCommentEdits(http.StatusOK)
+	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
+	replanned := f.olderReleaseReplansForConfirmation(t)
+	progress := f.progress(t)
+	require.NotNil(t, progress)
+	require.Equal(t, replanned, progress.PlanID, "the older release recorded its plan")
+	assert.Empty(t, progress.CommentKind, "the automatic apply's kind is not the new plan's")
+	assert.Nil(t, progress.HandedOverAt, "the automatic apply's hand-over is not the new plan's")
+	editsBefore := len(edits)
+
+	retry, err := f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	body := f.lastPostedComment()
+	assert.Contains(t, body, pendingConfirmationFooter)
+	assert.Contains(t, body, unknownKindHeading)
+	assert.NotContains(t, body, interruptedHeading, "the new plan was never an automatic apply")
+	assert.Len(t, edits, editsBefore, "the confirmation the PR shows is not folded as an interrupted announcement")
+	requireNoApplies(t, f.svc, f.dbName)
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, replanned, lock.PendingPlanID, "the re-drive leaves the pin as it is")
+}
+
+// A delivery whose kind and hand-over were recorded by a release that did
+// not store the plan each was written for is re-driven. The re-drive cannot
+// tell that the marks describe the recorded plan rather than one an even
+// older release replaced, so it reads neither: it asks for apply-confirm as
+// for a record of unknown kind, leaves the announcement as it was posted, and
+// runs nothing.
+func TestE2EApplyRedriveOfMarksWithNoRecordedPlanAsksForConfirmation(t *testing.T) {
+	f := newApplyRedriveFixture(t, "webhook_apply_redrive_unbound_marks")
+	edits := f.serveCommentEdits(http.StatusOK)
+	first := f.firstAutomaticAttemptStopsAfterHandOver(t)
+	_, err := f.schemabot.ExecContext(t.Context(),
+		"UPDATE webhook_events SET command_comment_kind_plan_id = NULL, command_handed_over_plan_id = NULL WHERE delivery_id = ?", f.deliveryID)
+	require.NoError(t, err)
+	progress := f.progress(t)
+	require.NotNil(t, progress)
+	assert.Empty(t, progress.CommentKind)
+	assert.Nil(t, progress.HandedOverAt)
+	editsBefore := len(edits)
+
+	retry, err := f.apply(t, f.redrive(t, first))
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	body := awaitCommentContaining(t, f.result, pendingConfirmationFooter)
+	assert.Contains(t, body, unknownKindHeading)
+	assert.NotContains(t, body, interruptedHeading)
+	assert.Len(t, edits, editsBefore, "the announcement is left as it was posted")
+	requireNoApplies(t, f.svc, f.dbName)
+	lock := f.lock(t)
+	require.NotNil(t, lock)
+	assert.Equal(t, progress.PlanID, lock.PendingPlanID, "the re-drive leaves the pin as it is")
+}
+
 // An attempt stops after it marked the post of a pending confirmation whose
 // comment disclosed an unfinished copy the apply discards. Storage does not
 // keep that disclosure, so the re-drive posts no comment that would omit it:

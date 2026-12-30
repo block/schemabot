@@ -1040,9 +1040,12 @@ type WebhookEventStore interface {
 	// record precedes the post, so it means a post was attempted, not that a
 	// comment reached the PR. The same write records kind, what the comment
 	// asks of the operator, so a later attempt can tell which comment it may
-	// find on the PR. A kind that is not Valid is refused. It also clears the
-	// posted mark and comment ID an earlier post left, since those describe a
-	// different comment than the one about to be posted.
+	// find on the PR, and binds the kind to the recorded plan, so the kind is
+	// no longer returned once another plan replaces it, even when the release
+	// that replaced it left the kind on the row. A kind that is not Valid is
+	// refused. It also clears the posted mark and comment ID an earlier post
+	// left, since those describe a different comment than the one about to be
+	// posted.
 	MarkCommandCommentPosting(ctx context.Context, id int64, leaseToken string, kind WebhookCommandCommentKind) error
 
 	// MarkCommandCommentPosted records the GitHub ID of the plan comment the
@@ -1057,7 +1060,8 @@ type WebhookEventStore interface {
 	// the same errors. The record precedes the apply, so it means an apply
 	// may have been created against the recorded pin, not that one was;
 	// ApplyStore.GetByLockAndPendingPlan tells which. RecordCommandPlan,
-	// ClearCommandPlan, and a Redeliver reopen clear it.
+	// ClearCommandPlan, and a Redeliver reopen clear it, and like the comment
+	// kind it is bound to the recorded plan.
 	MarkCommandHandedOver(ctx context.Context, id int64, leaseToken string) error
 
 	// MarkFailedPermanent dead-letters a claimed event: the driver proved the

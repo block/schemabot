@@ -34,4 +34,11 @@ func (mysqlHarness) NewUnreachableStorage(t *testing.T) storage.Storage {
 func TestStorageParity(t *testing.T) {
 	storagetest.Run(t, mysqlHarness{})
 	storagetest.TestWebhookStuckSweepHandsEachRowToOneSweep(t, mysqlHarness{})
+	t.Run("WebhookCommandMarksBoundToPlan", func(t *testing.T) {
+		storagetest.TestWebhookCommandMarksBoundToPlan(t, mysqlHarness{}, func(t *testing.T, query string, args ...any) {
+			t.Helper()
+			_, err := testDB.ExecContext(t.Context(), query, args...)
+			require.NoError(t, err)
+		})
+	})
 }

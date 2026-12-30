@@ -68,6 +68,13 @@ func TestPostgresStorageParity(t *testing.T) {
 	h := postgresHarness{db: db, dsn: dsn}
 	storagetest.Run(t, h)
 	storagetest.TestWebhookStuckSweepHandsEachRowToOneSweep(t, h)
+	t.Run("WebhookCommandMarksBoundToPlan", func(t *testing.T) {
+		storagetest.TestWebhookCommandMarksBoundToPlan(t, h, func(t *testing.T, query string, args ...any) {
+			t.Helper()
+			_, err := db.ExecContext(t.Context(), PostgresDialect{}.Rebind(query), args...)
+			require.NoError(t, err)
+		})
+	})
 	t.Run("SettingsUpdatedAtAdvances", func(t *testing.T) { testPostgresSettingsUpdatedAtAdvances(t, h) })
 	t.Run("LeaseGuardedApplyLogAppend", func(t *testing.T) { testPostgresLeaseGuardedApplyLogAppend(t, h) })
 	t.Run("DerivedStateProjectionSingleTableGuards", func(t *testing.T) { testPostgresDerivedStateProjectionSingleTableGuards(t, h) })

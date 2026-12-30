@@ -4575,14 +4575,19 @@ type WebhookCommandProgress struct {
 	// CommentPostedAt is set.
 	CommentID int64
 	// CommentKind is what the plan comment the command last began posting asks
-	// of the operator, recorded with CommentPostingAt. Empty means no post was
-	// recorded, or a release that did not record the kind recorded it, so
-	// which comment the PR shows is unknown.
+	// of the operator, recorded with CommentPostingAt. The store keeps the
+	// plan each kind was written for and returns the kind only when that plan
+	// is PlanID, since a release that does not know the kind rewrites the
+	// plan without clearing it. Empty means no post was recorded, or storage
+	// cannot show the kind was written for PlanID: it was written for an
+	// earlier plan, or by a release that did not record the kind or its plan.
+	// Which comment the PR shows is then unknown.
 	CommentKind WebhookCommandCommentKind
 	// HandedOverAt is when the command recorded that it handed the recorded
 	// plan over to run as an apply. It is written before the apply is
 	// created, so a set value means the apply may or may not exist: the
-	// applies created against the recorded pin tell which.
+	// applies created against the recorded pin tell which. Like CommentKind,
+	// it is returned only when it was written for PlanID.
 	HandedOverAt *time.Time
 }
 

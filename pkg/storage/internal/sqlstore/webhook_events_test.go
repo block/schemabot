@@ -1152,8 +1152,9 @@ func TestWebhookEventStore_CreateReopensStuckProcessingDelivery(t *testing.T) {
 // The store reads back a delivery's comment kind and hand-over only under a
 // recorded plan, so clearing the plan alone would hide a kind or hand-over
 // left behind. ClearCommandPlan and a Redeliver reopen clear both columns too,
-// so a mark never outlives the record it belongs to; they are read here with
-// SQL, beneath the store's own reading.
+// with the plan each mark was stored with, so a mark never outlives the
+// record it belongs to; they are read here with SQL, beneath the store's own
+// reading.
 func TestWebhookEventStore_CommandClearsRemoveCommentKindAndHandOver(t *testing.T) {
 	clearTables(t)
 	ctx := t.Context()
@@ -1167,37 +1168,44 @@ func TestWebhookEventStore_CommandClearsRemoveCommentKindAndHandOver(t *testing.
 	require.NoError(t, err)
 	require.NotNil(t, claim)
 
-	marksLeft := func(t *testing.T) (kind sql.NullString, handedOver sql.NullTime) {
+	type marks struct {
+		kind, kindPlanID, handedOverPlanID sql.NullString
+		handedOver                         sql.NullTime
+	}
+	marksLeft := func(t *testing.T) marks {
 		t.Helper()
+		var m marks
 		require.NoError(t, testDB.QueryRowContext(ctx,
-			`SELECT command_comment_kind, command_handed_over_at FROM webhook_events WHERE delivery_id = ?`,
-			"delivery-clears").Scan(&kind, &handedOver))
-		return kind, handedOver
+			`SELECT command_comment_kind, command_comment_kind_plan_id, command_handed_over_at, command_handed_over_plan_id
+			FROM webhook_events WHERE delivery_id = ?`,
+			"delivery-clears").Scan(&m.kind, &m.kindPlanID, &m.handedOver, &m.handedOverPlanID))
+		return m
 	}
 	mark := func(t *testing.T, claim *storage.WebhookEvent) {
 		t.Helper()
 		require.NoError(t, events.RecordCommandPlan(ctx, claim.ID, claim.LeaseToken, storage.WebhookCommandPlan{PlanID: "plan-p1", LockOwner: "block/example#123"}))
 		require.NoError(t, events.MarkCommandCommentPosting(ctx, claim.ID, claim.LeaseToken, storage.WebhookCommandCommentAutomaticApply))
 		require.NoError(t, events.MarkCommandHandedOver(ctx, claim.ID, claim.LeaseToken))
-		kind, handedOver := marksLeft(t)
-		require.Equal(t, string(storage.WebhookCommandCommentAutomaticApply), kind.String)
-		require.True(t, handedOver.Valid)
+		stored := marksLeft(t)
+		require.True(t, stored.handedOver.Valid)
+		stored.handedOver = sql.NullTime{}
+		require.Equal(t, marks{
+			kind:             sql.NullString{String: string(storage.WebhookCommandCommentAutomaticApply), Valid: true},
+			kindPlanID:       sql.NullString{String: "plan-p1", Valid: true},
+			handedOverPlanID: sql.NullString{String: "plan-p1", Valid: true},
+		}, stored, "each mark is stored with the plan it was written for")
 	}
 
 	mark(t, claim)
 	require.NoError(t, events.ClearCommandPlan(ctx, claim.ID, claim.LeaseToken))
-	kind, handedOver := marksLeft(t)
-	assert.False(t, kind.Valid, "ClearCommandPlan clears the comment kind")
-	assert.False(t, handedOver.Valid, "ClearCommandPlan clears the hand-over")
+	assert.Equal(t, marks{}, marksLeft(t), "ClearCommandPlan clears the comment kind, the hand-over and their plans")
 
 	mark(t, claim)
 	require.NoError(t, events.MarkCompleted(ctx, claim.ID, claim.LeaseToken))
 	inserted, err = events.Create(ctx, &storage.WebhookEvent{DeliveryID: "delivery-clears", Event: "issue_comment", Payload: []byte(`{}`)})
 	require.NoError(t, err)
 	require.True(t, inserted, "Redeliver reopens the completed delivery")
-	kind, handedOver = marksLeft(t)
-	assert.False(t, kind.Valid, "the reopen clears the comment kind")
-	assert.False(t, handedOver.Valid, "the reopen clears the hand-over")
+	assert.Equal(t, marks{}, marksLeft(t), "the reopen clears the comment kind, the hand-over and their plans")
 }
 
 func TestWebhookEventStore_TerminalWritesReturnNotFoundAfterDelete(t *testing.T) {
