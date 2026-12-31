@@ -106,6 +106,7 @@ Start here:
 - [Troubleshooting](./docs/troubleshooting.md): Guidance for using and operating SchemaBot
 - [AI agents](./docs/ai-agents.md): Give your agent the schema, the plan, and clear boundaries, or drop in the ready-made [agent skill](./skills/schemabot/SKILL.md)
 - [Engines](./docs/engines.md): See how changes run on [MySQL](./docs/mysql.md), [PostgreSQL](./docs/postgresql.md), and [Vitess](./docs/vitess.md)
+- [Deployments](./docs/deployments.md): Choose where SchemaBot runs, from one machine to separate planes per network
 - [Building blocks](./docs/building-blocks.md): Use Spirit and pg-sprite on their own, without SchemaBot
 - [Configuration](./docs/configuration.md): Define database connections, environments, and rollout order
 - [Authentication and authorization](./docs/auth.md): Set access rules for GitHub, the CLI, and the API
